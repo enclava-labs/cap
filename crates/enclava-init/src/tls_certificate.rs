@@ -269,6 +269,31 @@ fn persisted_retry_deadline(
     }
 }
 
+/// Best-effort persist of the coverage re-order backoff: the v1 marker
+/// under the same request sha (D3), a warn naming the backoff and
+/// retry_after, and — per D4 — a failed write is logged and never masks
+/// the broker/transport failure or fails provisioning by itself.
+fn persist_coverage_reissue_backoff(
+    persistent_root: &Path,
+    request_sha256: &str,
+    now: DateTime<Utc>,
+    backoff: TimeDelta,
+) {
+    let deadline = now + backoff;
+    if let Err(error) = persist_retry_deadline(persistent_root, request_sha256, deadline) {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "failed to persist the coverage re-order backoff; the broker failure is unchanged"
+        );
+    } else {
+        tracing::warn!(
+            backoff_secs = backoff.num_seconds(),
+            retry_after = %deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "coverage re-order failed; bounding re-orders with a persisted backoff"
+        );
+    }
+}
+
 fn persist_retry_deadline(
     persistent_root: &Path,
     request_sha256: &str,
@@ -802,12 +827,32 @@ fn issue_via_broker(
             Duration::from_secs(15),
         )
         .context("resolving KBS attestation token for TLS certificate broker")?;
-        let mut response = client
+        let mut response = match client
             .post(broker_url)
             .header("Authorization", format!("Attestation {token}"))
             .json(&request)
             .send()
-            .context("requesting TLS certificate from broker")?;
+        {
+            Ok(response) => response,
+            Err(error) => {
+                // A transport failure (timeout, refused, reset) can land
+                // AFTER the broker already created the ACME order — only
+                // the response never arrived. The coverage re-order arm
+                // persists its backoff here too, so the volume bound holds
+                // for transport failures as well, not only answered ones.
+                if let Some(backoff) = coverage_reissue_backoff {
+                    persist_coverage_reissue_backoff(
+                        persistent_root,
+                        &request_sha256,
+                        (wait.now)(),
+                        backoff,
+                    );
+                }
+                return Err(
+                    anyhow::Error::new(error).context("requesting TLS certificate from broker")
+                );
+            }
+        };
         let status = response.status();
         let body = read_response_body_bounded(&mut response, MAX_BROKER_RESPONSE_BYTES);
         if status.is_success() {
@@ -841,25 +886,9 @@ fn issue_via_broker(
             // A failed coverage re-issue of a not-expired retained
             // certificate persists a bounded backoff: the certificate still
             // serves, so re-order volume is capped at one broker order per
-            // window instead of one per pod start and per renewal tick. The
-            // persist is best-effort — a failed write is logged and never
-            // masks the broker failure or fails provisioning.
+            // window instead of one per pod start and per renewal tick.
             if let Some(backoff) = coverage_reissue_backoff {
-                let deadline = now + backoff;
-                if let Err(error) =
-                    persist_retry_deadline(persistent_root, &request_sha256, deadline)
-                {
-                    tracing::warn!(
-                        error = %format!("{error:#}"),
-                        "failed to persist the coverage re-order backoff; the broker failure is unchanged"
-                    );
-                } else {
-                    tracing::warn!(
-                        backoff_secs = backoff.num_seconds(),
-                        retry_after = %deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                        "coverage re-order failed; bounding re-orders with a persisted backoff"
-                    );
-                }
+                persist_coverage_reissue_backoff(persistent_root, &request_sha256, now, backoff);
             }
             tracing::warn!(
                 error = diagnostic.code.as_str(),
@@ -4318,6 +4347,82 @@ hkdf-info = "tls-state-luks-key"
         assert_eq!(
             std::fs::read_to_string(cert_path(&persistent)).unwrap(),
             grown_chain
+        );
+    }
+
+    /// Review 4728768041: a transport failure of a coverage re-order (the
+    /// broker never answers — timeout, refused, reset) arms the backoff
+    /// too: the order may already exist server-side, so the volume bound
+    /// must hold for unanswered requests as well. Sabotage (no transport
+    /// arm): no marker.
+    #[test]
+    fn coverage_reissue_transport_failure_arms_the_backoff() {
+        let dir = tempdir().unwrap();
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, persistent) = seed_coverage_miss_state(dir.path(), &["app.example.test"]);
+        let anchors = [root.anchor()];
+        // A local server that answers the token GET but drops the broker
+        // POST without any response: the client's send fails as a
+        // transport error, before a status line exists.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(0) => break,
+                        Ok(_) => head.push(byte[0]),
+                        Err(_) => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let content_length = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut request_body = vec![0u8; content_length];
+                if content_length > 0 {
+                    stream.read_exact(&mut request_body).ok();
+                }
+                if head.starts_with("GET /kbs-token") {
+                    let body = "{\"token\":\"test-token\"}";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).ok();
+                }
+                // The broker POST gets NO response: the stream is dropped.
+            }
+        });
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, _clock) = fake_wait(
+            dir.path().join("init-acme-cooldown"),
+            start,
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
+
+        // The re-order fails at transport level; provisioning keeps the
+        // retained certificate (the not-expired arm).
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+        drop(handle);
+
+        assert_eq!(
+            marker_deadline(&persistent),
+            Some(start + TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS)),
+            "a transport failure must arm the same 30-minute backoff"
         );
     }
 
