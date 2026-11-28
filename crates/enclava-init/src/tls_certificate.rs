@@ -59,7 +59,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use rcgen::{CertificateParams, DistinguishedName, KeyPair, SigningKey};
 use rustls_pki_types::{
     CertificateDer, ServerName, SignatureVerificationAlgorithm, TrustAnchor, UnixTime,
@@ -132,6 +132,13 @@ const ACME_RETRY_MAX_ROUNDS: u32 = 12;
 /// otherwise a long cooldown would be forgotten and the next renewal check
 /// would re-order inside the same limit.
 const ACME_RETRY_MAX_DEFER_SECS: i64 = 8 * 24 * 60 * 60;
+/// Bounded backoff persisted when a coverage re-order fails for a
+/// non-waitable reason (broker 5xx, ACME rejection, delegation CNAME
+/// removed after verify): the retained certificate still serves, so
+/// init keeps booting on it and the re-order is retried at most once
+/// per window instead of once per pod start and per renewal tick.
+const ACME_COVERAGE_REISSUE_BACKOFF_SECS: i64 = 30 * 60;
+
 /// Location of the persisted rate-limit deadline relative to the
 /// confidential persistent root, next to the retained key. Surviving a pod
 /// restart is the whole point: a restarted init resumes the honored wait
@@ -665,6 +672,11 @@ fn provision_with_policy(
             &key_pair,
             trust_anchors,
             wait,
+            // Only a coverage re-issue of a not-expired retained certificate
+            // arms the failure backoff: exactly the arm below whose failure
+            // keeps the retained certificate and lets init continue.
+            (!expired && coverage_reissue)
+                .then(|| TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS)),
         ) {
             Ok(()) => {
                 tracing::info!(
@@ -700,6 +712,8 @@ fn provision_with_policy(
         &key_pair,
         trust_anchors,
         wait,
+        // First issuance: no failure backoff.
+        None,
     )
 }
 
@@ -715,6 +729,14 @@ fn issue_via_broker(
     key_pair: &KeyPair,
     trust_anchors: &[TrustAnchor<'_>],
     wait: &AcmeWait,
+    // `Some(backoff)` marks a coverage re-issue of a NOT-expired retained
+    // certificate: exactly the arm whose failure keeps the retained
+    // certificate and lets init continue. A non-waitable failure then
+    // persists `now + backoff` (the v1 marker, the same request sha) so
+    // pod restarts and renewal ticks inside the window defer instead of
+    // re-ordering. First issuance and renewal pass `None` and keep
+    // today's behaviour.
+    coverage_reissue_backoff: Option<TimeDelta>,
 ) -> Result<()> {
     let cert_path = cert_path(persistent_root);
     let csr_der = build_csr_der(&cfg.tls_certificate_hostnames, key_pair)?;
@@ -734,7 +756,16 @@ fn issue_via_broker(
         );
         write_acme_cooldown_marker(&wait.cooldown_file, deadline);
         let remaining = (deadline - (wait.now)()).num_seconds();
-        if wait.max_wait_rounds == 0 || remaining > ACME_RETRY_MAX_WAIT_SECS {
+        // A coverage re-issue never sleeps out a persisted deadline — not
+        // at boot, not on the renewal tick: the workload boots on the
+        // retained certificate and the re-order is tried again once the
+        // deadline passes. Waiting the 30-minute backoff (or any other
+        // persisted deadline) out at boot would park the workload for the
+        // whole window on every pod start.
+        if wait.max_wait_rounds == 0
+            || remaining > ACME_RETRY_MAX_WAIT_SECS
+            || coverage_reissue_backoff.is_some()
+        {
             // Defer to a later check instead of sleeping or ordering; the
             // persisted deadline stays in force.
             return Err(anyhow::Error::new(TlsBrokerFailure {
@@ -807,6 +838,29 @@ fn issue_via_broker(
             .filter(|_| wait.max_wait_rounds == 0 || rate_limit_rounds < wait.max_wait_rounds)
         else {
             clear_acme_cooldown_marker(&wait.cooldown_file);
+            // A failed coverage re-issue of a not-expired retained
+            // certificate persists a bounded backoff: the certificate still
+            // serves, so re-order volume is capped at one broker order per
+            // window instead of one per pod start and per renewal tick. The
+            // persist is best-effort — a failed write is logged and never
+            // masks the broker failure or fails provisioning.
+            if let Some(backoff) = coverage_reissue_backoff {
+                let deadline = now + backoff;
+                if let Err(error) =
+                    persist_retry_deadline(persistent_root, &request_sha256, deadline)
+                {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "failed to persist the coverage re-order backoff; the broker failure is unchanged"
+                    );
+                } else {
+                    tracing::warn!(
+                        backoff_secs = backoff.num_seconds(),
+                        retry_after = %deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                        "coverage re-order failed; bounding re-orders with a persisted backoff"
+                    );
+                }
+            }
             tracing::warn!(
                 error = diagnostic.code.as_str(),
                 terminal = true,
@@ -3736,5 +3790,581 @@ hkdf-info = "tls-state-luks-key"
         );
         assert_eq!(std::fs::read(cert_path(&persistent)).unwrap(), cert_before);
         assert_eq!(std::fs::read(key_path(&persistent)).unwrap(), key_before);
+    }
+
+    // ---- cap#417 follow-up: the persisted coverage re-order backoff ----
+
+    /// Read a persisted marker's deadline directly (no bounds filtering),
+    /// for asserting what the failure arm wrote.
+    fn marker_deadline(persistent: &Path) -> Option<DateTime<Utc>> {
+        let body = std::fs::read_to_string(acme_retry_marker_path(persistent)).ok()?;
+        let marker: AcmeRetryMarker = serde_json::from_str(&body).ok()?;
+        DateTime::parse_from_rfc3339(&marker.retry_after)
+            .ok()
+            .map(DateTime::from)
+    }
+
+    /// Retained state whose certificate is valid, not due, and does NOT
+    /// cover the configured hostname set: the coverage re-issue arm.
+    fn seed_coverage_miss_state(dir: &Path, minted_hostnames: &[&str]) -> (TestRoot, PathBuf) {
+        let (root, chain) = mint_test_chain(minted_hostnames, |_| {});
+        let persistent = write_retained_state(
+            dir,
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        (root, persistent)
+    }
+
+    /// T1: boot + persisted backoff marker (matching fingerprint, future
+    /// deadline) + production boot policy + non-expired retained
+    /// certificate: no sleep, no broker POST, init continues on the
+    /// retained certificate. Sabotage (drop the coverage arm from the
+    /// defer condition): the boot policy sleeps -> the sleep event fires.
+    #[test]
+    fn coverage_reissue_boot_never_sleeps_out_a_persisted_backoff() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let deadline = start + TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS);
+        let (root, persistent) = seed_coverage_miss_state(dir.path(), &["app.example.test"]);
+        let anchors = [root.anchor()];
+        let hosts: Vec<String> = TEST_HOSTNAMES.iter().map(|h| h.to_string()).collect();
+        let fingerprint = acme_request_fingerprint(
+            &std::fs::read_to_string(key_path(&persistent)).unwrap(),
+            &hosts,
+        );
+        persist_retry_deadline(&persistent, &fingerprint, deadline).unwrap();
+        let retained_key =
+            KeyPair::from_pem(&std::fs::read_to_string(key_path(&persistent)).unwrap()).unwrap();
+        let grown_pem = mint_leaf_for_key(&root.params, &root.key, &retained_key, TEST_HOSTNAMES);
+        let success_body =
+            json!({"certificate_chain_pem": full_chain_pem(&[&grown_pem, &root.cert.pem()])})
+                .to_string();
+        let (base, _server) =
+            spawn_scripted_broker(vec![("200 OK".to_string(), success_body)], events.clone());
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, clock) = fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "no broker POST and no sleep may happen: {:?}",
+            events.lock().unwrap()
+        );
+        assert!(clock.sleeps.lock().unwrap().is_empty());
+        assert_eq!(marker_deadline(&persistent), Some(deadline));
+        // The retained certificate still covers the hostnames it covered.
+        assert!(
+            std::fs::read_to_string(cert_path(&persistent))
+                .unwrap()
+                .contains("BEGIN CERTIFICATE")
+        );
+    }
+
+    /// T2: a hostname added while a backoff marker is persisted changes
+    /// the fingerprint: the marker is dropped and the order fires
+    /// immediately. Sabotage (fingerprint ignores the hostname list): the
+    /// marker matches and the call defers instead of ordering.
+    #[test]
+    fn coverage_reissue_backoff_is_bypassed_by_a_grown_hostname_set() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let deadline = start + TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS);
+        let (root, persistent) = seed_coverage_miss_state(dir.path(), &["app.example.test"]);
+        let anchors = [root.anchor()];
+        // The marker is keyed on the OLD (minted) hostname set.
+        let old_hosts: Vec<String> = vec!["app.example.test".to_string()];
+        let fingerprint = acme_request_fingerprint(
+            &std::fs::read_to_string(key_path(&persistent)).unwrap(),
+            &old_hosts,
+        );
+        persist_retry_deadline(&persistent, &fingerprint, deadline).unwrap();
+        let retained_key =
+            KeyPair::from_pem(&std::fs::read_to_string(key_path(&persistent)).unwrap()).unwrap();
+        let grown_pem = mint_leaf_for_key(&root.params, &root.key, &retained_key, TEST_HOSTNAMES);
+        let grown_chain = full_chain_pem(&[&grown_pem, &root.cert.pem()]);
+        let success_body = json!({"certificate_chain_pem": grown_chain}).to_string();
+        let (base, _server) =
+            spawn_scripted_broker(vec![("200 OK".to_string(), success_body)], events.clone());
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, _clock) =
+            fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["post"],
+            "the grown set must order immediately despite the future marker"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cert_path(&persistent)).unwrap(),
+            grown_chain
+        );
+        assert!(!acme_retry_marker_path(&persistent).exists());
+    }
+
+    /// T3: a non-waitable broker failure on a coverage re-issue of a
+    /// non-expired retained certificate persists the 30-minute backoff.
+    /// Sabotage (no-op the new persist): no marker file.
+    #[test]
+    fn coverage_reissue_failure_persists_the_thirty_minute_backoff() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, persistent) = seed_coverage_miss_state(dir.path(), &["app.example.test"]);
+        let anchors = [root.anchor()];
+        let cert_before = std::fs::read(cert_path(&persistent)).unwrap();
+        let key_before = std::fs::read(key_path(&persistent)).unwrap();
+        let (base, _server) = spawn_scripted_broker(
+            vec![("500 Internal Server Error".to_string(), String::new())],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, _clock) =
+            fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert_eq!(*events.lock().unwrap(), vec!["post"]);
+        assert_eq!(std::fs::read(cert_path(&persistent)).unwrap(), cert_before);
+        assert_eq!(std::fs::read(key_path(&persistent)).unwrap(), key_before);
+        assert_eq!(
+            marker_deadline(&persistent),
+            Some(start + TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS)),
+            "the backoff marker must be persisted for now + 30 minutes"
+        );
+    }
+
+    /// T4: the backoff marker is gone once a later order succeeds. The
+    /// sabotage (no-op the success-path clear) reddens
+    /// `persisted_deadline_resumes_wait_before_new_order`, which asserts
+    /// the marker's absence after a successful order.
+    #[test]
+    fn coverage_reissue_backoff_clears_when_the_next_order_succeeds() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, persistent) = seed_coverage_miss_state(dir.path(), &["app.example.test"]);
+        let anchors = [root.anchor()];
+        let retained_key =
+            KeyPair::from_pem(&std::fs::read_to_string(key_path(&persistent)).unwrap()).unwrap();
+        let grown_pem = mint_leaf_for_key(&root.params, &root.key, &retained_key, TEST_HOSTNAMES);
+        let grown_chain = full_chain_pem(&[&grown_pem, &root.cert.pem()]);
+        let success_body = json!({"certificate_chain_pem": grown_chain}).to_string();
+        let (base, _server) = spawn_scripted_broker(
+            vec![
+                ("500 Internal Server Error".to_string(), String::new()),
+                ("200 OK".to_string(), success_body),
+            ],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, clock) = fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        // First call: the re-order fails, provisioning keeps the retained
+        // certificate, the backoff marker is armed.
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+        assert!(acme_retry_marker_path(&persistent).exists());
+
+        // The renewal tick after the deadline passes re-orders; the success
+        // must leave no marker behind.
+        *clock.now.lock().unwrap() =
+            start + TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS + 60);
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert_eq!(*events.lock().unwrap(), vec!["post", "post"]);
+        assert_eq!(
+            std::fs::read_to_string(cert_path(&persistent)).unwrap(),
+            grown_chain
+        );
+        assert!(!acme_retry_marker_path(&persistent).exists());
+    }
+
+    /// T5: a failed plain renewal and a failed first issuance arm NO
+    /// backoff marker, and a boot-time plain renewal still honors an
+    /// existing persisted deadline's wait. Sabotage (widen the arm gate
+    /// beyond the coverage re-issue): the plain renewal failure writes a
+    /// marker.
+    #[test]
+    fn plain_renewal_and_first_issuance_failures_arm_no_backoff() {
+        // (a) A due-but-valid retained certificate (plain renewal) whose
+        // broker order fails: no marker.
+        {
+            let dir = tempdir().unwrap();
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+            let (root, chain) = mint_test_chain(TEST_HOSTNAMES, |params| {
+                params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+                params.not_after = rcgen::date_time_ymd(2030, 1, 1);
+            });
+            let anchors = [root.anchor()];
+            let persistent = write_retained_state(
+                dir.path(),
+                &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+                &chain.leaf_key_pem,
+            );
+            let (base, _server) = spawn_scripted_broker(
+                vec![("500 Internal Server Error".to_string(), String::new())],
+                events.clone(),
+            );
+            let cfg = broker_config_with_endpoints(
+                dir.path(),
+                TEST_HOSTNAMES,
+                &format!("{base}/broker"),
+                &format!("{base}/kbs-token"),
+            );
+            let (wait, _clock) =
+                fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+            provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+            assert_eq!(*events.lock().unwrap(), vec!["post"]);
+            assert!(
+                !acme_retry_marker_path(&persistent).exists(),
+                "a failed plain renewal must not arm the backoff"
+            );
+        }
+        // (b) First issuance (no retained certificate at all) failing: no
+        // marker, and the failure is the provisioning error.
+        {
+            let dir = tempdir().unwrap();
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+            let (root, _chain) = mint_test_chain(TEST_HOSTNAMES, |_| {});
+            let anchors = [root.anchor()];
+            let persistent = dir.path().join("persistent");
+            std::fs::create_dir_all(&persistent).unwrap();
+            let (base, _server) = spawn_scripted_broker(
+                vec![("500 Internal Server Error".to_string(), String::new())],
+                events.clone(),
+            );
+            let cfg = broker_config_with_endpoints(
+                dir.path(),
+                TEST_HOSTNAMES,
+                &format!("{base}/broker"),
+                &format!("{base}/kbs-token"),
+            );
+            let (wait, _clock) =
+                fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+            let error = provision_with_policy(&cfg, &persistent, &anchors, &wait)
+                .expect_err("a failed first issuance is the provisioning error");
+            let error = error
+                .downcast_ref::<TlsBrokerFailure>()
+                .expect("a broker failure must surface as the typed failure");
+            assert_eq!(
+                error.diagnostic.code.as_str(),
+                "acme_certificate_issuance_failed"
+            );
+            assert_eq!(*events.lock().unwrap(), vec!["post"]);
+            assert!(
+                !acme_retry_marker_path(&persistent).exists(),
+                "a failed first issuance must not arm the backoff"
+            );
+        }
+        // (c) A boot-time plain renewal with a persisted deadline still
+        // waits it out exactly as before this change.
+        {
+            let dir = tempdir().unwrap();
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+            let deadline = start + TimeDelta::minutes(45);
+            let (root, chain) = mint_test_chain(TEST_HOSTNAMES, |params| {
+                params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+                params.not_after = rcgen::date_time_ymd(2030, 1, 1);
+            });
+            let anchors = [root.anchor()];
+            let persistent = write_retained_state(
+                dir.path(),
+                &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+                &chain.leaf_key_pem,
+            );
+            let hosts: Vec<String> = TEST_HOSTNAMES.iter().map(|h| h.to_string()).collect();
+            let fingerprint = acme_request_fingerprint(
+                &std::fs::read_to_string(key_path(&persistent)).unwrap(),
+                &hosts,
+            );
+            persist_retry_deadline(&persistent, &fingerprint, deadline).unwrap();
+            let renewed_pem = mint_leaf_for_key(
+                &root.params,
+                &root.key,
+                &KeyPair::from_pem(&chain.leaf_key_pem).unwrap(),
+                TEST_HOSTNAMES,
+            );
+            let success_body =
+                json!({"certificate_chain_pem": full_chain_pem(&[&renewed_pem, &root.cert.pem()])})
+                    .to_string();
+            let (base, _server) =
+                spawn_scripted_broker(vec![("200 OK".to_string(), success_body)], events.clone());
+            let cfg = broker_config_with_endpoints(
+                dir.path(),
+                TEST_HOSTNAMES,
+                &format!("{base}/broker"),
+                &format!("{base}/kbs-token"),
+            );
+            let (wait, clock) =
+                fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+            provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+            assert_eq!(*clock.sleeps.lock().unwrap(), vec![deadline]);
+            assert_eq!(*events.lock().unwrap(), vec!["sleep", "post"]);
+        }
+    }
+
+    /// T6: the renewal tick (no-wait policy) with a persisted backoff
+    /// marker defers — never sleeps. Sabotage (remove the no-wait term
+    /// from the defer condition): the call sleeps out the deadline.
+    #[test]
+    fn no_wait_renewal_tick_defers_on_a_persisted_backoff_marker() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let deadline = start + TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS);
+        let (root, chain) = mint_test_chain(TEST_HOSTNAMES, |params| {
+            params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2030, 1, 1);
+        });
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let hosts: Vec<String> = TEST_HOSTNAMES.iter().map(|h| h.to_string()).collect();
+        let fingerprint = acme_request_fingerprint(
+            &std::fs::read_to_string(key_path(&persistent)).unwrap(),
+            &hosts,
+        );
+        persist_retry_deadline(&persistent, &fingerprint, deadline).unwrap();
+        let (base, _server) =
+            spawn_scripted_broker(vec![("200 OK".to_string(), String::new())], events.clone());
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (mut wait, clock) =
+            fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+        wait.max_wait_rounds = 0;
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "no broker POST and no sleep may happen: {:?}",
+            events.lock().unwrap()
+        );
+        assert!(clock.sleeps.lock().unwrap().is_empty());
+        assert_eq!(marker_deadline(&persistent), Some(deadline));
+    }
+
+    /// T6b: the coverage re-issue arm under the no-wait renewal tick also
+    /// defers on a persisted backoff marker (no sleep, no broker POST).
+    #[test]
+    fn coverage_reissue_no_wait_tick_defers_on_a_persisted_backoff_marker() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let deadline = start + TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS);
+        let (root, persistent) = seed_coverage_miss_state(dir.path(), &["app.example.test"]);
+        let anchors = [root.anchor()];
+        let hosts: Vec<String> = TEST_HOSTNAMES.iter().map(|h| h.to_string()).collect();
+        let fingerprint = acme_request_fingerprint(
+            &std::fs::read_to_string(key_path(&persistent)).unwrap(),
+            &hosts,
+        );
+        persist_retry_deadline(&persistent, &fingerprint, deadline).unwrap();
+        let (base, _server) =
+            spawn_scripted_broker(vec![("200 OK".to_string(), String::new())], events.clone());
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (mut wait, clock) =
+            fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+        wait.max_wait_rounds = 0;
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "no broker POST and no sleep may happen: {:?}",
+            events.lock().unwrap()
+        );
+        assert!(clock.sleeps.lock().unwrap().is_empty());
+    }
+
+    /// T7: an EXPIRED retained certificate with a coverage miss fails
+    /// closed on a non-waitable failure — no backoff marker, the error is
+    /// returned. Sabotage (arm the backoff on the expired path): a marker
+    /// appears.
+    #[test]
+    fn expired_coverage_reissue_failure_stays_fail_closed_without_backoff() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, chain) = mint_test_chain(&["other.example.test"], |params| {
+            params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        });
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let (base, _server) = spawn_scripted_broker(
+            vec![("500 Internal Server Error".to_string(), String::new())],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, _clock) =
+            fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        let error = provision_with_policy(&cfg, &persistent, &anchors, &wait)
+            .expect_err("an expired certificate must fail closed");
+
+        assert_eq!(*events.lock().unwrap(), vec!["post"]);
+        assert!(
+            format!("{error:#}").contains("re-ordering retained static TLS certificate"),
+            "error context: {error:#}"
+        );
+        assert!(
+            !acme_retry_marker_path(&persistent).exists(),
+            "the expired path must not arm the backoff"
+        );
+    }
+
+    /// T8: once the backoff deadline passes, the next renewal tick orders
+    /// again — the expired marker no longer suppresses the order.
+    #[test]
+    fn coverage_reissue_orders_again_once_the_backoff_deadline_passes() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, persistent) = seed_coverage_miss_state(dir.path(), &["app.example.test"]);
+        let anchors = [root.anchor()];
+        let retained_key =
+            KeyPair::from_pem(&std::fs::read_to_string(key_path(&persistent)).unwrap()).unwrap();
+        let grown_pem = mint_leaf_for_key(&root.params, &root.key, &retained_key, TEST_HOSTNAMES);
+        let grown_chain = full_chain_pem(&[&grown_pem, &root.cert.pem()]);
+        let success_body = json!({"certificate_chain_pem": grown_chain}).to_string();
+        let (base, _server) = spawn_scripted_broker(
+            vec![
+                ("500 Internal Server Error".to_string(), String::new()),
+                ("200 OK".to_string(), success_body),
+            ],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, clock) = fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        // The re-order fails and arms the marker.
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+        // Inside the window the renewal tick defers (no new order).
+        let (mut no_wait, _no_wait_clock) = fake_wait(
+            dir.path().join("init-acme-cooldown"),
+            start + TimeDelta::seconds(60),
+            events.clone(),
+        );
+        no_wait.max_wait_rounds = 0;
+        provision_with_policy(&cfg, &persistent, &anchors, &no_wait).unwrap();
+        assert_eq!(*events.lock().unwrap(), vec!["post"]);
+
+        // Past the deadline the tick orders again and succeeds.
+        *clock.now.lock().unwrap() =
+            start + TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS + 60);
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert_eq!(*events.lock().unwrap(), vec!["post", "post"]);
+        assert_eq!(
+            std::fs::read_to_string(cert_path(&persistent)).unwrap(),
+            grown_chain
+        );
+    }
+
+    /// T9: a LIVE waitable rate limit answered during a coverage re-issue
+    /// at boot still waits exactly as before this change.
+    #[test]
+    fn live_waitable_rate_limit_during_coverage_reissue_still_waits() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let deadline = start + TimeDelta::minutes(40);
+        let (root, persistent) = seed_coverage_miss_state(dir.path(), &["app.example.test"]);
+        let anchors = [root.anchor()];
+        let retained_key =
+            KeyPair::from_pem(&std::fs::read_to_string(key_path(&persistent)).unwrap()).unwrap();
+        let grown_pem = mint_leaf_for_key(&root.params, &root.key, &retained_key, TEST_HOSTNAMES);
+        let grown_chain = full_chain_pem(&[&grown_pem, &root.cert.pem()]);
+        let success_body = json!({"certificate_chain_pem": grown_chain}).to_string();
+        let (base, _server) = spawn_scripted_broker(
+            vec![
+                (
+                    "503 Service Unavailable".to_string(),
+                    rate_limited_body(Some(deadline)),
+                ),
+                ("200 OK".to_string(), success_body),
+            ],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, clock) = fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert_eq!(*clock.sleeps.lock().unwrap(), vec![deadline]);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["post", "sleep", "post"],
+            "the rate-limited answer arrives after the first POST; the wait happens between the two orders"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cert_path(&persistent)).unwrap(),
+            grown_chain
+        );
     }
 }
