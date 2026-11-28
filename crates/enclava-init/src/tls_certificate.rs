@@ -300,7 +300,27 @@ fn persist_coverage_reissue_backoff(
     request_sha256: &str,
     now: DateTime<Utc>,
     backoff: TimeDelta,
+    retained_chain_pem: &str,
 ) {
+    // D7 re-checked at write time: the call-site gate used the clock at
+    // call start, but a live rate-limit wait inside this call can have
+    // advanced the clock past that gate's margin. Re-read the retained
+    // leaf's own expiry from disk and skip the write entirely when the
+    // marker could still be pending at expiry — a skipped backoff only
+    // degrades to today's per-tick cadence, never to a gated recovery.
+    if let Ok((_, not_after)) = leaf_validity_secs(retained_chain_pem) {
+        // deadline (now + backoff) plus one renewal tick must still be
+        // inside the leaf's validity — the same form as the call-site
+        // gate, evaluated at the write clock.
+        let horizon = now + TimeDelta::seconds(coverage_reissue_backoff_horizon_secs());
+        if horizon.timestamp() >= not_after {
+            tracing::info!(
+                not_after,
+                "coverage re-order failed near certificate expiry; skipping the backoff write so the marker can never outlive the certificate"
+            );
+            return;
+        }
+    }
     let deadline = now + backoff;
     let deadline = persisted_retry_deadline(persistent_root, request_sha256, now)
         .map_or(deadline, |existing| existing.max(deadline));
@@ -733,6 +753,11 @@ fn provision_with_policy(
             // unchanged in every case. A certificate inside its last
             // backoff-plus-tick of life keeps today's behaviour on this
             // arm: it orders on every tick and restart, nothing persisted.
+            //
+            // The DEFER signal is the same arm without the D7 life
+            // requirement: a sub-horizon certificate still never sleeps
+            // out a marker an earlier call armed (D2).
+            coverage_reissue && !expired,
             (!expired
                 && coverage_reissue
                 && retained_not_after.is_some_and(|not_after| {
@@ -774,7 +799,8 @@ fn provision_with_policy(
         &key_pair,
         trust_anchors,
         wait,
-        // First issuance: no failure backoff.
+        // First issuance: no coverage defer, no failure backoff.
+        false,
         None,
     )
 }
@@ -784,6 +810,10 @@ fn provision_with_policy(
 /// with the same anchored checks, and atomically replace the retained
 /// `tls.crt`. Used for first issuance and for renewals alike; the caller
 /// guarantees `key_pair` is the retained workload key on renewal.
+// Eight parameters: the two coverage-reissue signals (D2 defer + D7 arm)
+// stay explicit rather than folded into a combined call-kind type, which
+// is a named follow-up. Repo precedent: see enclava-api deploy.rs.
+#[allow(clippy::too_many_arguments)]
 fn issue_via_broker(
     cfg: &Config,
     broker_url: &str,
@@ -791,16 +821,27 @@ fn issue_via_broker(
     key_pair: &KeyPair,
     trust_anchors: &[TrustAnchor<'_>],
     wait: &AcmeWait,
-    // `Some(backoff)` marks a coverage re-issue of a NOT-expired retained
-    // certificate: exactly the arm whose failure keeps the retained
-    // certificate and lets init continue. A non-waitable failure then
-    // persists `now + backoff` (the v1 marker, the same request sha) so
-    // pod restarts and renewal ticks inside the window defer instead of
-    // re-ordering. First issuance and renewal pass `None` and keep
+    // True for a coverage re-issue of a NOT-expired retained certificate:
+    // the arm whose failure keeps the retained certificate and lets init
+    // continue. Gates the D2 defer on a persisted deadline — independently
+    // of the arm-eligibility below, so a certificate inside its last
+    // backoff-plus-tick of life still DEFERS (never sleeps) on a marker an
+    // earlier call armed while it had life left.
+    coverage_reissue_defer: bool,
+    // `Some(backoff)` marks the same arm AND enough remaining certificate
+    // life (D7: more than the backoff plus one renewal tick at call
+    // start, re-checked at write time against the retained leaf on disk):
+    // a non-waitable or transport failure then persists `now + backoff`
+    // (the v1 marker, the same request sha) so pod restarts and renewal
+    // ticks inside the window defer instead of re-ordering. First
+    // issuance, renewal, and the expired path pass `None` and keep
     // today's behaviour.
     coverage_reissue_backoff: Option<TimeDelta>,
 ) -> Result<()> {
     let cert_path = cert_path(persistent_root);
+    // The retained chain (when one exists) for the write-time D7
+    // re-check: the certificate this call would keep serving on failure.
+    let retained_chain_pem = std::fs::read_to_string(&cert_path).unwrap_or_default();
     let csr_der = build_csr_der(&cfg.tls_certificate_hostnames, key_pair)?;
     let request_sha256 =
         acme_request_fingerprint(&key_pair.serialize_pem(), &cfg.tls_certificate_hostnames);
@@ -826,7 +867,7 @@ fn issue_via_broker(
         // whole window on every pod start.
         if wait.max_wait_rounds == 0
             || remaining > ACME_RETRY_MAX_WAIT_SECS
-            || coverage_reissue_backoff.is_some()
+            || coverage_reissue_defer
         {
             // Defer to a later check instead of sleeping or ordering; the
             // persisted deadline stays in force.
@@ -883,6 +924,7 @@ fn issue_via_broker(
                         &request_sha256,
                         (wait.now)(),
                         backoff,
+                        &retained_chain_pem,
                     );
                 }
                 return Err(
@@ -925,7 +967,13 @@ fn issue_via_broker(
             // serves, so re-order volume is capped at one broker order per
             // window instead of one per pod start and per renewal tick.
             if let Some(backoff) = coverage_reissue_backoff {
-                persist_coverage_reissue_backoff(persistent_root, &request_sha256, now, backoff);
+                persist_coverage_reissue_backoff(
+                    persistent_root,
+                    &request_sha256,
+                    now,
+                    backoff,
+                    &retained_chain_pem,
+                );
             }
             tracing::warn!(
                 error = diagnostic.code.as_str(),
@@ -4677,6 +4725,111 @@ hkdf-info = "tls-state-luks-key"
             marker_deadline(&persistent),
             Some(provider_deadline),
             "the persisted provider deadline must survive the backoff write"
+        );
+    }
+
+    /// T12 (review 4728909932): a pod restarting in the certificate's last
+    /// backoff-plus-tick window with a pending marker DEFERS — never
+    /// sleeps — and boots on the still-valid retained certificate. The
+    /// defer keys on the coverage arm itself, not on the arm-eligibility.
+    /// Sabotage: key the defer term on the backoff parameter again.
+    #[test]
+    fn sub_horizon_restart_with_pending_marker_defers_instead_of_sleeping() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // 2099-01-01T23:20:00Z: 40 minutes of life left (inside the
+        // 45-minute horizon); a marker armed at 23:00 expires at 23:30.
+        let start = DateTime::from_timestamp(4070992800, 0).unwrap();
+        let marker_deadline_time = DateTime::from_timestamp(4070993400, 0).unwrap();
+        let (root, chain) = mint_test_chain(&["app.example.test"], |params| {
+            params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2099, 1, 2);
+        });
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let hosts: Vec<String> = TEST_HOSTNAMES.iter().map(|h| h.to_string()).collect();
+        let fingerprint = acme_request_fingerprint(
+            &std::fs::read_to_string(key_path(&persistent)).unwrap(),
+            &hosts,
+        );
+        persist_retry_deadline(&persistent, &fingerprint, marker_deadline_time).unwrap();
+        let (base, _server) =
+            spawn_scripted_broker(vec![("200 OK".to_string(), String::new())], events.clone());
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, clock) = fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "no broker POST and no sleep may happen: {:?}",
+            events.lock().unwrap()
+        );
+        assert!(clock.sleeps.lock().unwrap().is_empty());
+        assert_eq!(marker_deadline(&persistent), Some(marker_deadline_time));
+    }
+
+    /// T13 (review 4728909987): a live rate-limit wait inside the call
+    /// advances the clock past the call-site D7 gate's margin — the
+    /// write-time re-check then skips the backoff write, so the marker
+    /// can never outlive the certificate. Sabotage: remove the write-time
+    /// gate (the marker would be written past expiry).
+    #[test]
+    fn in_call_wait_past_the_horizon_skips_the_backoff_write() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // 2099-01-01T23:14:00Z: 46 minutes of life — the call-site gate
+        // passes (46 > 45); the provider deadline waits 30 minutes, so
+        // the failure arm runs at 23:44 with only 16 minutes left.
+        let start = DateTime::from_timestamp(4070992440, 0).unwrap();
+        let provider_deadline = DateTime::from_timestamp(4070994240, 0).unwrap();
+        let (root, chain) = mint_test_chain(&["app.example.test"], |params| {
+            params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2099, 1, 2);
+        });
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let (base, _server) = spawn_scripted_broker(
+            vec![
+                (
+                    "503 Service Unavailable".to_string(),
+                    rate_limited_body(Some(provider_deadline)),
+                ),
+                ("500 Internal Server Error".to_string(), String::new()),
+            ],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        // The standard fake wait ADVANCES the clock through the live
+        // rate-limit wait, exactly as production would.
+        let (wait, _clock) =
+            fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert_eq!(*events.lock().unwrap(), vec!["post", "sleep", "post"]);
+        assert_eq!(
+            marker_deadline(&persistent),
+            Some(provider_deadline),
+            "no backoff may be written past the certificate's horizon: the marker stays the provider's own (expired) deadline, dropped at the next read"
         );
     }
 
