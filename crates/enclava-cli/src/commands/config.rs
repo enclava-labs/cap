@@ -52,20 +52,54 @@ fn build_api_client() -> Result<(ApiClient, CliPaths, config::CliConfig), Box<dy
     Ok((api, paths, cli_config))
 }
 
+/// Reserved workload-environment keys (cap#410 C4): the store reaches the
+/// workload process environment at exec (enclava-wait-exec injects every
+/// valid store key), so platform-reserved surface must be refused at the
+/// CLI — before any network call — rather than silently skipped at exec.
+/// Key NAMES appear in the refusal (never values); exec keeps its own
+/// skip list as defense for other clients.
+pub(crate) const RESERVED_CONFIG_PREFIXES: [&str; 9] = [
+    "CAP_",
+    "ENCLAVA_",
+    "ATTESTATION_",
+    "KBS_",
+    "OWNER_",
+    "STORAGE_",
+    "TEE_",
+    "VOLUME_",
+    "LD_",
+];
+pub(crate) const RESERVED_CONFIG_NAMES: [&str; 3] = ["PATH", "HOME", "IFS"];
+
+pub(crate) fn validate_config_key(key: &str) -> Result<(), String> {
+    if key.is_empty() {
+        return Err("key cannot be empty".to_string());
+    }
+    if RESERVED_CONFIG_PREFIXES.iter().any(|p| key.starts_with(p))
+        || RESERVED_CONFIG_NAMES.contains(&key)
+    {
+        return Err(format!(
+            "config key '{key}' is reserved for the platform environment (prefixes              CAP_/ENCLAVA_/ATTESTATION_/KBS_/OWNER_/STORAGE_/TEE_/VOLUME_/LD_ and the              names PATH/HOME/IFS); choose a different key"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_key_value(s: &str) -> Result<(String, String), String> {
     let (key, value) = s
         .split_once('=')
         .ok_or_else(|| format!("invalid format '{s}': expected KEY=VALUE"))?;
-    if key.is_empty() {
-        return Err("key cannot be empty".to_string());
-    }
+    validate_config_key(key)?;
     Ok((key.to_string(), value.to_string()))
 }
 
-/// Config values are consumed by the workload at boot (injected env / config
-/// files); a running process keeps previously-consumed values until it
-/// restarts, so there is no non-disruptive live re-application path.
-pub(crate) const CONFIG_APPLICATION_NOTE: &str = "Note: config values apply to the workload at its next boot (restart/redeploy; in password mode, after the subsequent unlock) — a running app may keep using previously-consumed values until then.";
+/// Config values reach the workload process environment at its next boot
+/// (enclava-wait-exec injects every valid store key at exec) and remain
+/// readable as files under /state/.enclava/config/<KEY>; a running app
+/// keeps its current environment until that next boot (restart/redeploy;
+/// in password mode, after the subsequent unlock), so there is no
+/// non-disruptive live re-application path.
+pub(crate) const CONFIG_APPLICATION_NOTE: &str = "Note: config values reach the workload's environment at its next boot (restart/redeploy; in password mode, after the subsequent unlock) and remain readable as files under /state/.enclava/config/<KEY>; every config value, including those delivered with --set-file, is placed in the environment - --set-file only keeps the value out of local process arguments and shell history.";
 
 pub async fn run(cmd: ConfigCommand) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
@@ -235,6 +269,29 @@ mod tests {
         assert_eq!(
             parse_key_value("TOKEN=a=b").unwrap(),
             ("TOKEN".to_string(), "a=b".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_key_value_refuses_reserved_keys_with_the_name() {
+        // cap#410 C4: reserved surface is refused at the CLI, with the key
+        // NAME in the message (values never appear in refusals).
+        for key in ["CAP_X", "ENCLAVA_ANY", "LD_PRELOAD", "PATH", "HOME", "IFS"] {
+            let err = parse_key_value(&format!("{key}=value")).unwrap_err();
+            assert!(err.contains(key), "refusal must name the key: {err}");
+            assert!(err.contains("reserved"), "refusal must say why: {err}");
+            assert!(
+                !err.contains("value"),
+                "refusal must not carry values: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_key_value_accepts_ordinary_keys() {
+        assert_eq!(
+            parse_key_value("FEATURE_FLAG=enabled").unwrap(),
+            ("FEATURE_FLAG".to_string(), "enabled".to_string())
         );
     }
 

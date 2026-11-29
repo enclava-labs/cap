@@ -118,13 +118,15 @@ fn build_api_client() -> Result<(ApiClient, CliPaths, config::CliConfig), Box<dy
     Ok((api, paths, cli_config))
 }
 
-/// Parse KEY=VALUE pairs from --set flags.
+/// Parse KEY=VALUE pairs from --set flags. Reserved keys are refused here
+/// (cap#410 C4), before any network call or file read.
 fn parse_config_vars(vars: &[String]) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
     vars.iter()
         .map(|v| {
             let (key, value) = v
                 .split_once('=')
                 .ok_or_else(|| format!("invalid config format '{v}': expected KEY=VALUE"))?;
+            crate::commands::config::validate_config_key(key)?;
             Ok((key.to_string(), value.to_string()))
         })
         .collect()
@@ -139,6 +141,9 @@ pub(crate) fn parse_config_inputs(
         let (key, path) = entry
             .split_once('=')
             .ok_or_else(|| format!("invalid config file format '{entry}': expected KEY=PATH"))?;
+        // Reserved keys are refused before the file is even read (cap#410
+        // C4: no network call, no file access before the refusal).
+        crate::commands::config::validate_config_key(key)?;
         let value = std::fs::read_to_string(path)
             .map_err(|err| format!("failed to read config file for {key} at {path}: {err}"))?;
         pairs.push((

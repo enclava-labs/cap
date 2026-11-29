@@ -5199,6 +5199,19 @@ mod tests {
     use super::*;
     use crate::commands::app::should_retry_template_deployment_status_error;
     use std::io::{Read, Write};
+
+    #[test]
+    fn template_set_path_refuses_reserved_config_keys() {
+        // cap#410 C4: the template deploy's --set path goes through the
+        // shared parse_config_inputs, so a reserved key is refused there
+        // too — before any network call — with the key name in the
+        // message.
+        let err = parse_config_inputs(&["CAP_IMAGE=x".to_string()], &[]).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("CAP_IMAGE"), "{message}");
+        assert!(message.contains("reserved"), "{message}");
+        assert!(!message.contains("=x"), "values must not appear: {message}");
+    }
     use terminal_delivery_support::deployment_entry_json;
 
     #[tokio::test]
