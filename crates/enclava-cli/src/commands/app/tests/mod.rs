@@ -782,6 +782,43 @@ fn destroy_failure_hint_covers_teardown_live_pod_refusals() {
     // falls through to None instead of half-matching an arm.
     let unknown = destroy_failure_hint(Some("app_delete_teardown_live_pod_collider"), "", "shell");
     assert_eq!(unknown, None, "got: {unknown:?}");
+
+    // The override names the app (a bare destroy would resolve the app
+    // from local configuration and could pick a different one).
+    assert!(
+        unnamed.contains("enclava destroy --app shell --abandon-teardown"),
+        "got: {unnamed}"
+    );
+
+    // The authorization site's refusals carry the disposition marker, and
+    // the first site's (plus older servers) do not: the suffix appears
+    // only when the server sent it, on every code.
+    let restored = destroy_failure_hint(
+        Some("app_delete_teardown_live_pod_unavailable"),
+        "app_delete_teardown_live_pod_unavailable (app_restored)",
+        "shell",
+    )
+    .expect("restored disposition gets the suffix");
+    assert!(
+        restored.contains("restored to its previous state"),
+        "got: {restored}"
+    );
+    let kept = destroy_failure_hint(
+        Some("app_delete_teardown_live_pod_unnamed"),
+        "app_delete_teardown_live_pod_unnamed (app_kept_deleting)",
+        "shell",
+    )
+    .expect("kept-deleting disposition gets the suffix");
+    assert!(
+        kept.contains("remains in the deleting state"),
+        "got: {kept}"
+    );
+    // Uncovered guidance must not assume a pending publication: a retry
+    // is the fix in both the pending and the changed-pod shapes.
+    assert!(
+        uncovered.contains("records the new pin"),
+        "got: {uncovered}"
+    );
 }
 
 #[test]
