@@ -819,6 +819,22 @@ fn destroy_failure_hint_covers_teardown_live_pod_refusals() {
         uncovered.contains("records the new pin"),
         "got: {uncovered}"
     );
+
+    // Uncovered is produced only by the authorization probe, whose caller
+    // always appends the disposition (kbs.rs:2079 is its sole source; the
+    // pin probe never yields it) -- so the realistic fixture carries the
+    // marker, and the suffix must appear on the uncovered arm too.
+    let uncovered_restored = destroy_failure_hint(
+        Some("app_delete_teardown_live_pod_uncovered"),
+        "app_delete_teardown_live_pod_uncovered (app_restored)",
+        "shell",
+    )
+    .expect("the realistic uncovered refusal gets operator prose");
+    assert!(
+        uncovered_restored.contains("records the new pin")
+            && uncovered_restored.contains("restored to its previous state"),
+        "got: {uncovered_restored}"
+    );
 }
 
 #[test]
