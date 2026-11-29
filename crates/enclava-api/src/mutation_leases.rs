@@ -2821,7 +2821,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn cancelled_dns_arm_guard_bounds_the_infinity_fence() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let hostname = format!("cancel-guard-{}.example.test", Uuid::new_v4().simple());
         let (_, app_id) = insert_app(&pool, &hostname).await;
         let state = Arc::new(state_with_pool(pool.clone()));
@@ -2861,7 +2861,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn disarmed_dns_arm_guard_keeps_the_infinity_fence() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let hostname = format!("disarm-guard-{}.example.test", Uuid::new_v4().simple());
         let (_, app_id) = insert_app(&pool, &hostname).await;
         let state = Arc::new(state_with_pool(pool.clone()));
@@ -2897,7 +2897,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stranded_dns_fence_reconciler_releases_deleting_app_after_dns_delete() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let (_, app_id) = insert_app(&pool, "stranded-deleting.example.test").await;
         sqlx::query("UPDATE apps SET status = 'deleting' WHERE id = $1")
             .bind(app_id)
@@ -2930,7 +2930,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stranded_dns_fence_reconciler_never_deletes_a_replacement_apps_records() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let hostname = format!(
             "stranded-replacement-{}.example.test",
             Uuid::new_v4().simple()
@@ -2976,7 +2976,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stranded_dns_fence_reconciler_releases_vanished_app() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let hostname = "stranded-vanished.example.test";
         let (_, vanished_id) = insert_app(&pool, hostname).await;
         poison_app_delete_dns_fence(&pool, hostname, vanished_id).await;
@@ -2997,7 +2997,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stranded_dns_fence_reconciler_never_touches_live_app() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         // Unique per run: the live-app path intentionally leaves its infinity
         // fence behind, so a fixed hostname would make a second run against the
         // same database fail claim() with Busy.
@@ -3024,7 +3024,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stranded_dns_fence_reconciler_retains_on_dns_delete_error() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         // Unique per run: the retain path leaves its infinity fence behind by
         // design, so a fixed hostname would make a second run fail claim().
         let hostname = format!("stranded-error-{}.example.test", Uuid::new_v4().simple());
@@ -5334,7 +5334,7 @@ pub(crate) mod tests {
         // must bound the fence to the ordinary reclaim quarantine so the
         // next mutation can proceed — this is also the repair for apps
         // wedged by the pre-fix behavior.
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let (_org_id, app_id) = insert_app(&pool, "fence-reconcile.example.test").await;
         let state = std::sync::Arc::new(state_with_pool(pool.clone()));
         let operation_id = Uuid::new_v4();
@@ -5405,7 +5405,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn custom_domain_fence_reconciler_leaves_live_leases_and_other_kinds_alone() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let (_org_id, app_id) = insert_app(&pool, "fence-live.example.test").await;
         let state = std::sync::Arc::new(state_with_pool(pool.clone()));
         let operation_id = Uuid::new_v4();
@@ -5494,7 +5494,7 @@ pub(crate) mod tests {
         // fence, so an owner-token JOIN would lose the orphan forever.
         // Selection is by the fence row's own expired clock; a live owner
         // is excluded explicitly.
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let (_org_id, app_id) = insert_app(&pool, "fence-replaced.example.test").await;
         let state = std::sync::Arc::new(state_with_pool(pool.clone()));
         let fence_key = format!("cap-testing-fence-{}", uuid::Uuid::new_v4().simple());
@@ -5577,7 +5577,7 @@ pub(crate) mod tests {
         // the reconciler from bounding a live operation's fence (which
         // would admit a concurrent same-scope mutation mid-operation).
         // Mixed clocks — ONLY the fence row's clock is expired.
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let (_org_id, app_id) = insert_app(&pool, "fence-mixed-clock.example.test").await;
         let state = std::sync::Arc::new(state_with_pool(pool.clone()));
         let fence_key = format!("cap-testing-fence-{}", uuid::Uuid::new_v4().simple());

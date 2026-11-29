@@ -5854,7 +5854,7 @@ pub(crate) mod tests {
         // partition these rows exactly, so the probes can neither head-of-
         // line block fresh deployments nor strand a job both lanes refuse
         // (#387).
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let (app_a, deployment_a) = insert_owner_wait_probe_fixture(&pool).await;
         let (app_b, deployment_b) = insert_fresh_apply_fixture(&pool).await;
 
@@ -5929,7 +5929,7 @@ pub(crate) mod tests {
         // publish terminalizes it on that first claim. Pinning this superset
         // keeps future predicate narrowing from pushing such rows back onto
         // the shared apply lane (#387).
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let (app_a, deployment_a) = insert_owner_wait_probe_fixture(&pool).await;
         sqlx::query(
             "UPDATE apps
@@ -5992,7 +5992,7 @@ pub(crate) mod tests {
         // harmless only because the shared test database serializes runs
         // (`--test-threads=1`). Filter to fixture orgs before ever running
         // this suite concurrently.
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let (app_a1, deployment_a1) = insert_owner_wait_probe_fixture(&pool).await;
         let (app_b1, deployment_b1) = insert_fresh_apply_fixture(&pool).await;
 

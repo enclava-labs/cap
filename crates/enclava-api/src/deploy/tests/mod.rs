@@ -9985,7 +9985,7 @@ pub(crate) fn publication_statefulset_client(deployment_id: Uuid, fail: bool) ->
 
 #[tokio::test]
 async fn recover_unpublished_workload_spec_stamps_the_live_generation() {
-    let pool = crate::test_support::database_test_pool().await;
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     let (app, deployment_id, _, _) = crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
     sqlx::query(
         "UPDATE deployments
@@ -10032,7 +10032,7 @@ async fn recover_unpublished_workload_spec_stamps_the_live_generation() {
 
 #[tokio::test]
 async fn deleting_publication_recovery_bumps_policy_generation_with_the_stamp() {
-    let pool = crate::test_support::database_test_pool().await;
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     let (app, deployment_id, _, _) = crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
     sqlx::query(
         "UPDATE apps
@@ -10108,7 +10108,7 @@ async fn deleting_publication_recovery_bumps_policy_generation_with_the_stamp() 
 
 #[tokio::test]
 async fn recover_unpublished_workload_spec_refuses_an_unreadable_in_flight_write() {
-    let pool = crate::test_support::database_test_pool().await;
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     let (app, deployment_id, _, _) = crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
     sqlx::query(
         "UPDATE deployments

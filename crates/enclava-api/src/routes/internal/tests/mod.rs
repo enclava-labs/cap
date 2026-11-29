@@ -9613,7 +9613,7 @@ fn outcome_unknown_cause_code_is_bounded_and_code_shaped() {
 
 #[tokio::test]
 async fn outcome_unknown_5xx_is_logged_and_carries_the_cause() {
-    let pool = database_test_pool().await;
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     let state = idempotency_test_state(pool.clone());
     let suffix = Uuid::new_v4().simple().to_string();
     let key = format!("outcome-unknown-cause-{suffix}");
