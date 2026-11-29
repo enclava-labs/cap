@@ -272,14 +272,13 @@ async fn resolve_helper_threads_the_operation_id_onto_the_warn() {
             .expect("decode test signing artifacts")
             .expect("test signing artifacts present");
 
-    // Deterministic 5xx on every machine: a pool pointed at a port nothing
-    // listens on (the suite's own database, where CI runs, would otherwise
-    // answer the keyring lookup with a 4xx not-found and no WARN).
-    let broken_pool = sqlx::postgres::PgPoolOptions::new()
-        .connect_lazy("postgresql://test:test@127.0.0.1:1/test")
-        .expect("unreachable postgres URL should parse");
+    // Deterministic 5xx on every machine, without opening a connection or
+    // depending on any port: the closed-pool fixture from the deployment
+    // jobs tests (both the keyring lookup and any state.db read fail fast).
+    let unavailable = sqlx::PgPool::connect_lazy("postgresql://unused.invalid/test").unwrap();
+    unavailable.close().await;
     let mut state = crate::test_support::lazy_state();
-    state.db = broken_pool;
+    state.db = unavailable;
 
     let (logs, _guard) = captured_warn_logs();
     let result = super::resolve_signed_policy_artifact(
@@ -293,7 +292,7 @@ async fn resolve_helper_threads_the_operation_id_onto_the_warn() {
     .await;
     assert!(
         result.is_err(),
-        "the unreachable pool makes the keyring lookup a database_error 5xx"
+        "the closed pool makes the keyring lookup a database_error 5xx"
     );
     let text = captured_warn_text(&logs);
     assert!(

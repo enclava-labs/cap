@@ -5527,11 +5527,14 @@ pub async fn create_paas_generic_deployment(
                 idempotency.operation_id(),
             ));
         }
+        // The lease's operation id flows onto the signing-refusal WARN so a
+        // masked 5xx can be matched to its receipt (cap#426 follow-up).
         let (status, Json(response)) = crate::routes::deployments::create_generic_deployment_inner(
             auth,
             state.clone(),
             parsed,
             true,
+            Some(&idempotency.operation_id().to_string()),
         )
         .await?;
         Ok((status, to_value(response)?))

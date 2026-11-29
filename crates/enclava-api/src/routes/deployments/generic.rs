@@ -310,7 +310,7 @@ pub async fn create_generic_deployment(
             "customer_config_roll_hold_seconds is only accepted on the internal PaaS deployment route",
         ));
     }
-    create_generic_deployment_inner(auth, state, body, false).await
+    create_generic_deployment_inner(auth, state, body, false, None).await
 }
 
 /// Shared body of the generic deployment entrypoint. The internal PaaS
@@ -321,6 +321,7 @@ pub(crate) async fn create_generic_deployment_inner(
     state: AppState,
     body: GenericDeploymentRequest,
     honor_customer_config_roll_hold: bool,
+    operation_id: Option<&str>,
 ) -> Result<(StatusCode, Json<GenericDeploymentResponse>), (StatusCode, Json<serde_json::Value>)> {
     scopes::require_app_write(&auth)?;
     crate::routes::apps::ensure_management_write_allowed(&state, &auth).await?;
@@ -445,9 +446,7 @@ pub(crate) async fn create_generic_deployment_inner(
         deploy_request,
         app_mutation,
         honor_customer_config_roll_hold,
-        // The generic route is a public, non-idempotent caller: no
-        // idempotency lease is in scope, so the WARN logs `none`.
-        None,
+        operation_id,
     )
     .await?;
     let (deployment, app) = fetch_deployment_with_app(&state, org_id, deployed.deployment_id)
