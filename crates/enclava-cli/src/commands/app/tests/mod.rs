@@ -283,6 +283,7 @@ fn cc_hash_refuses_published_engine_contract_skew_with_a_named_remedy() {
         &test_app_response(),
         &test_app_config(),
         ConfidentialAppForCcHash {
+            pod_supplemental_groups: None,
             image: enclava_common::image::ImageRef::parse(
                 "ghcr.io/acme/demo@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
             )
@@ -1038,6 +1039,7 @@ fn deployment_failure_message_names_the_engine_contract_for_render_mismatch() {
         id: "deploy-123".to_string(),
         status: "failed".to_string(),
         image_digest: None,
+        reconciled_status: None,
         error_message: Some("signed_artifact_mismatch".to_string()),
         template_slug: None,
         template_version: None,

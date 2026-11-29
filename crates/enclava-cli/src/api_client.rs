@@ -1392,7 +1392,7 @@ mod tests {
             "error": "signed_artifact_mismatch"
         }))
         .expect("sanitized mismatch body decodes");
-        let (code, message) = compose_api_error(400, body);
+        let ComposedApiError { code, message, .. } = compose_api_error(400, body);
         assert_eq!(code.as_deref(), Some("signed_artifact_mismatch"));
         assert!(message.contains("cc_init_data contract"), "{message}");
         assert!(
@@ -1409,7 +1409,7 @@ mod tests {
             "detail": "expected_cc_init_data_hash mismatch: signed aa, platform rendered bb"
         }))
         .expect("direct mismatch body decodes");
-        let (_, message) = compose_api_error(400, detailed);
+        let ComposedApiError { message, .. } = compose_api_error(400, detailed);
         assert!(message.contains("signed aa"), "{message}");
         assert!(message.contains("platform rendered bb"), "{message}");
         assert!(
@@ -1419,7 +1419,7 @@ mod tests {
     }
 
     #[test]
-        fn api_error_message_carries_missing_pod_group_remediation() {
+    fn api_error_message_carries_missing_pod_group_remediation() {
         // Contract v1 (policy-templates#23): both typed guest-pull codes
         // render the missing groups the API sent for remediation.
         for code in [
