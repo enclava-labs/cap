@@ -50,21 +50,39 @@ fn rejected(reason: &'static str) -> TeeAttestError {
 struct AdmittedArtifactRow {
     deploy_id: uuid::Uuid,
     descriptor_payload: serde_json::Value,
+    descriptor_signature: Vec<u8>,
+    descriptor_signing_key_id: String,
+    org_keyring_payload: serde_json::Value,
+    org_keyring_signature: Vec<u8>,
 }
 
-/// Load the launch identities the app's live TEE may legitimately attest to.
-/// Empty when no workload is admitted.
-///
-/// Authority is exactly the app's required KBS policy authority (kbs.rs): the
-/// artifact of the latest admitted operation (a rollback's older source
-/// artifact included), the prior healthy workload while a replacement is
-/// unconfirmed, and every possibly-serving generation of a deleting app.
-/// Held, withdrawn, removed-signer and artifact-less operations contribute
-/// nothing, so nothing is sent to a TEE KBS would not admit.
-pub(crate) async fn load_admissible_launch_identities(
+/// One admitted deployment exactly as its org signed it: the descriptor, the
+/// org keyring it was signed under, and both signatures. Handed to tenant
+/// clients so they can check the signatures against their own pinned org
+/// owner key and bind a TEE's attested launch identity to a deployment their
+/// organization authorized, without trusting CAP for either step.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SignedDeployment {
+    pub descriptor_payload: serde_json::Value,
+    /// Ed25519 signature over the canonical descriptor bytes, lowercase hex.
+    pub descriptor_signature: String,
+    pub descriptor_signing_key_id: String,
+    pub org_keyring_payload: serde_json::Value,
+    /// Org owner's Ed25519 signature over the canonical keyring bytes,
+    /// lowercase hex.
+    pub org_keyring_signature: String,
+}
+
+/// Load the stored artifact rows of the app's required KBS policy authority
+/// (kbs.rs): the artifact of the latest admitted operation (a rollback's
+/// older source artifact included), the prior healthy workload while a
+/// replacement is unconfirmed, and every possibly-serving generation of a
+/// deleting app. Held, withdrawn, removed-signer and artifact-less
+/// operations contribute nothing. Empty when no workload is admitted.
+async fn load_admitted_artifact_rows(
     pool: &sqlx::PgPool,
     app: &crate::models::App,
-) -> Result<Vec<LaunchIdentity>, TeeAttestError> {
+) -> Result<Vec<(DeploymentDescriptor, AdmittedArtifactRow)>, TeeAttestError> {
     let artifacts = crate::kbs::load_required_app_artifacts(pool, app.id)
         .await
         .map_err(|_| TeeAttestError::Storage)?;
@@ -77,7 +95,8 @@ pub(crate) async fn load_admissible_launch_identities(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| TeeAttestError::Storage)?;
     let rows = sqlx::query_as::<_, AdmittedArtifactRow>(
-        "SELECT deploy_id, descriptor_payload
+        "SELECT deploy_id, descriptor_payload, descriptor_signature,
+                descriptor_signing_key_id, org_keyring_payload, org_keyring_signature
            FROM workload_artifacts
           WHERE app_id = $1 AND descriptor_core_hash = ANY($2)",
     )
@@ -90,10 +109,11 @@ pub(crate) async fn load_admissible_launch_identities(
         return Err(TeeAttestError::Storage);
     }
 
-    let mut identities = Vec::with_capacity(rows.len());
+    let mut admitted = Vec::with_capacity(rows.len());
     for row in rows {
         let descriptor: DeploymentDescriptor =
-            serde_json::from_value(row.descriptor_payload).map_err(|_| TeeAttestError::Storage)?;
+            serde_json::from_value(row.descriptor_payload.clone())
+                .map_err(|_| TeeAttestError::Storage)?;
         // The stored artifact is already signature- and hash-validated at
         // deploy; these comparisons bind it to THIS app row so a cataloguing
         // anomaly cannot attest another app's TEE into scope.
@@ -105,9 +125,43 @@ pub(crate) async fn load_admissible_launch_identities(
                 "stored deployment identity does not match the app",
             ));
         }
-        identities.push(descriptor.launch_identity());
+        admitted.push((descriptor, row));
     }
-    Ok(identities)
+    Ok(admitted)
+}
+
+/// Load the launch identities the app's live TEE may legitimately attest to.
+/// Empty when no workload is admitted. Authority is
+/// [`load_admitted_artifact_rows`], so nothing is sent to a TEE KBS would not
+/// admit.
+pub(crate) async fn load_admissible_launch_identities(
+    pool: &sqlx::PgPool,
+    app: &crate::models::App,
+) -> Result<Vec<LaunchIdentity>, TeeAttestError> {
+    Ok(load_admitted_artifact_rows(pool, app)
+        .await?
+        .iter()
+        .map(|(descriptor, _)| descriptor.launch_identity())
+        .collect())
+}
+
+/// The same admitted set as [`load_admissible_launch_identities`], as the
+/// org-signed artifacts themselves, for tenant-side verification.
+pub(crate) async fn load_admissible_signed_deployments(
+    pool: &sqlx::PgPool,
+    app: &crate::models::App,
+) -> Result<Vec<SignedDeployment>, TeeAttestError> {
+    Ok(load_admitted_artifact_rows(pool, app)
+        .await?
+        .into_iter()
+        .map(|(_, row)| SignedDeployment {
+            descriptor_payload: row.descriptor_payload,
+            descriptor_signature: hex::encode(row.descriptor_signature),
+            descriptor_signing_key_id: row.descriptor_signing_key_id,
+            org_keyring_payload: row.org_keyring_payload,
+            org_keyring_signature: hex::encode(row.org_keyring_signature),
+        })
+        .collect())
 }
 
 /// Build the attested, SPKI-pinned channel to the app's TEE endpoint for

@@ -4405,7 +4405,10 @@ async fn deploy_config_push_writes_nothing_when_attestation_fails() {
 }
 
 #[tokio::test]
-async fn deploy_unlock_attests_before_status_read_and_password_unlock() {
+async fn deploy_unlock_withholds_the_password_from_a_tee_it_cannot_bind_to_the_deployment() {
+    // Development JSON evidence proves the TLS channel but carries no SNP
+    // report, so there is no launch identity to bind to the signed
+    // deployment: the status read may happen, the password must not leave.
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let tee_events = events.clone();
     let unlocked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4459,26 +4462,49 @@ async fn deploy_unlock_attests_before_status_read_and_password_unlock() {
     std::fs::write(&password_file, "hunter2\n").unwrap();
     let storage_password = StoragePasswordInput::from_file_option(Some(&password_file)).unwrap();
     let api = ApiClient::new(&format!("http://{api_address}"), Some("test".to_string()));
-    ensure_password_storage_unlocked_for_config(
-        &api,
-        "shell",
+    let expectation = TrustedDeploymentExpectation {
+        deploy_id: "deploy-1".to_string(),
+        expected_cc_init_data_hash: [0x22; 32],
+        expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
+            [0x11; 48],
+        ),
+    };
+    for deployment in [
+        // Signed by this command: nothing further is fetched.
+        DeploymentWait::trusted("deploy-1", Some(&expectation)),
+        // Resumed wait: the platform relays no org-signed deployment.
         DeploymentWait::new("deploy-1"),
-        &ProgressBar::hidden(),
-        &storage_password,
-    )
-    .await
-    .expect("unlock over the attested channel");
+    ] {
+        events.lock().unwrap().clear();
+        let error = ensure_password_storage_unlocked_for_config(
+            &api,
+            "shell",
+            deployment,
+            &ProgressBar::hidden(),
+            &storage_password,
+        )
+        .await
+        .expect_err("an unbound TEE must not be unlocked")
+        .to_string();
+        assert!(
+            error.contains("nothing was sent to the TEE") || error.contains("404"),
+            "unexpected refusal: {error}"
+        );
 
-    let recorded = events.lock().unwrap().clone();
-    let attest = event_position(&recorded, "tee:attest");
-    let status = event_position(&recorded, "tee:status");
-    let unlock = event_position(&recorded, "tee:unlock");
-    assert!(
-        event_position(&recorded, "GET /apps/shell/unlock/endpoint") < attest
-            && attest < status
-            && status < unlock,
-        "attestation must precede the status read and the password unlock: {recorded:?}"
-    );
+        let recorded = events.lock().unwrap().clone();
+        let attest = event_position(&recorded, "tee:attest");
+        let status = event_position(&recorded, "tee:status");
+        assert!(
+            event_position(&recorded, "GET /apps/shell/unlock/endpoint") < attest
+                && attest < status,
+            "attestation must precede the status read: {recorded:?}"
+        );
+        assert!(
+            !recorded.iter().any(|event| event == "tee:unlock"),
+            "the password must not reach a TEE without a bound launch identity: {recorded:?}"
+        );
+    }
+    assert!(!unlocked.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 #[tokio::test]

@@ -294,6 +294,62 @@ pub fn trusted_deployment_expectation_from_descriptor_blob(
     ))
 }
 
+/// Verify the org-signed deployments the platform API relayed for an app and
+/// return the launch identity each one authorizes.
+///
+/// The API is not trusted here. An entry counts only when its org keyring is
+/// signed by the locally pinned org owner key, its descriptor is signed by a
+/// member that keyring allows to deploy, and the descriptor names this org
+/// and app. Entries that fail any step are dropped, so a caller that gets an
+/// empty list has no deployment to bind a TEE to and must not send a secret.
+pub fn verify_signed_deployments(
+    signed: &[crate::api_types::SignedDeployment],
+    trusted_owner: &VerifyingKey,
+    org_id: uuid::Uuid,
+    app_name: &str,
+) -> Vec<TrustedDeploymentExpectation> {
+    signed
+        .iter()
+        .filter_map(|entry| verify_signed_deployment(entry, trusted_owner, org_id, app_name))
+        .collect()
+}
+
+fn verify_signed_deployment(
+    entry: &crate::api_types::SignedDeployment,
+    trusted_owner: &VerifyingKey,
+    org_id: uuid::Uuid,
+    app_name: &str,
+) -> Option<TrustedDeploymentExpectation> {
+    let signature = |hex_signature: &str| {
+        let bytes: [u8; 64] = hex::decode(hex_signature).ok()?.try_into().ok()?;
+        Some(Signature::from_bytes(&bytes))
+    };
+    let keyring_envelope = crate::keyring::OrgKeyringEnvelope {
+        keyring: serde_json::from_value(entry.org_keyring_payload.clone()).ok()?,
+        signature: signature(&entry.org_keyring_signature)?,
+        signing_pubkey: *trusted_owner,
+    };
+    let keyring = crate::keyring::verify_keyring(&keyring_envelope, trusted_owner).ok()?;
+    let descriptor: DeploymentDescriptor =
+        serde_json::from_value(entry.descriptor_payload.clone()).ok()?;
+    if keyring.org_id != org_id || descriptor.org_id != org_id || descriptor.app_name != app_name {
+        return None;
+    }
+    let descriptor_signature = signature(&entry.descriptor_signature)?;
+    let descriptor_bytes = descriptor_canonical_bytes(&descriptor);
+    keyring
+        .members
+        .iter()
+        .filter(|member| crate::keyring::member_allows_deploy(keyring, &member.pubkey))
+        .any(|member| {
+            member
+                .pubkey
+                .verify(&descriptor_bytes, &descriptor_signature)
+                .is_ok()
+        })
+        .then(|| trusted_deployment_expectation_from_descriptor(&descriptor))
+}
+
 /// Unlock mode baked into the signed descriptor. A resumed template deploy
 /// must follow this, not a catalog row fetched on the retry.
 pub fn unlock_mode_from_descriptor_blob(blob: &str) -> Result<String, DescriptorError> {
@@ -456,6 +512,136 @@ mod tests {
         assert_eq!(
             expectation.expected_firmware_measurement,
             descriptor.expected_firmware_measurement
+        );
+    }
+
+    /// The relayed form of one deployment: `deployer` signs the descriptor
+    /// under a keyring `owner` signs, as the platform API returns it.
+    fn relayed_deployment(
+        owner: &UserSigningKey,
+        deployer: &UserSigningKey,
+        descriptor: DeploymentDescriptor,
+    ) -> crate::api_types::SignedDeployment {
+        use crate::keyring::{Member, OrgKeyring, Role, sign_keyring};
+        let at = Utc.with_ymd_and_hms(2026, 4, 1, 12, 0, 0).unwrap();
+        let keyring = sign_keyring(
+            owner,
+            OrgKeyring {
+                org_id: descriptor.org_id,
+                version: 1,
+                members: [(owner, Role::Owner), (deployer, Role::Deployer)]
+                    .into_iter()
+                    .map(|(key, role)| Member {
+                        user_id: key.user_id,
+                        pubkey: key.public,
+                        role,
+                        added_at: at,
+                    })
+                    .collect(),
+                updated_at: at,
+            },
+        );
+        let envelope = sign(deployer, descriptor, format!("cli:{}", deployer.user_id));
+        crate::api_types::SignedDeployment {
+            descriptor_payload: serde_json::to_value(&envelope.descriptor).unwrap(),
+            descriptor_signature: hex::encode(envelope.signature.to_bytes()),
+            org_keyring_payload: serde_json::to_value(&keyring.keyring).unwrap(),
+            org_keyring_signature: hex::encode(keyring.signature.to_bytes()),
+        }
+    }
+
+    #[test]
+    fn signed_deployment_verifies_only_under_the_pinned_owner_org_and_app() {
+        let owner = UserSigningKey::generate(Uuid::new_v4());
+        let deployer = UserSigningKey::generate(Uuid::new_v4());
+        let descriptor = fixed_descriptor();
+        let org_id = descriptor.org_id;
+        let relayed = relayed_deployment(&owner, &deployer, descriptor.clone());
+
+        let verified = verify_signed_deployments(
+            std::slice::from_ref(&relayed),
+            &owner.public,
+            org_id,
+            "demo",
+        );
+        assert_eq!(
+            verified,
+            vec![trusted_deployment_expectation_from_descriptor(&descriptor)]
+        );
+
+        // A keyring signed by anyone but the pinned owner proves nothing,
+        // even when it is internally consistent.
+        let other_owner = UserSigningKey::generate(Uuid::new_v4());
+        assert!(
+            verify_signed_deployments(
+                std::slice::from_ref(&relayed),
+                &other_owner.public,
+                org_id,
+                "demo"
+            )
+            .is_empty()
+        );
+        // Another app or org of the same owner is not this app's deployment.
+        assert!(
+            verify_signed_deployments(
+                std::slice::from_ref(&relayed),
+                &owner.public,
+                org_id,
+                "other"
+            )
+            .is_empty()
+        );
+        assert!(
+            verify_signed_deployments(
+                std::slice::from_ref(&relayed),
+                &owner.public,
+                Uuid::new_v4(),
+                "demo"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn signed_deployment_rejects_tampering_and_unlisted_signers() {
+        let owner = UserSigningKey::generate(Uuid::new_v4());
+        let deployer = UserSigningKey::generate(Uuid::new_v4());
+        let descriptor = fixed_descriptor();
+        let org_id = descriptor.org_id;
+        let verify_one = |entry: &crate::api_types::SignedDeployment| {
+            verify_signed_deployments(std::slice::from_ref(entry), &owner.public, org_id, "demo")
+        };
+
+        // Swapping the launch hash after signing must not yield an
+        // expectation for the attacker's TEE.
+        let mut relaunched = relayed_deployment(&owner, &deployer, descriptor.clone());
+        relaunched.descriptor_payload["expected_cc_init_data_hash"] =
+            serde_json::Value::String(hex::encode([0xee; 32]));
+        assert!(verify_one(&relaunched).is_empty());
+
+        // A descriptor signed by a key the owner-signed keyring does not
+        // list is not an org deployment.
+        let outsider = UserSigningKey::generate(Uuid::new_v4());
+        let mut outsider_signed = relayed_deployment(&owner, &deployer, descriptor.clone());
+        outsider_signed.descriptor_signature = hex::encode(
+            sign(&outsider, descriptor.clone(), "cli:outsider".to_string())
+                .signature
+                .to_bytes(),
+        );
+        assert!(verify_one(&outsider_signed).is_empty());
+
+        // Adding a member to the keyring after the owner signed it breaks
+        // the owner signature.
+        let mut widened = relayed_deployment(&owner, &deployer, descriptor);
+        widened.org_keyring_payload["members"][1]["pubkey"] =
+            serde_json::Value::String(hex::encode(outsider.public.to_bytes()));
+        assert!(verify_one(&widened).is_empty());
+
+        // One bad entry does not hide a good one.
+        let good = relayed_deployment(&owner, &deployer, fixed_descriptor());
+        assert_eq!(
+            verify_signed_deployments(&[relaunched, good], &owner.public, org_id, "demo").len(),
+            1
         );
     }
 

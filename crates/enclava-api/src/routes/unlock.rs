@@ -1281,6 +1281,11 @@ pub struct UnlockEndpointResponse {
     pub tee_url: String,
     pub unlock_endpoint: String,
     pub claim_endpoint: String,
+    /// The org-signed deployments this app's TEE may currently be running.
+    /// The client verifies them against its pinned org owner key and sends an
+    /// ownership secret only to a TEE whose attested launch identity matches
+    /// one. CAP is not trusted for this: the list is evidence, not a verdict.
+    pub signed_deployments: Vec<crate::tee_attestation::SignedDeployment>,
 }
 
 /// GET /apps/{name}/unlock/endpoint -- returns TEE URLs for direct unlock/claim.
@@ -1310,10 +1315,30 @@ pub async fn unlock_endpoint(
     let domain = app.tee_domain.as_deref().unwrap_or(&app.domain);
     let base = format!("https://{domain}/.well-known/confidential");
 
+    // A storage failure leaves the list empty rather than failing the
+    // endpoint lookup: the client refuses to send a secret without a
+    // matching signed deployment, so empty is the fail-closed answer, and
+    // the URLs stay available to callers that only read status.
+    let signed_deployments =
+        match crate::tee_attestation::load_admissible_signed_deployments(&state.db, &app).await {
+            Ok(signed_deployments) => signed_deployments,
+            Err(error) => {
+                tracing::warn!(
+                    app_id = %app.id,
+                    category = error.category(),
+                    reason = error.reason(),
+                    code = "unlock_endpoint_signed_deployments",
+                    "unlock endpoint could not load signed deployments"
+                );
+                Vec::new()
+            }
+        };
+
     Ok(Json(UnlockEndpointResponse {
         tee_url: base.clone(),
         unlock_endpoint: format!("{base}/unlock"),
         claim_endpoint: format!("{base}/bootstrap/claim"),
+        signed_deployments,
     }))
 }
 

@@ -9,6 +9,7 @@ use enclava_cli::api_client::{ApiClient, ApiError};
 use enclava_cli::api_types::{UnlockEndpointResponse, UpdateUnlockModeRequest};
 use enclava_cli::app_config::AppConfig;
 use enclava_cli::config::{self, CliPaths};
+use enclava_cli::descriptor::TrustedDeploymentExpectation;
 use enclava_cli::keys;
 use enclava_cli::tee_client::{TeeClient, TeeError};
 use enclava_engine::types::WorkloadSecurityProfile;
@@ -109,6 +110,66 @@ async fn resolve_tee_endpoint(
     app_name: &str,
 ) -> Result<UnlockEndpointResponse, Box<dyn std::error::Error>> {
     Ok(api.get_unlock_endpoint(app_name).await?)
+}
+
+/// Verify, before the TEE is contacted, which deployments this organization
+/// signed for the app. The platform API only relays them: each is checked
+/// against the org owner key pinned on this machine.
+pub(crate) fn org_signed_deployments(
+    org_id: Uuid,
+    app_name: &str,
+    endpoint: &UnlockEndpointResponse,
+) -> Result<Vec<TrustedDeploymentExpectation>, Box<dyn std::error::Error>> {
+    let trusted_owner = enclava_cli::keyring::load_trusted_owner(&org_id)?.ok_or_else(|| {
+        format!(
+            "org owner key is not trusted on this machine, so the TEE for {app_name} cannot be \
+             bound to a deployment your organization signed; run `enclava org keyring trust \
+             --org-id {org_id} <owner-pubkey-hex>` with the owner pubkey confirmed out of band. \
+             Nothing was sent to the TEE."
+        )
+    })?;
+    let deployments = enclava_cli::descriptor::verify_signed_deployments(
+        &endpoint.signed_deployments,
+        &trusted_owner,
+        org_id,
+        app_name,
+    );
+    if deployments.is_empty() {
+        return Err(format!(
+            "the platform returned no deployment for {app_name} signed under your organization's \
+             trusted owner key ({} offered); nothing was sent to the TEE. Redeploy the app from a \
+             machine holding your signing key, or check that the pinned owner key is current.",
+            endpoint.signed_deployments.len()
+        )
+        .into());
+    }
+    Ok(deployments)
+}
+
+/// Refuse to continue unless the attested TEE runs one of the deployments
+/// verified by [`org_signed_deployments`]. Attestation alone proves a genuine
+/// SNP guest holds the TLS key; this proves it is this organization's
+/// workload, so an ownership secret cannot be sent to a different guest the
+/// endpoint was pointed at.
+pub(crate) fn require_org_signed_launch(
+    tee: &TeeClient,
+    deployments: &[TrustedDeploymentExpectation],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let identity = tee.verified_launch_identity();
+    if deployments.iter().any(|deployment| {
+        enclava_cli::tee_client::launch_identity_binds_deployment(
+            identity.as_ref(),
+            &deployment.expected_cc_init_data_hash,
+            &deployment.expected_firmware_measurement,
+        )
+    }) {
+        return Ok(());
+    }
+    Err(
+        "TEE launch identity does not match any deployment signed by your organization; \
+         nothing was sent to the TEE. If a deploy is still rolling out, retry once it settles."
+            .into(),
+    )
 }
 
 /// True only for the hosted placeholder answer (`501 not_implemented_hosted`).
@@ -213,17 +274,19 @@ pub async fn claim(args: ClaimArgs) -> Result<(), Box<dyn std::error::Error>> {
         args.password_file.is_some(),
     )?;
 
+    let org_id = Uuid::parse_str(&me.active_org.id)?;
     let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
+    let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
     let tee =
         TeeClient::new_for_ownership_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
+    require_org_signed_launch(&tee, &deployments)?;
 
     println!("Claiming ownership of {app_name}...");
 
     let challenge = tee.bootstrap_challenge().await?;
     println!("Challenge received (expires in {}s)", challenge.ttl_seconds);
 
-    let org_id = Uuid::parse_str(&me.active_org.id)?;
     let private_key_bytes =
         load_or_derive_bootstrap_private_key(&paths, &me.active_org.name, org_id, &app_name)?;
 
@@ -452,10 +515,13 @@ pub(crate) fn ownership_committed_recovery_backup_incomplete(
 pub async fn unlock(args: UnlockArgs) -> Result<(), Box<dyn std::error::Error>> {
     let app_name = resolve_app_name(&args.app)?;
     let (api, _paths) = build_api_client()?;
+    let org_id = super::app::resolve_current_user_org(&api).await?.org_id;
     let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
+    let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
     let tee =
         TeeClient::new_for_ownership_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
+    require_org_signed_launch(&tee, &deployments)?;
 
     let password = secret_from_file_or_prompt(
         args.password_file.as_deref(),
@@ -510,10 +576,13 @@ pub async fn recover(args: RecoverArgs) -> Result<(), Box<dyn std::error::Error>
     let app_name = resolve_app_name(&args.app)?;
     let (api, paths) = build_api_client()?;
     let me = api.get_current_user().await?;
+    let org_id = Uuid::parse_str(&me.active_org.id)?;
     let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
+    let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
     let tee =
         TeeClient::new_for_ownership_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
+    require_org_signed_launch(&tee, &deployments)?;
 
     let is_tty = super::interactive::stdin_interactive();
 
@@ -691,9 +760,12 @@ fn prompt_recovery_mnemonic() -> Result<String, Box<dyn std::error::Error>> {
 pub async fn change_password(args: ChangePasswordArgs) -> Result<(), Box<dyn std::error::Error>> {
     let app_name = resolve_app_name(&args.app)?;
     let (api, _paths) = build_api_client()?;
+    let org_id = super::app::resolve_current_user_org(&api).await?.org_id;
     let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
+    let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
     let tee = TeeClient::new_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
+    require_org_signed_launch(&tee, &deployments)?;
 
     let current = secret_from_file_or_prompt(
         args.current_password_file.as_deref(),
@@ -762,9 +834,12 @@ pub async fn auto_unlock(cmd: AutoUnlockCommand) -> Result<(), Box<dyn std::erro
                     workload_security_profile: WorkloadSecurityProfile::Restricted,
                 })
                 .await?;
+            let org_id = super::app::resolve_current_user_org(&api).await?.org_id;
             let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
+            let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
             let tee = TeeClient::new_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
             let (mut transition_attestation, tee) = tee.attest_receipt_key().await?;
+            require_org_signed_launch(&tee, &deployments)?;
             // CRL collateral is transition-specific: fetch it here, not in
             // the shared attestation path, so ordinary TEE operations keep
             // working through a KDS outage.

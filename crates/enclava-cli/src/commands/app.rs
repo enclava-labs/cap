@@ -2409,6 +2409,18 @@ async fn ensure_password_storage_unlocked_for_config(
     match state {
         "unlocked" => Ok(()),
         "locked" => {
+            // The password leaves this machine here, so the attested TEE
+            // must first be shown to run a deployment this org signed: the
+            // one this command just signed when the wait carries it, else
+            // the org-signed deployments the platform relays.
+            let deployments = match deployment.expectation {
+                Some(expectation) => vec![expectation.clone()],
+                None => {
+                    let org_id = resolve_current_user_org(api).await?.org_id;
+                    crate::commands::ownership::org_signed_deployments(org_id, app_name, &endpoint)?
+                }
+            };
+            crate::commands::ownership::require_org_signed_launch(&tee, &deployments)?;
             pb.set_message("Unlocking storage before config delivery...");
             let password = storage_password.unlock_password()?;
             tee.unlock(&password).await?;
