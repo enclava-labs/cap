@@ -136,14 +136,21 @@ pub(crate) fn parse_config_inputs(
     vars: &[String],
     file_vars: &[String],
 ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    // Key-only preflight (cap#410 C4, review 4729741722): every key —
+    // inline and file — is validated before any file is opened, so a
+    // reserved key later in the list is reported even when an earlier
+    // --set-file entry's path is missing or unreadable.
+    for entry in file_vars {
+        let (key, _) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("invalid config file format '{entry}': expected KEY=PATH"))?;
+        crate::commands::config::validate_config_key(key)?;
+    }
     let mut pairs = parse_config_vars(vars)?;
     for entry in file_vars {
         let (key, path) = entry
             .split_once('=')
             .ok_or_else(|| format!("invalid config file format '{entry}': expected KEY=PATH"))?;
-        // Reserved keys are refused before the file is even read (cap#410
-        // C4: no network call, no file access before the refusal).
-        crate::commands::config::validate_config_key(key)?;
         let value = std::fs::read_to_string(path)
             .map_err(|err| format!("failed to read config file for {key} at {path}: {err}"))?;
         pairs.push((

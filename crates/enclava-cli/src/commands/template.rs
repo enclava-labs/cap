@@ -399,6 +399,10 @@ async fn deploy_with_timings(
         );
     }
 
+    // cap#410 C4 (review 4729741722): parse the --set/--set-file inputs
+    // BEFORE any network call, so a reserved config key is refused with
+    // its message instead of a credential or catalog error masking it.
+    let set_pairs = parse_config_inputs(&args.set, &args.set_file)?;
     let ctx = build_api_context()?;
     let api = &ctx.api;
     let templates = api.list_templates().await?;
@@ -427,7 +431,6 @@ async fn deploy_with_timings(
     if takes_ssh_keys || has_ssh_input {
         validate_ssh_public_keys(&public_keys, ssh_key_metadata)?;
     }
-    let set_pairs = parse_config_inputs(&args.set, &args.set_file)?;
     reject_inline_secret_config_keys(catalog.as_ref(), &args.set)?;
     let customer_config_pairs =
         template_customer_config_pairs(catalog.as_ref(), &public_keys, &set_pairs)?;

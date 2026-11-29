@@ -1529,6 +1529,22 @@ fn parse_config_inputs_refuses_reserved_keys_before_any_io() {
 }
 
 #[test]
+fn parse_config_inputs_reports_reserved_keys_over_earlier_io_failures() {
+    // Review 4729741722: a reserved key later in the list must be
+    // reported even when an earlier --set-file entry's path is missing.
+    let err = parse_config_inputs(
+        &[],
+        &[
+            "FEATURE_FLAG=/nonexistent/earlier".to_string(),
+            "CAP_IMAGE=/also/missing".to_string(),
+        ],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("CAP_IMAGE"), "{err}");
+    assert!(err.to_string().contains("reserved"), "{err}");
+}
+
+#[test]
 fn parse_config_inputs_refuses_reserved_keys_from_files_before_reading() {
     // The --set-file key is validated before the file is opened: the
     // sentinel path never exists, so reading it would fail with an IO

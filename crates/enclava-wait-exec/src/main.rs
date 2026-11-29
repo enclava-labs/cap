@@ -275,6 +275,16 @@ fn collect_config_env(
             out.existing += 1;
             continue;
         }
+        // Size pre-check on metadata before reading (review 4729741825):
+        // the cap bounds injected values, and an oversized file in the
+        // store should not be read into memory just to be rejected. The
+        // post-read check stays (the file can grow between stat and read).
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.len() > MAX_CONFIG_VALUE_BYTES as u64
+        {
+            out.oversize += 1;
+            continue;
+        }
         let value = match fs::read(&path) {
             Ok(value) => value,
             Err(_) => {
