@@ -1069,23 +1069,30 @@ fn literal_state_destination_is_still_accepted() {
 }
 
 #[test]
-fn every_state_root_spelling_is_the_state_volume_not_a_shadowing_bind() {
-    // Review thread 4730043913: `/state/` (and `/state/.`, and a `..`-route
-    // like `/data/../state`) previously escaped the literal-`/state` filter
-    // and became an app bind OVER the state root, hiding the reserved
-    // `/state/.enclava` subtree through its parent. Every spelling of the
-    // state root now takes the literal's existing meaning: no app bind, the
-    // platform's state mount stays in place, the store stays visible.
+fn every_state_root_alias_is_refused_with_a_targeted_error() {
+    // Review threads 4730043913 + 4730156663: `/state/` (and `/state/.`,
+    // and a `..`-route like `/data/../state`) previously escaped the
+    // literal-`/state` filter and became an app bind OVER the state root,
+    // hiding the reserved `/state/.enclava` subtree through its parent —
+    // and, because the CLI signs its raw storage list while the API
+    // filtered the destination out, the cc_init_data parity check would
+    // reject the signed request as a hash mismatch instead. Every alias
+    // spelling is now refused at descriptor validation with a message that
+    // names the state root and the reserved subtree, so a signed request
+    // (including an older artifact) gets the actionable error and never
+    // reaches the hash check. The mount-level filter stays as the backstop:
+    // an alias can never become a bind even if validation is bypassed.
     for destination in ["/state/", "/state/.", "/state/././", "/data/../state"] {
         let descriptor = descriptor_with_storage_destination(destination);
-        assert!(
-            validate_descriptor_storage_destinations(&descriptor).is_ok(),
-            "{destination}"
-        );
+        let err = validate_descriptor_storage_destinations(&descriptor).unwrap_err();
+        assert_eq!(err.public_code(), "deployment_validation_error");
+        let message = err.to_string();
+        assert!(message.contains("/state"), "{destination}: {message}");
+        assert!(message.contains(".enclava"), "{destination}: {message}");
         assert_eq!(
             descriptor_storage_paths(&descriptor),
             Vec::<String>::new(),
-            "no app bind for the state-root spelling {destination}"
+            "no app bind for the state-root alias {destination}"
         );
     }
 }

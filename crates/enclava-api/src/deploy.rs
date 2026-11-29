@@ -6241,6 +6241,18 @@ fn storage_destination_is_state_root(destination: &str) -> bool {
         && normalised_path_components(destination) == normalised_path_components("/state")
 }
 
+/// A state-root ALIAS: a spelling of the state volume root other than the
+/// literal `/state` (`/state/`, `/state/.`, `/data/../state`). The literal
+/// keeps its existing meaning — the platform state mount, dropped from the
+/// app binds, present in every descriptor — but an alias would otherwise
+/// either become a shadowing bind over the state root or sign a render the
+/// API's filtered bind list can never match (the cc_init_data parity check
+/// hashes the bind list), so validation refuses every other spelling with a
+/// targeted message instead.
+fn storage_destination_is_state_root_alias(destination: &str) -> bool {
+    destination != "/state" && storage_destination_is_state_root(destination)
+}
+
 /// Component-wise containment: `destination` is the reserved subtree itself
 /// or a path underneath it. Components are compared, never string prefixes:
 /// `/state/.enclava-x` is a sibling, not a descendant.
@@ -6261,12 +6273,21 @@ pub(crate) fn validate_descriptor_storage_destinations(
     descriptor: &enclava_common::descriptor::DeploymentDescriptor,
 ) -> Result<(), DeployError> {
     for mount in &descriptor.oci_runtime_spec.mounts {
-        if descriptor_storage_bind(mount)
-            && storage_destination_under_reserved_subtree(&mount.destination)
-        {
+        if !descriptor_storage_bind(mount) {
+            continue;
+        }
+        if storage_destination_under_reserved_subtree(&mount.destination) {
             return Err(DeployError::Validation(format!(
                 "storage destination {} is at or under the platform-reserved {} subtree; \
                  the workload's view of the config store must stay visible",
+                mount.destination, RESERVED_CONFIG_STATE_SUBTREE
+            )));
+        }
+        if storage_destination_is_state_root_alias(&mount.destination) {
+            return Err(DeployError::Validation(format!(
+                "storage destination {} resolves to the state volume root /state, which \
+                 the platform already mounts in every workload and which carries the \
+                 reserved {} subtree; remove the destination from storage paths",
                 mount.destination, RESERVED_CONFIG_STATE_SUBTREE
             )));
         }
