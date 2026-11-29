@@ -803,7 +803,7 @@ const PUBLIC_DEPLOYMENT_ERROR_CODES: &[&str] = &[
     "artifact_invalid",
     // #377/#392: the apply job's cc_init_data render validation publishes
     // under the sync deploy path's mismatch code so the pre-claim skew is
-    // named on the durable surface too (admitted with the 0092 CHECK)
+    // named on the durable surface too (admitted with the 0093 CHECK)
     "signed_artifact_mismatch",
     "lease_lost",
     "apply_limiter_closed",
