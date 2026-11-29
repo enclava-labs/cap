@@ -6187,7 +6187,7 @@ pub(crate) fn descriptor_storage_paths(
         .iter()
         .filter(|mount| descriptor_storage_bind(mount))
         .map(|mount| mount.destination.clone())
-        .filter(|path| path != "/state")
+        .filter(|path| !storage_destination_is_state_root(path))
         .collect()
 }
 
@@ -6225,6 +6225,20 @@ fn normalised_path_components(path: &str) -> Vec<String> {
         }
     }
     components
+}
+
+/// The destination resolves to the state volume root itself — the
+/// platform's own state mount, not an app-data bind. Every spelling of the
+/// root counts (`/state`, `/state/`, `/state/.`, `/data/../state`): the
+/// literal `/state` form already meant "the state volume" and was filtered
+/// out of the app binds, and the alternative spellings would otherwise bind
+/// a state-volume subdirectory OVER the state root in the workload view,
+/// hiding `/state/.enclava` (and everything else on the volume) — the same
+/// shadowing the reserved-subtree guard refuses, reached through the parent.
+/// Absolute paths only: a relative `state` is not a state-root reference.
+fn storage_destination_is_state_root(destination: &str) -> bool {
+    destination.starts_with('/')
+        && normalised_path_components(destination) == normalised_path_components("/state")
 }
 
 /// Component-wise containment: `destination` is the reserved subtree itself

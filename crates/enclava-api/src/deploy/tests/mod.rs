@@ -1069,6 +1069,28 @@ fn literal_state_destination_is_still_accepted() {
 }
 
 #[test]
+fn every_state_root_spelling_is_the_state_volume_not_a_shadowing_bind() {
+    // Review thread 4730043913: `/state/` (and `/state/.`, and a `..`-route
+    // like `/data/../state`) previously escaped the literal-`/state` filter
+    // and became an app bind OVER the state root, hiding the reserved
+    // `/state/.enclava` subtree through its parent. Every spelling of the
+    // state root now takes the literal's existing meaning: no app bind, the
+    // platform's state mount stays in place, the store stays visible.
+    for destination in ["/state/", "/state/.", "/state/././", "/data/../state"] {
+        let descriptor = descriptor_with_storage_destination(destination);
+        assert!(
+            validate_descriptor_storage_destinations(&descriptor).is_ok(),
+            "{destination}"
+        );
+        assert_eq!(
+            descriptor_storage_paths(&descriptor),
+            Vec::<String>::new(),
+            "no app bind for the state-root spelling {destination}"
+        );
+    }
+}
+
+#[test]
 fn ordinary_storage_destination_is_accepted() {
     let descriptor = descriptor_with_storage_destination("/data");
     assert!(validate_descriptor_storage_destinations(&descriptor).is_ok());
