@@ -299,6 +299,7 @@ pub(crate) fn parse_guest_pull_groups_error_body(body: &str) -> Option<(&'static
 
 pub(crate) fn signing_error_response(
     error: crate::signing_service::SigningServiceError,
+    operation_id: Option<&str>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     use crate::signing_service::SigningServiceError;
 
@@ -355,8 +356,14 @@ pub(crate) fn signing_error_response(
     // from the api log. The typed guest-pull 4xx above is NOT masked and
     // stays unlogged.
     if status.is_server_error() {
+        // cap#426 follow-up: carry the operation id so each refusal can be
+        // matched to the idempotency receipt a masked 5xx becomes (the
+        // internal wrapper's ERROR line names the same id). Non-idempotent
+        // callers log the stable `none` instead of omitting the field, so
+        // the line's shape never depends on the caller.
         tracing::warn!(
             code = code,
+            operation_id = operation_id.unwrap_or("none"),
             error = %error,
             "signed-policy resolution failed with a server error; idempotent routes mask this as 409 idempotency_recovery_required"
         );
@@ -392,12 +399,13 @@ pub(crate) async fn resolve_signed_policy_artifact(
     provided_artifact: Option<String>,
     signing_service_pubkey_hex: Option<&str>,
     log_encryption: Option<LogEncryptionConfig>,
+    operation_id: Option<&str>,
 ) -> Result<crate::signing_service::SignedPolicyArtifact, (StatusCode, Json<serde_json::Value>)> {
     use crate::signing_service::validate_proof_bundle_budget;
     artifacts
         .validate_customer_authority(&state.db)
         .await
-        .map_err(signing_error_response)?;
+        .map_err(|e| signing_error_response(e, operation_id))?;
     // Policy artifacts are produced by the off-cluster signing service, so
     // its key is the acceptance authority (a /sign response signed with any
     // other key must be rejected here). The dedicated trustee policy key
@@ -427,27 +435,28 @@ pub(crate) async fn resolve_signed_policy_artifact(
             supports_pod_supplemental_groups: false,
         })
         .await
-        .map_err(signing_error_response)?;
+        .map_err(|e| signing_error_response(e, operation_id))?;
 
     if let Some(provided_artifact) = provided_artifact {
         let mut artifact =
             crate::signing_service::decode_optional_policy_artifact(Some(provided_artifact))
-                .map_err(signing_error_response)?
+                .map_err(|e| signing_error_response(e, operation_id))?
                 .ok_or_else(|| {
                     signing_error_response(
                         crate::signing_service::SigningServiceError::ArtifactWithoutBlobs,
+                        operation_id,
                     )
                 })?;
         match artifacts.validate_signed_artifact(&artifact, policy_authority_pubkey_hex) {
             Ok(()) => {
                 artifacts
                     .validate_canonical_agent_policy(&artifact, &generated)
-                    .map_err(signing_error_response)?;
+                    .map_err(|e| signing_error_response(e, operation_id))?;
                 artifacts
                     .attach_customer_authority(&mut artifact)
-                    .map_err(signing_error_response)?;
+                    .map_err(|e| signing_error_response(e, operation_id))?;
                 validate_proof_bundle_budget(artifacts, &artifact)
-                    .map_err(signing_error_response)?;
+                    .map_err(|e| signing_error_response(e, operation_id))?;
                 return Ok(artifact);
             }
             // The artifact did not verify (customer-key-signed CLI
@@ -467,17 +476,18 @@ pub(crate) async fn resolve_signed_policy_artifact(
     let mut artifact = signing_service
         .sign(&artifacts.sign_request(log_encryption))
         .await
-        .map_err(signing_error_response)?;
+        .map_err(|e| signing_error_response(e, operation_id))?;
     artifacts
         .validate_signed_artifact(&artifact, policy_authority_pubkey_hex)
-        .map_err(signing_error_response)?;
+        .map_err(|e| signing_error_response(e, operation_id))?;
     artifacts
         .validate_canonical_agent_policy(&artifact, &generated)
-        .map_err(signing_error_response)?;
+        .map_err(|e| signing_error_response(e, operation_id))?;
     artifacts
         .attach_customer_authority(&mut artifact)
-        .map_err(signing_error_response)?;
-    validate_proof_bundle_budget(artifacts, &artifact).map_err(signing_error_response)?;
+        .map_err(|e| signing_error_response(e, operation_id))?;
+    validate_proof_bundle_budget(artifacts, &artifact)
+        .map_err(|e| signing_error_response(e, operation_id))?;
     Ok(artifact)
 }
 
@@ -1097,6 +1107,20 @@ pub async fn deploy(
     Path(app_name): Path<String>,
     Json(body): Json<DeployRequest>,
 ) -> Result<(StatusCode, Json<DeploymentResponse>), (StatusCode, Json<serde_json::Value>)> {
+    deploy_with_operation_id(auth, state, app_name, body, None).await
+}
+
+/// The deploy flow with an explicit operation id: the public route passes
+/// `None` (no idempotency lease is in scope), the internal generic route
+/// passes its lease's operation id so the signing-refusal WARN can name the
+/// receipt a masked 5xx becomes.
+pub(crate) async fn deploy_with_operation_id(
+    auth: AuthContext,
+    state: AppState,
+    app_name: String,
+    body: DeployRequest,
+    operation_id: Option<&str>,
+) -> Result<(StatusCode, Json<DeploymentResponse>), (StatusCode, Json<serde_json::Value>)> {
     scopes::require_app_write(&auth)?;
     crate::routes::apps::ensure_management_write_allowed(&state, &auth).await?;
     let app: App = sqlx::query_as("SELECT * FROM apps WHERE org_id = $1 AND name = $2")
@@ -1128,7 +1152,16 @@ pub async fn deploy(
             "customer_config_roll_hold_seconds requires the internal generic deployment route; this route cannot release the hold",
         ));
     }
-    deploy_app_candidate(auth, state, app, body, AppMutation::None, false).await
+    deploy_app_candidate(
+        auth,
+        state,
+        app,
+        body,
+        AppMutation::None,
+        false,
+        operation_id,
+    )
+    .await
 }
 
 async fn deploy_app_candidate(
@@ -1138,6 +1171,7 @@ async fn deploy_app_candidate(
     body: DeployRequest,
     app_mutation: AppMutation,
     honor_customer_config_roll_hold: bool,
+    operation_id: Option<&str>,
 ) -> Result<(StatusCode, Json<DeploymentResponse>), (StatusCode, Json<serde_json::Value>)> {
     if app.unlock_mode == crate::models::UnlockMode::Auto {
         return Err(crate::routes::apps::auto_unlock_disabled_response());
@@ -1179,23 +1213,28 @@ async fn deploy_app_candidate(
         body.customer_descriptor_blob.clone(),
         body.org_keyring_blob.clone(),
     )
-    .map_err(signing_error_response)?;
+    .map_err(|e| signing_error_response(e, operation_id))?;
     if body.signed_policy_artifact.is_some() && signing_artifacts.is_none() {
         return Err(signing_error_response(
             crate::signing_service::SigningServiceError::ArtifactWithoutBlobs,
+            operation_id,
         ));
     }
     if let Some(artifacts) = signing_artifacts.as_ref() {
         let signed_profile = signed_descriptor_profile(&artifacts.descriptor).ok_or_else(|| {
-            signing_error_response(crate::signing_service::SigningServiceError::Mismatch(
-                "workload_security_profile".into(),
-            ))
+            signing_error_response(
+                crate::signing_service::SigningServiceError::Mismatch(
+                    "workload_security_profile".into(),
+                ),
+                operation_id,
+            )
         })?;
         if signed_profile != workload_security_profile {
             return Err(signing_error_response(
                 crate::signing_service::SigningServiceError::Mismatch(
                     "workload_security_profile".into(),
                 ),
+                operation_id,
             ));
         }
     }
@@ -1490,9 +1529,9 @@ async fn deploy_app_candidate(
                     &state,
                     &candidate_resources.memory_limit,
                 )
-                .map_err(signing_error_response)?,
+                .map_err(|e| signing_error_response(e, operation_id))?,
             )
-            .map_err(signing_error_response)?;
+            .map_err(|e| signing_error_response(e, operation_id))?;
         let attestation = state.attestation.as_ref().ok_or((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
@@ -1528,6 +1567,7 @@ async fn deploy_app_candidate(
                 crate::signing_service::SigningServiceError::Mismatch(
                     "expected_runtime_class".into(),
                 ),
+                operation_id,
             ));
         }
 
@@ -1537,12 +1577,13 @@ async fn deploy_app_candidate(
             body.signed_policy_artifact.clone(),
             signing_service_pubkey_hex,
             log_encryption.clone(),
+            operation_id,
         )
         .await?;
         app_spec.generated_agent_policy = Some(
             artifacts
                 .generated_agent_policy(&signed)
-                .map_err(signing_error_response)?,
+                .map_err(|e| signing_error_response(e, operation_id))?,
         );
         select_local_signed_artifact_delivery(&mut app_spec.attestation);
         let (_encoded, cc_init_data_hash) =
@@ -1567,7 +1608,7 @@ async fn deploy_app_candidate(
         // without it; a legacy match pins the app to the legacy byte layout.
         artifacts
             .validate_and_pin_cc_init_data_render(&mut app_spec)
-            .map_err(signing_error_response)?;
+            .map_err(|e| signing_error_response(e, operation_id))?;
         signed_policy_artifact = Some(signed);
     }
 
@@ -1773,10 +1814,11 @@ async fn deploy_app_candidate(
         artifacts
             .validate_customer_authority_in_tx(&mut tx)
             .await
-            .map_err(signing_error_response)?;
+            .map_err(|e| signing_error_response(e, operation_id))?;
         let signed = signed_policy_artifact.as_ref().ok_or_else(|| {
             signing_error_response(
                 crate::signing_service::SigningServiceError::ArtifactWithoutBlobs,
+                operation_id,
             )
         })?;
         let policy_authority_pubkey_hex = state
@@ -1791,7 +1833,7 @@ async fn deploy_app_candidate(
             })?;
         artifacts
             .validate_signed_artifact(signed, policy_authority_pubkey_hex)
-            .map_err(signing_error_response)?;
+            .map_err(|e| signing_error_response(e, operation_id))?;
     }
     if let Some(expected) = existing_authority_snapshot.as_ref()
         && !crate::deploy::lock_and_verify_existing_app_authority(&mut tx, app.id, expected)
@@ -2098,7 +2140,7 @@ async fn deploy_app_candidate(
         .await
         .map_err(|error| match error {
             crate::signing_service::SignedAcceptanceError::Artifact(error) => {
-                signing_error_response(error)
+                signing_error_response(error, operation_id)
             }
             crate::signing_service::SignedAcceptanceError::Policy(_) => {
                 json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
@@ -2393,6 +2435,7 @@ mod tests {
                 body,
                 AppMutation::None,
                 false,
+                None,
             )
             .await
             .expect_err("auto deployment must be refused before validating its inputs");
@@ -4002,10 +4045,13 @@ mod tests {
             ),
         ];
         for (body, code, groups) in cases {
-            let (status, Json(value)) = signing_error_response(SigningServiceError::Upstream {
-                status: reqwest::StatusCode::BAD_REQUEST,
-                body: body.to_string(),
-            });
+            let (status, Json(value)) = signing_error_response(
+                SigningServiceError::Upstream {
+                    status: reqwest::StatusCode::BAD_REQUEST,
+                    body: body.to_string(),
+                },
+                None,
+            );
             assert_eq!(status, StatusCode::BAD_REQUEST, "4xx, not 502: {body}");
             assert_eq!(value["error"], code);
             assert_eq!(
@@ -4014,10 +4060,13 @@ mod tests {
             );
         }
         // Unrelated upstream bodies keep today's mapping.
-        let (status, Json(value)) = signing_error_response(SigningServiceError::Upstream {
-            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-            body: "internal signing service error".to_string(),
-        });
+        let (status, Json(value)) = signing_error_response(
+            SigningServiceError::Upstream {
+                status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                body: "internal signing service error".to_string(),
+            },
+            None,
+        );
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert_eq!(value["error"], "signing_service_unavailable");
     }

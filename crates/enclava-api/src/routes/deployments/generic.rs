@@ -282,7 +282,7 @@ pub async fn generate_agent_policy(
                 && crate::routes::platform::pod_supplemental_groups_supported(),
         })
         .await
-        .map_err(signing_error_response)?;
+        .map_err(|e| signing_error_response(e, None))?;
 
     Ok(Json(AgentPolicyResponse {
         agent_policy_text: response.agent_policy_text,
@@ -445,6 +445,9 @@ pub(crate) async fn create_generic_deployment_inner(
         deploy_request,
         app_mutation,
         honor_customer_config_roll_hold,
+        // The generic route is a public, non-idempotent caller: no
+        // idempotency lease is in scope, so the WARN logs `none`.
+        None,
     )
     .await?;
     let (deployment, app) = fetch_deployment_with_app(&state, org_id, deployed.deployment_id)

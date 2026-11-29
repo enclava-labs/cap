@@ -244,11 +244,14 @@ pub async fn rollback(
                 descriptor_core_hash,
             )
             .await
-            .map_err(signing_error_response)?
+            .map_err(|e| signing_error_response(e, None))?
             .ok_or_else(|| {
-                signing_error_response(crate::signing_service::SigningServiceError::Mismatch(
-                    "stored artifact binding".into(),
-                ))
+                signing_error_response(
+                    crate::signing_service::SigningServiceError::Mismatch(
+                        "stored artifact binding".into(),
+                    ),
+                    None,
+                )
             })?,
         ),
         (None, None) => None,
@@ -257,6 +260,7 @@ pub async fn rollback(
                 crate::signing_service::SigningServiceError::Mismatch(
                     "stored artifact binding".into(),
                 ),
+                None,
             ));
         }
     };
@@ -269,6 +273,7 @@ pub async fn rollback(
             crate::signing_service::SigningServiceError::Mismatch(
                 "stored descriptor identity".into(),
             ),
+            None,
         ));
     }
 
@@ -486,21 +491,25 @@ pub async fn rollback(
                     &state,
                     &target_resources.memory_limit,
                 )
-                .map_err(signing_error_response)?,
+                .map_err(|e| signing_error_response(e, None))?,
             )
             .await
-            .map_err(signing_error_response)?;
+            .map_err(|e| signing_error_response(e, None))?;
         let signed_profile =
             super::signed_descriptor_profile(&artifacts.descriptor).ok_or_else(|| {
-                signing_error_response(crate::signing_service::SigningServiceError::Mismatch(
-                    "workload_security_profile".to_string(),
-                ))
+                signing_error_response(
+                    crate::signing_service::SigningServiceError::Mismatch(
+                        "workload_security_profile".to_string(),
+                    ),
+                    None,
+                )
             })?;
         if signed_profile != target_profile {
             return Err(signing_error_response(
                 crate::signing_service::SigningServiceError::Mismatch(
                     "workload_security_profile".to_string(),
                 ),
+                None,
             ));
         }
     }
@@ -678,15 +687,21 @@ pub async fn rollback(
         let policy_sha256: [u8; 32] =
             hex::decode(&artifacts.signed_policy_artifact.agent_policy_sha256)
                 .map_err(|_| {
-                    signing_error_response(crate::signing_service::SigningServiceError::Mismatch(
-                        "agent_policy_sha256".to_string(),
-                    ))
+                    signing_error_response(
+                        crate::signing_service::SigningServiceError::Mismatch(
+                            "agent_policy_sha256".to_string(),
+                        ),
+                        None,
+                    )
                 })?
                 .try_into()
                 .map_err(|_: Vec<u8>| {
-                    signing_error_response(crate::signing_service::SigningServiceError::Mismatch(
-                        "agent_policy_sha256".to_string(),
-                    ))
+                    signing_error_response(
+                        crate::signing_service::SigningServiceError::Mismatch(
+                            "agent_policy_sha256".to_string(),
+                        ),
+                        None,
+                    )
                 })?;
         app_spec.generated_agent_policy = Some(enclava_engine::types::GeneratedAgentPolicy {
             policy_text: artifacts.signed_policy_artifact.agent_policy_text.clone(),
@@ -702,7 +717,7 @@ pub async fn rollback(
         // without it; a legacy match pins the app to the legacy byte layout.
         artifacts
             .validate_and_pin_cc_init_data_render(&mut app_spec)
-            .map_err(signing_error_response)?;
+            .map_err(|e| signing_error_response(e, None))?;
     }
     crate::deployment_jobs::insert_ready_job(
         &mut tx,

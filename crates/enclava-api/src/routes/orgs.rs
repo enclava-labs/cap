@@ -554,7 +554,7 @@ pub async fn put_keyring(
         &signature,
         &signing_pubkey,
     )
-    .map_err(crate::routes::deployments::signing_error_response)?;
+    .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
 
     let mut tx = state.db.begin().await.map_err(|_| db_error())?;
     crate::signing_service::lock_org_signing_authority_lane(&mut tx, org_id)
@@ -817,7 +817,7 @@ pub async fn get_signing_readiness(
     let owner_status = signing_service
         .owner_status(org_id)
         .await
-        .map_err(crate::routes::deployments::signing_error_response)?;
+        .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
     let owner_state_consistent = matches!(
         (
             owner_status.state.as_str(),
@@ -830,6 +830,7 @@ pub async fn get_signing_readiness(
             crate::signing_service::SigningServiceError::AuthorityStatus(
                 "owner status does not match the requested organization".to_string(),
             ),
+            None,
         ));
     }
     let service_owner = owner_status
@@ -842,6 +843,7 @@ pub async fn get_signing_readiness(
                 crate::signing_service::SigningServiceError::AuthorityStatus(
                     "owner status contains an invalid public key".to_string(),
                 ),
+                None,
             )
         })?;
 
@@ -988,7 +990,7 @@ pub async fn bootstrap_signing_service_owner(
             owner_pubkey_hex: hex::encode(owner_pubkey),
         })
         .await
-        .map_err(crate::routes::deployments::signing_error_response)?;
+        .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
 
     Ok(Json(BootstrapSigningServiceResponse {
         org_id: response.org_id,
@@ -1107,13 +1109,14 @@ async fn read_live_service_owner(
     let owner_status = signing_service
         .owner_status(org_id)
         .await
-        .map_err(crate::routes::deployments::signing_error_response)?;
+        .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
 
     if owner_status.org_id != org_id || owner_status.state != "ready" {
         return Err(crate::routes::deployments::signing_error_response(
             crate::signing_service::SigningServiceError::AuthorityStatus(
                 "owner status does not match requested authority".to_string(),
             ),
+            None,
         ));
     }
     Ok(owner_status)
@@ -1159,7 +1162,7 @@ async fn read_fence_service_owner(
             Json(serde_json::json!({"error": "signing_service_unavailable"})),
         )
     })?
-    .map_err(crate::routes::deployments::signing_error_response)?;
+    .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
     let state_consistent = matches!(
         (
             owner_status.state.as_str(),
@@ -1172,6 +1175,7 @@ async fn read_fence_service_owner(
             crate::signing_service::SigningServiceError::AuthorityStatus(
                 "owner status does not match the requested organization".to_string(),
             ),
+            None,
         ));
     }
     owner_status
@@ -1184,6 +1188,7 @@ async fn read_fence_service_owner(
                 crate::signing_service::SigningServiceError::AuthorityStatus(
                     "owner status contains an invalid public key".to_string(),
                 ),
+                None,
             )
         })
 }
@@ -1298,6 +1303,7 @@ fn validated_rotate_owner_response(
             crate::signing_service::SigningServiceError::AuthorityStatus(
                 "owner rotation response does not match requested authority".to_string(),
             ),
+            None,
         ));
     }
     if rotated.version == 0 || rotated.version > i64::MAX as u64 {
@@ -1305,6 +1311,7 @@ fn validated_rotate_owner_response(
             crate::signing_service::SigningServiceError::AuthorityStatus(
                 "owner rotation response version is not representable".to_string(),
             ),
+            None,
         ));
     }
     Ok(rotated.version as i64)
@@ -1329,7 +1336,7 @@ async fn rotate_service_owner(
             signature_b64: B64.encode(rotation_signature.as_slice()),
         })
         .await
-        .map_err(crate::routes::deployments::signing_error_response)
+        .map_err(|e| crate::routes::deployments::signing_error_response(e, None))
 }
 
 /// The only acceptable proof that this directive caused the upstream state
@@ -1584,7 +1591,7 @@ pub async fn rotate_org_owner(
         &keyring_signature,
         &replacement_owner,
     )
-    .map_err(crate::routes::deployments::signing_error_response)?;
+    .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
     let directive_digest = Sha256::digest(&directive);
     let intent_digest = Sha256::digest(&payload_bytes);
 
@@ -1798,6 +1805,7 @@ pub async fn rotate_org_owner(
                 crate::signing_service::SigningServiceError::AuthorityStatus(
                     "signing service owner does not hold the replacement owner".to_string(),
                 ),
+                None,
             ));
         }
         tx.rollback().await.map_err(|_| db_error())?;
@@ -1908,6 +1916,7 @@ pub async fn rotate_org_owner(
                 crate::signing_service::SigningServiceError::AuthorityStatus(
                     "signing service owner matches neither rotation key".to_string(),
                 ),
+                None,
             ));
         }
         tx.commit().await.map_err(|_| db_error())?;
@@ -1991,6 +2000,7 @@ pub async fn rotate_org_owner(
             crate::signing_service::SigningServiceError::AuthorityStatus(
                 "signing service owner matches neither rotation key".to_string(),
             ),
+            None,
         ));
     }
 
@@ -2033,6 +2043,7 @@ pub async fn rotate_org_owner(
             crate::signing_service::SigningServiceError::AuthorityStatus(
                 "signing service owner does not hold the replacement owner".to_string(),
             ),
+            None,
         ));
     }
     let Some((base_payload, expected_current_owner, insert_new_version)) = rotation_path else {

@@ -4788,11 +4788,14 @@ pub async fn deploy_paas_app(
             log_encryption: body.log_encryption,
             customer_config_roll_hold_seconds: None,
         };
-        let (status, Json(response)) = crate::routes::deployments::deploy(
+        // The lease's operation id flows onto the signing-refusal WARN so a
+        // masked 5xx can be matched to its receipt (cap#426 follow-up).
+        let (status, Json(response)) = crate::routes::deployments::deploy_with_operation_id(
             auth,
-            State(state.clone()),
-            Path(app_name),
-            Json(deploy_request),
+            state.clone(),
+            app_name,
+            deploy_request,
+            Some(&idempotency.operation_id().to_string()),
         )
         .await?;
         let response = to_value(response)?;
