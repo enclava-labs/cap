@@ -4225,6 +4225,25 @@ fn destroy_failure_hint(code: Option<&str>, message: &str, app_name: &str) -> Op
         } else {
             "the confidential workload teardown did not complete -- retry destroy when the workload becomes reachable, or contact the operator if it keeps failing".to_string()
         }),
+        // Teardown-live-pod refusals (#375): the three 502 codes answer
+        // with `{"error": <code>}` only -- no reason, no message -- so the
+        // app's end state (intact, or kept deleting and retryable) is not
+        // distinguishable client-side and the prose stays neutral about
+        // it. All three refusals happen before any teardown act, at one of
+        // the two probe sites the delete route guards with
+        // `!abandon_teardown`, so the retry is always safe and the abandon
+        // override genuinely skips the refusing probe (verified: the pin
+        // probe at apps.rs:1914 and the authorization probe at :2377 are
+        // both behind that guard).
+        Some("app_delete_teardown_live_pod_unavailable") => Some(
+            "the live-pod probe could not read the cluster, so the destroy was refused before any teardown -- retry destroy once the cluster API answers, or contact the operator if it keeps failing (the cause class is on the cap-api log, not on the wire); as a last resort `destroy --abandon-teardown` skips this probe".to_string(),
+        ),
+        Some("app_delete_teardown_live_pod_unnamed") => Some(
+            "a pod holds the app's ordinal-0 name but its deployment identity cannot be proved, so the teardown refused to guess -- retry destroy once the publication settles, or contact the operator; as a last resort `destroy --abandon-teardown` skips this probe".to_string(),
+        ),
+        Some("app_delete_teardown_live_pod_uncovered") => Some(
+            "the live pod's artifact is not in the published teardown unit, so the destroy was refused -- retry destroy once the unit's publication completes, or contact the operator; as a last resort `destroy --abandon-teardown` skips this probe".to_string(),
+        ),
         // Lane etiquette (#83/#194): the 409 answers either carry the
         // server's lease hints in `message` (held by / retry after) or
         // come from an older server without them -- the prose stays

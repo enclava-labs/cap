@@ -726,6 +726,65 @@ fn lost_destroy_hint_only_claims_the_app_exists_when_the_server_said_so() {
 }
 
 #[test]
+fn destroy_failure_hint_covers_teardown_live_pod_refusals() {
+    // One block per #375 arm: each 502 answers with the bare code (no
+    // reason, no message), so the hint is the only operator prose the
+    // CLI offers for these refusals.
+    let unavailable = destroy_failure_hint(
+        Some("app_delete_teardown_live_pod_unavailable"),
+        "",
+        "shell",
+    )
+    .expect("the unavailable live-pod refusal gets operator prose");
+    assert!(
+        unavailable.contains("refused before any teardown")
+            && unavailable.contains("retry destroy"),
+        "got: {unavailable}"
+    );
+    assert!(
+        unavailable.contains("the cause class is on the cap-api log"),
+        "got: {unavailable}"
+    );
+    assert!(
+        unavailable.contains("contact the operator"),
+        "got: {unavailable}"
+    );
+    assert!(
+        unavailable.contains("--abandon-teardown"),
+        "got: {unavailable}"
+    );
+
+    let unnamed = destroy_failure_hint(Some("app_delete_teardown_live_pod_unnamed"), "", "shell")
+        .expect("the unnamed live-pod refusal gets operator prose");
+    assert!(
+        unnamed.contains("refused to guess") && unnamed.contains("publication"),
+        "got: {unnamed}"
+    );
+    assert!(unnamed.contains("retry destroy"), "got: {unnamed}");
+    assert!(unnamed.contains("contact the operator"), "got: {unnamed}");
+    assert!(unnamed.contains("--abandon-teardown"), "got: {unnamed}");
+
+    let uncovered =
+        destroy_failure_hint(Some("app_delete_teardown_live_pod_uncovered"), "", "shell")
+            .expect("the uncovered live-pod refusal gets operator prose");
+    assert!(
+        uncovered.contains("teardown unit") && uncovered.contains("publication"),
+        "got: {uncovered}"
+    );
+    assert!(uncovered.contains("retry destroy"), "got: {uncovered}");
+    assert!(
+        uncovered.contains("contact the operator"),
+        "got: {uncovered}"
+    );
+    assert!(uncovered.contains("--abandon-teardown"), "got: {uncovered}");
+
+    // The code set is closed: an unknown teardown_live_pod code still
+    // falls through to None instead of half-matching an arm.
+    let unknown = destroy_failure_hint(Some("app_delete_teardown_live_pod_collider"), "", "shell");
+    assert_eq!(unknown, None, "got: {unknown:?}");
+}
+
+#[test]
 fn destroy_failure_hint_covers_lane_conflicts_and_teardown_failures() {
     let busy = destroy_failure_hint(
         Some("app mutation already in progress"),
