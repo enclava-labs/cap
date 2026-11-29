@@ -6185,13 +6185,79 @@ pub(crate) fn descriptor_storage_paths(
         .oci_runtime_spec
         .mounts
         .iter()
-        .filter(|mount| {
-            mount.mount_type == "kubernetes-volume-subpath"
-                || mount.source.starts_with("state-mount:")
-        })
+        .filter(|mount| descriptor_storage_bind(mount))
         .map(|mount| mount.destination.clone())
         .filter(|path| path != "/state")
         .collect()
+}
+
+/// A storage bind in the signed descriptor: a `kubernetes-volume-subpath`
+/// mount or a `state-mount:`-sourced mount — the destinations the customer
+/// chose for state-volume-backed storage. Shared by the destination-set
+/// computation and the reserved-subtree validation so the two cannot drift.
+fn descriptor_storage_bind(mount: &enclava_common::descriptor::Mount) -> bool {
+    mount.mount_type == "kubernetes-volume-subpath" || mount.source.starts_with("state-mount:")
+}
+
+/// The platform-reserved state subtree carrying the config store (cap#447,
+/// review thread 4729741686). A customer storage destination at or under it
+/// binds a state-volume subdirectory over the store in the workload
+/// namespace — `bind_mount_plan_for_workload` applies app binds to the
+/// workload view only — so stored config keys and files silently stop
+/// arriving at the workload while the proxy's write path stays unaffected.
+/// Validation refuses such destinations instead.
+pub(crate) const RESERVED_CONFIG_STATE_SUBTREE: &str = "/state/.enclava";
+
+/// Lexically normalise a storage destination into its path components:
+/// trailing slashes and `.` components drop out, and `..` resolves against
+/// the preceding component exactly as the kernel resolves the bind target,
+/// so `/data/../state/.enclava/x` is the reserved path it becomes at mount
+/// time, not the literal string it started as.
+fn normalised_path_components(path: &str) -> Vec<String> {
+    let mut components: Vec<String> = Vec::new();
+    for component in path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                components.pop();
+            }
+            component => components.push(component.to_string()),
+        }
+    }
+    components
+}
+
+/// Component-wise containment: `destination` is the reserved subtree itself
+/// or a path underneath it. Components are compared, never string prefixes:
+/// `/state/.enclava-x` is a sibling, not a descendant.
+fn storage_destination_under_reserved_subtree(destination: &str) -> bool {
+    let destination = normalised_path_components(destination);
+    let reserved = normalised_path_components(RESERVED_CONFIG_STATE_SUBTREE);
+    destination.len() >= reserved.len() && destination[..reserved.len()] == reserved[..]
+}
+
+/// Descriptor validation (cap#447 review thread 4729741686): storage
+/// destinations may not be at or under [`RESERVED_CONFIG_STATE_SUBTREE`].
+/// Reuses the existing validation carrier — `DeployError::Validation`,
+/// public code `deployment_validation_error` — so the CLI surfaces the
+/// message through its existing `code = body.code.or(body.error)` path
+/// with no new error code. The message names the reserved subtree and the
+/// offending destination; it never carries a stored value.
+pub(crate) fn validate_descriptor_storage_destinations(
+    descriptor: &enclava_common::descriptor::DeploymentDescriptor,
+) -> Result<(), DeployError> {
+    for mount in &descriptor.oci_runtime_spec.mounts {
+        if descriptor_storage_bind(mount)
+            && storage_destination_under_reserved_subtree(&mount.destination)
+        {
+            return Err(DeployError::Validation(format!(
+                "storage destination {} is at or under the platform-reserved {} subtree; \
+                 the workload's view of the config store must stay visible",
+                mount.destination, RESERVED_CONFIG_STATE_SUBTREE
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn deserialize_workload_command(command: Option<&str>) -> Option<Vec<String>> {

@@ -45,6 +45,23 @@ fn deploy_blocked_response(
     )
 }
 
+/// Descriptor validation failures reuse the deploy validation carrier —
+/// `DeployError::Validation`'s public code `deployment_validation_error` —
+/// with the message in `detail`, so the CLI surfaces it through its
+/// existing `code = body.code.or(body.error)` composition with no new
+/// error code.
+pub(crate) fn descriptor_validation_error_response(
+    error: crate::deploy::DeployError,
+) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({
+            "error": error.public_code(),
+            "detail": error.to_string(),
+        })),
+    )
+}
+
 fn resource_limit_error_response(
     error: crate::entitlements::ResourceLimitError,
 ) -> (StatusCode, Json<serde_json::Value>) {
@@ -1186,6 +1203,12 @@ async fn deploy_app_candidate(
         ));
     }
     if let Some(artifacts) = signing_artifacts.as_ref() {
+        // cap#447 review thread 4729741686: a storage destination at or
+        // under the reserved /state/.enclava subtree would bind app data
+        // over the config store in the workload view, silently dropping
+        // stored config delivery. Fail closed at descriptor validation.
+        crate::deploy::validate_descriptor_storage_destinations(&artifacts.descriptor)
+            .map_err(descriptor_validation_error_response)?;
         let signed_profile = signed_descriptor_profile(&artifacts.descriptor).ok_or_else(|| {
             signing_error_response(crate::signing_service::SigningServiceError::Mismatch(
                 "workload_security_profile".into(),
