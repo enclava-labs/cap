@@ -1185,7 +1185,7 @@ fn logs_command_decrypts_encrypted_frames_locally() {
         LogFrameContext, encrypt_log_frame, generate_log_keypair, validate_public_key,
     };
 
-    let keypair = generate_log_keypair();
+    let keypair = generate_log_keypair().expect("log keypair entropy");
     let recipient = validate_public_key(
         "logs-selected",
         &keypair.public_key_base64url,
@@ -1322,7 +1322,7 @@ async fn generated_log_key_retry_reuses_matching_registered_key() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    let keypair = generate_log_keypair();
+    let keypair = generate_log_keypair().expect("log keypair entropy");
     let response_public_key = keypair.public_key_base64url.clone();
     let response_public_key_sha256 = keypair.public_key_sha256.clone();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1465,7 +1465,7 @@ async fn generated_log_key_retry_rejects_loose_private_key_permissions() {
     let paths = CliPaths::from_root(temp.path().join("cli")).unwrap();
     paths.ensure_dirs().unwrap();
     let private_key_file = temp.path().join("shell-logs.x25519");
-    let keypair = generate_log_keypair();
+    let keypair = generate_log_keypair().expect("log keypair entropy");
     super::write_private_log_key(&private_key_file, &keypair.private_key_base64url).unwrap();
     std::fs::set_permissions(&private_key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
     let api = ApiClient::new("http://127.0.0.1:1", Some("test-token".to_string()));

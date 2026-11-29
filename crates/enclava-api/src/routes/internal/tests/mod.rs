@@ -6968,7 +6968,7 @@ async fn put_keyring_committed_pending_defers_and_same_key_reexecutes() {
         .await;
     let (_db_cleanup, pool) =
         crate::test_support::isolated_database_test_pool("cap_keyring_pending_put").await;
-    let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = ed25519_dalek::SigningKey::generate(&mut rand::rng());
     let (org_id, user_id, paas_org_id, paas_user_id) =
         seed_keyring_pending_org(&pool, std::slice::from_ref(&key)).await;
     let mut state = idempotency_test_state(pool.clone());
@@ -7171,8 +7171,8 @@ async fn rotate_owner_committed_pending_defers_and_exact_replay_retries_publicat
         .await;
     let (_db_cleanup, pool) =
         crate::test_support::isolated_database_test_pool("cap_keyring_pending_rotate").await;
-    let current_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-    let replacement_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let current_key = ed25519_dalek::SigningKey::generate(&mut rand::rng());
+    let replacement_key = ed25519_dalek::SigningKey::generate(&mut rand::rng());
     let (org_id, user_id, paas_org_id, paas_user_id) =
         seed_keyring_pending_org(&pool, &[current_key.clone(), replacement_key.clone()]).await;
 
@@ -8963,8 +8963,8 @@ async fn signer_checkpoint_without_generation_terminalizes_to_new_key_dispositio
 async fn keyring_unrelated_five_xx_stays_fail_closed() {
     let (_db_cleanup, pool) =
         crate::test_support::isolated_database_test_pool("cap_keyring_pending_unrelated").await;
-    let current_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-    let replacement_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let current_key = ed25519_dalek::SigningKey::generate(&mut rand::rng());
+    let replacement_key = ed25519_dalek::SigningKey::generate(&mut rand::rng());
     let (org_id, user_id, paas_org_id, paas_user_id) =
         seed_keyring_pending_org(&pool, &[current_key.clone(), replacement_key.clone()]).await;
     seed_owner_keyring_v1(&pool, org_id, user_id, &current_key).await;

@@ -11,7 +11,9 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::rng;
+use rand::rngs::SysRng;
+use rand::{Rng, TryRng};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::WebPkiSupportedAlgorithms;
@@ -865,7 +867,9 @@ impl TeeClient {
         )?;
 
         let mut nonce = [0u8; 32];
-        OsRng.fill_bytes(&mut nonce);
+        SysRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|err| TeeError::Attestation(format!("nonce entropy unavailable: {err}")))?;
         let nonce_b64 = URL_SAFE_NO_PAD.encode(nonce);
         let leaf_spki_hex = hex::encode(leaf_spki_sha256);
         let mut attestation_url = reqwest::Url::parse(&self.url("/attestation"))
@@ -1415,7 +1419,7 @@ fn amd_kds_vcek_sleep_duration(attempt: usize, retry_after: Option<Duration>) ->
     if let Some(delay) = retry_after {
         return delay.min(AMD_KDS_VCEK_RETRY_AFTER_CAP);
     }
-    let jitter = (OsRng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+    let jitter = (rng().next_u64() >> 11) as f64 / (1u64 << 53) as f64;
     amd_kds_vcek_retry_delay(attempt).mul_f64(0.5 + jitter)
 }
 

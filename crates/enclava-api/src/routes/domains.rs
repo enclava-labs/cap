@@ -26,7 +26,8 @@ use hickory_resolver::config::{CLOUDFLARE, ResolverConfig, ResolverOpts};
 use hickory_resolver::net::NetError;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::RData;
-use rand::RngCore;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -300,10 +301,10 @@ fn validate_custom_domain(
     Ok(lower)
 }
 
-fn mint_challenge_token() -> String {
+fn mint_challenge_token() -> Result<String, rand::rngs::SysError> {
     let mut buf = [0u8; 24];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+    SysRng.try_fill_bytes(&mut buf)?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf))
 }
 
 #[derive(Debug, Deserialize)]
@@ -400,7 +401,12 @@ pub async fn create_challenge(
         )
     })?;
 
-    let token = mint_challenge_token();
+    let token = mint_challenge_token().map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "entropy_unavailable", "detail": err.to_string()})),
+        )
+    })?;
     let expires_at = Utc::now() + Duration::hours(CHALLENGE_LIFETIME_HOURS);
     let id = Uuid::new_v4();
 
