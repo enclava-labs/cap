@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::auth::api_key;
+use crate::auth::api_key::{self, ApiKeyError};
 use crate::auth::email;
 use crate::auth::jwt::issue_session_token;
 use crate::auth::middleware::AuthContext;
@@ -928,10 +928,13 @@ pub async fn create_api_key_route(
     )
     .await
     .map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
+        // Entropy exhaustion is a server-side failure: valid input must not
+        // be answered with a client-error class.
+        let status = match &e {
+            ApiKeyError::Entropy(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        (status, Json(serde_json::json!({"error": e.to_string()})))
     })?;
 
     Ok((
