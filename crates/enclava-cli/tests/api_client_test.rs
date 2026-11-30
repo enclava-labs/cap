@@ -827,3 +827,72 @@ async fn set_signer_stops_after_two_same_key_retries_and_surfaces_the_deferral()
         "same key on every PATCH: {keys:?}"
     );
 }
+
+#[tokio::test]
+async fn clear_tee_chip_pin_hits_the_delete_route() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        let body = "{\"app_name\":\"shell\",\"cleared\":true}";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    });
+
+    let client = ApiClient::new(&format!("http://{addr}"), Some("test-token".to_string()));
+    let body = client.clear_tee_chip_pin("demo/shell").await.unwrap();
+
+    let request = handle.join().unwrap();
+    // Same unencoded path form as the unlock/mode family (the app name is a
+    // slug; the hosted routes percent-encode, the app-scoped ones do not).
+    assert!(request.starts_with("DELETE /apps/demo/shell/tee-chip-pin "));
+    assert!(request.contains("authorization: Bearer test-token"));
+    assert_eq!(body["cleared"], true);
+}
+
+#[tokio::test]
+async fn clear_tee_chip_pin_renders_the_409_mismatch_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        let body = concat!(
+            "{\"error\":\"app_chip_pin_mismatch\",",
+            "\"reason\":\"the app's pinned TEE chip changed; ",
+            "clear the pin to re-pin on the next attested transition\"}"
+        );
+        let response = format!(
+            "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    });
+
+    let client = ApiClient::new(&format!("http://{addr}"), Some("test-token".to_string()));
+    let err = client
+        .clear_tee_chip_pin("demo/shell")
+        .await
+        .expect_err("the 409 surfaces as an ApiError");
+
+    let _ = handle.join().unwrap();
+    match err {
+        ApiError::Api { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(code.as_deref(), Some("app_chip_pin_mismatch"));
+        }
+        other => panic!("expected an Api error, got: {other:?}"),
+    }
+}
