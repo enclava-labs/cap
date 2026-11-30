@@ -1478,7 +1478,7 @@ fn logs_command_decrypts_encrypted_frames_locally() {
         LogFrameContext, encrypt_log_frame, generate_log_keypair, validate_public_key,
     };
 
-    let keypair = generate_log_keypair();
+    let keypair = generate_log_keypair().expect("log keypair entropy");
     let recipient = validate_public_key(
         "logs-selected",
         &keypair.public_key_base64url,
@@ -1615,7 +1615,7 @@ async fn generated_log_key_retry_reuses_matching_registered_key() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    let keypair = generate_log_keypair();
+    let keypair = generate_log_keypair().expect("log keypair entropy");
     let response_public_key = keypair.public_key_base64url.clone();
     let response_public_key_sha256 = keypair.public_key_sha256.clone();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1758,7 +1758,7 @@ async fn generated_log_key_retry_rejects_loose_private_key_permissions() {
     let paths = CliPaths::from_root(temp.path().join("cli")).unwrap();
     paths.ensure_dirs().unwrap();
     let private_key_file = temp.path().join("shell-logs.x25519");
-    let keypair = generate_log_keypair();
+    let keypair = generate_log_keypair().expect("log keypair entropy");
     super::write_private_log_key(&private_key_file, &keypair.private_key_base64url).unwrap();
     std::fs::set_permissions(&private_key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
     let api = ApiClient::new("http://127.0.0.1:1", Some("test-token".to_string()));
@@ -1783,9 +1783,16 @@ async fn generated_log_key_retry_rejects_loose_private_key_permissions() {
 }
 
 #[test]
-fn attested_locked_state_overrides_only_running_status() {
+fn attested_locked_state_overrides_running_and_partial_status() {
     assert_eq!(
         status_with_attested_tee_state("running", "locked"),
+        "locked"
+    );
+    // The platform observation of a locked guest is `partial` (its live probe
+    // cannot classify one) — the attested TEE state must still surface as
+    // `locked`, the owner-actionable word.
+    assert_eq!(
+        status_with_attested_tee_state("partial", "locked"),
         "locked"
     );
     assert_eq!(
@@ -1793,6 +1800,67 @@ fn attested_locked_state_overrides_only_running_status() {
         "creating"
     );
     assert_eq!(status_with_attested_tee_state("failed", "locked"), "failed");
+    // A locked TEE mid-deploy is expected, not a parked app.
+    assert_eq!(
+        status_with_attested_tee_state("deploying", "locked"),
+        "deploying"
+    );
+    // Freshness is a separate axis from lock state.
+    assert_eq!(
+        status_with_attested_tee_state("partial", "unlocked"),
+        "partial"
+    );
+}
+
+#[test]
+fn evidence_line_qualifies_only_the_locked_probe_gap() {
+    // A locked guest cannot answer the platform's live probe; the TEE state
+    // in the report came from the CLI's own attested read.
+    assert_eq!(
+        evidence_line("locked", "tee_unavailable"),
+        "tee_unavailable (platform probe inconclusive; the TEE state above is attested)"
+    );
+    // Every other observation reason prints verbatim.
+    assert_eq!(
+        evidence_line("locked", "pod_evidence_incomplete"),
+        "pod_evidence_incomplete"
+    );
+    assert_eq!(
+        evidence_line("partial", "tee_unavailable"),
+        "tee_unavailable"
+    );
+}
+
+#[test]
+fn status_json_names_the_unlock_action_for_locked() {
+    let state = StableSshEndpointState::NotStableTemplate;
+    let mut status = enclava_cli::api_types::AppStatus {
+        app_name: "demo".to_string(),
+        status: "locked".to_string(),
+        pod_phase: None,
+        tee_status: Some("locked".to_string()),
+        unlock_status: Some("locked".to_string()),
+        domain: "demo.example".to_string(),
+        last_deployed: None,
+        tee_error: None,
+        observation: None,
+        deployment: None,
+    };
+    let payload = status_json_payload(&status, &state, None, None).expect("serializes");
+    assert_eq!(payload["status"], "locked");
+    assert_eq!(
+        payload["next_actions"],
+        serde_json::json!(["enclava unlock --app demo"]),
+        "a locked app names the fix"
+    );
+
+    status.status = "running".to_string();
+    let payload = status_json_payload(&status, &state, None, None).expect("serializes");
+    assert_eq!(
+        payload["next_actions"],
+        serde_json::json!([]),
+        "the key is always present; nothing needs the owner"
+    );
 }
 
 #[test]
@@ -4574,7 +4642,7 @@ fn bounded_tee_error_strips_controls_and_caps_length() {
 
 /// Isolated state with dev-JSON attestation enabled and any ambient
 /// TLS-bypass env scrubbed while the shared env lock is held.
-fn pinned_tee_env(api_url: &str) -> IsolatedStateEnv {
+pub(crate) fn pinned_tee_env(api_url: &str) -> IsolatedStateEnv {
     let env = isolated_state_env(api_url, false);
     enable_dev_json_attestation();
     unsafe {
@@ -4740,7 +4808,10 @@ async fn deploy_config_push_writes_nothing_when_attestation_fails() {
 }
 
 #[tokio::test]
-async fn deploy_unlock_attests_before_status_read_and_password_unlock() {
+async fn deploy_unlock_withholds_the_password_from_a_tee_it_cannot_bind_to_the_deployment() {
+    // Development JSON evidence proves the TLS channel but carries no SNP
+    // report, so there is no launch identity to bind to the signed
+    // deployment: the status read may happen, the password must not leave.
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let tee_events = events.clone();
     let unlocked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4772,6 +4843,23 @@ async fn deploy_unlock_attests_before_status_read_and_password_unlock() {
         },
     )
     .await;
+    // The platform relays the org's owner-signed keyring and no deployment.
+    let org_id = Uuid::new_v4();
+    let owner = enclava_cli::keys::UserSigningKey::generate(Uuid::new_v4());
+    let keyring = enclava_cli::keyring::sign_keyring(
+        &owner,
+        enclava_cli::keyring::single_member_keyring(
+            org_id,
+            1,
+            &owner,
+            enclava_cli::keyring::Role::Owner,
+            chrono::Utc::now(),
+        ),
+    );
+    let relayed_keyring = serde_json::json!({
+        "keyring_payload": keyring.keyring,
+        "signature": hex::encode(keyring.signature.to_bytes()),
+    });
     let api_address = spawn_json_api_stub(events.clone(), move |path| {
         if path == "/apps/shell/unlock/endpoint" {
             (
@@ -4781,6 +4869,24 @@ async fn deploy_unlock_attests_before_status_read_and_password_unlock() {
                     "tee_resolve_ip": "127.0.0.1",
                     "unlock_endpoint": format!("https://localhost:{}/unlock", tee_address.port()),
                     "claim_endpoint": format!("https://localhost:{}/bootstrap/claim", tee_address.port()),
+                    "org_keyring": relayed_keyring,
+                    "signed_deployments": [],
+                }),
+            )
+        } else if path == "/users/me" {
+            (
+                200,
+                serde_json::json!({
+                    "user_id": owner.user_id,
+                    "display_name": "owner",
+                    "active_org": {
+                        "id": org_id,
+                        "name": "acme",
+                        "display_name": null,
+                        "role": "owner",
+                        "is_personal": false,
+                    },
+                    "orgs": [],
                 }),
             )
         } else {
@@ -4794,26 +4900,68 @@ async fn deploy_unlock_attests_before_status_read_and_password_unlock() {
     std::fs::write(&password_file, "hunter2\n").unwrap();
     let storage_password = StoragePasswordInput::from_file_option(Some(&password_file)).unwrap();
     let api = ApiClient::new(&format!("http://{api_address}"), Some("test".to_string()));
-    ensure_password_storage_unlocked_for_config(
-        &api,
-        "shell",
-        DeploymentWait::new("deploy-1"),
-        &ProgressBar::hidden(),
-        &storage_password,
-    )
-    .await
-    .expect("unlock over the attested channel");
+    let expectation = TrustedDeploymentExpectation {
+        deploy_id: "deploy-1".to_string(),
+        expected_cc_init_data_hash: [0x22; 32],
+        expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
+            [0x11; 48],
+        ),
+    };
+    for (deployment, pin_owner, refusal) in [
+        // Signed by this command: nothing further is fetched.
+        (
+            DeploymentWait::trusted("deploy-1", Some(&expectation)),
+            false,
+            "TEE launch identity does not match any deployment signed by your organization",
+        ),
+        // Resumed wait on a machine that never pinned the org owner key.
+        (
+            DeploymentWait::new("deploy-1"),
+            false,
+            "org owner key is not trusted on this machine",
+        ),
+        // Resumed wait with the owner pinned: the relayed keyring verifies,
+        // and the platform offers no deployment signed under it.
+        (
+            DeploymentWait::new("deploy-1"),
+            true,
+            "no deployment for shell signed by a current deployer of your organization (0 offered)",
+        ),
+    ] {
+        if pin_owner {
+            enclava_cli::keyring::store_trusted_owner(&org_id, &owner.public).unwrap();
+        }
+        events.lock().unwrap().clear();
+        let error = ensure_password_storage_unlocked_for_config(
+            &api,
+            "shell",
+            deployment,
+            &ProgressBar::hidden(),
+            &storage_password,
+        )
+        .await
+        .expect_err("an unbound TEE must not be unlocked")
+        .to_string();
+        assert!(error.contains(refusal), "unexpected refusal: {error}");
+        assert!(
+            error.to_lowercase().contains("nothing was sent to the tee"),
+            "unexpected refusal: {error}"
+        );
 
-    let recorded = events.lock().unwrap().clone();
-    let attest = event_position(&recorded, "tee:attest");
-    let status = event_position(&recorded, "tee:status");
-    let unlock = event_position(&recorded, "tee:unlock");
-    assert!(
-        event_position(&recorded, "GET /apps/shell/unlock/endpoint") < attest
-            && attest < status
-            && status < unlock,
-        "attestation must precede the status read and the password unlock: {recorded:?}"
-    );
+        let recorded = events.lock().unwrap().clone();
+        let attest = event_position(&recorded, "tee:attest");
+        let status = event_position(&recorded, "tee:status");
+        assert!(
+            event_position(&recorded, "GET /apps/shell/unlock/endpoint") < attest
+                && attest < status,
+            "attestation must precede the status read: {recorded:?}"
+        );
+        assert!(
+            !recorded.iter().any(|event| event == "tee:unlock"),
+            "the password must not reach a TEE without a bound launch identity: {recorded:?}"
+        );
+    }
+    assert!(!unlocked.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -4967,7 +5115,7 @@ fn log_key_json_entries_share_one_stable_shape_across_scopes() {
 // discovery in the CLI signing flow.
 // ---------------------------------------------------------------------------
 
-fn pod_groups_descriptor_fixture() -> enclava_cli::descriptor::DeploymentDescriptor {
+pub(crate) fn pod_groups_descriptor_fixture() -> enclava_cli::descriptor::DeploymentDescriptor {
     serde_json::from_value(serde_json::json!({
         "schema_version": "v1",
         "org_id": "11111111-1111-1111-1111-111111111111",

@@ -71,6 +71,11 @@ pub enum KeyringCommand {
         /// (the fingerprint is still printed; verification stays your responsibility)
         #[arg(long)]
         yes: bool,
+        /// Replace a different owner pubkey already pinned for this org, after
+        /// the owner key was rotated on another machine. The newest keyring
+        /// version this machine has seen stays the floor.
+        #[arg(long)]
+        replace: bool,
     },
     /// Fetch, verify against trusted owner pubkey, and cache the latest keyring.
     Fetch {
@@ -78,6 +83,20 @@ pub enum KeyringCommand {
         #[arg(long)]
         org: Option<String>,
     },
+}
+
+/// Pin `owner` for the org. `replacing` is the different key pinned so far,
+/// which the caller has confirmed may be replaced; the cached keyring, and
+/// with it the version floor, is left in place.
+pub(crate) fn pin_trusted_owner(
+    org: &uuid::Uuid,
+    replacing: Option<&ed25519_dalek::VerifyingKey>,
+    owner: &ed25519_dalek::VerifyingKey,
+) -> Result<(), enclava_cli::keyring::KeyringError> {
+    match replacing {
+        Some(pinned) => enclava_cli::keyring::rotate_trusted_owner(org, pinned, owner),
+        None => enclava_cli::keyring::store_trusted_owner(org, owner),
+    }
 }
 
 fn build_api_client_with_paths()
@@ -414,15 +433,34 @@ async fn run_keyring(cmd: KeyringCommand) -> Result<(), Box<dyn std::error::Erro
             org_id,
             owner_pubkey,
             yes,
+            replace,
         } => {
             let org = Uuid::parse_str(&org_id)?;
             let pk = parse_pubkey(&owner_pubkey)?;
+            let pinned = load_trusted_owner(&org)?.filter(|pinned| pinned != &pk);
+            if let Some(pinned) = &pinned
+                && !replace
+            {
+                return Err(format!(
+                    "a different owner pubkey is already trusted for org {org} (fingerprint \
+                     {}); if the owner key was rotated, confirm the new key out of band and \
+                     pass --replace",
+                    fingerprint(pinned)
+                )
+                .into());
+            }
 
             println!(
                 "About to TRUST owner pubkey for org {org}.\n  fingerprint: {}\n\
                  Verify this fingerprint with the org owner over an out-of-band channel.",
                 fingerprint(&pk)
             );
+            if let Some(pinned) = &pinned {
+                println!(
+                    "It REPLACES the owner pubkey trusted so far.\n  fingerprint: {}",
+                    fingerprint(pinned)
+                );
+            }
             let confirm = if yes {
                 true
             } else {
@@ -430,15 +468,29 @@ async fn run_keyring(cmd: KeyringCommand) -> Result<(), Box<dyn std::error::Erro
                     "pass --yes to confirm trust on first use without prompting",
                 )?;
                 dialoguer::Confirm::new()
-                    .with_prompt("Confirm trust on first use?")
+                    .with_prompt(if pinned.is_some() {
+                        "Replace the trusted owner pubkey?"
+                    } else {
+                        "Confirm trust on first use?"
+                    })
                     .default(false)
                     .interact()?
             };
             if !confirm {
                 return Err("trust declined".into());
             }
-            store_trusted_owner(&org, &pk)?;
+            pin_trusted_owner(&org, pinned.as_ref(), &pk)?;
             println!("Owner pubkey cached at ~/.enclava/state/{org}/owner_pubkey");
+            if pinned.is_some() {
+                // The cached keyring is still the one the old owner signed.
+                // It stays as the version floor, but `enclava deploy` checks
+                // it against the pin before fetching a newer one.
+                println!(
+                    "Run `enclava org keyring fetch --org <org-name>` for this organization \
+                     before deploying from this machine, so the cached keyring is the one the \
+                     new owner signed."
+                );
+            }
         }
         KeyringCommand::Fetch { org } => {
             let (api, _paths, cli_config) = build_api_client_with_paths()?;
