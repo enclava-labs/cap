@@ -6786,6 +6786,7 @@ fn signed_rotation_body(
     user_id: Uuid,
     current_key: &ed25519_dalek::SigningKey,
     replacement_key: &ed25519_dalek::SigningKey,
+    base: crate::test_support::KeyringBase,
 ) -> serde_json::Value {
     use chrono::TimeZone;
     use ed25519_dalek::Signer;
@@ -6806,6 +6807,8 @@ fn signed_rotation_body(
         org_id,
         &current_pubkey,
         &replacement_pubkey,
+        base.version,
+        base.created_at,
         signed_at,
         reason,
     );
@@ -6826,6 +6829,8 @@ fn signed_rotation_body(
         "signature": hex::encode(keyring_signature.to_bytes()),
         "replacement_signing_pubkey": hex::encode(replacement_pubkey),
         "current_signing_pubkey": hex::encode(current_pubkey),
+        "base_keyring_version": base.version,
+        "base_keyring_created_at": base.created_at.to_rfc3339(),
         "signed_at": signed_at,
         "reason": reason,
         "rotation_signature": hex::encode(rotation_signature.to_bytes()),
@@ -6968,7 +6973,7 @@ async fn put_keyring_committed_pending_defers_and_same_key_reexecutes() {
         .await;
     let (_db_cleanup, pool) =
         crate::test_support::isolated_database_test_pool("cap_keyring_pending_put").await;
-    let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = ed25519_dalek::SigningKey::generate(&mut rand::rng());
     let (org_id, user_id, paas_org_id, paas_user_id) =
         seed_keyring_pending_org(&pool, std::slice::from_ref(&key)).await;
     let mut state = idempotency_test_state(pool.clone());
@@ -7171,8 +7176,8 @@ async fn rotate_owner_committed_pending_defers_and_exact_replay_retries_publicat
         .await;
     let (_db_cleanup, pool) =
         crate::test_support::isolated_database_test_pool("cap_keyring_pending_rotate").await;
-    let current_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-    let replacement_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let current_key = ed25519_dalek::SigningKey::generate(&mut rand::rng());
+    let replacement_key = ed25519_dalek::SigningKey::generate(&mut rand::rng());
     let (org_id, user_id, paas_org_id, paas_user_id) =
         seed_keyring_pending_org(&pool, &[current_key.clone(), replacement_key.clone()]).await;
 
@@ -7217,7 +7222,13 @@ async fn rotate_owner_committed_pending_defers_and_exact_replay_retries_publicat
 
     let idempotency_key = format!("keyring-pending-rotate-{}", Uuid::new_v4());
     let headers = config_token_actor_headers(&idempotency_key, &paas_user_id);
-    let rotation = signed_rotation_body(org_id, user_id, &current_key, &replacement_key);
+    let rotation = signed_rotation_body(
+        org_id,
+        user_id,
+        &current_key,
+        &replacement_key,
+        crate::test_support::latest_keyring_base(&pool, org_id).await,
+    );
 
     let deferred = rotate_paas_keyring_owner(
         internal_test_auth(),
@@ -8963,8 +8974,8 @@ async fn signer_checkpoint_without_generation_terminalizes_to_new_key_dispositio
 async fn keyring_unrelated_five_xx_stays_fail_closed() {
     let (_db_cleanup, pool) =
         crate::test_support::isolated_database_test_pool("cap_keyring_pending_unrelated").await;
-    let current_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-    let replacement_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let current_key = ed25519_dalek::SigningKey::generate(&mut rand::rng());
+    let replacement_key = ed25519_dalek::SigningKey::generate(&mut rand::rng());
     let (org_id, user_id, paas_org_id, paas_user_id) =
         seed_keyring_pending_org(&pool, &[current_key.clone(), replacement_key.clone()]).await;
     seed_owner_keyring_v1(&pool, org_id, user_id, &current_key).await;
@@ -8972,7 +8983,13 @@ async fn keyring_unrelated_five_xx_stays_fail_closed() {
     state.management_mode = crate::state::CapManagementMode::PaasManaged;
     let idempotency_key = format!("keyring-pending-unrelated-{}", Uuid::new_v4());
     let headers = config_token_actor_headers(&idempotency_key, &paas_user_id);
-    let rotation = signed_rotation_body(org_id, user_id, &current_key, &replacement_key);
+    let rotation = signed_rotation_body(
+        org_id,
+        user_id,
+        &current_key,
+        &replacement_key,
+        crate::test_support::latest_keyring_base(&pool, org_id).await,
+    );
     let call = |state: AppState, headers: HeaderMap| {
         rotate_paas_keyring_owner(
             internal_test_auth(),

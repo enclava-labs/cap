@@ -43,6 +43,8 @@ pub enum KeyringError {
     Divergent { version: u64 },
     #[error("keyring not yet trusted; run `enclava org keyring trust` to confirm owner pubkey")]
     Untrusted,
+    #[error("keyring belongs to another organization")]
+    OtherOrg,
     #[error("hex: {0}")]
     Hex(#[from] hex::FromHexError),
 }
@@ -210,6 +212,28 @@ pub fn verify_keyring<'e>(
         .verify(&bytes, &envelope.signature)
         .map_err(|e| KeyringError::Verify(e.to_string()))?;
     Ok(&envelope.keyring)
+}
+
+/// Verify a keyring the platform relayed as the org's current one: it must
+/// be for `org_id` and signed by the owner key pinned on this machine.
+pub fn verify_relayed_keyring(
+    relayed: &crate::api_types::SignedOrgKeyring,
+    trusted_owner: &VerifyingKey,
+    org_id: Uuid,
+) -> Result<OrgKeyringEnvelope, KeyringError> {
+    let signature: [u8; 64] = hex::decode(&relayed.signature)?
+        .try_into()
+        .map_err(|_| KeyringError::BadSignature)?;
+    let envelope = OrgKeyringEnvelope {
+        keyring: serde_json::from_value(relayed.keyring_payload.clone())?,
+        signature: Signature::from_bytes(&signature),
+        signing_pubkey: *trusted_owner,
+    };
+    if envelope.keyring.org_id != org_id {
+        return Err(KeyringError::OtherOrg);
+    }
+    verify_keyring(&envelope, trusted_owner)?;
+    Ok(envelope)
 }
 
 fn state_dir(org_id: &Uuid) -> Result<PathBuf, KeyringError> {

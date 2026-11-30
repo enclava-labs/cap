@@ -565,6 +565,43 @@ key still has an active registration. The removed owner remains denied;
 fresh rotations still require the caller's own active signing-key
 registration.
 
+Directive byte contract v2 (issue #188): `owner_rotation_directive_bytes`
+(purpose `enclava-recovery-v2`) now covers the superseded keyring version
+and its creation witness (`base_keyring_version`,
+`base_keyring_created_at` = the stored `org_keyrings.created_at`) alongside
+the existing fields. `signed_at` is signer-chosen and cannot prove when a
+directive was created; the creation witness is server-assigned at version
+insertion, so a directive covering it provably post-dates the version it
+supersedes, and the insert-new-version lane path rejects any directive not
+bound to the exact latest version it would supersede. The witness alone is
+a low-entropy timestamp, so the argument also rests on the per-org
+presentation rate cap (50 distinct directives per rolling hour): a
+pre-signed directive over a guessed witness can only match on an exact
+microsecond guess, and the guesser gets a handful of tries. Keep the rate
+cap in place when touching this area. CROSS-REPO CONTRACTS (deploy in
+lockstep; until all three land, owner rotations fail closed at the first
+unupdated party):
+
+1. `policy-templates/signing-service` re-derives these bytes verbatim to
+   verify `rotate-owner` `signature_b64`: update it to re-derive over the
+   new `RotateOwnerRequest` fields `base_keyring_version` /
+   `base_keyring_created_at`.
+2. `enclava-paas`'s hosted CLI proxy allowlist must forward the two fields
+   (enclava-labs/enclava-paas#366); without it the proxy silently strips
+   them and hosted owner rotations fail with a misleading "upgrade
+   enclava-cli" error.
+3. `enclava-cli` produces the bytes and sends the pair; a pre-binding CLI
+   is rejected before anything persists with an actionable
+   `base_keyring_version` / `base_keyring_created_at are required` error.
+
+Retry-path semantics after the change: the same-version idempotent replay
+path and expired exact retries remain free of freshness and binding checks
+(as before). Receipt-bound recovery on the insert path does pass the
+`signed_at` floor and the binding equality before its recovery waiver is
+recomputed; it succeeds because an honest recovery implies the latest
+version is unchanged, so the binding naturally holds — there is no blanket
+exemption for it.
+
 Successor-version keyring writes are fenced on the live owner authority:
 after an org has a configured signing service or any recorded rotation
 history, a `PUT` keyring request for a new version requires the service to
@@ -662,7 +699,15 @@ terminal outcome.
 
 Cross-project rollout gate (AGENTS.md): the CAP internal API response shape
 changed, so update and test enclava-paas against this response **before**
-deploying CAP API. Retries must keep the original idempotency key:
+deploying CAP API. The shape change is not limited to the deferred-keyring
+endpoints above: `GET /internal/paas/orgs/{org}/keyring` (the internal
+keyring read, routes/internal.rs get_paas_keyring) and the keyring upload's
+response (`PUT /internal/paas/orgs/{org}/keyring`, routes/internal.rs
+put_paas_keyring) both now carry the `created_at` creation witness in the
+forwarded org-keyring response — the PaaS proxy must pass that field
+through untouched and the hosted CLI keyring read must tolerate its
+absence against older CAP pods (enclava-cli decodes it as optional).
+Retries must keep the original idempotency key:
 enclava-paas forwards a caller-supplied `Idempotency-Key` deterministically
 (namespaced `paas:{org}:sha256(key)`), but when the caller sends none it
 derives a per-attempt random key (`cli_cap_idempotency_key`), so a plain
@@ -722,6 +767,25 @@ workers with the existing `Recreate` deployment strategy: the old-worker
 claim fence does not make mixed-binary policy writers safe. Public
 login, config delivery, release, replacement HTTPS, and persistence must
 pass on the explicitly selected environment before rollout acceptance.
+
+## Rollout Compatibility: signed unlock evidence
+
+`GET /apps/{name}/unlock/endpoint` (and its PaaS-internal variant) relays
+`org_keyring`, `signed_deployments` and `signed_evidence_unavailable`. A CLI
+that binds the TEE to an org-signed deployment refuses to send an ownership
+secret without them, so sequence the rollout:
+
+1. Update and test enclava-paas for the response shape (it forwards the
+   body unchanged; its OpenAPI file and CLI API test carry the fields).
+2. Deploy this API.
+3. Release the CLI.
+
+A newer CLI against an older API fails closed: `enclava unlock`, `claim`,
+`recover`, `change-password` and `auto-unlock disable` send nothing. On a
+machine with the org owner key pinned they stop with "the platform relayed
+no organization keyring"; on a machine without the pin they stop earlier,
+with the instruction to pin it. An older CLI against a newer API ignores
+the fields.
 
 ## Rollout Compatibility: initdata uid/gid claims
 

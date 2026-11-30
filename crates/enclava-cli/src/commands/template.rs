@@ -399,6 +399,10 @@ async fn deploy_with_timings(
         );
     }
 
+    // cap#410 C4 (review 4729741722): parse the --set/--set-file inputs
+    // BEFORE any network call, so a reserved config key is refused with
+    // its message instead of a credential or catalog error masking it.
+    let set_pairs = parse_config_inputs(&args.set, &args.set_file)?;
     let ctx = build_api_context()?;
     let api = &ctx.api;
     let templates = api.list_templates().await?;
@@ -427,7 +431,6 @@ async fn deploy_with_timings(
     if takes_ssh_keys || has_ssh_input {
         validate_ssh_public_keys(&public_keys, ssh_key_metadata)?;
     }
-    let set_pairs = parse_config_inputs(&args.set, &args.set_file)?;
     reject_inline_secret_config_keys(catalog.as_ref(), &args.set)?;
     let customer_config_pairs =
         template_customer_config_pairs(catalog.as_ref(), &public_keys, &set_pairs)?;
@@ -549,10 +552,16 @@ async fn deploy_with_timings(
             .map(|template| template.unlock_mode.as_str()),
         &loaded,
     );
-    let stable = enclava_cli::template_deploy_retry::StableTemplateDeployInputs {
+    let mut stable = enclava_cli::template_deploy_retry::StableTemplateDeployInputs {
         template_slug: args.template.clone(),
         instance_name: instance_name.clone(),
         config: template_create_config(explicit_stable_endpoint.as_deref()),
+        // The same fresh `get_app` read above: the descriptor embeds the
+        // domain at signing time, so a domain change must retire a stored
+        // attempt rather than replay it (cap#419).
+        custom_domain: existing_app
+            .as_ref()
+            .and_then(|app| app.custom_domain.clone()),
         bootstrap_pubkey_hash: enclava_cli::template_deploy_retry::bootstrap_hash_for_resume_match(
             &loaded,
             &catalog_unlock_mode,
@@ -699,7 +708,7 @@ async fn deploy_with_timings(
             let app = match existing_app {
                 Some(app) => app,
                 None => {
-                    fresh_app_after_absence(
+                    let discovered = fresh_app_after_absence(
                         api,
                         &ctx.paths,
                         &template,
@@ -707,7 +716,15 @@ async fn deploy_with_timings(
                         &scope,
                         &stable,
                     )
-                    .await?
+                    .await?;
+                    // The descriptor below signs `discovered`'s custom
+                    // domain; the stable inputs must mirror it so a later
+                    // retry compares the domain that was actually signed.
+                    // A 404 can race an app appearing WITH a domain: leaving
+                    // the stable domain-less would store a resume record
+                    // that disagrees with the signed descriptor.
+                    stable.custom_domain = discovered.custom_domain.clone();
+                    discovered
                 }
             };
             // The app's history was selected as Fresh. Saving the bootstrap
@@ -770,6 +787,7 @@ async fn deploy_with_timings(
                 &trusted_deployment.deploy_id,
                 &request,
                 &enclava_cli::template_deploy_retry::NewTemplateDeployAttempt {
+                    custom_domain: stable.custom_domain.clone(),
                     unlock_mode: template.unlock_mode.clone(),
                     paas_managed_config_keys: template.paas_managed_config_keys.clone(),
                     customer_config_keys: customer_config_pairs
@@ -5199,6 +5217,19 @@ mod tests {
     use super::*;
     use crate::commands::app::should_retry_template_deployment_status_error;
     use std::io::{Read, Write};
+
+    #[test]
+    fn template_set_path_refuses_reserved_config_keys() {
+        // cap#410 C4: the template deploy's --set path goes through the
+        // shared parse_config_inputs, so a reserved key is refused there
+        // too — before any network call — with the key name in the
+        // message.
+        let err = parse_config_inputs(&["CAP_IMAGE=x".to_string()], &[]).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("CAP_IMAGE"), "{message}");
+        assert!(message.contains("reserved"), "{message}");
+        assert!(!message.contains("=x"), "values must not appear: {message}");
+    }
     use terminal_delivery_support::deployment_entry_json;
 
     #[tokio::test]
