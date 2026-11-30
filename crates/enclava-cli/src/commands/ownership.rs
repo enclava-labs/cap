@@ -112,33 +112,77 @@ async fn resolve_tee_endpoint(
     Ok(api.get_unlock_endpoint(app_name).await?)
 }
 
+/// The org's current keyring as the platform relayed it, usable only once it
+/// verifies under the owner key pinned on this machine and is no older than
+/// the newest keyring this machine has seen. The error is a short reason.
+pub(crate) fn relayed_org_keyring(
+    org_id: Uuid,
+    endpoint: &UnlockEndpointResponse,
+) -> Result<enclava_cli::keyring::OrgKeyring, String> {
+    use enclava_cli::keyring::{self, KeyringError};
+
+    let trusted_owner = keyring::load_trusted_owner(&org_id)
+        .map_err(|error| format!("pinned org owner key is unreadable: {error}"))?
+        .ok_or_else(|| {
+            format!(
+                "org owner key is not trusted on this machine; run `enclava org keyring trust \
+                 --org-id {org_id} <owner-pubkey-hex>` with the owner pubkey confirmed out of band"
+            )
+        })?;
+    let relayed = endpoint
+        .org_keyring
+        .as_ref()
+        .ok_or("the platform relayed no organization keyring")?;
+    let envelope =
+        keyring::verify_relayed_keyring(relayed, &trusted_owner, org_id).map_err(|_| {
+            "the organization keyring the platform relayed is not signed by the owner key \
+             trusted on this machine; if the owner key was rotated, pin the new one with \
+             `enclava org keyring trust`"
+                .to_string()
+        })?;
+    // Records the high-water mark, so a platform cannot later replay an
+    // older owner-signed keyring that still lists a removed deployer.
+    match keyring::store_keyring_envelope(&org_id, &envelope) {
+        Ok(_) => Ok(envelope.keyring),
+        Err(KeyringError::Rollback { cached, incoming }) => Err(format!(
+            "the platform relayed organization keyring v{incoming}, older than v{cached} \
+             already seen on this machine"
+        )),
+        Err(KeyringError::Divergent { version }) => Err(format!(
+            "the platform relayed organization keyring v{version} with different content than \
+             the v{version} already seen on this machine"
+        )),
+        Err(error) => Err(format!(
+            "organization keyring state on this machine is unusable: {error}"
+        )),
+    }
+}
+
 /// Verify, before the TEE is contacted, which deployments this organization
-/// signed for the app. The platform API only relays them: each is checked
-/// against the org owner key pinned on this machine.
+/// authorizes for the app today. The platform API only relays them: the
+/// keyring is checked against the org owner key pinned on this machine and
+/// each descriptor against a deploy-authorized member of that keyring.
 pub(crate) fn org_signed_deployments(
     org_id: Uuid,
     app_name: &str,
     endpoint: &UnlockEndpointResponse,
 ) -> Result<Vec<TrustedDeploymentExpectation>, Box<dyn std::error::Error>> {
-    let trusted_owner = enclava_cli::keyring::load_trusted_owner(&org_id)?.ok_or_else(|| {
+    let keyring = relayed_org_keyring(org_id, endpoint).map_err(|reason| {
         format!(
-            "org owner key is not trusted on this machine, so the TEE for {app_name} cannot be \
-             bound to a deployment your organization signed; run `enclava org keyring trust \
-             --org-id {org_id} <owner-pubkey-hex>` with the owner pubkey confirmed out of band. \
-             Nothing was sent to the TEE."
+            "the TEE for {app_name} cannot be bound to a deployment your organization signed: \
+             {reason}. Nothing was sent to the TEE."
         )
     })?;
     let deployments = enclava_cli::descriptor::verify_signed_deployments(
         &endpoint.signed_deployments,
-        &trusted_owner,
-        org_id,
+        &keyring,
         app_name,
     );
     if deployments.is_empty() {
         return Err(format!(
-            "the platform returned no deployment for {app_name} signed under your organization's \
-             trusted owner key ({} offered); nothing was sent to the TEE. Redeploy the app from a \
-             machine holding your signing key, or check that the pinned owner key is current.",
+            "the platform returned no deployment for {app_name} signed by a current deployer of \
+             your organization ({} offered); nothing was sent to the TEE. Redeploy the app from \
+             a machine holding a signing key in the organization keyring.",
             endpoint.signed_deployments.len()
         )
         .into());
@@ -904,6 +948,65 @@ mod tests {
 
     // Synthetic, publicly-documented BIP39 test vector; never a real secret.
     const SYNTHETIC_MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    #[test]
+    fn a_relayed_org_keyring_must_verify_under_the_pin_and_never_go_backwards() {
+        use enclava_cli::keyring::{
+            Role, sign_keyring, single_member_keyring, store_trusted_owner,
+        };
+        use enclava_cli::keys::UserSigningKey;
+
+        let _env = crate::commands::app::tests::isolated_state_env("http://127.0.0.1:1", false);
+        let org_id = Uuid::new_v4();
+        let owner = UserSigningKey::generate(Uuid::new_v4());
+        let endpoint = |signer: &UserSigningKey, version: u64| -> UnlockEndpointResponse {
+            let envelope = sign_keyring(
+                signer,
+                single_member_keyring(org_id, version, signer, Role::Owner, chrono::Utc::now()),
+            );
+            serde_json::from_value(serde_json::json!({
+                "tee_url": "https://tee.example.test",
+                "unlock_endpoint": "https://tee.example.test/unlock",
+                "claim_endpoint": "https://tee.example.test/bootstrap/claim",
+                "org_keyring": {
+                    "keyring_payload": envelope.keyring,
+                    "signature": hex::encode(envelope.signature.to_bytes()),
+                },
+            }))
+            .unwrap()
+        };
+        let refusal = |endpoint: &UnlockEndpointResponse| {
+            relayed_org_keyring(org_id, endpoint).expect_err("keyring must be refused")
+        };
+
+        // No pin: nothing the platform relays can be trusted.
+        assert!(refusal(&endpoint(&owner, 2)).contains("not trusted on this machine"));
+        store_trusted_owner(&org_id, &owner.public).unwrap();
+
+        // A keyring signed by any other key is refused, as is no keyring.
+        let other_owner = UserSigningKey::generate(Uuid::new_v4());
+        assert!(refusal(&endpoint(&other_owner, 2)).contains("not signed by the owner key"));
+        let mut without_keyring = endpoint(&owner, 2);
+        without_keyring.org_keyring = None;
+        assert!(refusal(&without_keyring).contains("relayed no organization keyring"));
+
+        // The pinned owner's keyring is accepted and becomes the floor: an
+        // older owner-signed keyring, where a since-removed deployer may
+        // still be listed, is a replay.
+        assert_eq!(
+            relayed_org_keyring(org_id, &endpoint(&owner, 2))
+                .unwrap()
+                .version,
+            2
+        );
+        assert!(refusal(&endpoint(&owner, 1)).contains("v1, older than v2"));
+        assert_eq!(
+            relayed_org_keyring(org_id, &endpoint(&owner, 3))
+                .unwrap()
+                .version,
+            3
+        );
+    }
 
     #[test]
     fn unimplemented_hosted_classification_is_exact() {

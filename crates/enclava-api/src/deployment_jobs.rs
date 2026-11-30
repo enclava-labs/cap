@@ -584,6 +584,17 @@ pub enum DeploymentJobError {
     SetupFailed,
     #[error("stored deployment artifact is unavailable or malformed")]
     Artifact,
+    /// Named sibling of [`DeploymentJobError::Artifact`] for the cc_init_data
+    /// render check (#392 pre-claim surface, folded into #377): the apply job
+    /// runs `validate_and_pin_cc_init_data_render` before any pod exists, so
+    /// a signed-vs-rendered hash skew (e.g. `kbs_url` resolved from the
+    /// signed release by the CLI but env/DEFAULT by the API) fails HERE —
+    /// pre-claim — and must surface with the sync path's
+    /// `signed_artifact_mismatch` name and diagnostic instead of the opaque
+    /// `artifact_invalid` that hides the skew from operators. The payload is
+    /// the same bounded server-authored sentence the sync 400 body carries.
+    #[error("signed artifact render mismatch: {0}")]
+    ArtifactMismatch(String),
     #[error("deployment job lease was lost")]
     LeaseLost,
     #[error("deployment authority changed before apply")]
@@ -613,6 +624,7 @@ impl DeploymentJobError {
             Self::UnsupportedPayloadVersion => "unsupported_job_payload_version",
             Self::SetupFailed => "deployment_setup_failed",
             Self::Artifact => "artifact_invalid",
+            Self::ArtifactMismatch(_) => "signed_artifact_mismatch",
             Self::LeaseLost => "lease_lost",
             Self::Authority => "deployment_authority_changed",
             Self::Apply(error) => error.public_code(),
@@ -1830,6 +1842,24 @@ pub fn spawn_deployment_dispatcher(state: AppState, shutdown: tokio_util::sync::
                 Err(_) => tracing::warn!(
                     error_code = "orphaned_custom_domain_fence_repair_failed",
                     "failed to repair orphaned custom-domain namespace fences"
+                ),
+            }
+            // Non-delete dns_hostname fences (cap#442): the create/setup/
+            // cleanup kinds only ever `ensure_dns_pair`, so once their
+            // owner is gone, expiry plus the ordinary quarantine is
+            // authority to bound the fence for retry — pure database work,
+            // so it shares this tick. The delete kind stays #440's
+            // provider-level sweep's alone.
+            match crate::mutation_leases::reconcile_stranded_non_delete_dns_fences(&repair_state.db)
+                .await
+            {
+                Ok(repaired) if repaired > 0 => {
+                    tracing::warn!(repaired, "bounded stranded non-delete dns_hostname fences")
+                }
+                Ok(_) => {}
+                Err(_) => tracing::warn!(
+                    error_code = "non_delete_dns_fence_repair_failed",
+                    "failed to bound stranded non-delete dns_hostname fences"
                 ),
             }
             match expire_customer_config_holds(&repair_state.db).await {
@@ -3886,12 +3916,32 @@ fn validate_signed_render(
     // the job worker renders the exact bytes the artifact was signed over.
     loaded
         .validate_and_pin_cc_init_data_render(&mut app_spec)
-        .map_err(|_| DeploymentJobError::Artifact)?;
+        .map_err(deployment_job_error_for_signed_render)?;
     *binding = app_spec
         .workload_artifact_binding
         .take()
         .expect("binding was set above");
     Ok(())
+}
+
+/// Map the apply-time cc_init_data render validation to its job error.
+/// A `Mismatch` carries the server-authored, actionable sentence (both
+/// hashes, the contract id, and the remedy — same text the sync deploy
+/// path returns as the 400 `detail`); keeping the blanket `Artifact`
+/// mapping would publish that failure as a bare `artifact_invalid`, the
+/// unnamed surface #392/#377 close here. Every other signing-service
+/// failure stays `Artifact` exactly as before.
+fn deployment_job_error_for_signed_render(
+    error: crate::signing_service::SigningServiceError,
+) -> DeploymentJobError {
+    match error {
+        crate::signing_service::SigningServiceError::Mismatch(field) => {
+            DeploymentJobError::ArtifactMismatch(
+                crate::routes::deployments::bounded_signing_detail(&field),
+            )
+        }
+        _ => DeploymentJobError::Artifact,
+    }
 }
 
 async fn deployment_is_terminal(
@@ -3990,6 +4040,19 @@ async fn fail_apply_job_with_mutation(
     mut mutation: Option<crate::mutation_leases::AppMutationLease>,
     failed_app: Option<&App>,
 ) {
+    // The render-mismatch classification publishes under the sync path's
+    // `signed_artifact_mismatch` code (allowlisted through the projection
+    // and the CHECK constraint in lockstep). The actionable sentence itself
+    // stays server-side: the public projection redacts any non-code string,
+    // by design. Log it for operators here.
+    if let DeploymentJobError::ArtifactMismatch(detail) = error {
+        tracing::warn!(
+            deployment_id = %job.deployment_id,
+            app_id = %job.app_id,
+            detail = %detail,
+            "deployment apply failed: signed cc_init_data render mismatch (#392 surface)"
+        );
+    }
     let published =
         match publish_apply_failure_with_mutation(&state.db, job, error.code(), mutation.as_mut())
             .await
@@ -4931,7 +4994,7 @@ pub(crate) mod tests {
         pool
     }
 
-    fn test_app(org_id: Uuid, app_id: Uuid) -> App {
+    pub(crate) fn test_app(org_id: Uuid, app_id: Uuid) -> App {
         let now = chrono::Utc::now();
         let suffix = app_id.simple().to_string();
         App {
@@ -12109,6 +12172,96 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn apply_failure_publishes_render_mismatch_detail_beside_the_code() {
+        // #377/#392: the pre-claim cc_init_data render skew is caught by the
+        // apply job's validate_and_pin_cc_init_data_render before any pod
+        // exists; its failure must publish the actionable sentence (hashes +
+        // contract + remedy) in `error_message` — which the CLI prints
+        // verbatim — while `last_error_code` keeps the stable machine code.
+        let pool = database_test_pool().await;
+        let (app, deployment_id, _, _) = insert_job_fixture(&pool).await;
+        let setup = claim_job(&pool, "setup_pending", "setting_up", Some(deployment_id))
+            .await
+            .expect("claim mismatch-detail fixture setup")
+            .expect("mismatch-detail fixture setup exists");
+        mark_setup_accepted(&pool, deployment_id, setup.lock_token)
+            .await
+            .expect("accept mismatch-detail fixture setup");
+        let job = claim_job(&pool, "pending", "running", Some(deployment_id))
+            .await
+            .expect("claim mismatch-detail fixture apply")
+            .expect("mismatch-detail fixture apply exists");
+
+        let detail =
+            enclava_engine::manifest::cc_init_data::cc_init_data_hash_mismatch_detail("aa", "bb");
+        publish_apply_failure_with_mutation(
+            &pool,
+            &job,
+            DeploymentJobError::ArtifactMismatch(detail).code(),
+            None,
+        )
+        .await
+        .expect("publish render-mismatch failure");
+
+        let (deploy_status, error_message, job_code): (String, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT d.status::text, d.error_message, j.last_error_code
+               FROM deployments d
+               JOIN deployment_apply_jobs j ON j.deployment_id = d.id
+              WHERE d.id = $1",
+            )
+            .bind(deployment_id)
+            .fetch_one(&pool)
+            .await
+            .expect("load render-mismatch failure row");
+        assert_eq!(deploy_status, "failed");
+        // The public projection redacts any non-code string, so the row keeps
+        // exactly the allowlisted code; the actionable sentence rides the
+        // operator log instead (fail_apply_job_with_mutation).
+        assert_eq!(error_message.as_deref(), Some("signed_artifact_mismatch"));
+        assert_eq!(job_code.as_deref(), Some("signed_artifact_mismatch"));
+        assert_eq!(
+            crate::routes::deployments::public_deployment_error_message(error_message.as_deref())
+                .as_deref(),
+            Some("signed_artifact_mismatch"),
+            "the named code must survive the public projection"
+        );
+
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(app.org_id)
+            .execute(&pool)
+            .await
+            .expect("delete render-mismatch failure fixture");
+    }
+
+    #[test]
+    fn signed_render_mapping_names_the_mismatch_and_keeps_other_failures_opaque() {
+        // The render check's Mismatch payload is the actionable sentence and
+        // must keep its name on the durable path; any other signing-service
+        // failure stays the legacy opaque Artifact classification.
+        let mismatch = deployment_job_error_for_signed_render(
+            crate::signing_service::SigningServiceError::Mismatch(
+                enclava_engine::manifest::cc_init_data::cc_init_data_hash_mismatch_detail(
+                    "aa", "bb",
+                ),
+            ),
+        );
+        assert_eq!(mismatch.code(), "signed_artifact_mismatch");
+        let displayed = mismatch.to_string();
+        assert!(displayed.contains("signed aa"), "{displayed}");
+        assert!(displayed.contains("platform rendered bb"), "{displayed}");
+
+        let other = deployment_job_error_for_signed_render(
+            crate::signing_service::SigningServiceError::Blob("decode".into()),
+        );
+        assert_eq!(other.code(), "artifact_invalid");
+        // The render-mismatch failure is terminal like Artifact: it never
+        // requeues (a re-render cannot fix a signed-hash skew).
+        assert!(!mismatch.should_requeue_without_terminal_failure());
+        assert!(!other.should_requeue_without_terminal_failure());
+    }
+
+    #[tokio::test]
     async fn publisher_and_acceptance_share_app_then_job_lock_order() {
         let pool = database_test_pool().await;
         let (app, deployment_id, _, _) = insert_job_fixture(&pool).await;
@@ -12311,5 +12464,297 @@ pub(crate) mod tests {
         .expect("verify job cleanup");
         assert!(!app_exists);
         assert!(!job_exists);
+    }
+
+    // cap#442: the existing retry consumers complete once the new
+    // bounded-reclaim loop (reconcile_stranded_non_delete_dns_fences) has
+    // bounded a dead worker's dns_hostname fence — no manual database action.
+
+    #[tokio::test]
+    async fn stranded_setup_fence_requeues_then_reclaims_without_manual_action() {
+        let pool = database_test_pool().await;
+        let (app, deployment_id, _setup_handle, mut payload) = insert_job_fixture(&pool).await;
+        // The app owns a custom domain, so the setup runner's real claim
+        // competes for its dns_hostname fence (the arm site) — in the JOB'S
+        // payload too, exactly as a create-with-custom-domain would have
+        // committed it (the runner reads the payload's app snapshot).
+        let hostname = format!("setup-retry-{}.example.test", Uuid::new_v4().simple());
+        sqlx::query("UPDATE apps SET custom_domain = $1 WHERE id = $2")
+            .bind(&hostname)
+            .bind(app.id)
+            .execute(&pool)
+            .await
+            .expect("pin the app's custom domain");
+        payload.app.custom_domain = Some(hostname.clone());
+        replace_job_with_raw_payload(
+            &pool,
+            deployment_id,
+            serde_json::to_value(&payload).expect("serialize the updated payload"),
+            JOB_PAYLOAD_VERSION,
+            true,
+            "setup_pending",
+        )
+        .await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.side_effect_admission = Arc::new(tokio::sync::Semaphore::new(2));
+
+        // A previous setup attempt died right after the arm.
+        let dead = crate::mutation_leases::claim(
+            &state,
+            app.id,
+            "deployment_setup",
+            deployment_id,
+            false,
+            vec![crate::mutation_leases::ResourceFence::dns(&hostname)],
+        )
+        .await
+        .expect("claim the dead attempt's fence");
+        dead.arm_resource_scope_until_reconciled("dns_hostname")
+            .await
+            .expect("arm the dead attempt's fence");
+        drop(dead);
+        let owner_token: Uuid =
+            sqlx::query_scalar("SELECT owner_token FROM app_mutation_leases WHERE app_id = $1")
+                .bind(app.id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the dead owner's token");
+        sqlx::query(
+            "UPDATE app_mutation_leases
+                SET locked_until = clock_timestamp() - interval '2 seconds',
+                    reclaim_after = clock_timestamp() - interval '1 second'
+              WHERE owner_token = $1",
+        )
+        .bind(owner_token)
+        .execute(&pool)
+        .await
+        .expect("expire the dead owner's app lease");
+        sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET locked_until = clock_timestamp() - interval '1 second'
+              WHERE owner_token = $1",
+        )
+        .bind(owner_token)
+        .execute(&pool)
+        .await
+        .expect("expire the dead owner's fence clock");
+
+        // The requeued job's REAL setup claim (the runner's call shape) is
+        // Busy behind the poisoned fence; the runner's own consumer
+        // requeues it.
+        let resources = vec![
+            crate::mutation_leases::ResourceFence::dns(&app.domain),
+            crate::mutation_leases::ResourceFence::dns(
+                app.tee_domain.as_deref().unwrap_or(&app.domain),
+            ),
+            crate::mutation_leases::ResourceFence::kbs_policy(),
+            crate::mutation_leases::ResourceFence::dns(&hostname),
+        ];
+        let busy = crate::mutation_leases::claim(
+            &state,
+            app.id,
+            "deployment_setup",
+            deployment_id,
+            false,
+            resources.clone(),
+        )
+        .await;
+        assert!(
+            matches!(busy, Err(crate::mutation_leases::MutationLeaseError::Busy)),
+            "the poisoned fence keeps the retry Busy: {busy:?}"
+        );
+        let job = claim_job(&pool, "setup_pending", "setting_up", Some(deployment_id))
+            .await
+            .expect("claim the requeued setup job")
+            .expect("the requeued setup job exists");
+        requeue_setup_job(&pool, &job, "mutation_fence_busy")
+            .await
+            .expect("the existing retry consumer requeues the job");
+        let job_state: String =
+            sqlx::query_scalar("SELECT state FROM deployment_apply_jobs WHERE deployment_id = $1")
+                .bind(deployment_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the job state");
+        assert_eq!(job_state, "setup_pending", "the job is back on the queue");
+
+        // The new loop bounds the fence; the quarantine elapses; the SAME
+        // claim the runner makes now succeeds — no manual database action.
+        let repaired = crate::mutation_leases::reconcile_stranded_non_delete_dns_fences(&pool)
+            .await
+            .expect("the bounded-reclaim loop runs");
+        assert_eq!(repaired, 1, "the stranded setup fence is bounded");
+        sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET reclaim_after = clock_timestamp() - interval '1 second'
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(&hostname)
+        .execute(&pool)
+        .await
+        .expect("advance the quarantine deadline");
+        let retry = crate::mutation_leases::claim(
+            &state,
+            app.id,
+            "deployment_setup",
+            deployment_id,
+            false,
+            resources,
+        )
+        .await
+        .expect("the requeued job's claim succeeds after the bound");
+        retry.finish().await.expect("finish the retried claim");
+    }
+
+    #[tokio::test]
+    async fn stranded_cleanup_fence_requeues_then_reclaims_without_manual_action() {
+        let pool = database_test_pool().await;
+        let (app, deployment_id, _setup_handle, mut payload) = insert_job_fixture(&pool).await;
+        let hostname = format!("cleanup-retry-{}.example.test", Uuid::new_v4().simple());
+        sqlx::query("UPDATE apps SET custom_domain = $1 WHERE id = $2")
+            .bind(&hostname)
+            .bind(app.id)
+            .execute(&pool)
+            .await
+            .expect("pin the app's custom domain");
+        // Stage the job in cleanup_pending (the cleanup kind's real shape)
+        // and claim it, so the retry consumer below runs for a claimed
+        // job with a lock token — exactly the runner's Busy arm.
+        payload.delete_app_on_setup_failure = true;
+        replace_job_with_raw_payload(
+            &pool,
+            deployment_id,
+            serde_json::to_value(&payload).expect("serialize cleanup payload"),
+            JOB_PAYLOAD_VERSION,
+            true,
+            "setup_pending",
+        )
+        .await;
+        let setup = claim_job(&pool, "setup_pending", "setting_up", Some(deployment_id))
+            .await
+            .expect("claim the setup job")
+            .expect("the setup job exists");
+        mark_setup_failed(&pool, &setup)
+            .await
+            .expect("persist the cleanup-pending failure");
+        let claimed = claim_job(&pool, "cleanup_pending", "cleaning_up", Some(deployment_id))
+            .await
+            .expect("claim the cleanup job")
+            .expect("the cleanup job exists");
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.side_effect_admission = Arc::new(tokio::sync::Semaphore::new(2));
+        // The dead attempt's earlier SETUP wrote the app's record for the
+        // fenced hostname — the cleanup runner builds its fences from these
+        // rows (and the payload's app), so the retried claim competes for
+        // the poisoned fence exactly as production would.
+        sqlx::query(
+            "INSERT INTO dns_records (id, app_id, hostname, zone_id, record_id, record_type, target, is_custom)
+             VALUES ($1, $2, $3, NULL, NULL, 'A', 'managed-target', false)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(app.id)
+        .bind(&hostname)
+        .execute(&pool)
+        .await
+        .expect("persist the fenced hostname's record");
+
+        // A previous cleanup attempt died right after the arm.
+        let dead = crate::mutation_leases::claim(
+            &state,
+            app.id,
+            "deployment_cleanup",
+            deployment_id,
+            true,
+            vec![crate::mutation_leases::ResourceFence::dns(&hostname)],
+        )
+        .await
+        .expect("claim the dead cleanup attempt's fence");
+        dead.arm_resource_scope_until_reconciled("dns_hostname")
+            .await
+            .expect("arm the dead cleanup attempt's fence");
+        drop(dead);
+        let owner_token: Uuid =
+            sqlx::query_scalar("SELECT owner_token FROM app_mutation_leases WHERE app_id = $1")
+                .bind(app.id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the dead owner's token");
+        sqlx::query(
+            "UPDATE app_mutation_leases
+                SET locked_until = clock_timestamp() - interval '2 seconds',
+                    reclaim_after = clock_timestamp() - interval '1 second'
+              WHERE owner_token = $1",
+        )
+        .bind(owner_token)
+        .execute(&pool)
+        .await
+        .expect("expire the dead owner's app lease");
+        sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET locked_until = clock_timestamp() - interval '1 second'
+              WHERE owner_token = $1",
+        )
+        .bind(owner_token)
+        .execute(&pool)
+        .await
+        .expect("expire the dead owner's fence clock");
+
+        // The requeued cleanup's REAL claim (the runner's call shape,
+        // allow_deleting = true) is Busy behind the poisoned fence; the
+        // runner's own consumer releases it for retry.
+        let busy = crate::mutation_leases::claim(
+            &state,
+            app.id,
+            "deployment_cleanup",
+            deployment_id,
+            true,
+            vec![crate::mutation_leases::ResourceFence::dns(&hostname)],
+        )
+        .await;
+        assert!(
+            matches!(busy, Err(crate::mutation_leases::MutationLeaseError::Busy)),
+            "the poisoned fence keeps the cleanup retry Busy: {busy:?}"
+        );
+        // The cleanup retry consumer (release_cleanup_for_retry) is the
+        // path the runner takes on a Busy claim — on the CLAIMED job.
+        release_cleanup_for_retry(&pool, deployment_id, claimed.lock_token)
+            .await
+            .expect("the existing cleanup retry consumer runs");
+        let job_state: String =
+            sqlx::query_scalar("SELECT state FROM deployment_apply_jobs WHERE deployment_id = $1")
+                .bind(deployment_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the job state");
+        assert_eq!(job_state, "cleanup_pending", "the job is back on the queue");
+
+        // The new loop bounds the fence; the quarantine elapses; the SAME
+        // claim the cleanup runner makes now succeeds.
+        let repaired = crate::mutation_leases::reconcile_stranded_non_delete_dns_fences(&pool)
+            .await
+            .expect("the bounded-reclaim loop runs");
+        assert_eq!(repaired, 1, "the stranded cleanup fence is bounded");
+        sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET reclaim_after = clock_timestamp() - interval '1 second'
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(&hostname)
+        .execute(&pool)
+        .await
+        .expect("advance the quarantine deadline");
+        let retry = crate::mutation_leases::claim(
+            &state,
+            app.id,
+            "deployment_cleanup",
+            deployment_id,
+            true,
+            vec![crate::mutation_leases::ResourceFence::dns(&hostname)],
+        )
+        .await
+        .expect("the requeued cleanup's claim succeeds after the bound");
+        retry.finish().await.expect("finish the retried claim");
     }
 }

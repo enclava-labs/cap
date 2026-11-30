@@ -45,6 +45,23 @@ fn deploy_blocked_response(
     )
 }
 
+/// Descriptor validation failures reuse the deploy validation carrier —
+/// `DeployError::Validation`'s public code `deployment_validation_error` —
+/// with the message in `detail`, so the CLI surfaces it through its
+/// existing `code = body.code.or(body.error)` composition with no new
+/// error code.
+pub(crate) fn descriptor_validation_error_response(
+    error: crate::deploy::DeployError,
+) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({
+            "error": error.public_code(),
+            "detail": error.to_string(),
+        })),
+    )
+}
+
 fn resource_limit_error_response(
     error: crate::entitlements::ResourceLimitError,
 ) -> (StatusCode, Json<serde_json::Value>) {
@@ -362,7 +379,34 @@ pub(crate) fn signing_error_response(
         );
     }
 
-    (status, Json(serde_json::json!({"error": code})))
+    // Field diagnostics are server-authored (a field name, or a hash-mismatch
+    // sentence over public cc_init_data measurements). Direct clients surface
+    // `detail`; the hosted proxy drops it, so the CLI also carries a remedy
+    // for the bare `signed_artifact_mismatch` code.
+    let detail = match &error {
+        SigningServiceError::Mismatch(field) => Some(bounded_signing_detail(field)),
+        _ => None,
+    };
+    let mut body = serde_json::json!({"error": code});
+    if let Some(detail) = detail {
+        body["detail"] = serde_json::json!(detail);
+    }
+    (status, Json(body))
+}
+
+pub(crate) fn bounded_signing_detail(field: &str) -> String {
+    // Spool/seal diagnostics append the hash sentence. 1024 covers both
+    // 64-byte hashes plus the remedy without truncating the actionable part.
+    const MAX: usize = 1024;
+    let field = field.trim();
+    if field.len() <= MAX {
+        return field.to_string();
+    }
+    let mut end = MAX;
+    while !field.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &field[..end])
 }
 
 pub(crate) fn customer_signed_deploy_required(
@@ -774,6 +818,10 @@ const PUBLIC_DEPLOYMENT_ERROR_CODES: &[&str] = &[
     "invalid_job_payload",
     "unsupported_job_payload_version",
     "artifact_invalid",
+    // #377/#392: the apply job's cc_init_data render validation publishes
+    // under the sync deploy path's mismatch code so the pre-claim skew is
+    // named on the durable surface too (admitted with the 0093 CHECK)
+    "signed_artifact_mismatch",
     "lease_lost",
     "apply_limiter_closed",
     "side_effect_admission_closed",
@@ -1186,6 +1234,12 @@ async fn deploy_app_candidate(
         ));
     }
     if let Some(artifacts) = signing_artifacts.as_ref() {
+        // cap#447 review thread 4729741686: a storage destination at or
+        // under the reserved /state/.enclava subtree would bind app data
+        // over the config store in the workload view, silently dropping
+        // stored config delivery. Fail closed at descriptor validation.
+        crate::deploy::validate_descriptor_storage_destinations(&artifacts.descriptor)
+            .map_err(descriptor_validation_error_response)?;
         let signed_profile = signed_descriptor_profile(&artifacts.descriptor).ok_or_else(|| {
             signing_error_response(crate::signing_service::SigningServiceError::Mismatch(
                 "workload_security_profile".into(),
@@ -1198,6 +1252,16 @@ async fn deploy_app_candidate(
                 ),
             ));
         }
+        // #424 admission: a group-bearing signed descriptor is refused BEFORE
+        // the transaction opens (the first write is the app_resources upsert
+        // far below), so a rejection leaves the database byte-identical.
+        // The worker's execution-time check still fails closed for jobs
+        // queued before a configuration change.
+        crate::routes::platform::admit_pod_supplemental_groups(
+            artifacts.descriptor.pod_supplemental_groups.as_deref(),
+            crate::routes::platform::pod_supplemental_groups_supported(),
+        )
+        .map_err(|admission| admission.refusal())?;
     }
     let signed_required = customer_signed_deploy_required(
         state.attestation.as_ref(),
@@ -2284,6 +2348,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn signing_mismatch_response_keeps_the_allowlisted_code_and_the_diagnostic() {
+        let (status, body) =
+            signing_error_response(crate::signing_service::SigningServiceError::Mismatch(
+                enclava_engine::manifest::cc_init_data::cc_init_data_hash_mismatch_detail(
+                    "aa", "bb",
+                ),
+            ));
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        let body = body.0;
+        assert_eq!(body["error"], "signed_artifact_mismatch");
+        let detail = body["detail"].as_str().expect("detail");
+        assert!(detail.contains("signed aa"), "{detail}");
+        assert!(detail.contains("platform rendered bb"), "{detail}");
+        assert!(detail.contains("cc_init_data contract"), "{detail}");
+    }
+
+    #[test]
     fn deploy_resources_without_tls_storage_serializes_legacy_form() {
         let resources = DeployResources {
             cpu: Some("1".to_string()),
@@ -2360,6 +2441,334 @@ mod tests {
             .fetch_one(pool)
             .await
             .expect("load setup test app")
+    }
+
+    /// #424 T1/T3 fixture: raw signed blobs for `deploy_app_candidate` whose
+    /// descriptor carries `pod_supplemental_groups` (contract-v1 shape) and a
+    /// restricted security context (so the signed-profile compare passes and
+    /// the admission decision is the next thing the handler reaches).
+    fn group_bearing_signed_blobs(app: &App) -> (String, String) {
+        use ed25519_dalek::Signer as _;
+        let descriptor = serde_json::json!({
+            "pod_supplemental_groups": [0, 6],
+            "independent_verification": true,
+            "schema_version": "v1",
+            "org_id": app.org_id,
+            "org_slug": app.tenant_id,
+            "app_id": app.id,
+            "app_name": app.name,
+            "deploy_id": Uuid::new_v4(),
+            "created_at": chrono::Utc::now(),
+            "nonce": "01".repeat(32),
+            "app_domain": app.domain,
+            "tee_domain": app.tee_domain.as_deref().unwrap_or(&app.domain),
+            "custom_domains": [],
+            "namespace": app.namespace,
+            "service_account": app.service_account,
+            "identity_hash": app.tenant_instance_identity_hash,
+            "image_ref": format!("ghcr.io/enclava-labs/test@sha256:{}", "aa".repeat(32)),
+            "image_digest": format!("sha256:{}", "aa".repeat(32)),
+            "signer_identity": {
+                "subject": app.signer_identity_subject.as_deref().unwrap_or_default(),
+                "issuer": app.signer_identity_issuer.as_deref().unwrap_or_default(),
+            },
+            "oci_runtime_spec": {
+                "command": [enclava_engine::manifest::containers::ENCLAVA_WAIT_EXEC_PATH],
+                "args": ["/usr/local/bin/test"],
+                "env": [],
+                "ports": [{"container_port": 8080, "protocol": "TCP"}],
+                "mounts": [],
+                "capabilities": {"add": [], "drop": ["ALL"]},
+                "security_context": {
+                    "run_as_user": 10001,
+                    "run_as_group": 10001,
+                    "read_only_root_fs": true,
+                    "allow_privilege_escalation": false,
+                    "privileged": false,
+                },
+                "resources": {"requests": [], "limits": []},
+            },
+            "sidecars": {
+                "attestation_proxy_digest": format!("sha256:{}", "11".repeat(32)),
+                "caddy_digest": format!("sha256:{}", "22".repeat(32)),
+            },
+            "api_signing_pubkey": "test-api-signing-key",
+            "expected_firmware_measurement": "03".repeat(32),
+            "expected_runtime_class": "kata-qemu-snp",
+            "kbs_resource_path": format!(
+                "default/{}-{}-owner/seed-encrypted",
+                app.namespace, app.name
+            ),
+            "unlock_mode": "password",
+            "policy_template_id": "enclava-kbs-policy-v1",
+            "policy_template_sha256": "04".repeat(32),
+            "platform_release_version": "cap-test",
+            "expected_agent_policy_hash": "05".repeat(32),
+            "expected_cc_init_data_hash": "06".repeat(32),
+            "expected_kbs_policy_hash": "07".repeat(32),
+        });
+        // decode_optional_blobs verifies customer signatures, so the fixture
+        // signs both envelopes with real test keys (the unlock.rs fixture
+        // pattern).
+        let deployer_key = ed25519_dalek::SigningKey::from_bytes(&[0x09; 32]);
+        let owner_key = ed25519_dalek::SigningKey::from_bytes(&[0x0b; 32]);
+        let descriptor_typed: enclava_common::descriptor::DeploymentDescriptor =
+            serde_json::from_value(descriptor.clone()).expect("descriptor fixture");
+        let descriptor_blob = serde_json::json!({
+            "descriptor": descriptor,
+            "signature": hex::encode(
+                deployer_key
+                    .sign(&enclava_common::descriptor::descriptor_canonical_bytes(
+                        &descriptor_typed
+                    ))
+                    .to_bytes()
+            ),
+            "signing_key_id": "test-deployer-key",
+            "signing_pubkey": hex::encode(deployer_key.verifying_key().to_bytes()),
+        })
+        .to_string();
+        let keyring = crate::signing_service::TestOrgKeyring {
+            org_id: app.org_id,
+            version: 1,
+            members: vec![
+                crate::signing_service::TestKeyringMember {
+                    user_id: Uuid::new_v4(),
+                    pubkey: deployer_key.verifying_key().to_bytes(),
+                    role: crate::signing_service::TestKeyringRole::Deployer,
+                    added_at: chrono::Utc::now(),
+                },
+                crate::signing_service::TestKeyringMember {
+                    user_id: Uuid::new_v4(),
+                    pubkey: owner_key.verifying_key().to_bytes(),
+                    role: crate::signing_service::TestKeyringRole::Owner,
+                    added_at: chrono::Utc::now(),
+                },
+            ],
+            updated_at: chrono::Utc::now(),
+        };
+        let keyring_blob = serde_json::json!({
+            "keyring": serde_json::to_value(&keyring).expect("keyring fixture"),
+            "signature": hex::encode(
+                owner_key
+                    .sign(&crate::signing_service::canonical_keyring_bytes_test(&keyring))
+                    .to_bytes()
+            ),
+            "signing_pubkey": hex::encode(owner_key.verifying_key().to_bytes()),
+        })
+        .to_string();
+        (descriptor_blob, keyring_blob)
+    }
+
+    /// #424 T1: a stable per-app snapshot of every table a signed deploy
+    /// writes before commit, so a refused admission is provably
+    /// byte-identical.
+    async fn deploy_row_snapshot(pool: &sqlx::PgPool, app_id: Uuid) -> serde_json::Value {
+        let snapshot: sqlx::types::Json<serde_json::Value> = sqlx::query_scalar(
+            "SELECT jsonb_build_object(
+                'app_containers', (SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.id), '[]'::jsonb)
+                                     FROM app_containers c WHERE c.app_id = $1),
+                'app_resources', (SELECT to_jsonb(r) FROM app_resources r WHERE r.app_id = $1),
+                'deployments', (SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY d.id), '[]'::jsonb)
+                                  FROM deployments d WHERE d.app_id = $1),
+                'jobs', (SELECT coalesce(jsonb_agg(to_jsonb(j) ORDER BY j.deployment_id, j.generation), '[]'::jsonb)
+                           FROM deployment_apply_jobs j WHERE j.app_id = $1)
+            )",
+        )
+        .bind(app_id)
+        .fetch_one(pool)
+        .await
+        .expect("snapshot deploy rows");
+        snapshot.0
+    }
+
+    #[tokio::test]
+    async fn group_bearing_signed_descriptor_is_refused_before_persistence() {
+        // T1 (#424): with the capability off (the default — the variable is
+        // unset in this process), a group-bearing signed descriptor is
+        // refused with the admission code BEFORE the transaction opens, so
+        // no app-setting row changes.
+        let _gate_lock = crate::test_support::POD_SUPPLEMENTAL_GROUPS_GATE_LOCK
+            .lock()
+            .await;
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.require_customer_signed_policy_artifact = false;
+        let (descriptor_blob, keyring_blob) = group_bearing_signed_blobs(&app);
+        let before = deploy_row_snapshot(&pool, app.id).await;
+        let auth = AuthContext {
+            user_id: Uuid::new_v4(),
+            org_id: app.org_id,
+            org_name: "cap424-admission-test".to_string(),
+            role: crate::models::Role::Owner,
+            api_key: None,
+            management_origin: crate::auth::middleware::ManagementOrigin::Public,
+        };
+        let body = serde_json::from_value(serde_json::json!({
+            "image": format!("ghcr.io/enclava-labs/test@sha256:{}", "aa".repeat(32)),
+            "customer_descriptor_blob": descriptor_blob,
+            "org_keyring_blob": keyring_blob,
+        }))
+        .expect("decode deploy request");
+        let error = deploy_app_candidate(auth, state, app.clone(), body, AppMutation::None, false)
+            .await
+            .expect_err("group-bearing descriptor must be refused before the transaction");
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error.1.0["code"], "pod_supplemental_groups_not_supported",
+            "the refusal body carries the admission code"
+        );
+        let after = deploy_row_snapshot(&pool, app.id).await;
+        assert_eq!(
+            before, after,
+            "a refused deploy must leave every row byte-identical"
+        );
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    #[tokio::test]
+    async fn group_bearing_signed_descriptor_is_admitted_when_the_gate_is_on() {
+        // T3, deploy control (#424): the ONLY test allowed to set the
+        // variable, under the shared gate lock. With the capability on, the
+        // same request passes the admission and fails for some later
+        // non-admission reason (the fixture is not a complete deploy) —
+        // never with the admission code.
+        let _gate_lock = crate::test_support::POD_SUPPLEMENTAL_GROUPS_GATE_LOCK
+            .lock()
+            .await;
+        let _gate = crate::test_support::PodSupplementalGroupsGateGuard::enable();
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.require_customer_signed_policy_artifact = false;
+        let (descriptor_blob, keyring_blob) = group_bearing_signed_blobs(&app);
+        let auth = AuthContext {
+            user_id: Uuid::new_v4(),
+            org_id: app.org_id,
+            org_name: "cap424-gate-on-test".to_string(),
+            role: crate::models::Role::Owner,
+            api_key: None,
+            management_origin: crate::auth::middleware::ManagementOrigin::Public,
+        };
+        let body = serde_json::from_value(serde_json::json!({
+            "image": format!("ghcr.io/enclava-labs/test@sha256:{}", "aa".repeat(32)),
+            "customer_descriptor_blob": descriptor_blob,
+            "org_keyring_blob": keyring_blob,
+        }))
+        .expect("decode deploy request");
+        // The control must PROVE admission passed, not merely that the
+        // refusal is absent. By source order the admission is the LAST gate
+        // of the signed-artifacts block; every later failure of this
+        // fixture is post-admission: the image stage (parse, registry
+        // policy, egress-guard DNS — a 400 whose error is one of the
+        // image/registry texts, environment-dependent: a no-public-DNS
+        // sandbox refuses at the egress guard while a DNS environment
+        // reaches the database 500 the gate-off RED run also hit). Pin
+        // exactly those classes; the admission refusal, the profile/decode
+        // classes and the image PARSE error (a malformed fixture, not a
+        // post-admission environment refusal) are excluded by name — and
+        // the fixture's digest-pinned image never reaches tag resolution.
+        match deploy_app_candidate(auth, state, app.clone(), body, AppMutation::None, false).await {
+            Ok(_) => panic!("the fixture's later stages must refuse this deploy"),
+            Err((status, Json(error_body))) => {
+                let error = error_body["error"].as_str().unwrap_or_default();
+                assert_ne!(
+                    error_body["code"], "pod_supplemental_groups_not_supported",
+                    "gate on: the admission must pass"
+                );
+                assert!(
+                    status == StatusCode::INTERNAL_SERVER_ERROR
+                        || (status == StatusCode::BAD_REQUEST
+                            && (error.starts_with("unsupported registry")
+                                || error.starts_with("invalid registry URL")
+                                || error == "registry_destination_not_allowed")),
+                    "gate on: the failure must be a post-admission image/registry/database class, got {status} {error:?}"
+                );
+            }
+        }
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    #[tokio::test]
+    async fn newer_deployment_cannot_start_while_a_cleanup_job_is_pending() {
+        // cap#442 (Decision 4f): the admission guard that keeps a stale
+        // cleanup job — retried after the bounded-reclaim loop frees its
+        // dns fence — from undoing a newer deployment of the same app: a
+        // deployment in `cleanup_pending` blocks every new deployment
+        // (the 409 "an earlier deployment is still completing setup;
+        // retry after setup is reconciled" from the create route), so the
+        // cleanup terminalizes BEFORE any newer deployment can start.
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let deployment_id = Uuid::new_v4();
+        // One transaction: the nonterminal-deployment constraint trigger is
+        // deferred to commit, by which time the durable apply job exists
+        // (the fixture pattern).
+        let mut tx = pool.begin().await.expect("begin the staging transaction");
+        sqlx::query(
+            "INSERT INTO deployments (
+                id, org_id, app_id, trigger, status, spec_snapshot, image_digest
+            ) VALUES ($1, $2, $3, 'api', 'failed'::deploy_status_enum, $4, $5)",
+        )
+        .bind(deployment_id)
+        .bind(app.org_id)
+        .bind(app.id)
+        .bind(serde_json::json!({"setup_state": "cleanup_pending"}))
+        .bind("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .execute(&mut *tx)
+        .await
+        .expect("insert the cleanup-pending deployment");
+        // The schema requires a durable apply job for a nonterminal
+        // deployment (the cleanup job the admission check speaks of).
+        sqlx::query(
+            "INSERT INTO deployment_apply_jobs (
+                deployment_id, app_id, org_id, source_deployment_id,
+                payload_version, payload, payload_sha256,
+                cleanup_app_on_setup_failure, signed_required,
+                state, next_attempt_at
+            ) VALUES ($1, $2, $3, $1, 2, '{\"version\": 2, \"log_encryption\": null}',
+                      decode(repeat('61', 32), 'hex'), true, false,
+                      'cleanup_pending', clock_timestamp())",
+        )
+        .bind(deployment_id)
+        .bind(app.id)
+        .bind(app.org_id)
+        .execute(&mut *tx)
+        .await
+        .expect("insert the pending cleanup job");
+        tx.commit().await.expect("commit the staging transaction");
+
+        let mut tx = pool.begin().await.expect("begin admission check");
+        assert!(
+            app_has_incomplete_deployment_setup(&mut tx, app.id)
+                .await
+                .expect("admission check runs"),
+            "a cleanup-pending deployment blocks newer deployments"
+        );
+        tx.rollback().await.expect("rollback");
+
+        // Once the cleanup terminalizes, a newer deployment may start —
+        // and it starts with the CURRENT hostnames, never with the stale
+        // cleanup's snapshot.
+        sqlx::query(
+            "UPDATE deployments
+                SET spec_snapshot = jsonb_set(spec_snapshot, '{setup_state}', '\"done\"')
+              WHERE id = $1",
+        )
+        .bind(deployment_id)
+        .execute(&pool)
+        .await
+        .expect("terminalize the cleanup");
+        let mut tx = pool.begin().await.expect("begin admission check");
+        assert!(
+            !app_has_incomplete_deployment_setup(&mut tx, app.id)
+                .await
+                .expect("admission check runs"),
+            "a terminalized cleanup no longer blocks newer deployments"
+        );
+        tx.rollback().await.expect("rollback");
     }
 
     #[tokio::test]

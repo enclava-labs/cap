@@ -212,6 +212,30 @@ pub fn verify_keyring<'e>(
     Ok(&envelope.keyring)
 }
 
+/// Verify a keyring the platform relayed as the org's current one: it must
+/// be for `org_id` and signed by the owner key pinned on this machine.
+pub fn verify_relayed_keyring(
+    relayed: &crate::api_types::SignedOrgKeyring,
+    trusted_owner: &VerifyingKey,
+    org_id: Uuid,
+) -> Result<OrgKeyringEnvelope, KeyringError> {
+    let signature: [u8; 64] = hex::decode(&relayed.signature)?
+        .try_into()
+        .map_err(|_| KeyringError::BadSignature)?;
+    let envelope = OrgKeyringEnvelope {
+        keyring: serde_json::from_value(relayed.keyring_payload.clone())?,
+        signature: Signature::from_bytes(&signature),
+        signing_pubkey: *trusted_owner,
+    };
+    verify_keyring(&envelope, trusted_owner)?;
+    if envelope.keyring.org_id != org_id {
+        return Err(KeyringError::Verify(
+            "keyring belongs to another organization".to_string(),
+        ));
+    }
+    Ok(envelope)
+}
+
 fn state_dir(org_id: &Uuid) -> Result<PathBuf, KeyringError> {
     let root = crate::config::CliPaths::resolve()
         .map_err(|_| KeyringError::NoHome)?

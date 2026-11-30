@@ -52,25 +52,58 @@ struct AdmittedArtifactRow {
     descriptor_payload: serde_json::Value,
     descriptor_signature: Vec<u8>,
     descriptor_signing_key_id: String,
-    org_keyring_payload: serde_json::Value,
-    org_keyring_signature: Vec<u8>,
 }
 
-/// One admitted deployment exactly as its org signed it: the descriptor, the
-/// org keyring it was signed under, and both signatures. Handed to tenant
-/// clients so they can check the signatures against their own pinned org
-/// owner key and bind a TEE's attested launch identity to a deployment their
-/// organization authorized, without trusting CAP for either step.
+/// One admitted deployment exactly as its deployer signed it. Handed to
+/// tenant clients, with the org's current keyring ([`SignedOrgKeyring`]), so
+/// they can check both signatures against their own pinned org owner key and
+/// bind a TEE's attested launch identity to a deployment their organization
+/// authorizes today, without trusting CAP for either step.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SignedDeployment {
     pub descriptor_payload: serde_json::Value,
     /// Ed25519 signature over the canonical descriptor bytes, lowercase hex.
     pub descriptor_signature: String,
     pub descriptor_signing_key_id: String,
-    pub org_keyring_payload: serde_json::Value,
+}
+
+/// The org's latest keyring exactly as its owner signed it: the membership
+/// KBS admission checks descriptor signers against, so a tenant client that
+/// verifies deployments under it reaches the same answer as the platform and
+/// never re-admits a deployer the owner has since removed.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SignedOrgKeyring {
+    pub keyring_payload: serde_json::Value,
     /// Org owner's Ed25519 signature over the canonical keyring bytes,
     /// lowercase hex.
-    pub org_keyring_signature: String,
+    pub signature: String,
+}
+
+/// Load the org's latest keyring for relay to tenant clients. `None` when
+/// the org has never uploaded one.
+pub(crate) async fn load_current_signed_org_keyring(
+    pool: &sqlx::PgPool,
+    org_id: uuid::Uuid,
+) -> Result<Option<SignedOrgKeyring>, TeeAttestError> {
+    let row: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT keyring_payload, signature
+           FROM org_keyrings
+          WHERE org_id = $1
+          ORDER BY version DESC
+          LIMIT 1",
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| TeeAttestError::Storage)?;
+    row.map(|(payload, signature)| {
+        Ok(SignedOrgKeyring {
+            keyring_payload: serde_json::from_slice(&payload)
+                .map_err(|_| TeeAttestError::Storage)?,
+            signature: hex::encode(signature),
+        })
+    })
+    .transpose()
 }
 
 /// Load the stored artifact rows of the app's required KBS policy authority
@@ -96,7 +129,7 @@ async fn load_admitted_artifact_rows(
         .map_err(|_| TeeAttestError::Storage)?;
     let rows = sqlx::query_as::<_, AdmittedArtifactRow>(
         "SELECT deploy_id, descriptor_payload, descriptor_signature,
-                descriptor_signing_key_id, org_keyring_payload, org_keyring_signature
+                descriptor_signing_key_id
            FROM workload_artifacts
           WHERE app_id = $1 AND descriptor_core_hash = ANY($2)",
     )
@@ -146,7 +179,7 @@ pub(crate) async fn load_admissible_launch_identities(
 }
 
 /// The same admitted set as [`load_admissible_launch_identities`], as the
-/// org-signed artifacts themselves, for tenant-side verification.
+/// signed descriptors themselves, for tenant-side verification.
 pub(crate) async fn load_admissible_signed_deployments(
     pool: &sqlx::PgPool,
     app: &crate::models::App,
@@ -158,8 +191,6 @@ pub(crate) async fn load_admissible_signed_deployments(
             descriptor_payload: row.descriptor_payload,
             descriptor_signature: hex::encode(row.descriptor_signature),
             descriptor_signing_key_id: row.descriptor_signing_key_id,
-            org_keyring_payload: row.org_keyring_payload,
-            org_keyring_signature: hex::encode(row.org_keyring_signature),
         })
         .collect())
 }
