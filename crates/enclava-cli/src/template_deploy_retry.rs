@@ -65,6 +65,11 @@ pub struct StableTemplateDeployInputs {
     pub instance_name: String,
     pub config: serde_json::Value,
     pub bootstrap_pubkey_hash: Option<String>,
+    /// The app's current custom domain from the same fresh app read the
+    /// command already performs (`None` = no domain). The descriptor embeds
+    /// `custom_domains` at signing time, so a stored attempt signed while
+    /// the app had a different domain must not replay (cap#419).
+    pub custom_domain: Option<String>,
 }
 
 /// One row from `GET /apps/{name}/deployments`.
@@ -115,6 +120,9 @@ pub struct StoredTemplateLogKey {
 /// Metadata captured with a newly signed request. Not part of the POST body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewTemplateDeployAttempt {
+    /// The app's custom domain this request was signed with (`None` = the
+    /// descriptor was signed without a domain).
+    pub custom_domain: Option<String>,
     pub unlock_mode: String,
     pub paas_managed_config_keys: Vec<String>,
     /// Key names of the customer config batch being delivered (names only).
@@ -163,6 +171,18 @@ pub struct StoredTemplateDeployAttempt {
     instance_name: String,
     config: serde_json::Value,
     bootstrap_pubkey_hash: Option<String>,
+    /// The app's custom domain when this request was signed (`None` = the
+    /// descriptor was signed without a domain).
+    #[serde(default)]
+    custom_domain: Option<String>,
+    /// Whether `custom_domain` reflects what was actually signed. Absent on
+    /// files written before this field: their domain is UNKNOWN, not None,
+    /// so the retry selector skips the domain comparison for them and keeps
+    /// the pre-fix resume semantics (a legacy file replays exactly as the
+    /// old CLI replayed it; cap's own descriptor-vs-app check still guards
+    /// the wire). Always `true` on files this CLI writes.
+    #[serde(default)]
+    custom_domain_recorded: bool,
     customer_descriptor_blob: String,
     org_keyring_blob: String,
     signed_policy_artifact: String,
@@ -208,6 +228,24 @@ impl StoredTemplateDeployAttempt {
     }
 
     fn matches_inputs(&self, stable: &StableTemplateDeployInputs) -> bool {
+        self.template_slug == stable.template_slug
+            && self.instance_name == stable.instance_name
+            && self.config == stable.config
+            && self.bootstrap_pubkey_hash == stable.bootstrap_pubkey_hash
+            // cap#419 rework, ruling (b): the domain is a stable input only
+            // for files that RECORDED it. A legacy file (marker false, no
+            // `custom_domain` key) has an unknown domain — skip the
+            // comparison and keep the legacy resume semantics. Deliberately
+            // not gated on `custom_domain.is_none()`: a NEW file stored with
+            // None (signed without a domain) must still refuse when the app
+            // has a domain now (a domain was added since signing).
+            && (!self.custom_domain_recorded || self.custom_domain == stable.custom_domain)
+    }
+
+    /// Whether every stable input except the custom domain matches, used to
+    /// name the domain change as a refusal's cause when it is the only
+    /// difference.
+    fn matches_inputs_except_domain(&self, stable: &StableTemplateDeployInputs) -> bool {
         self.template_slug == stable.template_slug
             && self.instance_name == stable.instance_name
             && self.config == stable.config
@@ -859,7 +897,7 @@ fn select_same_app_attempt(
         return TemplateDeployAttempt::Refuse(inflight_refuse_message(
             stable,
             deployment,
-            "this command's template settings differ from the signed request that started it. Retry the original command to resume that deployment. Destroy the app before changing the template, endpoint, or bootstrap settings.",
+            inflight_mismatch_reason(&stored, stable),
         ));
     }
     // Nothing visible is in flight and the stored request does not match this
@@ -902,7 +940,7 @@ fn select_unproven_app_mismatch(
         return TemplateDeployAttempt::Refuse(inflight_refuse_message(
             stable,
             deployment,
-            "this command's template settings differ from the signed request that started it. Retry the original command to resume that deployment. Destroy the app before changing the template, endpoint, or bootstrap settings.",
+            inflight_mismatch_reason(&stored, stable),
         ));
     }
     if our_row.is_some() {
@@ -1032,6 +1070,20 @@ fn listed_rows(deployments: &DeploymentListing) -> Option<&[ObservedTemplateDepl
     match deployments {
         DeploymentListing::Listed(rows) => Some(rows),
         DeploymentListing::Unavailable => None,
+    }
+}
+
+/// The refusal cause for a stored request whose stable inputs no longer
+/// match. A domain-only difference names the domain change and its remedy
+/// (cap#419); any other difference keeps the template-settings wording.
+fn inflight_mismatch_reason(
+    stored: &StoredTemplateDeployAttempt,
+    stable: &StableTemplateDeployInputs,
+) -> &'static str {
+    if stored.matches_inputs_except_domain(stable) {
+        "the app's custom domain changed since this deployment was signed, and the in-flight deployment keeps the descriptor signed for the previous domain. Wait for it to finish, then run `enclava template deploy` again so this CLI signs afresh with the current domain."
+    } else {
+        "this command's template settings differ from the signed request that started it. Retry the original command to resume that deployment. Destroy the app before changing the template, endpoint, or bootstrap settings."
     }
 }
 
@@ -1369,6 +1421,8 @@ pub fn save_template_deploy_attempt(
         instance_name: request.instance_name.clone(),
         config: request.config.clone(),
         bootstrap_pubkey_hash: request.bootstrap_pubkey_hash.clone(),
+        custom_domain: record.custom_domain.clone(),
+        custom_domain_recorded: true,
         customer_descriptor_blob: customer_descriptor_blob.to_string(),
         org_keyring_blob: org_keyring_blob.to_string(),
         signed_policy_artifact: signed_policy_artifact.to_string(),
@@ -1602,6 +1656,7 @@ mod tests {
             instance_name: "shell".to_string(),
             config: serde_json::json!({}),
             bootstrap_pubkey_hash: Some("ab".repeat(32)),
+            custom_domain: None,
         }
     }
 
@@ -1632,6 +1687,8 @@ mod tests {
             instance_name: request.instance_name,
             config: request.config,
             bootstrap_pubkey_hash: request.bootstrap_pubkey_hash,
+            custom_domain: stable.custom_domain.clone(),
+            custom_domain_recorded: true,
             customer_descriptor_blob: request.customer_descriptor_blob.unwrap(),
             org_keyring_blob: request.org_keyring_blob.unwrap(),
             signed_policy_artifact: request.signed_policy_artifact.unwrap(),
@@ -1693,6 +1750,7 @@ mod tests {
 
     fn record() -> NewTemplateDeployAttempt {
         NewTemplateDeployAttempt {
+            custom_domain: None,
             unlock_mode: "password".to_string(),
             paas_managed_config_keys: vec!["NGROK_AUTHTOKEN".to_string()],
             customer_config_keys: Vec::new(),
@@ -3084,6 +3142,7 @@ mod tests {
             "deploy-1",
             &request,
             &NewTemplateDeployAttempt {
+                custom_domain: None,
                 unlock_mode: "password".to_string(),
                 paas_managed_config_keys: vec!["NGROK_AUTHTOKEN".to_string()],
                 customer_config_keys: Vec::new(),
@@ -3198,6 +3257,7 @@ mod tests {
             "deploy-1",
             &request,
             &NewTemplateDeployAttempt {
+                custom_domain: None,
                 unlock_mode: "password".to_string(),
                 paas_managed_config_keys: vec!["NGROK_AUTHTOKEN".to_string()],
                 customer_config_keys: Vec::new(),
@@ -3307,6 +3367,188 @@ mod tests {
         assert_eq!(
             password_resume_key_source_seed_fallible(None, None, false, stored),
             Ok(None)
+        );
+    }
+
+    // ---- cap#419: the custom domain joins the stable template-deploy inputs ----
+
+    #[test]
+    fn a_settled_row_with_a_changed_domain_signs_fresh() {
+        // (1) The settled-row branch returns Fresh before the stable inputs
+        // are even consulted: a domain added after a settled deployment
+        // retires nothing — the next deploy signs afresh with it.
+        let stored_domainless = stored(&stable(), "deploy-1");
+        let mut with_domain = stable();
+        with_domain.custom_domain = Some("app.example.com".to_string());
+        let attempt = select(
+            LoadedTemplateDeployAttempt::Ready(Box::new(stored_domainless)),
+            &with_domain,
+            &listed(vec![row("deploy-1", "healthy", None)]),
+        );
+        assert!(matches!(attempt, TemplateDeployAttempt::Fresh));
+    }
+
+    #[test]
+    fn an_in_flight_row_with_a_changed_domain_is_refused_not_replayed() {
+        // (2) The stored request was signed domain-less; the app now has a
+        // domain. The in-flight deployment keeps the signed descriptor, and
+        // replaying it would hit cap's signed_artifact_mismatch — refuse and
+        // name the domain change and its remedy.
+        let stored_domainless = stored(&stable(), "deploy-1");
+        let mut with_domain = stable();
+        with_domain.custom_domain = Some("app.example.com".to_string());
+        let attempt = select(
+            LoadedTemplateDeployAttempt::Ready(Box::new(stored_domainless)),
+            &with_domain,
+            &listed(vec![row("deploy-1", "watching", Some("watching"))]),
+        );
+        let TemplateDeployAttempt::Refuse(message) = attempt else {
+            panic!("a domain change must not replay the in-flight request");
+        };
+        assert!(message.contains("custom domain changed"), "{message}");
+        assert!(message.contains("in flight"), "{message}");
+        assert!(message.contains("signs afresh"), "{message}");
+    }
+
+    #[test]
+    fn an_in_flight_row_with_a_removed_domain_is_refused_not_replayed() {
+        // (3) Domain removal (Some -> None) follows the same branch.
+        let mut with_domain = stable();
+        with_domain.custom_domain = Some("app.example.com".to_string());
+        let stored_with_domain = stored(&with_domain, "deploy-1");
+        let attempt = select(
+            LoadedTemplateDeployAttempt::Ready(Box::new(stored_with_domain)),
+            &stable(),
+            &listed(vec![row("deploy-1", "watching", Some("watching"))]),
+        );
+        let TemplateDeployAttempt::Refuse(message) = attempt else {
+            panic!("a domain removal must not replay the in-flight request");
+        };
+        assert!(message.contains("custom domain changed"), "{message}");
+    }
+
+    #[test]
+    fn an_unseen_recent_request_with_a_changed_domain_does_not_sign_fresh() {
+        // (4) Row absent inside the replay window: refuse exactly like a
+        // changed config — never sign fresh beside an unproven request.
+        let stored_domainless = stored(&stable(), "deploy-1");
+        let mut with_domain = stable();
+        with_domain.custom_domain = Some("app.example.com".to_string());
+        let attempt = select(
+            LoadedTemplateDeployAttempt::Ready(Box::new(stored_domainless)),
+            &with_domain,
+            &listed(vec![]),
+        );
+        let TemplateDeployAttempt::Refuse(message) = attempt else {
+            panic!("a domain change must not replace an unproven request");
+        };
+        assert!(message.contains("not visible"), "{message}");
+        assert!(message.contains("was not started"), "{message}");
+    }
+
+    #[test]
+    fn an_unchanged_domain_replays_the_stored_request_bytes() {
+        // (5) Regression guard for the resume path: the same domain (here
+        // both Some) still replays the stored request byte-for-byte.
+        let mut with_domain = stable();
+        with_domain.custom_domain = Some("app.example.com".to_string());
+        let stored_with_domain = stored(&with_domain, "deploy-1");
+        let deploy_id = stored_with_domain.deploy_id().to_string();
+        let attempt = select(
+            LoadedTemplateDeployAttempt::Ready(Box::new(stored_with_domain)),
+            &with_domain,
+            &listed(vec![row("deploy-1", "watching", Some("watching"))]),
+        );
+        let TemplateDeployAttempt::Replay {
+            request,
+            deploy_id: replayed,
+            ..
+        } = attempt
+        else {
+            panic!("an unchanged domain must replay the stored request");
+        };
+        assert_eq!(replayed, deploy_id);
+        assert_eq!(
+            request.customer_descriptor_blob.as_deref(),
+            Some("descriptor-a"),
+            "the replayed request must be the stored one, not a fresh signature"
+        );
+    }
+
+    fn with_domain_stable() -> StableTemplateDeployInputs {
+        let mut stable = stable();
+        stable.custom_domain = Some("app.example.com".to_string());
+        stable
+    }
+
+    /// A file as an older CLI wrote it: neither `custom_domain` nor
+    /// `custom_domain_recorded` present.
+    fn legacy_file(stored: StoredTemplateDeployAttempt) -> StoredTemplateDeployAttempt {
+        let mut json = serde_json::to_value(&stored).unwrap();
+        let object = json.as_object_mut().unwrap();
+        assert!(object.remove("custom_domain").is_some());
+        assert!(object.remove("custom_domain_recorded").is_some());
+        serde_json::from_value(json).expect("an older CLI's file must still load")
+    }
+
+    #[test]
+    fn a_stored_file_without_the_domain_field_loads_as_none() {
+        // (6) Files written by older CLIs have neither `custom_domain` nor
+        // `custom_domain_recorded`; they must deserialize, load the domain
+        // as `None`, and NOT be domain-compared (ruling (b): their domain
+        // is unknown, not None — the legacy selector semantics are kept).
+        let legacy = legacy_file(stored(&stable(), "deploy-1"));
+        assert_eq!(legacy.custom_domain, None);
+        assert!(!legacy.custom_domain_recorded);
+        assert!(
+            legacy.matches_inputs(&with_domain_stable()),
+            "a legacy file must not be domain-compared: the domain is unknown, not None"
+        );
+        assert!(legacy.matches_inputs(&stable()));
+    }
+
+    #[test]
+    fn a_legacy_file_with_a_domain_on_the_app_replays() {
+        // (7) Ruling (b): a file written before this PR (no domain fields)
+        // replayed under the old CLI even when the app has a domain now —
+        // the domain was simply not a stable input then. Keeping that
+        // semantics for legacy files avoids refusing a mid-rollout CLI
+        // upgrade with a misleading "custom domain changed" message; cap's
+        // own descriptor-vs-app check still guards the wire exactly as
+        // before this PR.
+        let legacy = legacy_file(stored(&stable(), "deploy-1"));
+        let attempt = select(
+            LoadedTemplateDeployAttempt::Ready(Box::new(legacy)),
+            &with_domain_stable(),
+            &listed(vec![row("deploy-1", "watching", Some("watching"))]),
+        );
+        let TemplateDeployAttempt::Replay { request, .. } = attempt else {
+            panic!("a legacy file must keep the pre-fix resume semantics (replay)");
+        };
+        assert_eq!(
+            request.customer_descriptor_blob.as_deref(),
+            Some("descriptor-a"),
+            "the replayed request must be the stored one"
+        );
+    }
+
+    #[test]
+    fn a_legacy_file_without_a_domain_on_the_app_replays() {
+        // (8) The domain-less legacy mirror: no domain on the app, no domain
+        // fields on the file — the plain legacy resume.
+        let legacy = legacy_file(stored(&stable(), "deploy-1"));
+        let attempt = select(
+            LoadedTemplateDeployAttempt::Ready(Box::new(legacy)),
+            &stable(),
+            &listed(vec![row("deploy-1", "watching", Some("watching"))]),
+        );
+        let TemplateDeployAttempt::Replay { request, .. } = attempt else {
+            panic!("a legacy file must replay when nothing changed");
+        };
+        assert_eq!(
+            request.customer_descriptor_blob.as_deref(),
+            Some("descriptor-a"),
+            "the replayed request must be the stored one"
         );
     }
 }
