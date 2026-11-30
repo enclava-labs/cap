@@ -16,6 +16,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use enclava_cli::api_client::ApiClient;
+use enclava_cli::api_types::UnlockEndpointResponse;
 use enclava_cli::config::{self, CliPaths};
 use enclava_cli::descriptor::TrustedDeploymentExpectation;
 use enclava_cli::tee_client::{TeeClient, VerifiedSnpLaunchIdentity};
@@ -279,23 +280,40 @@ async fn read_from_tee(
         .await
         .map_err(|error| plain(format!("TEE status read failed: {error}")))?;
 
-    // The header already carries the command that pins the owner key.
-    let binding = if owner_key_trusted {
-        super::ownership::relayed_org_keyring(org_id, &endpoint).and_then(|keyring| {
-            launch_binding(
-                tee.verified_launch_identity().as_ref(),
-                &enclava_cli::descriptor::verify_signed_deployments(
-                    &endpoint.signed_deployments,
-                    &keyring,
-                    app,
-                ),
-                endpoint.signed_deployments.len(),
-            )
-        })
-    } else {
-        Err("org owner key is not trusted on this machine".to_string())
-    };
+    let binding = org_binding(
+        org_id,
+        owner_key_trusted,
+        &endpoint,
+        tee.verified_launch_identity().as_ref(),
+        app,
+    );
     Ok((lock_state(&status), binding))
+}
+
+/// The deployment this organization authorizes today that a TEE with this
+/// verified launch identity runs (`Ok(deploy_id)`), judged from the evidence
+/// the platform relayed, or why none is proven.
+fn org_binding(
+    org_id: Uuid,
+    owner_key_trusted: bool,
+    endpoint: &UnlockEndpointResponse,
+    identity: Option<&VerifiedSnpLaunchIdentity>,
+    app: &str,
+) -> Result<String, String> {
+    if !owner_key_trusted {
+        // The header already carries the command that pins the owner key.
+        return Err("org owner key is not trusted on this machine".to_string());
+    }
+    let keyring = super::ownership::relayed_org_keyring(org_id, endpoint)?;
+    launch_binding(
+        identity,
+        &enclava_cli::descriptor::verify_signed_deployments(
+            &endpoint.signed_deployments,
+            &keyring,
+            app,
+        ),
+        endpoint.signed_deployments.len(),
+    )
 }
 
 /// The lock state in a TEE `/status` body. The attestation proxy reports one
@@ -660,6 +678,108 @@ mod tests {
             assert!(!row.verified);
             assert_eq!((row.deploy_id, row.action), (None, None));
         }
+    }
+
+    /// From the relay as the platform sends it to a row: an owner-signed
+    /// keyring listing a deployer, a descriptor that deployer signed, and a
+    /// TEE whose launch identity is that deployment's.
+    #[test]
+    fn a_relayed_keyring_and_deployment_verify_the_row_of_the_tee_that_runs_it() {
+        use enclava_cli::keyring::{Member, OrgKeyring, Role, sign_keyring, store_trusted_owner};
+        use enclava_cli::keys::UserSigningKey;
+
+        let _env = crate::commands::app::tests::isolated_state_env("http://127.0.0.1:1", false);
+        let descriptor = crate::commands::app::tests::pod_groups_descriptor_fixture();
+        let (org_id, app) = (descriptor.org_id, descriptor.app_name.clone());
+        let owner = UserSigningKey::generate(Uuid::new_v4());
+        let deployer = UserSigningKey::generate(Uuid::new_v4());
+        store_trusted_owner(&org_id, &owner.public).unwrap();
+        let at = chrono::Utc::now();
+        let keyring = |version: u64, members: &[(&UserSigningKey, Role)]| {
+            let signed = sign_keyring(
+                &owner,
+                OrgKeyring {
+                    org_id,
+                    version,
+                    members: members
+                        .iter()
+                        .map(|(key, role)| Member {
+                            user_id: key.user_id,
+                            pubkey: key.public,
+                            role: role.clone(),
+                            added_at: at,
+                        })
+                        .collect(),
+                    updated_at: at,
+                },
+            );
+            serde_json::json!({
+                "keyring_payload": signed.keyring,
+                "signature": hex::encode(signed.signature.to_bytes()),
+            })
+        };
+        let signed = enclava_cli::descriptor::sign(&deployer, descriptor.clone(), "cli:d".into());
+        let endpoint = |org_keyring: serde_json::Value| -> UnlockEndpointResponse {
+            serde_json::from_value(serde_json::json!({
+                "tee_url": "https://tee.example.test",
+                "unlock_endpoint": "https://tee.example.test/unlock",
+                "claim_endpoint": "https://tee.example.test/bootstrap/claim",
+                "org_keyring": org_keyring,
+                "signed_deployments": [{
+                    "descriptor_payload": signed.descriptor,
+                    "descriptor_signature": hex::encode(signed.signature.to_bytes()),
+                }],
+            }))
+            .unwrap()
+        };
+        let expected_firmware = descriptor.expected_firmware_measurement.as_bytes();
+        let mut firmware_measurement = [0u8; 48];
+        firmware_measurement[..expected_firmware.len()].copy_from_slice(expected_firmware);
+        let running = VerifiedSnpLaunchIdentity {
+            host_data: descriptor.expected_cc_init_data_hash,
+            firmware_measurement,
+        };
+
+        let with_deployer = endpoint(keyring(
+            1,
+            &[(&owner, Role::Owner), (&deployer, Role::Deployer)],
+        ));
+        let binding = org_binding(org_id, true, &with_deployer, Some(&running), &app);
+        assert_eq!(binding, Ok(descriptor.deploy_id.to_string()));
+        let row = lock_status_row(app.clone(), Ok((LockState::Locked, binding)), None);
+        assert!(row.verified);
+        assert_eq!(row.deploy_id, Some(descriptor.deploy_id.to_string()));
+        assert_eq!(row.action, Some(format!("enclava unlock --app {app}")));
+
+        // The same evidence proves nothing about a TEE that launched
+        // something else, or to a machine without the owner key pinned.
+        let elsewhere = VerifiedSnpLaunchIdentity {
+            host_data: [0xee; 32],
+            ..running
+        };
+        assert_eq!(
+            org_binding(org_id, true, &with_deployer, Some(&elsewhere), &app),
+            Err("TEE launch identity matches no deployment signed by your organization".into())
+        );
+        assert_eq!(
+            org_binding(org_id, false, &with_deployer, Some(&running), &app),
+            Err("org owner key is not trusted on this machine".into())
+        );
+
+        // Once the owner removes the deployer, that deployment stops
+        // verifying, and the older keyring cannot be played back.
+        let without_deployer = endpoint(keyring(2, &[(&owner, Role::Owner)]));
+        assert_eq!(
+            org_binding(org_id, true, &without_deployer, Some(&running), &app),
+            Err(
+                "platform relayed no deployment signed by a current deployer of your \
+                 organization (1 offered)"
+                    .into()
+            )
+        );
+        let replayed = org_binding(org_id, true, &with_deployer, Some(&running), &app)
+            .expect_err("an older keyring is a replay");
+        assert!(replayed.contains("v1, older than v2"), "{replayed}");
     }
 
     #[test]
