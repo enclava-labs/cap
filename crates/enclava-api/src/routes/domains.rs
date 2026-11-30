@@ -3278,6 +3278,7 @@ mod tests {
         app_name: &str,
         domain: &str,
         idempotency_key: &str,
+        replace: bool,
     ) -> Result<(StatusCode, serde_json::Value), (StatusCode, serde_json::Value)> {
         crate::routes::internal::verify_paas_domain_challenge(
             crate::routes::internal::InternalAuth {
@@ -3290,7 +3291,7 @@ mod tests {
                 domain.to_string(),
             )),
             paas_verify_headers(idempotency_key, paas_user_id),
-            Json(serde_json::json!({})),
+            Json(serde_json::json!({ "replace": replace })),
         )
         .await
         .map(|(status, Json(body))| (status, body))
@@ -3339,6 +3340,7 @@ mod tests {
             &app.name,
             domain,
             &idempotency_key,
+            false,
         )
         .await;
         let (first_status, first_body) = first.expect_err(
@@ -3370,6 +3372,7 @@ mod tests {
             &app.name,
             domain,
             &idempotency_key,
+            false,
         )
         .await;
         let (second_status, second_body) = second
@@ -3423,6 +3426,7 @@ mod tests {
             &app.name,
             domain,
             &idempotency_key,
+            false,
         )
         .await;
         let (first_status, first_body) = first.expect_err("the in-progress conflict must 409");
@@ -3445,6 +3449,7 @@ mod tests {
             &app.name,
             domain,
             &idempotency_key,
+            false,
         )
         .await;
         let (second_status, second_body) =
@@ -3524,6 +3529,40 @@ mod tests {
         let domain = "changed.example-test.com";
         let txt_name = stage_verify_challenge(&pool, app.id, domain).await;
 
+        // cap#436's F1 contract fronts every differing-domain action with
+        // the per-app slot refusal, so the reconcile pins BOTH behaviours:
+        // (1) the slot refusal for the differing domain without replace
+        // consent, and (2) the strict restart rule the test was written
+        // for, reached through the explicit replace consent that is the
+        // only sanctioned way past the slot.
+        let idempotency_key = format!("verify-change-slot-{}", Uuid::new_v4().simple());
+        let result = drive_paas_verify(
+            &state,
+            &paas_org_id,
+            &paas_user_id,
+            &app.name,
+            domain,
+            &idempotency_key,
+            false,
+        )
+        .await;
+        let (status, body) =
+            result.expect_err("a differing domain without replace consent is refused by the slot");
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body["error"], "custom_domain_slot_occupied",
+            "the cap#436 F1 slot refusal fronts the domain change: {body}"
+        );
+        assert_eq!(
+            body["current_domain"], old_domain,
+            "the refusal names the occupied slot's domain: {body}"
+        );
+
+        // (2) With `replace` consent the slot admits the change and the
+        // verify reaches the restart admission, where the strict rule for
+        // a change (previous_custom.is_some()) still applies: the
+        // same-second pod cannot admit it, exactly as cap#415 review
+        // SHOULD-FIX 2 pinned.
         let idempotency_key = format!("verify-change-{}", Uuid::new_v4().simple());
         let result = drive_paas_verify(
             &state,
@@ -3532,6 +3571,7 @@ mod tests {
             &app.name,
             domain,
             &idempotency_key,
+            true,
         )
         .await;
         let (status, body) = result.expect_err(
@@ -3591,6 +3631,7 @@ mod tests {
             &app.name,
             domain,
             &idempotency_key,
+            false,
         )
         .await;
         let (status, body) = result.expect_err("no attestation config is staged");
