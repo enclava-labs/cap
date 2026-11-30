@@ -5,7 +5,7 @@ use crate::test_support::{
 };
 use chrono::{TimeZone, Utc};
 use ed25519_dalek::{Signer, SigningKey};
-use rand::rngs::OsRng;
+use rand::rng;
 use std::sync::Arc;
 
 #[tokio::test]
@@ -482,7 +482,7 @@ async fn put_keyring_reports_success_only_after_kbs_publication() {
         .execute(&pool)
         .await
         .expect("insert keyring enqueue membership");
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2)")
         .bind(user_id)
         .bind(key.verifying_key().to_bytes().to_vec())
@@ -723,7 +723,7 @@ async fn put_keyring_second_owner_replays_current_envelope_without_owning_signer
             .await
             .expect("insert second-owner replay membership");
     }
-    let alice_key = SigningKey::generate(&mut OsRng);
+    let alice_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2)")
         .bind(alice_id)
         .bind(alice_key.verifying_key().to_bytes().to_vec())
@@ -934,9 +934,9 @@ async fn check_migration_0085_quarantine(existing_markers: bool) {
             .await
             .expect("insert membership");
     }
-    let alice_key = SigningKey::generate(&mut OsRng);
-    let bob_key = SigningKey::generate(&mut OsRng);
-    let carol_key = SigningKey::generate(&mut OsRng);
+    let alice_key = SigningKey::generate(&mut rng());
+    let bob_key = SigningKey::generate(&mut rng());
+    let carol_key = SigningKey::generate(&mut rng());
     let alice_signing_key_id: Uuid = sqlx::query_scalar(
         "INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2) RETURNING id",
     )
@@ -1290,8 +1290,8 @@ async fn put_keyring_quarantine_recovery_requires_live_service_owner() {
             .await
             .expect("insert quarantine recovery membership");
     }
-    let alice_key = SigningKey::generate(&mut OsRng);
-    let bob_key = SigningKey::generate(&mut OsRng);
+    let alice_key = SigningKey::generate(&mut rng());
+    let bob_key = SigningKey::generate(&mut rng());
     for (user_id, key) in [(alice_id, &alice_key), (bob_id, &bob_key)] {
         sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2)")
             .bind(user_id)
@@ -1404,8 +1404,8 @@ async fn put_keyring_quarantine_recovery_without_signing_service_owner_recovers(
             .await
             .expect("insert quarantine recovery membership");
     }
-    let alice_key = SigningKey::generate(&mut OsRng);
-    let bob_key = SigningKey::generate(&mut OsRng);
+    let alice_key = SigningKey::generate(&mut rng());
+    let bob_key = SigningKey::generate(&mut rng());
     let alice_signing_key_id: Uuid = sqlx::query_scalar(
         "INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2) RETURNING id",
     )
@@ -1564,7 +1564,7 @@ async fn put_keyring_quarantine_recovery_without_provenance_fails_closed() {
         .execute(&pool)
         .await
         .expect("insert quarantine recovery membership");
-    let alice_key = SigningKey::generate(&mut OsRng);
+    let alice_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2)")
         .bind(alice_id)
         .bind(alice_key.verifying_key().to_bytes().to_vec())
@@ -1648,7 +1648,7 @@ async fn put_keyring_replay_answers_with_stored_envelope_not_submitted_echo() {
         .execute(&pool)
         .await
         .expect("insert replay envelope membership");
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2)")
         .bind(user_id)
         .bind(key.verifying_key().to_bytes().to_vec())
@@ -1862,8 +1862,8 @@ async fn rotate_owner_reports_success_only_after_kbs_publication() {
         .execute(&pool)
         .await
         .expect("insert rotate enqueue membership");
-    let key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     // Both the current and the replacement owner keys must be registered
     // for the rotating user: the handler resolves signing_key_id from
     // user_signing_keys inside the lane-locked transaction.
@@ -2321,7 +2321,7 @@ async fn put_keyring_replay_ignores_unsigned_extra_payload_fields() {
         .execute(&pool)
         .await
         .expect("insert keyring replay membership");
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2)")
         .bind(user_id)
         .bind(key.verifying_key().to_bytes().to_vec())
@@ -2551,8 +2551,8 @@ async fn owner_rotation_directive_is_fresh_bound_and_single_use() {
         .execute(&pool)
         .await
         .expect("insert directive owner membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2), ($1, $3)")
         .bind(user_id)
         .bind(current_key.verifying_key().to_bytes().to_vec())
@@ -2841,8 +2841,8 @@ async fn owner_rotation_intent_digest_uses_registration_normalized_encoding() {
         .execute(&pool)
         .await
         .expect("insert intent encoding membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2), ($1, $3)")
         .bind(user_id)
         .bind(current_key.verifying_key().to_bytes().to_vec())
@@ -3077,8 +3077,8 @@ async fn owner_rotation_intent_quota_preserves_exact_replays() {
         .execute(&pool)
         .await
         .expect("insert intent precheck membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2), ($1, $3)")
         .bind(user_id)
         .bind(current_key.verifying_key().to_bytes().to_vec())
@@ -3243,8 +3243,8 @@ async fn owner_rotation_intent_quota_lock_serializes_concurrent_writers() {
         .execute(&pool)
         .await
         .expect("insert intent quota membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2), ($1, $3)")
         .bind(user_id)
         .bind(current_key.verifying_key().to_bytes().to_vec())
@@ -3388,8 +3388,8 @@ async fn owner_rotation_rejects_future_dated_directive_despite_version_recency()
         .execute(&pool)
         .await
         .expect("insert future-dated membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2), ($1, $3)")
         .bind(user_id)
         .bind(current_key.verifying_key().to_bytes().to_vec())
@@ -3511,8 +3511,8 @@ async fn owner_rotation_rejects_requests_without_the_directive_binding() {
         .execute(&pool)
         .await
         .expect("insert pre-binding membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2), ($1, $3)")
         .bind(user_id)
         .bind(current_key.verifying_key().to_bytes().to_vec())
@@ -3649,8 +3649,8 @@ async fn owner_rotation_rejects_directive_bound_to_a_superseded_keyring_version(
         .execute(&pool)
         .await
         .expect("insert stale-binding membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2), ($1, $3)")
         .bind(user_id)
         .bind(current_key.verifying_key().to_bytes().to_vec())
@@ -3865,8 +3865,8 @@ async fn owner_rotation_consumed_directive_conflict_is_rejected() {
         .execute(&pool)
         .await
         .expect("insert consumed-conflict membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2), ($1, $3)")
         .bind(user_id)
         .bind(current_key.verifying_key().to_bytes().to_vec())
@@ -4004,8 +4004,8 @@ async fn owner_rotation_version_bound_floors_legacy_rows_at_migration_watermark(
         .execute(&pool)
         .await
         .expect("insert legacy watermark membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2), ($1, $3)")
         .bind(user_id)
         .bind(current_key.verifying_key().to_bytes().to_vec())
@@ -4149,8 +4149,8 @@ async fn owner_rotation_expired_recovery_requires_matching_upstream_receipt() {
         .execute(&pool)
         .await
         .expect("insert receipt recovery membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2), ($1, $3)")
         .bind(user_id)
         .bind(current_key.verifying_key().to_bytes().to_vec())
@@ -4438,9 +4438,9 @@ async fn owner_rotation_receipt_survives_failed_final_commit_and_replays_once() 
         .execute(&pool)
         .await
         .expect("insert receipt checkpoint membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
-    let third_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
+    let third_key = SigningKey::generate(&mut rng());
     sqlx::query(
         "INSERT INTO user_signing_keys (user_id, pubkey)
              VALUES ($1, $2), ($1, $3), ($1, $4)",
@@ -4820,9 +4820,9 @@ async fn owner_rotation_receipt_bound_recovery_by_remaining_owner() {
             .await
             .expect("insert receipt handoff membership");
     }
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
-    let third_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
+    let third_key = SigningKey::generate(&mut rng());
     // Only the initiator holds key registrations: the remaining owner
     // authorizes purely through role and the receipt, never through
     // key ownership.
@@ -5226,8 +5226,8 @@ async fn owner_rotation_version_ceiling_rejects_successor_and_preserves_replay()
         .execute(&pool)
         .await
         .expect("insert version ceiling membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2), ($1, $3)")
         .bind(user_id)
         .bind(current_key.verifying_key().to_bytes().to_vec())
@@ -5368,8 +5368,8 @@ async fn owner_rotation_lane_waiter_rereads_owner_before_remote_rotation() {
         .execute(&pool)
         .await
         .expect("insert lane waiter membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2), ($1, $3)")
         .bind(user_id)
         .bind(current_key.verifying_key().to_bytes().to_vec())
@@ -5540,8 +5540,8 @@ async fn owner_rotation_expired_exact_retry_stays_idempotent() {
         .execute(&pool)
         .await
         .expect("insert expired retry membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2), ($1, $3)")
         .bind(user_id)
         .bind(current_key.verifying_key().to_bytes().to_vec())
@@ -5700,8 +5700,8 @@ async fn owner_rotation_version_bound_uses_actual_keyring_insertion_time() {
         .execute(&pool)
         .await
         .expect("insert lane lag membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2), ($1, $3)")
         .bind(user_id)
         .bind(current_key.verifying_key().to_bytes().to_vec())
@@ -5885,7 +5885,7 @@ async fn keyring_acceptance_waits_for_membership_removal_and_rejects() {
     .execute(&pool)
     .await
     .expect("insert keyring removal memberships");
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2)")
         .bind(user_id)
         .bind(key.verifying_key().to_bytes().to_vec())
@@ -5998,7 +5998,7 @@ async fn put_keyring_response_returns_normalized_deployable_keyring() {
         .execute(&pool)
         .await
         .expect("insert keyring normalization membership");
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2)")
         .bind(user_id)
         .bind(key.verifying_key().to_bytes().to_vec())
@@ -6151,8 +6151,8 @@ async fn keyring_rotation_preserves_pinned_owner_and_one_immutable_v2_winner() {
     .execute(&pool)
     .await
     .expect("insert owner memberships");
-    let key = SigningKey::generate(&mut OsRng);
-    let attacker_key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut rng());
+    let attacker_key = SigningKey::generate(&mut rng());
     sqlx::query(
         "INSERT INTO user_signing_keys (user_id, pubkey)
              VALUES ($1, $3), ($2, $4)",
@@ -6377,8 +6377,8 @@ async fn owner_rotation_rejects_stale_version_at_i64_ceiling_without_overflow() 
         .execute(&pool)
         .await
         .expect("insert ceiling membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     let signing_key_id: Uuid = sqlx::query_scalar(
         "INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2) RETURNING id",
     )
@@ -6473,8 +6473,8 @@ async fn owner_rotation_rejects_removed_caller_mid_request() {
         .execute(&pool)
         .await
         .expect("insert midremoval membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     sqlx::query(
         "INSERT INTO user_signing_keys (user_id, pubkey)
              VALUES ($1, $2), ($1, $3)",
@@ -6685,8 +6685,8 @@ async fn keyring_upload_fence_refuses_successor_while_service_owner_diverges() {
         .execute(&pool)
         .await
         .expect("insert fence membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2)")
         .bind(user_id)
         .bind(current_key.verifying_key().to_bytes().to_vec())
@@ -7117,8 +7117,8 @@ async fn owner_rotation_prechecks_reject_invalid_directives_without_persisting_i
         .execute(&pool)
         .await
         .expect("insert stable precheck membership");
-    let current_key = SigningKey::generate(&mut OsRng);
-    let replacement_key = SigningKey::generate(&mut OsRng);
+    let current_key = SigningKey::generate(&mut rng());
+    let replacement_key = SigningKey::generate(&mut rng());
     sqlx::query("INSERT INTO user_signing_keys (user_id, pubkey) VALUES ($1, $2), ($1, $3)")
         .bind(user_id)
         .bind(current_key.verifying_key().to_bytes().to_vec())
