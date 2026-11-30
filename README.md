@@ -160,7 +160,10 @@ On the machine that will run the agent:
      --listen 0.0.0.0:8787 --webhook-secret-file /run/secrets/webhook-secret
    ```
 
-The agent checks each app every `--poll-interval` seconds (default 60).
+The agent checks each app every `--poll-interval` seconds (default 60). A
+healthy app costs one platform request per interval, so raise the interval
+for a large fleet: the platform allows about sixty requests a minute per
+address.
 `--listen` adds a webhook receiver so a platform `app.locked` notice triggers
 the check immediately; put TLS in front of it and point the webhook at `/`.
 `GET /healthz` answers `ok`. Deliveries use the Standard Webhooks signature

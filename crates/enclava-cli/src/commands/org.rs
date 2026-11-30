@@ -486,8 +486,9 @@ async fn run_keyring(cmd: KeyringCommand) -> Result<(), Box<dyn std::error::Erro
                 // It stays as the version floor, but `enclava deploy` checks
                 // it against the pin before fetching a newer one.
                 println!(
-                    "Run `enclava org keyring fetch` before deploying from this machine, so the \
-                     cached keyring is the one the new owner signed."
+                    "Run `enclava org keyring fetch --org <org-name>` for this organization \
+                     before deploying from this machine, so the cached keyring is the one the \
+                     new owner signed."
                 );
             }
         }
