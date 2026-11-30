@@ -102,11 +102,15 @@ fetches its owner seed automatically. After guest replacement, use
 
 `enclava unlock`, `claim`, `recover`, `change-password` and
 `auto-unlock disable` send their secret only to a TEE that attests to a
-deployment your organization signed. The API relays the app's signed
-descriptors and org keyring with the unlock endpoint; the CLI checks them
-against the org owner key pinned on the machine and compares the result with
-the TEE's SNP launch identity. A machine that has never deployed for the org
-needs the pin first: `enclava org keyring trust --org-id ORG_UUID OWNER_PUBKEY_HEX`.
+deployment your organization signed. The API relays the organization's
+current keyring and the app's signed descriptors with the unlock endpoint.
+The CLI checks the keyring against the org owner key pinned on the machine,
+refuses one older than it has already seen, accepts only descriptors signed
+by a member that keyring lets deploy today, and compares the result with the
+TEE's SNP launch identity. A deployer removed from the keyring no longer
+authorizes anything; an owner rotation that keeps a deployer keeps that
+deployer's deployments. A machine that has never deployed for the org needs
+the pin first: `enclava org keyring trust --org-id ORG_UUID OWNER_PUBKEY_HEX`.
 
 `enclava unlock-status` lists every app in the organization with its lock
 state (`--app NAME` narrows it, `--json` prints the same rows for scripts):
@@ -163,7 +167,10 @@ HMAC-SHA256 over `id.timestamp.body` with the `whsec_` secret) and the body
 `{"type":"app.locked","data":{"app":"NAME"}}`. A notice only decides when to
 look: the agent attests the TEE, requires an org-signed deployment, reads the
 lock state from the TEE, and sends the password only if it is locked. After a
-failed unlock it backs off from one minute up to thirty.
+failed unlock it backs off from one minute up to thirty. Each app is watched
+on its own, so a slow unlock of one does not delay another. The password
+file is read at each unlock; the webhook secret is read once at startup, so
+restart the agent after rotating it.
 
 Anyone who can read the password file and reach the app can unlock it, so
 protect that machine like the password itself.
