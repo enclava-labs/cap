@@ -11,7 +11,7 @@ use enclava_cli::app_config::AppConfig;
 use enclava_cli::config::{self, CliPaths};
 use enclava_cli::descriptor::TrustedDeploymentExpectation;
 use enclava_cli::keys;
-use enclava_cli::tee_client::{TeeClient, TeeError};
+use enclava_cli::tee_client::{TeeClient, TeeError, VerifiedSnpLaunchIdentity};
 use enclava_engine::types::WorkloadSecurityProfile;
 use uuid::Uuid;
 
@@ -121,6 +121,13 @@ pub(crate) fn relayed_org_keyring(
 ) -> Result<enclava_cli::keyring::OrgKeyring, String> {
     use enclava_cli::keyring::{self, KeyringError};
 
+    if endpoint.signed_evidence_unavailable {
+        return Err(
+            "the platform could not load your organization's signed deployments (a platform \
+             fault, not a missing deployment); retry shortly"
+                .to_string(),
+        );
+    }
     let trusted_owner = keyring::load_trusted_owner(&org_id)
         .map_err(|error| format!("pinned org owner key is unreadable: {error}"))?
         .ok_or_else(|| {
@@ -135,10 +142,12 @@ pub(crate) fn relayed_org_keyring(
         .ok_or("the platform relayed no organization keyring")?;
     let envelope =
         keyring::verify_relayed_keyring(relayed, &trusted_owner, org_id).map_err(|_| {
-            "the organization keyring the platform relayed is not signed by the owner key \
-             trusted on this machine; if the owner key was rotated, pin the new one with \
-             `enclava org keyring trust`"
-                .to_string()
+            format!(
+                "the organization keyring the platform relayed is not signed by the owner key \
+                 trusted on this machine; if the owner key was rotated, confirm the new key \
+                 out of band and pin it with `enclava org keyring trust --org-id {org_id} \
+                 --replace <owner-pubkey-hex>`"
+            )
         })?;
     // Records the high-water mark, so a platform cannot later replay an
     // older owner-signed keyring that still lists a removed deployer.
@@ -190,6 +199,21 @@ pub(crate) fn org_signed_deployments(
     Ok(deployments)
 }
 
+/// The deployment, among those verified by [`org_signed_deployments`], that
+/// an attested TEE's verified launch identity runs.
+pub(crate) fn org_signed_launch<'a>(
+    identity: Option<&VerifiedSnpLaunchIdentity>,
+    deployments: &'a [TrustedDeploymentExpectation],
+) -> Option<&'a TrustedDeploymentExpectation> {
+    deployments.iter().find(|deployment| {
+        enclava_cli::tee_client::launch_identity_binds_deployment(
+            identity,
+            &deployment.expected_cc_init_data_hash,
+            &deployment.expected_firmware_measurement,
+        )
+    })
+}
+
 /// Refuse to continue unless the attested TEE runs one of the deployments
 /// verified by [`org_signed_deployments`]. Attestation alone proves a genuine
 /// SNP guest holds the TLS key; this proves it is this organization's
@@ -199,14 +223,7 @@ pub(crate) fn require_org_signed_launch(
     tee: &TeeClient,
     deployments: &[TrustedDeploymentExpectation],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let identity = tee.verified_launch_identity();
-    if deployments.iter().any(|deployment| {
-        enclava_cli::tee_client::launch_identity_binds_deployment(
-            identity.as_ref(),
-            &deployment.expected_cc_init_data_hash,
-            &deployment.expected_firmware_measurement,
-        )
-    }) {
+    if org_signed_launch(tee.verified_launch_identity().as_ref(), deployments).is_some() {
         return Ok(());
     }
     Err(
@@ -991,6 +1008,130 @@ mod tests {
                 .unwrap()
                 .version,
             3
+        );
+
+        // The owner key is rotated on another machine. This one still pins
+        // the old key, is told how to re-pin, and keeps its floor through
+        // the re-pin: the new owner's keyring is accepted only at or above it.
+        let rotated = refusal(&endpoint(&other_owner, 4));
+        assert!(
+            rotated.contains(&format!(
+                "enclava org keyring trust --org-id {org_id} --replace"
+            )),
+            "{rotated}"
+        );
+        assert!(
+            crate::commands::org::pin_trusted_owner(&org_id, None, &other_owner.public).is_err(),
+            "a different pin is never replaced implicitly"
+        );
+        crate::commands::org::pin_trusted_owner(&org_id, Some(&owner.public), &other_owner.public)
+            .unwrap();
+        assert!(refusal(&endpoint(&other_owner, 2)).contains("v2, older than v3"));
+        assert_eq!(
+            relayed_org_keyring(org_id, &endpoint(&other_owner, 4))
+                .unwrap()
+                .version,
+            4
+        );
+        assert!(refusal(&endpoint(&owner, 5)).contains("not signed by the owner key"));
+
+        // A platform that could not load the evidence says so, and the
+        // client reports that instead of a missing deployment.
+        let mut unavailable = endpoint(&other_owner, 4);
+        unavailable.org_keyring = None;
+        unavailable.signed_evidence_unavailable = true;
+        assert!(refusal(&unavailable).contains("a platform fault, not a missing deployment"));
+    }
+
+    /// The whole relay, as the platform sends it: an owner-signed keyring
+    /// that lists a deployer, and a descriptor that deployer signed.
+    #[test]
+    fn a_relayed_keyring_authorizes_its_deployers_deployment_for_a_matching_launch() {
+        use enclava_cli::keyring::{Member, OrgKeyring, Role, sign_keyring, store_trusted_owner};
+        use enclava_cli::keys::UserSigningKey;
+
+        let _env = crate::commands::app::tests::isolated_state_env("http://127.0.0.1:1", false);
+        let descriptor = crate::commands::app::tests::pod_groups_descriptor_fixture();
+        let org_id = descriptor.org_id;
+        let owner = UserSigningKey::generate(Uuid::new_v4());
+        let deployer = UserSigningKey::generate(Uuid::new_v4());
+        let outsider = UserSigningKey::generate(Uuid::new_v4());
+        store_trusted_owner(&org_id, &owner.public).unwrap();
+        let at = chrono::Utc::now();
+        let keyring = sign_keyring(
+            &owner,
+            OrgKeyring {
+                org_id,
+                version: 1,
+                members: [(&owner, Role::Owner), (&deployer, Role::Deployer)]
+                    .into_iter()
+                    .map(|(key, role)| Member {
+                        user_id: key.user_id,
+                        pubkey: key.public,
+                        role,
+                        added_at: at,
+                    })
+                    .collect(),
+                updated_at: at,
+            },
+        );
+        let endpoint = |signer: &UserSigningKey| -> UnlockEndpointResponse {
+            let signed =
+                enclava_cli::descriptor::sign(signer, descriptor.clone(), "cli:test".to_string());
+            serde_json::from_value(serde_json::json!({
+                "tee_url": "https://tee.example.test",
+                "unlock_endpoint": "https://tee.example.test/unlock",
+                "claim_endpoint": "https://tee.example.test/bootstrap/claim",
+                "org_keyring": {
+                    "keyring_payload": keyring.keyring,
+                    "signature": hex::encode(keyring.signature.to_bytes()),
+                },
+                "signed_deployments": [{
+                    "descriptor_payload": signed.descriptor,
+                    "descriptor_signature": hex::encode(signed.signature.to_bytes()),
+                    "descriptor_signing_key_id": "cli:test",
+                }],
+            }))
+            .unwrap()
+        };
+
+        let deployments =
+            org_signed_deployments(org_id, &descriptor.app_name, &endpoint(&deployer)).unwrap();
+        assert_eq!(
+            deployments,
+            vec![
+                enclava_cli::descriptor::trusted_deployment_expectation_from_descriptor(
+                    &descriptor
+                )
+            ]
+        );
+        // Only a TEE that launched exactly that deployment is bound to it.
+        let expected_firmware = descriptor.expected_firmware_measurement.as_bytes();
+        let mut firmware_measurement = [0u8; 48];
+        firmware_measurement[..expected_firmware.len()].copy_from_slice(expected_firmware);
+        let launched = VerifiedSnpLaunchIdentity {
+            host_data: descriptor.expected_cc_init_data_hash,
+            firmware_measurement,
+        };
+        assert_eq!(
+            org_signed_launch(Some(&launched), &deployments).map(|d| d.deploy_id.as_str()),
+            Some(descriptor.deploy_id.to_string().as_str())
+        );
+        let elsewhere = VerifiedSnpLaunchIdentity {
+            host_data: [0xee; 32],
+            ..launched
+        };
+        assert!(org_signed_launch(Some(&elsewhere), &deployments).is_none());
+        assert!(org_signed_launch(None, &deployments).is_none());
+
+        // The same descriptor signed by a key the keyring does not list is
+        // refused before the TEE is contacted.
+        let refused = org_signed_deployments(org_id, &descriptor.app_name, &endpoint(&outsider))
+            .expect_err("an unlisted signer authorizes nothing")
+            .to_string();
+        assert!(
+            refused.contains("signed by a current deployer of your organization (1 offered)"),
+            "{refused}"
         );
     }
 

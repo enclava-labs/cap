@@ -111,6 +111,8 @@ TEE's SNP launch identity. A deployer removed from the keyring no longer
 authorizes anything; an owner rotation that keeps a deployer keeps that
 deployer's deployments. A machine that has never deployed for the org needs
 the pin first: `enclava org keyring trust --org-id ORG_UUID OWNER_PUBKEY_HEX`.
+After the owner key is rotated on another machine, confirm the new key out
+of band and re-pin it with the same command plus `--replace`.
 
 For a legacy auto-mode app, run
 `enclava auto-unlock disable --app NAME --image REPO@sha256:DIGEST --password-file PATH`
