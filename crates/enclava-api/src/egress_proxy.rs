@@ -866,9 +866,10 @@ struct Admission {
 
 impl Admission {
     fn generate() -> Self {
-        use rand::RngCore;
+        use rand::Rng;
+        use rand::rng;
         let mut bytes = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        rng().fill_bytes(&mut bytes);
         Self {
             secret_hex: hex::encode(bytes),
             tenants: Arc::new(TenantBudget::default()),

@@ -3525,7 +3525,7 @@ pub(crate) async fn generate_log_key_for_app(
         });
     }
 
-    let keypair = generate_log_keypair();
+    let keypair = generate_log_keypair()?;
     write_private_log_key(&private_key_file, &keypair.private_key_base64url)?;
     let key =
         register_log_keypair(api, app_name, key_id, label, activate_for_app, &keypair).await?;

@@ -4,7 +4,8 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
 };
 use hkdf::Hkdf;
-use rand::{RngCore, rngs::OsRng};
+use rand::TryRng;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -61,6 +62,8 @@ pub enum LogEncryptionError {
     InvalidPublicKey,
     #[error("invalid log encryption private key")]
     InvalidPrivateKey,
+    #[error("os entropy unavailable: {0}")]
+    EntropyUnavailable(String),
     #[error("invalid encrypted log frame")]
     InvalidFrame,
     #[error("encrypted log frame is for another key")]
@@ -88,9 +91,13 @@ struct FrameAad<'a> {
     timestamp: &'a str,
 }
 
-pub fn generate_log_keypair() -> LogEncryptionKeyPair {
-    let private = StaticSecret::random_from_rng(OsRng);
-    log_keypair_from_private(&private)
+pub fn generate_log_keypair() -> Result<LogEncryptionKeyPair, LogEncryptionError> {
+    let mut secret = [0u8; 32];
+    SysRng
+        .try_fill_bytes(&mut secret)
+        .map_err(|err| LogEncryptionError::EntropyUnavailable(err.to_string()))?;
+    let private = StaticSecret::from(secret);
+    Ok(log_keypair_from_private(&private))
 }
 
 pub fn log_keypair_from_private_key(
@@ -166,12 +173,18 @@ pub fn encrypt_log_frame(
     let public_key = decode_fixed::<32>(&recipient.public_key_base64url)
         .map_err(|_| LogEncryptionError::InvalidPublicKey)?;
     let recipient_public = PublicKey::from(public_key);
-    let sender_private = StaticSecret::random_from_rng(OsRng);
+    let mut sender_secret = [0u8; 32];
+    SysRng
+        .try_fill_bytes(&mut sender_secret)
+        .map_err(|err| LogEncryptionError::EntropyUnavailable(err.to_string()))?;
+    let sender_private = StaticSecret::from(sender_secret);
     let sender_public = PublicKey::from(&sender_private);
     let shared = sender_private.diffie_hellman(&recipient_public);
     let sender_public_key_base64url = URL_SAFE_NO_PAD.encode(sender_public.to_bytes());
     let mut nonce = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce);
+    SysRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|err| LogEncryptionError::EntropyUnavailable(err.to_string()))?;
     let nonce_base64url = URL_SAFE_NO_PAD.encode(nonce);
     let mut frame = EncryptedLogFrame {
         version: LOG_FRAME_VERSION.to_string(),
@@ -343,7 +356,7 @@ mod tests {
 
     #[test]
     fn generated_keypair_encrypts_and_decrypts_frame() {
-        let keypair = generate_log_keypair();
+        let keypair = generate_log_keypair().expect("log keypair entropy");
         let recipient = validate_public_key(
             "logs-prod",
             &keypair.public_key_base64url,
@@ -376,7 +389,7 @@ mod tests {
 
     #[test]
     fn private_key_reconstructs_matching_public_keypair() {
-        let generated = generate_log_keypair();
+        let generated = generate_log_keypair().expect("log keypair entropy");
 
         let reconstructed = log_keypair_from_private_key(&generated.private_key_base64url).unwrap();
 
@@ -389,7 +402,7 @@ mod tests {
 
     #[test]
     fn decrypt_rejects_tampered_routing_context() {
-        let keypair = generate_log_keypair();
+        let keypair = generate_log_keypair().expect("log keypair entropy");
         let recipient = validate_public_key(
             "logs-prod",
             &keypair.public_key_base64url,
@@ -419,8 +432,8 @@ mod tests {
 
     #[test]
     fn decrypt_rejects_wrong_private_key() {
-        let keypair = generate_log_keypair();
-        let other = generate_log_keypair();
+        let keypair = generate_log_keypair().expect("log keypair entropy");
+        let other = generate_log_keypair().expect("log keypair entropy");
         let recipient = validate_public_key(
             "logs-prod",
             &keypair.public_key_base64url,
