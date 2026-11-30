@@ -114,6 +114,51 @@ the pin first: `enclava org keyring trust --org-id ORG_UUID OWNER_PUBKEY_HEX`.
 After the owner key is rotated on another machine, confirm the new key out
 of band and re-pin it with the same command plus `--replace`.
 
+### Unattended unlock
+
+`enclava unlock-agent` re-unlocks password-mode apps after a guest restart
+from a password file that stays on a machine you run. The platform never
+holds or relays the password: the agent sends it to the TEE itself, over the
+same attested, organization-bound channel as `enclava unlock`.
+
+On the machine that will run the agent:
+
+1. Put `config.toml` (`api_url = "..."`) and `credentials.toml`
+   (`api_key = "..."`, an API key with the `apps:read` scope) in the state
+   directory (`~/.enclava`, or `ENCLAVA_STATE_DIR`).
+2. Pin the org owner key. Read it on a machine that deploys for the org with
+   `xxd -p -c 32 ~/.enclava/state/ORG_UUID/owner_pubkey`, then run
+   `enclava org keyring trust --org-id ORG_UUID OWNER_PUBKEY_HEX --yes`.
+3. Start it:
+
+   ```bash
+   enclava unlock-agent \
+     --app myapp=/run/secrets/myapp-password \
+     --listen 0.0.0.0:8787 --webhook-secret-file /run/secrets/webhook-secret
+   ```
+
+The agent checks each app every `--poll-interval` seconds (default 60). A
+healthy app costs one platform request per interval, so raise the interval
+for a large fleet: the platform allows about sixty requests a minute per
+address.
+`--listen` adds a webhook receiver so a platform `app.locked` notice triggers
+the check immediately; put TLS in front of it and point the webhook at `/`.
+`GET /healthz` answers `ok`. Deliveries use the Standard Webhooks signature
+(`webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<base64>`,
+HMAC-SHA256 over `id.timestamp.body` with the `whsec_` secret) and the body
+`{"type":"app.locked","data":{"app":"NAME"}}`. A notice only decides when to
+look: the agent attests the TEE, requires an org-signed deployment, reads the
+lock state from the TEE, and sends the password only if it is locked (or in
+the `error` state a TEE latches when it could not reach its key service at
+start, which only an unlock request clears). After a
+failed unlock it backs off from one minute up to thirty. Each app is watched
+on its own, so a slow unlock of one does not delay another. The password
+file is read at each unlock; the webhook secret is read once at startup, so
+restart the agent after rotating it.
+
+Anyone who can read the password file and reach the app can unlock it, so
+protect that machine like the password itself.
+
 For a legacy auto-mode app, run
 `enclava auto-unlock disable --app NAME --image REPO@sha256:DIGEST --password-file PATH`
 from its original `enclava.toml` workspace before redeploying. This preserves the

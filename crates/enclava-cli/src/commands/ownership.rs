@@ -583,16 +583,28 @@ pub(crate) fn ownership_committed_recovery_backup_incomplete(
     .into()
 }
 
-pub async fn unlock(args: UnlockArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let app_name = resolve_app_name(&args.app)?;
-    let (api, _paths) = build_api_client()?;
-    let org_id = super::app::resolve_current_user_org(&api).await?.org_id;
-    let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
-    let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
+/// Attest the app's TEE over an SPKI-pinned channel and require it to run a
+/// deployment this organization signed. The returned client is the only one
+/// an unlock password may be sent over.
+pub(crate) async fn attest_org_bound_tee(
+    api: &ApiClient,
+    org_id: Uuid,
+    app_name: &str,
+) -> Result<TeeClient, Box<dyn std::error::Error>> {
+    let endpoint = resolve_tee_endpoint(api, app_name).await?;
+    let deployments = org_signed_deployments(org_id, app_name, &endpoint)?;
     let tee =
         TeeClient::new_for_ownership_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
     require_org_signed_launch(&tee, &deployments)?;
+    Ok(tee)
+}
+
+pub async fn unlock(args: UnlockArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let app_name = resolve_app_name(&args.app)?;
+    let (api, _paths) = build_api_client()?;
+    let org_id = super::app::resolve_current_user_org(&api).await?.org_id;
+    let tee = attest_org_bound_tee(&api, org_id, &app_name).await?;
 
     let password = secret_from_file_or_prompt(
         args.password_file.as_deref(),
@@ -609,7 +621,9 @@ pub async fn unlock(args: UnlockArgs) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-async fn wait_for_unlock_completion(tee: &TeeClient) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) async fn wait_for_unlock_completion(
+    tee: &TeeClient,
+) -> Result<(), Box<dyn std::error::Error>> {
     let deadline = Instant::now() + Duration::from_secs(300);
     loop {
         let status = tee.status_json().await?;

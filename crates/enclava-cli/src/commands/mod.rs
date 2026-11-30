@@ -11,6 +11,7 @@ pub mod org;
 pub mod ownership;
 pub mod prepare;
 pub mod template;
+pub mod unlock_agent;
 pub mod update;
 pub mod verify;
 
@@ -94,6 +95,8 @@ pub enum Command {
     Claim(ownership::ClaimArgs),
     /// Unlock storage on restart (password mode)
     Unlock(ownership::UnlockArgs),
+    /// Keep password-mode apps unlocked: re-unlock on restart from a local password file
+    UnlockAgent(unlock_agent::UnlockAgentArgs),
     /// Recover with BIP39 mnemonic (password mode)
     Recover(ownership::RecoverArgs),
     /// Change unlock password (password mode)
@@ -144,6 +147,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Domains(cmd) => domains::run(cmd).await,
         Command::Claim(args) => ownership::claim(args).await,
         Command::Unlock(args) => ownership::unlock(args).await,
+        Command::UnlockAgent(args) => unlock_agent::run(args).await,
         Command::Recover(args) => ownership::recover(args).await,
         Command::ChangePassword(args) => ownership::change_password(args).await,
         Command::AutoUnlock(cmd) => ownership::auto_unlock(cmd).await,
