@@ -119,7 +119,8 @@ pub(crate) async fn fetch_bundle(
         .get(url)
         .header(reqwest::header::ACCEPT, PROOF_BUNDLE_MEDIA_TYPE)
         .send()
-        .await?;
+        .await
+        .map_err(|error| proof_request_error(&error))?;
     if !response.status().is_success()
         || response
             .headers()
@@ -155,6 +156,63 @@ pub(crate) async fn fetch_bundle(
     Ok((body, channel_spki))
 }
 
+const UNTRUSTED_ISSUER_HINT: &str = "\nhint: the target's TLS certificate does not chain to \
+a root this machine trusts, so the proof bundle was never requested. CA validation stays on: if \
+the target is issued by a non-public CA (a test environment on Let's Encrypt staging, a private \
+PKI), trust that root on this machine first; on Linux, SSL_CERT_FILE=<PEM bundle> sets the \
+trusted roots for one run.";
+
+/// A failed proof-bundle request names its whole cause chain. reqwest's own
+/// message stops at "error sending request for url (…)", which hides whether
+/// DNS, TCP, or the TLS chain check refused — cap#458 was misread as an
+/// origin rejecting the nonce when the CLI had refused an untrusted issuer.
+fn proof_request_error(error: &reqwest::Error) -> String {
+    let mut message = error.to_string();
+    let mut untrusted_issuer = false;
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !message.ends_with(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+        untrusted_issuer |= is_untrusted_issuer(cause);
+        source = cause.source();
+    }
+    if untrusted_issuer {
+        message.push_str(UNTRUSTED_ISSUER_HINT);
+    }
+    message
+}
+
+/// An untrusted issuer: `UnknownIssuer` from webpki (Linux) and the Windows
+/// and macOS verifiers' mapped codes, `Other` for the OS trust failures they
+/// leave unmapped. Expired or wrong-name certificates are not trust-store
+/// problems and keep their cause without the hint.
+///
+/// rustls reaches the reqwest chain inside nested `io::Error`s (the
+/// connector's `Other` around tokio-rustls's `InvalidData`), and
+/// `io::Error::source()` skips the error it wraps, so unwrap them explicitly.
+fn is_untrusted_issuer(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if let Some(tls) = error.downcast_ref::<rustls::Error>() {
+            return matches!(
+                tls,
+                rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer | rustls::CertificateError::Other(_)
+                )
+            );
+        }
+        match error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+        {
+            Some(inner) => error = inner,
+            None => return false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +230,131 @@ mod tests {
         ] {
             assert!(normalize_origin(invalid).is_err());
         }
+    }
+
+    /// A TLS acceptor whose leaf (valid for 127.0.0.1) chains to a freshly
+    /// minted CA no trust store holds — the shape of a Let's Encrypt staging
+    /// tenant certificate seen from a machine that does not trust staging.
+    fn untrusted_issuer_acceptor() -> tokio_rustls::TlsAcceptor {
+        use openssl::{
+            asn1::Asn1Time,
+            bn::BigNum,
+            ec::{EcGroup, EcKey},
+            hash::MessageDigest,
+            nid::Nid,
+            pkey::{PKey, Private},
+            x509::{
+                X509, X509NameBuilder,
+                extension::{BasicConstraints, ExtendedKeyUsage, SubjectAlternativeName},
+            },
+        };
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let ca_key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let leaf_key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let mut root = X509NameBuilder::new().unwrap();
+        root.append_entry_by_text("CN", "untrusted test root")
+            .unwrap();
+        let root = root.build();
+        // `leaf_san = None` mints the self-signed root; `Some` a leaf it signs.
+        let certificate = |serial: u32, key: &PKey<Private>, leaf_san: Option<&str>| {
+            let mut builder = X509::builder().unwrap();
+            builder.set_version(2).unwrap();
+            builder
+                .set_serial_number(&BigNum::from_u32(serial).unwrap().to_asn1_integer().unwrap())
+                .unwrap();
+            builder.set_subject_name(&root).unwrap();
+            builder.set_issuer_name(&root).unwrap();
+            builder.set_pubkey(key).unwrap();
+            builder
+                .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            builder
+                .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+                .unwrap();
+            match leaf_san {
+                None => builder
+                    .append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+                    .unwrap(),
+                Some(ip) => {
+                    builder
+                        .append_extension(ExtendedKeyUsage::new().server_auth().build().unwrap())
+                        .unwrap();
+                    let san = SubjectAlternativeName::new()
+                        .ip(ip)
+                        .build(&builder.x509v3_context(None, None))
+                        .unwrap();
+                    builder.append_extension(san).unwrap();
+                }
+            }
+            builder.sign(&ca_key, MessageDigest::sha256()).unwrap();
+            builder.build()
+        };
+        let ca = certificate(1, &ca_key, None);
+        let leaf = certificate(2, &leaf_key, Some("127.0.0.1"));
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![
+                rustls::pki_types::CertificateDer::from(leaf.to_der().unwrap()),
+                rustls::pki_types::CertificateDer::from(ca.to_der().unwrap()),
+            ],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.private_key_to_pkcs8().unwrap())
+                .into(),
+        )
+        .unwrap();
+        tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config))
+    }
+
+    // cap#458: an untrusted issuer must surface as a certificate rejection
+    // with the trust remedy, not as a bare "error sending request" that reads
+    // like an origin-side failure.
+    #[tokio::test]
+    async fn untrusted_issuer_names_the_certificate_rejection_and_the_remedy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = untrusted_issuer_acceptor();
+        let server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                // The client aborts the handshake; the server side outcome is moot.
+                let _ = acceptor.accept(stream).await;
+            }
+        });
+
+        let error = fetch_bundle(&format!("https://{addr}"), &[7; 32])
+            .await
+            .unwrap_err()
+            .to_string();
+        server.abort();
+
+        assert!(
+            error.starts_with("error sending request for url (https://127.0.0.1:"),
+            "{error}"
+        );
+        assert!(error.contains("invalid peer certificate"), "{error}");
+        #[cfg(target_os = "linux")]
+        assert!(error.contains("UnknownIssuer"), "{error}");
+        assert!(error.ends_with(UNTRUSTED_ISSUER_HINT), "{error}");
+    }
+
+    #[tokio::test]
+    async fn transport_failures_keep_their_cause_without_the_trust_hint() {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+
+        let error = fetch_bundle(&format!("https://{addr}"), &[7; 32])
+            .await
+            .unwrap_err()
+            .to_string();
+
+        // The cause follows the URL instead of being dropped.
+        let (_, cause) = error.split_once("): ").expect("cause chain rendered");
+        assert!(!cause.is_empty(), "{error}");
+        assert!(!error.contains("hint:"), "{error}");
     }
 }
