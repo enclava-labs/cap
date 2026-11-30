@@ -1397,6 +1397,19 @@ pub async fn clear_tee_chip_pin(
         .begin()
         .await
         .map_err(|_| unlock_database_error())?;
+    // Match every hosted authority writer's global lock order (the
+    // commit_unlock_mode_transition family): org entitlement lane, org
+    // signing authority lane, THEN the membership row, THEN the app lane.
+    // Taking the membership row before the org lanes would invert against
+    // the signer rotation family, which holds the app lane while waiting
+    // for the membership row — PostgreSQL would abort one of the two
+    // transactions as a deadlock.
+    crate::entitlements::lock_org_entitlement_lane(&mut tx, app.org_id)
+        .await
+        .map_err(|_| unlock_database_error())?;
+    crate::signing_service::lock_org_signing_authority_lane(&mut tx, app.org_id)
+        .await
+        .map_err(|_| unlock_database_error())?;
     // Re-check the owner role inside the delete transaction (the commit
     // family's pattern): a membership removal that lands after the request
     // authenticated must not be able to clear the pin with a cached role.
