@@ -654,9 +654,17 @@ mod tests {
             let mut stalled = Vec::new();
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = vec![0u8; 4096];
-                let read = stream.read(&mut request).await.unwrap_or(0);
-                let request_line = String::from_utf8_lossy(&request[..read])
+                // Read the whole header block: one `read` may return only
+                // part of the request line.
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(read) if read > 0 => request.extend_from_slice(&chunk[..read]),
+                        _ => break,
+                    }
+                }
+                let request_line = String::from_utf8_lossy(&request)
                     .lines()
                     .next()
                     .unwrap_or_default()
