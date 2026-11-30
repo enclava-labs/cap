@@ -4,8 +4,8 @@ use super::{
     delete_tenant_namespace_with_timeouts, derive_identity, egress_allowlist_host_audit_reasons,
     issue_signer_rotation_token_route, list_apps, post_workload_teardown,
     request_workload_teardown, requires_workload_teardown, rotate_signer,
-    validate_egress_allowlist, validate_egress_mode, workload_teardown_http_failure,
-    workload_teardown_instance_id,
+    teardown_live_pod_failure, validate_egress_allowlist, validate_egress_mode,
+    workload_teardown_http_failure, workload_teardown_instance_id,
 };
 use crate::auth::jwt::SignerRotationTokenInput;
 use crate::auth::middleware::{AuthContext, ManagementOrigin};
@@ -787,6 +787,34 @@ async fn locked_running_workload_teardown_http_status_fails_destroy() {
     assert!(!diagnostics.contains("secret-namespace-sentinel"));
     assert!(!diagnostics.contains("secret-teardown-host.invalid"));
     assert!(!diagnostics.contains(&url));
+}
+
+#[test]
+fn teardown_live_pod_unavailable_body_is_untouched_by_the_probe_cause() {
+    // tom-h's D2: the 403's status class rides the WARN line only. The wire
+    // answer stays byte-identical to the pre-change refusal — same 502, same
+    // {"error": "app_delete_teardown_live_pod_unavailable"} body — because
+    // the stop-signal code set is closed on its consumers.
+    let app_id = uuid::Uuid::new_v4();
+    let (logs, guard) = captured_warn_logs();
+    let (status, Json(body)) = teardown_live_pod_failure(
+        app_id,
+        crate::kbs::TeardownLivePodError::KubernetesUnavailable {
+            cause: crate::kbs::KubeProbeCause::Forbidden,
+        },
+    );
+    drop(guard);
+
+    assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        serde_json::to_string(&body).expect("delete error response serializes"),
+        r#"{"error":"app_delete_teardown_live_pod_unavailable"}"#
+    );
+    let diagnostics = captured_log_text(&logs);
+    assert!(
+        diagnostics.contains("kube_cause") && diagnostics.contains("forbidden"),
+        "the refusal WARN names the kube read's status class: {diagnostics}"
+    );
 }
 
 #[test]
@@ -3879,6 +3907,7 @@ async fn non_running_app_with_seed_evidence_requires_teardown_on_destroy() {
     let fresh_app_id = uuid::Uuid::new_v4();
     let app_suffix = fresh_app_id.simple().to_string();
     let app_name = format!("seed-nv-{}", &app_suffix[..8]);
+    let fresh_domain = format!("{}-nv.example.test", &app_suffix[..8]);
     sqlx::query(
         "INSERT INTO apps (
              id, org_id, name, namespace, instance_id, tenant_id,
@@ -3894,7 +3923,7 @@ async fn non_running_app_with_seed_evidence_requires_teardown_on_destroy() {
     .bind(&app_name)
     .bind(format!("cap-{}", &app_suffix[..8]))
     .bind(&app_suffix)
-    .bind(format!("{}-nv.example.test", &app_suffix[..8]))
+    .bind(&fresh_domain)
     .bind(format!("{}-nv.tee.example.test", &app_suffix[..8]))
     .execute(&pool)
     .await
@@ -3913,6 +3942,24 @@ async fn non_running_app_with_seed_evidence_requires_teardown_on_destroy() {
         teardown_state(fresh_app_id).await,
         (false, None),
         "never-deployed apps keep teardown_required=false"
+    );
+    // The stranded DNS fence reconciler (cap#438) resolves a fence's owning
+    // app by `operation_id`. Its own fixtures stage that shape by hand, so
+    // pin it on the real route: a destroy that stops at a provider step
+    // leaves its hostname fence owned as `app_delete` with the app id.
+    let dns_fence_owner: (Option<String>, Option<uuid::Uuid>) = sqlx::query_as(
+        "SELECT operation_kind, operation_id
+           FROM external_resource_mutation_leases
+          WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+    )
+    .bind(&fresh_domain)
+    .fetch_one(&pool)
+    .await
+    .expect("read the destroy's dns_hostname fence");
+    assert_eq!(
+        dns_fence_owner,
+        (Some("app_delete".to_string()), Some(fresh_app_id)),
+        "the delete route must claim its DNS fences as app_delete with the app id"
     );
 
     crate::test_support::drop_isolated_database("cap_seed_evidence_delete", pool).await;

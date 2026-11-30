@@ -341,6 +341,47 @@ impl AppMutationLease {
         Ok(())
     }
 
+    /// Arm the `dns_hostname` pre-arm and hand back a cancellation guard
+    /// (cap#438). The delete flow must keep the fences infinite while the
+    /// Cloudflare call is genuinely in flight (there is no conditional
+    /// delete), but a request dropped mid-call runs no error path: without
+    /// this guard the infinity outlives the request forever and every retry
+    /// fails `claim()` with `Busy`. The guard only ever BOUNDS the exact
+    /// rows it armed -- to the ordinary reclaim quarantine -- and only while
+    /// they are still the caller's token+generation; it never releases them.
+    /// Callers disarm once they take explicit responsibility (released, or
+    /// deliberately retained for the reconciler).
+    pub async fn arm_dns_scope_cancel_safe(
+        &self,
+        resource_scope: &str,
+    ) -> Result<ArmedDnsFenceGuard, MutationLeaseError> {
+        let resources: Vec<ClaimedResource> = self
+            .resources
+            .iter()
+            .filter(|resource| resource.fence.scope == resource_scope)
+            .cloned()
+            .collect();
+        // Created before the commit so a future dropped inside the commit
+        // still leaves a bounded fallback: the guard's UPDATE matches only
+        // `reclaim_after='infinity'`, so it is a no-op if the arm never
+        // landed.
+        let guard = ArmedDnsFenceGuard {
+            pool: self.pool.clone(),
+            token: self.token,
+            resources,
+            runtime: tokio::runtime::Handle::current(),
+            disarmed: false,
+        };
+        let mut tx = self.pool.begin().await?;
+        let retained =
+            poison_resource_scope(&mut tx, self.token, &self.resources, resource_scope).await?;
+        if retained == 0 {
+            return Err(MutationLeaseError::Lost);
+        }
+        tx.commit().await?;
+        Ok(guard)
+    }
+
     /// cap#422 R2 (review T1): on a renewal-loss arm the claimed rows stay
     /// quarantined until `reclaim_after` by design -- but a CROSS-APP
     /// fence (the global `edge_config`) blocks unrelated apps' deployment
@@ -624,6 +665,93 @@ impl Drop for AppMutationLease {
     fn drop(&mut self) {
         self.stop_heartbeat();
     }
+}
+
+/// Cancellation fallback for a committed `dns_hostname` infinity pre-arm
+/// (cap#438). Held by the app-delete flow from before the arm commits until
+/// the caller explicitly disarms it. A dropped request future runs no error
+/// path, so without this the fence stays infinite forever and every retry
+/// fails `claim()` with `Busy`. Drop bounds the exact rows this guard armed
+/// back to the ordinary reclaim quarantine -- never releases them -- and
+/// only while they are still the owner's token+generation.
+pub struct ArmedDnsFenceGuard {
+    pool: PgPool,
+    token: Uuid,
+    resources: Vec<ClaimedResource>,
+    runtime: tokio::runtime::Handle,
+    disarmed: bool,
+}
+
+impl ArmedDnsFenceGuard {
+    /// The caller has taken responsibility for these fences: released them,
+    /// or deliberately retained them for the reconciler. Do not bound.
+    pub fn disarm(mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for ArmedDnsFenceGuard {
+    fn drop(&mut self) {
+        if self.disarmed || self.resources.is_empty() {
+            return;
+        }
+        let pool = self.pool.clone();
+        let token = self.token;
+        let resources = std::mem::take(&mut self.resources);
+        // Captured when the guard was created (inside the request's runtime):
+        // Drop can run after the future's poll context is gone, and
+        // Handle::current() would panic there.
+        self.runtime.spawn(async move {
+            match bound_dns_fences_after_cancel(&pool, token, &resources).await {
+                Ok(bounded) if bounded > 0 => tracing::warn!(
+                    bounded,
+                    "cancelled app delete: bounded pre-armed DNS fences to the reclaim quarantine"
+                ),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(
+                    error = %error,
+                    error_code = "dns_fence_cancel_bound_failed",
+                    "cancelled app delete: could not bound pre-armed DNS fences; the reconciler must release them"
+                ),
+            }
+        });
+    }
+}
+
+/// Bound (never clear) the guard's fenced rows: a still-infinite row owned by
+/// this exact token+generation becomes claimable again after the ordinary
+/// quarantine, which is the same fail-closed outcome as an ordinary cancelled
+/// provider call.
+async fn bound_dns_fences_after_cancel(
+    pool: &PgPool,
+    token: Uuid,
+    resources: &[ClaimedResource],
+) -> Result<u64, MutationLeaseError> {
+    let mut tx = pool.begin().await?;
+    let mut bounded = 0_u64;
+    for resource in resources {
+        let result = sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET reclaim_after = clock_timestamp()
+                        + ($5::bigint * interval '1 second'),
+                    updated_at = clock_timestamp()
+              WHERE resource_scope = $1
+                AND resource_key = $2
+                AND owner_token = $3
+                AND generation = $4
+                AND reclaim_after = 'infinity'::timestamptz",
+        )
+        .bind(&resource.fence.scope)
+        .bind(&resource.fence.key)
+        .bind(token)
+        .bind(resource.generation)
+        .bind(RECLAIM_QUARANTINE_SECONDS)
+        .execute(&mut *tx)
+        .await?;
+        bounded += result.rows_affected();
+    }
+    tx.commit().await?;
+    Ok(bounded)
 }
 
 /// A provider-resource owner not tied to a live app row.  This is used by
@@ -1398,6 +1526,72 @@ pub(crate) const CUSTOM_DOMAIN_SET_OPERATION: &str = "custom_domain_set";
 /// This is also the repair for apps wedged by the old behavior: once this
 /// ships, their expired fences are bounded on the next reconciler tick
 /// without manual database action.
+/// The non-delete `dns_hostname` operation kinds whose stranded fences
+/// [`reconcile_stranded_non_delete_dns_fences`] repairs: the app-create arm
+/// (`routes/apps.rs`), the deployment-setup arm, and the deployment-cleanup
+/// arm. Shared by the loop and its tests so the closed list cannot drift.
+/// `app_delete` is deliberately absent: a delete fence resolves only through
+/// #440's provider-level re-issue sweep (a late destructive DNS delete must
+/// never time-reclaim into a new owner's records). A future operation kind
+/// that arms a `dns_hostname` fence outside app delete must opt in here
+/// deliberately — and only if its provider call is an idempotent ensure
+/// like `ensure_dns_pair`, never a destructive delete.
+pub(crate) const DNS_HOSTNAME_RECLAIMABLE_OPERATION_KINDS: &[&str] =
+    &["app_create_dns", "deployment_setup", "deployment_cleanup"];
+
+/// Bound non-delete `dns_hostname` fences whose owner is gone (cap#442).
+///
+/// Three sites arm `dns_hostname` fences to `reclaim_after = 'infinity'`
+/// outside app delete: the create flow's pre-provider arm, the setup job's
+/// arm, and the cleanup job's arm. A dropped request or a dead worker
+/// leaves the row at infinity, and each site's deliberate fail-closed
+/// error path RETAINS to infinity too — while `claim()` only reclaims
+/// rows whose `reclaim_after` has elapsed, so an infinite row wedges the
+/// hostname (and the job's own retry loop) until manual database action.
+/// `#440`'s sweep covers only `app_delete` rows, and every other repair
+/// loop selects `kubernetes_namespace`.
+///
+/// This loop is the sibling of [`reconcile_orphaned_custom_domain_fences`]
+/// for those three kinds: it selects rows whose fence clock has lapsed and
+/// whose owner lease is not live (the same NOT EXISTS guard), and bounds
+/// `reclaim_after` to the ordinary reclaim quarantine — never clears the
+/// row: owner token, generation, and operation stay, so the next `claim()`
+/// takes over the generation CAS. The statement's own WHERE is the
+/// compare-and-swap: a row is selected once. The bound is authoritative
+/// because all three kinds only ever issue `ensure_dns_pair` — an
+/// idempotent, non-destructive ensure — so after the lease expiry plus
+/// the quarantine window no provider request of the dead owner is pending
+/// (the same margin the crate's quarantine gives a cancelled Kubernetes
+/// call and #440's cancel guard gives a cancelled delete).
+///
+/// Pure database work: it shares the `"orphan-lease-repair"` tick with the
+/// other two loops and never needs its own task.
+pub async fn reconcile_stranded_non_delete_dns_fences(
+    pool: &PgPool,
+) -> Result<u64, MutationLeaseError> {
+    let resources = sqlx::query(
+        "UPDATE external_resource_mutation_leases AS resource
+            SET reclaim_after = GREATEST(resource.locked_until, clock_timestamp())
+                    + ($1::bigint * interval '1 second'),
+                updated_at = clock_timestamp()
+          WHERE resource.resource_scope = 'dns_hostname'
+            AND resource.operation_kind = ANY($2::text[])
+            AND resource.reclaim_after = 'infinity'::timestamptz
+            AND resource.locked_until <= clock_timestamp()
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM app_mutation_leases AS app
+                 WHERE app.owner_token = resource.owner_token
+                   AND app.locked_until > clock_timestamp()
+            )",
+    )
+    .bind(RECLAIM_QUARANTINE_SECONDS)
+    .bind(DNS_HOSTNAME_RECLAIMABLE_OPERATION_KINDS.to_vec())
+    .execute(pool)
+    .await?;
+    Ok(resources.rows_affected())
+}
+
 pub async fn reconcile_orphaned_custom_domain_fences(
     pool: &PgPool,
 ) -> Result<u64, MutationLeaseError> {
@@ -1422,6 +1616,132 @@ pub async fn reconcile_orphaned_custom_domain_fences(
     .execute(pool)
     .await?;
     Ok(resources.rows_affected())
+}
+
+/// Periodic repair for stranded app-delete DNS fences (cap#438).
+///
+/// A delete request cancelled between the infinity pre-arm and the release
+/// leaves the app's `dns_hostname` fences owned with no reclaim deadline.
+/// Every later destroy then fails `claim()` with `Busy`, so no request can
+/// ever reach the release that would clear them. This sweep resolves the
+/// owning app by the fence's immutable `operation_id` (never by hostname: a
+/// replacement app can reuse the name after the original destroy finished)
+/// and re-issues the idempotent app-scoped DNS delete for an app that is
+/// still `deleting`, then CAS-releases the exact row. A vanished app row needs
+/// no provider work -- its records are unreachable and a same-name replacement
+/// is never touched. A live app is never touched either: its records are not
+/// ours to delete. The sweep re-issues only the app-scoped delete; provider
+/// records with no local `dns_records` row (a lost create response) are removed
+/// by the retried destroy's `delete_managed_dns_pair_by_hostname` call, which is
+/// also the only path that can complete the deletion this fence blocks. An
+/// app_delete fence is only selected once its owner's lease has expired; a live
+/// owner still renews `locked_until` and is left alone.
+pub async fn release_stranded_dns_delete_fences(
+    state: &AppState,
+) -> Result<u64, MutationLeaseError> {
+    let dns = state.dns.clone();
+    let db = state.db.clone();
+    let http_client = state.http_client.clone();
+    release_stranded_dns_delete_fences_with(&state.db, dns.is_some(), move |app_id| {
+        let db = db.clone();
+        let http_client = http_client.clone();
+        let dns = dns.clone();
+        async move {
+            crate::dns::delete_all_dns_records_for_app(&db, &http_client, dns.as_ref(), app_id)
+                .await
+        }
+    })
+    .await
+}
+
+async fn release_stranded_dns_delete_fences_with<F, Fut>(
+    pool: &PgPool,
+    dns_configured: bool,
+    delete_dns: F,
+) -> Result<u64, MutationLeaseError>
+where
+    F: Fn(Uuid) -> Fut,
+    Fut: Future<Output = Result<(), crate::dns::DnsError>>,
+{
+    if !dns_configured {
+        // The delete flow only arms this scope when DNS is configured. With
+        // no provider client there is no app-scoped delete to re-issue, so
+        // leave the fences for an operator rather than releasing a scope we
+        // cannot reconcile.
+        return Ok(0);
+    }
+    let stranded: Vec<(String, Uuid, i64, Uuid)> = sqlx::query_as(
+        "SELECT resource_key, owner_token, generation, operation_id
+           FROM external_resource_mutation_leases
+          WHERE resource_scope = 'dns_hostname'
+            AND reclaim_after = 'infinity'::timestamptz
+            AND owner_token IS NOT NULL
+            AND operation_kind = 'app_delete'
+            AND operation_id IS NOT NULL
+            AND locked_until <= clock_timestamp()
+          ORDER BY random()
+          LIMIT 20",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut released = 0_u64;
+    for (hostname, owner_token, generation, operation_id) in stranded {
+        // Resolve the app by the fence's immutable operation id, never by
+        // hostname: after the original destroy finished, a replacement app can
+        // claim the same name, and an app-scoped DNS delete against that
+        // replacement would remove records this fence never owned. A missing
+        // original row means the fence's owner is gone: release the fence
+        // without any provider work.
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status::text FROM apps WHERE id = $1")
+                .bind(operation_id)
+                .fetch_optional(pool)
+                .await?;
+        match status.as_deref() {
+            None => {}
+            Some("deleting") => {
+                if let Err(error) = delete_dns(operation_id).await {
+                    tracing::warn!(
+                        hostname = %hostname,
+                        error = %error,
+                        error_code = "stranded_dns_fence_delete_failed",
+                        "stranded DNS fence: app-scoped DNS delete failed; retaining the fence"
+                    );
+                    continue;
+                }
+            }
+            Some(_) => continue,
+        }
+        // Exactly-once CAS on the observed owner: a fence another request
+        // reclaimed first is not ours to touch.
+        let result = sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET owner_token = NULL,
+                    operation_kind = NULL,
+                    operation_id = NULL,
+                    locked_until = NULL,
+                    reclaim_after = NULL,
+                    updated_at = clock_timestamp()
+              WHERE resource_scope = 'dns_hostname'
+                AND resource_key = $1
+                AND owner_token = $2
+                AND generation = $3
+                AND reclaim_after = 'infinity'::timestamptz",
+        )
+        .bind(&hostname)
+        .bind(owner_token)
+        .bind(generation)
+        .execute(pool)
+        .await?;
+        if result.rows_affected() == 1 {
+            released += 1;
+            tracing::info!(
+                hostname = %hostname,
+                "released stranded dns_hostname delete fence after reconciliation"
+            );
+        }
+    }
+    Ok(released)
 }
 
 /// Release retained-namespace fences whose Kubernetes namespace has since
@@ -2495,6 +2815,324 @@ pub(crate) mod tests {
         state.side_effect_admission = crate::state::side_effect_admission_for_pool(&pool);
         state.db = pool;
         state
+    }
+
+    async fn dns_fence_is_infinite(pool: &PgPool, hostname: &str) -> bool {
+        sqlx::query_scalar(
+            "SELECT reclaim_after = 'infinity'::timestamptz
+               FROM external_resource_mutation_leases
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(hostname)
+        .fetch_one(pool)
+        .await
+        .expect("dns fence row")
+    }
+
+    async fn dns_fence_owner(pool: &PgPool, hostname: &str) -> Option<Uuid> {
+        sqlx::query_scalar(
+            "SELECT owner_token
+               FROM external_resource_mutation_leases
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(hostname)
+        .fetch_one(pool)
+        .await
+        .expect("dns fence row")
+    }
+
+    /// Stage what a cancelled-or-crashed app delete leaves behind (cap#438):
+    /// a `dns_hostname` fence armed to `reclaim_after='infinity'` under
+    /// `operation_kind='app_delete'` with every renewable deadline elapsed.
+    /// Goes through the production `claim` + arm path (the same call shape as
+    /// `delete_app_before`) and asserts the arm recorded the owning app id --
+    /// the reconciler resolves by it.
+    async fn poison_app_delete_dns_fence(pool: &PgPool, hostname: &str, app_id: Uuid) -> Uuid {
+        let state = state_with_pool(pool.clone());
+        let delete = claim(
+            &state,
+            app_id,
+            "app_delete",
+            app_id,
+            true,
+            vec![ResourceFence::dns(hostname)],
+        )
+        .await
+        .expect("claim app delete dns fence");
+        let owner_token = delete.token;
+        delete
+            .arm_resource_scope_until_reconciled("dns_hostname")
+            .await
+            .expect("arm app delete dns fence");
+        drop(delete);
+        let stored: Uuid = sqlx::query_scalar(
+            "SELECT operation_id
+               FROM external_resource_mutation_leases
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(hostname)
+        .fetch_one(pool)
+        .await
+        .expect("dns fence operation id");
+        assert_eq!(
+            stored, app_id,
+            "an app_delete claim must record the owning app id as operation_id"
+        );
+        sqlx::query(
+            "UPDATE app_mutation_leases
+                SET locked_until = clock_timestamp() - interval '5 minutes'
+              WHERE app_id = $1",
+        )
+        .bind(app_id)
+        .execute(pool)
+        .await
+        .expect("expire app-delete owner deadline");
+        sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET locked_until = clock_timestamp() - interval '5 minutes'
+              WHERE owner_token = $1",
+        )
+        .bind(owner_token)
+        .execute(pool)
+        .await
+        .expect("expire dns fence owner deadline");
+        owner_token
+    }
+
+    #[tokio::test]
+    async fn cancelled_dns_arm_guard_bounds_the_infinity_fence() {
+        let pool = database_test_pool(2).await;
+        let hostname = format!("cancel-guard-{}.example.test", Uuid::new_v4().simple());
+        let (_, app_id) = insert_app(&pool, &hostname).await;
+        let state = Arc::new(state_with_pool(pool.clone()));
+        let lease = claim(
+            &state,
+            app_id,
+            "app_delete",
+            Uuid::new_v4(),
+            true,
+            vec![ResourceFence::dns(&hostname)],
+        )
+        .await
+        .expect("claim delete lane");
+        let guard = lease
+            .arm_dns_scope_cancel_safe("dns_hostname")
+            .await
+            .expect("arm dns fences");
+        assert!(
+            dns_fence_is_infinite(&pool, &hostname).await,
+            "the pre-arm must stay infinite while the provider call is in flight"
+        );
+        // Dropping the guard is the cancellation path: no error return runs.
+        drop(guard);
+        let mut bounded = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if !dns_fence_is_infinite(&pool, &hostname).await {
+                bounded = true;
+                break;
+            }
+        }
+        assert!(
+            bounded,
+            "a dropped delete future must bound its pre-armed DNS fences"
+        );
+    }
+
+    #[tokio::test]
+    async fn disarmed_dns_arm_guard_keeps_the_infinity_fence() {
+        let pool = database_test_pool(2).await;
+        let hostname = format!("disarm-guard-{}.example.test", Uuid::new_v4().simple());
+        let (_, app_id) = insert_app(&pool, &hostname).await;
+        let state = Arc::new(state_with_pool(pool.clone()));
+        let lease = claim(
+            &state,
+            app_id,
+            "app_delete",
+            Uuid::new_v4(),
+            true,
+            vec![ResourceFence::dns(&hostname)],
+        )
+        .await
+        .expect("claim delete lane");
+        let guard = lease
+            .arm_dns_scope_cancel_safe("dns_hostname")
+            .await
+            .expect("arm dns fences");
+        guard.disarm();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            dns_fence_is_infinite(&pool, &hostname).await,
+            "an explicit retain keeps the fence infinite for the reconciler"
+        );
+        sqlx::query(
+            "DELETE FROM external_resource_mutation_leases
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(&hostname)
+        .execute(&pool)
+        .await
+        .expect("clean the retained dns fence");
+    }
+
+    #[tokio::test]
+    async fn stranded_dns_fence_reconciler_releases_deleting_app_after_dns_delete() {
+        let pool = database_test_pool(2).await;
+        let (_, app_id) = insert_app(&pool, "stranded-deleting.example.test").await;
+        sqlx::query("UPDATE apps SET status = 'deleting' WHERE id = $1")
+            .bind(app_id)
+            .execute(&pool)
+            .await
+            .expect("mark app deleting");
+        poison_app_delete_dns_fence(&pool, "stranded-deleting.example.test", app_id).await;
+        let deleted = Arc::new(Mutex::new(Vec::<Uuid>::new()));
+        let sink = deleted.clone();
+        let released = release_stranded_dns_delete_fences_with(&pool, true, move |app_id| {
+            let sink = sink.clone();
+            async move {
+                sink.lock().await.push(app_id);
+                Ok(())
+            }
+        })
+        .await
+        .expect("reconcile stranded fences");
+        assert!(released >= 1);
+        assert!(
+            deleted.lock().await.contains(&app_id),
+            "the fence's own app is the one passed to the DNS delete"
+        );
+        assert_eq!(
+            dns_fence_owner(&pool, "stranded-deleting.example.test").await,
+            None,
+            "the exact fence must be released after the app-scoped DNS delete succeeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn stranded_dns_fence_reconciler_never_deletes_a_replacement_apps_records() {
+        let pool = database_test_pool(2).await;
+        let hostname = format!(
+            "stranded-replacement-{}.example.test",
+            Uuid::new_v4().simple()
+        );
+        // The original owner of the stale fence is gone; a replacement app now
+        // owns the hostname and is itself deleting. Resolving by hostname would
+        // pass the replacement to the app-scoped DNS delete and remove records
+        // the old fence never owned.
+        let (_, original_id) = insert_app(&pool, &hostname).await;
+        poison_app_delete_dns_fence(&pool, &hostname, original_id).await;
+        sqlx::query("DELETE FROM apps WHERE id = $1")
+            .bind(original_id)
+            .execute(&pool)
+            .await
+            .expect("remove the original app row");
+        let (_, replacement_id) = insert_app(&pool, &hostname).await;
+        sqlx::query("UPDATE apps SET status = 'deleting' WHERE id = $1")
+            .bind(replacement_id)
+            .execute(&pool)
+            .await
+            .expect("mark replacement deleting");
+        let deleted = Arc::new(Mutex::new(Vec::<Uuid>::new()));
+        let sink = deleted.clone();
+        release_stranded_dns_delete_fences_with(&pool, true, move |app_id| {
+            let sink = sink.clone();
+            async move {
+                sink.lock().await.push(app_id);
+                Ok(())
+            }
+        })
+        .await
+        .expect("reconcile stranded fences");
+        assert!(
+            !deleted.lock().await.contains(&replacement_id),
+            "a replacement app reusing the hostname must never be passed to the DNS delete"
+        );
+        assert_eq!(
+            dns_fence_owner(&pool, &hostname).await,
+            None,
+            "the stale fence of the vanished original app is released without provider work"
+        );
+    }
+
+    #[tokio::test]
+    async fn stranded_dns_fence_reconciler_releases_vanished_app() {
+        let pool = database_test_pool(2).await;
+        let hostname = "stranded-vanished.example.test";
+        let (_, vanished_id) = insert_app(&pool, hostname).await;
+        poison_app_delete_dns_fence(&pool, hostname, vanished_id).await;
+        sqlx::query("DELETE FROM apps WHERE id = $1")
+            .bind(vanished_id)
+            .execute(&pool)
+            .await
+            .expect("remove the vanished app row");
+        release_stranded_dns_delete_fences_with(&pool, true, |_| async { Ok(()) })
+            .await
+            .expect("reconcile stranded fences");
+        assert_eq!(
+            dns_fence_owner(&pool, hostname).await,
+            None,
+            "no app row means no live owner of the hostname"
+        );
+    }
+
+    #[tokio::test]
+    async fn stranded_dns_fence_reconciler_never_touches_live_app() {
+        let pool = database_test_pool(2).await;
+        // Unique per run: the live-app path intentionally leaves its infinity
+        // fence behind, so a fixed hostname would make a second run against the
+        // same database fail claim() with Busy.
+        let hostname = format!("stranded-live-{}.example.test", Uuid::new_v4().simple());
+        let (_, app_id) = insert_app(&pool, &hostname).await;
+        let owner = poison_app_delete_dns_fence(&pool, &hostname, app_id).await;
+        release_stranded_dns_delete_fences_with(&pool, true, |_| async { Ok(()) })
+            .await
+            .expect("reconcile stranded fences");
+        assert_eq!(
+            dns_fence_owner(&pool, &hostname).await,
+            Some(owner),
+            "a live app's DNS records are not ours to delete"
+        );
+        sqlx::query(
+            "DELETE FROM external_resource_mutation_leases
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(&hostname)
+        .execute(&pool)
+        .await
+        .expect("clean the retained dns fence");
+    }
+
+    #[tokio::test]
+    async fn stranded_dns_fence_reconciler_retains_on_dns_delete_error() {
+        let pool = database_test_pool(2).await;
+        // Unique per run: the retain path leaves its infinity fence behind by
+        // design, so a fixed hostname would make a second run fail claim().
+        let hostname = format!("stranded-error-{}.example.test", Uuid::new_v4().simple());
+        let (_, app_id) = insert_app(&pool, &hostname).await;
+        sqlx::query("UPDATE apps SET status = 'deleting' WHERE id = $1")
+            .bind(app_id)
+            .execute(&pool)
+            .await
+            .expect("mark app deleting");
+        let owner = poison_app_delete_dns_fence(&pool, &hostname, app_id).await;
+        release_stranded_dns_delete_fences_with(&pool, true, |_| async {
+            Err(crate::dns::DnsError::NotConfigured)
+        })
+        .await
+        .expect("reconcile stranded fences");
+        assert_eq!(
+            dns_fence_owner(&pool, &hostname).await,
+            Some(owner),
+            "a failed provider delete must keep the fence for the next pass"
+        );
+        sqlx::query(
+            "DELETE FROM external_resource_mutation_leases
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(&hostname)
+        .execute(&pool)
+        .await
+        .expect("clean the retained dns fence");
     }
 
     #[tokio::test]
@@ -4927,6 +5565,404 @@ pub(crate) mod tests {
             other_still_infinite, 1,
             "the retained deployment marker kind is untouched by the custom-domain reconciler"
         );
+    }
+
+    // cap#442: the non-delete dns_hostname bounded-reclaim loop
+    // (reconcile_stranded_non_delete_dns_fences) — staged through the
+    // production claim + arm paths, asserted through the real claim().
+
+    #[tokio::test]
+    async fn stranded_create_dns_fence_bounded_only_after_expiry_and_reclaimable() {
+        // Decision 4a: a dead owner's app_create_dns fence stays infinite
+        // while its lease is live, is bounded on the first tick after
+        // expiry, and a second app's real claim() on the same hostname
+        // succeeds only after the quarantine elapses.
+        let pool = database_test_pool(2).await;
+        let hostname = format!(
+            "create-strand-{}.example.test",
+            uuid::Uuid::new_v4().simple()
+        );
+        let (_org_id, app_id) = insert_app(&pool, &hostname).await;
+        let state = std::sync::Arc::new(state_with_pool(pool.clone()));
+        let dead = claim(
+            &state,
+            app_id,
+            "app_create_dns",
+            app_id,
+            false,
+            vec![ResourceFence::dns(&hostname)],
+        )
+        .await
+        .expect("claim the create dns fence");
+        dead.arm_resource_scope_until_reconciled("dns_hostname")
+            .await
+            .expect("arm the create dns fence");
+        let owner_token = dead.token;
+        drop(dead);
+
+        // While the owner lease is LIVE, the loop must not touch the fence.
+        let repaired = reconcile_stranded_non_delete_dns_fences(&pool)
+            .await
+            .expect("reconciler run with a live owner");
+        assert_eq!(repaired, 0, "a live owner's fence is never bounded");
+        assert!(
+            dns_fence_is_infinite(&pool, &hostname).await,
+            "precondition: the create fence is still infinite"
+        );
+
+        // The owner dies: both clocks lapse together (renew keeps the app
+        // lease and the fence in one transaction).
+        for table in ["app_mutation_leases", "external_resource_mutation_leases"] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET locked_until = clock_timestamp() - interval '1 second' WHERE owner_token = $1"
+            ))
+            .bind(owner_token)
+            .execute(&pool)
+            .await
+            .expect("expire the dead owner's rows");
+        }
+        let repaired = reconcile_stranded_non_delete_dns_fences(&pool)
+            .await
+            .expect("reconciler run after expiry");
+        assert_eq!(repaired, 1, "the dead owner's create fence is bounded");
+        assert!(
+            !dns_fence_is_infinite(&pool, &hostname).await,
+            "the fence is no longer infinite"
+        );
+        // Bounded, never cleared: the owner token and operation stay, so
+        // the next claim takes over the generation CAS.
+        assert_eq!(
+            dns_fence_owner(&pool, &hostname).await,
+            Some(owner_token),
+            "the row keeps its owner token — the bound is a deadline, not a clear"
+        );
+
+        // A second app's REAL create claim on the same hostname: Busy until
+        // the quarantine elapses, then it succeeds.
+        let (_org_two, app_two) = insert_app(&pool, "create-strand-second.example.test").await;
+        let state_two = std::sync::Arc::new(state_with_pool(pool.clone()));
+        let busy = claim(
+            &state_two,
+            app_two,
+            "app_create_dns",
+            app_two,
+            false,
+            vec![ResourceFence::dns(&hostname)],
+        )
+        .await;
+        assert!(
+            matches!(busy, Err(MutationLeaseError::Busy)),
+            "inside the quarantine window the hostname is still fenced: {busy:?}"
+        );
+        // Quarantine elapses (simulated time travel on the deadline only).
+        sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET reclaim_after = clock_timestamp() - interval '1 second'
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(&hostname)
+        .execute(&pool)
+        .await
+        .expect("advance the quarantine deadline");
+        let replacement = claim(
+            &state_two,
+            app_two,
+            "app_create_dns",
+            app_two,
+            false,
+            vec![ResourceFence::dns(&hostname)],
+        )
+        .await
+        .expect("the replacement create claim succeeds after the quarantine");
+        replacement
+            .finish()
+            .await
+            .expect("finish the replacement claim");
+    }
+
+    #[tokio::test]
+    async fn stranded_worker_dns_fences_are_bounded_per_kind() {
+        // Decision 4b (the fence-level half): a dead setup job's and a dead
+        // cleanup job's dns_hostname fences — operation_id = deployment id,
+        // exactly as the job runners claim them — are both bounded by the
+        // one loop. The retry-consumer halves live in the
+        // deployment_jobs tests.
+        let pool = database_test_pool(2).await;
+        for (kind, label) in [
+            ("deployment_setup", "setup"),
+            ("deployment_cleanup", "cleanup"),
+        ] {
+            let hostname = format!(
+                "{label}-strand-{}.example.test",
+                uuid::Uuid::new_v4().simple()
+            );
+            let (_org_id, app_id) = insert_app(&pool, &hostname).await;
+            let state = std::sync::Arc::new(state_with_pool(pool.clone()));
+            let deployment_id = Uuid::new_v4();
+            let dead = claim(
+                &state,
+                app_id,
+                kind,
+                deployment_id,
+                false,
+                vec![ResourceFence::dns(&hostname)],
+            )
+            .await
+            .unwrap_or_else(|_| panic!("claim the {kind} dns fence"));
+            dead.arm_resource_scope_until_reconciled("dns_hostname")
+                .await
+                .unwrap_or_else(|_| panic!("arm the {kind} dns fence"));
+            let owner_token = dead.token;
+            drop(dead);
+            for table in ["app_mutation_leases", "external_resource_mutation_leases"] {
+                sqlx::query(&format!(
+                    "UPDATE {table} SET locked_until = clock_timestamp() - interval '1 second' WHERE owner_token = $1"
+                ))
+                .bind(owner_token)
+                .execute(&pool)
+                .await
+                .expect("expire the dead worker's rows");
+            }
+            let repaired = reconcile_stranded_non_delete_dns_fences(&pool)
+                .await
+                .unwrap_or_else(|_| panic!("reconciler run for {kind}"));
+            assert_eq!(repaired, 1, "the dead {kind} fence is bounded");
+            assert!(
+                !dns_fence_is_infinite(&pool, &hostname).await,
+                "the {kind} fence is no longer infinite"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_error_path_dns_fence_is_bounded_and_the_retry_claim_proceeds() {
+        // Decision 4c: the fail-closed error path RETAINS the fence to
+        // infinity through the production retain call; once the owner's
+        // clocks lapse, the loop bounds it and the retried mutation's real
+        // claim() proceeds — the same DB shape at all three sites (the
+        // sites' code paths are deliberately unchanged).
+        let pool = database_test_pool(2).await;
+        let hostname = format!(
+            "retain-strand-{}.example.test",
+            uuid::Uuid::new_v4().simple()
+        );
+        let (_org_id, app_id) = insert_app(&pool, &hostname).await;
+        let state = std::sync::Arc::new(state_with_pool(pool.clone()));
+        let deployment_id = Uuid::new_v4();
+        let mut retained = claim(
+            &state,
+            app_id,
+            "deployment_setup",
+            deployment_id,
+            false,
+            vec![ResourceFence::dns(&hostname)],
+        )
+        .await
+        .expect("claim the setup dns fence");
+        retained
+            .arm_resource_scope_until_reconciled("dns_hostname")
+            .await
+            .expect("arm the setup dns fence");
+        let owner_token = retained.token;
+        retained
+            .retain_resource_scope_until_reconciled("dns_hostname")
+            .await
+            .expect("retain the fence (the fail-closed error path)");
+        drop(retained);
+        assert!(
+            dns_fence_is_infinite(&pool, &hostname).await,
+            "the retained fence is infinite"
+        );
+
+        // The heartbeat stopped with the retain; the clocks lapse. The
+        // app lease's finite reclaim window elapses with them (the fence
+        // row is the infinite one).
+        for table in ["app_mutation_leases", "external_resource_mutation_leases"] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET locked_until = clock_timestamp() - interval '2 seconds',
+                        reclaim_after = clock_timestamp() - interval '1 second'
+                  WHERE owner_token = $1 AND reclaim_after <> 'infinity'::timestamptz"
+            ))
+            .bind(owner_token)
+            .execute(&pool)
+            .await
+            .expect("expire the retained owner's finite rows");
+        }
+        sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET locked_until = clock_timestamp() - interval '1 second'
+              WHERE owner_token = $1",
+        )
+        .bind(owner_token)
+        .execute(&pool)
+        .await
+        .expect("expire the retained fence's clock");
+        let repaired = reconcile_stranded_non_delete_dns_fences(&pool)
+            .await
+            .expect("reconciler run");
+        assert_eq!(repaired, 1, "the retained fence is bounded");
+        // Quarantine elapses; the retry's real claim (the same call shape
+        // the setup runner makes) proceeds.
+        sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET reclaim_after = clock_timestamp() - interval '1 second'
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(&hostname)
+        .execute(&pool)
+        .await
+        .expect("advance the quarantine deadline");
+        let retry = claim(
+            &state,
+            app_id,
+            "deployment_setup",
+            deployment_id,
+            false,
+            vec![ResourceFence::dns(&hostname)],
+        )
+        .await
+        .expect("the retried setup claim proceeds");
+        retry.finish().await.expect("finish the retry claim");
+    }
+
+    #[tokio::test]
+    async fn app_delete_dns_fence_stays_infinite_under_the_non_delete_loop() {
+        // Decision 4d (boundary): a staged app_delete dns fence (an
+        // expired owner, exactly #438's stranded shape) stays infinite
+        // after THIS loop runs — the delete kind is #440's provider-level
+        // sweep's alone.
+        let pool = database_test_pool(2).await;
+        let hostname = format!(
+            "delete-boundary-{}.example.test",
+            uuid::Uuid::new_v4().simple()
+        );
+        let (_org_id, app_id) = insert_app(&pool, &hostname).await;
+        poison_app_delete_dns_fence(&pool, &hostname, app_id).await;
+
+        let repaired = reconcile_stranded_non_delete_dns_fences(&pool)
+            .await
+            .expect("the non-delete loop runs");
+        assert_eq!(repaired, 0, "the non-delete loop selects no app_delete row");
+        assert!(
+            dns_fence_is_infinite(&pool, &hostname).await,
+            "the app_delete fence stays infinite — #440's sweep owns it"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_apps_delete_refuses_a_hostname_reused_by_the_replacement() {
+        // cap#442 (Decision 4e): after the bound, a replacement app takes
+        // the hostname; the failed app's later delete must not remove the
+        // replacement's records — delete_managed_dns_record_by_hostname
+        // refuses with HostnameInUse while another app owns the name.
+        let pool = database_test_pool(2).await;
+        let hostname = format!("reuse-{}.example.test", uuid::Uuid::new_v4().simple());
+        let (_org_failed, app_failed) = insert_app(&pool, &hostname).await;
+        let (_org_replacement, app_replacement) =
+            insert_app(&pool, "reuse-replacement-base.example.test").await;
+        // The replacement's create claimed the hostname (Decision 4a's
+        // claim) and its ensure_dns_pair persisted record ownership.
+        sqlx::query(
+            "INSERT INTO dns_records (id, app_id, hostname, zone_id, record_id, record_type, target, is_custom)
+             VALUES ($1, $2, $3, NULL, NULL, 'A', 'managed-target', false)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(app_replacement)
+        .bind(&hostname)
+        .execute(&pool)
+        .await
+        .expect("persist the replacement's record ownership");
+
+        let config = crate::dns::DnsConfig {
+            cloudflare_api_token: "test-token".to_string(),
+            cloudflare_api_base_url: "http://127.0.0.1:9".to_string(),
+            cloudflare_zone_id: None,
+            cloudflare_zone_name: "example.test".to_string(),
+            target: "managed-target".to_string(),
+            required: true,
+        };
+        let client = reqwest::Client::new();
+        let error = crate::dns::delete_managed_dns_record_by_hostname(
+            &pool,
+            &client,
+            Some(&config),
+            app_failed,
+            &hostname,
+        )
+        .await;
+        assert!(
+            matches!(error, Err(crate::dns::DnsError::HostnameInUse { .. })),
+            "the failed app's delete must refuse the reused hostname: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn renewing_owner_fence_is_never_bounded() {
+        // Decision 4d (liveness): a fence whose owner is still renewing is
+        // never bounded. The discriminating shape: the FENCE row's clock
+        // has lapsed (stale) while the owner's app lease is still live —
+        // only the NOT EXISTS guard keeps the loop away.
+        let pool = database_test_pool(2).await;
+        let hostname = format!("live-owner-{}.example.test", uuid::Uuid::new_v4().simple());
+        let (_org_id, app_id) = insert_app(&pool, &hostname).await;
+        let state = std::sync::Arc::new(state_with_pool(pool.clone()));
+        let live = claim(
+            &state,
+            app_id,
+            "app_create_dns",
+            app_id,
+            false,
+            vec![ResourceFence::dns(&hostname)],
+        )
+        .await
+        .expect("claim the live owner's fence");
+        live.arm_resource_scope_until_reconciled("dns_hostname")
+            .await
+            .expect("arm the live owner's fence");
+        let owner_token = live.token;
+        drop(live);
+        // The fence row's own clock goes stale; the app lease keeps
+        // renewing (locked_until in the future).
+        sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET locked_until = clock_timestamp() - interval '5 minutes'
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(&hostname)
+        .execute(&pool)
+        .await
+        .expect("stale the fence clock only");
+        sqlx::query(
+            "UPDATE app_mutation_leases
+                SET locked_until = clock_timestamp() + interval '5 minutes'
+              WHERE owner_token = $1",
+        )
+        .bind(owner_token)
+        .execute(&pool)
+        .await
+        .expect("keep the owner lease live");
+
+        let repaired = reconcile_stranded_non_delete_dns_fences(&pool)
+            .await
+            .expect("reconciler run");
+        assert_eq!(repaired, 0, "a renewing owner's fence is never bounded");
+        assert!(
+            dns_fence_is_infinite(&pool, &hostname).await,
+            "the live owner's fence stays armed to infinity"
+        );
+
+        // The staged fence is test-local state on a shared database: remove
+        // it (and its lease rows) so later runs' loop counts stay exact.
+        sqlx::query("DELETE FROM external_resource_mutation_leases WHERE owner_token = $1")
+            .bind(owner_token)
+            .execute(&pool)
+            .await
+            .expect("remove the liveness fence fixture");
+        sqlx::query("DELETE FROM app_mutation_leases WHERE owner_token = $1")
+            .bind(owner_token)
+            .execute(&pool)
+            .await
+            .expect("remove the liveness lease fixture");
     }
 
     #[tokio::test]
