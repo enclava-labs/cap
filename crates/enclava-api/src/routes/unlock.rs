@@ -1369,6 +1369,10 @@ pub struct UnlockEndpointResponse {
     /// matches one. CAP is not trusted for this: both are evidence, not a
     /// verdict.
     pub signed_deployments: Vec<crate::tee_attestation::SignedDeployment>,
+    /// True when the two fields above could not be loaded. They are then
+    /// empty for a platform fault, not because the organization signed
+    /// nothing, and the client says so instead of advising a redeploy.
+    pub signed_evidence_unavailable: bool,
 }
 
 /// GET /apps/{name}/unlock/endpoint -- returns TEE URLs for direct unlock/claim.
@@ -1398,33 +1402,30 @@ pub async fn unlock_endpoint(
     let domain = app.tee_domain.as_deref().unwrap_or(&app.domain);
     let base = format!("https://{domain}/.well-known/confidential");
 
-    // A storage failure fails the lookup. An empty list would tell the
-    // client "your organization signed nothing for this app" and send the
-    // operator to redeploy for what is a platform fault.
-    let evidence_unavailable = |what: &'static str| {
-        move |error: crate::tee_attestation::TeeAttestError| {
+    // A storage failure keeps the URLs: readiness polling reads them and
+    // never consumes the evidence. It is flagged, so a client that does need
+    // the evidence reports a platform fault instead of "your organization
+    // signed nothing" and a redeploy that would not help.
+    let evidence = async {
+        let signed_deployments =
+            crate::tee_attestation::load_admissible_signed_deployments(&state.db, &app).await?;
+        let org_keyring =
+            crate::tee_attestation::load_current_signed_org_keyring(&state.db, app.org_id).await?;
+        Ok::<_, crate::tee_attestation::TeeAttestError>((org_keyring, signed_deployments))
+    };
+    let (org_keyring, signed_deployments, signed_evidence_unavailable) = match evidence.await {
+        Ok((org_keyring, signed_deployments)) => (org_keyring, signed_deployments, false),
+        Err(error) => {
             tracing::warn!(
                 app_id = %app.id,
                 category = error.category(),
                 reason = error.reason(),
                 code = "unlock_endpoint_signed_evidence",
-                what,
                 "unlock endpoint could not load signed evidence"
             );
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "signed deployment evidence unavailable"})),
-            )
+            (None, Vec::new(), true)
         }
     };
-    let signed_deployments =
-        crate::tee_attestation::load_admissible_signed_deployments(&state.db, &app)
-            .await
-            .map_err(evidence_unavailable("signed_deployments"))?;
-    let org_keyring =
-        crate::tee_attestation::load_current_signed_org_keyring(&state.db, app.org_id)
-            .await
-            .map_err(evidence_unavailable("org_keyring"))?;
 
     Ok(Json(UnlockEndpointResponse {
         tee_url: base.clone(),
@@ -1432,6 +1433,7 @@ pub async fn unlock_endpoint(
         claim_endpoint: format!("{base}/bootstrap/claim"),
         org_keyring,
         signed_deployments,
+        signed_evidence_unavailable,
     }))
 }
 
