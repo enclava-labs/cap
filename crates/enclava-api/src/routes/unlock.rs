@@ -1397,6 +1397,16 @@ pub async fn clear_tee_chip_pin(
         .begin()
         .await
         .map_err(|_| unlock_database_error())?;
+    // Re-check the owner role inside the delete transaction (the commit
+    // family's pattern): a membership removal that lands after the request
+    // authenticated must not be able to clear the pin with a cached role.
+    let current_role = crate::auth::scopes::lock_and_read_active_membership_role_in_tx(
+        &mut tx,
+        app.org_id,
+        auth.user_id,
+    )
+    .await?;
+    crate::auth::scopes::require_owner_role(current_role)?;
     crate::deploy::lock_app_deployment_lane(&mut tx, app.id)
         .await
         .map_err(|_| unlock_database_error())?;

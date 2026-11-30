@@ -851,9 +851,10 @@ async fn clear_tee_chip_pin_hits_the_delete_route() {
     let body = client.clear_tee_chip_pin("demo/shell").await.unwrap();
 
     let request = handle.join().unwrap();
-    // Same unencoded path form as the unlock/mode family (the app name is a
-    // slug; the hosted routes percent-encode, the app-scoped ones do not).
-    assert!(request.starts_with("DELETE /apps/demo/shell/tee-chip-pin "));
+    // The app name is percent-encoded into the path segment: an app name
+    // carrying a '?' or '#' must never truncate the path into the app
+    // teardown route (the review's finding).
+    assert!(request.starts_with("DELETE /apps/demo%2Fshell/tee-chip-pin "));
     assert!(request.contains("authorization: Bearer test-token"));
     assert_eq!(body["cleared"], true);
 }

@@ -844,7 +844,7 @@ impl ApiClient {
     pub async fn clear_tee_chip_pin(&self, app_name: &str) -> Result<serde_json::Value, ApiError> {
         let resp = self
             .http
-            .delete(self.url(&format!("/apps/{app_name}/tee-chip-pin")))
+            .delete(self.url(&format!("/apps/{}/tee-chip-pin", path_segment(app_name))))
             .headers(self.auth_headers()?)
             .send()
             .await?;
