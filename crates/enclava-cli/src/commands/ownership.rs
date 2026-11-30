@@ -141,13 +141,23 @@ pub(crate) fn relayed_org_keyring(
         .as_ref()
         .ok_or("the platform relayed no organization keyring")?;
     let envelope =
-        keyring::verify_relayed_keyring(relayed, &trusted_owner, org_id).map_err(|_| {
-            format!(
-                "the organization keyring the platform relayed is not signed by the owner key \
+        keyring::verify_relayed_keyring(relayed, &trusted_owner, org_id).map_err(|error| {
+            match error {
+                // Only a keyring that is well formed and signed by some other
+                // key looks like a rotation. Anything else is a malformed relay,
+                // and must not prompt anyone to replace a pin.
+                KeyringError::Verify(_) | KeyringError::TofuMismatch => format!(
+                    "the organization keyring the platform relayed is not signed by the owner key \
                  trusted on this machine; if the owner key was rotated, confirm the new key \
                  out of band and pin it with `enclava org keyring trust --org-id {org_id} \
                  --replace <owner-pubkey-hex>`"
-            )
+                ),
+                KeyringError::OtherOrg => {
+                    "the organization keyring the platform relayed belongs to another organization"
+                        .to_string()
+                }
+                _ => "the organization keyring the platform relayed is malformed".to_string(),
+            }
         })?;
     // Records the high-water mark, so a platform cannot later replay an
     // older owner-signed keyring that still lists a removed deployer.
@@ -992,6 +1002,12 @@ mod tests {
         let mut without_keyring = endpoint(&owner, 2);
         without_keyring.org_keyring = None;
         assert!(refusal(&without_keyring).contains("relayed no organization keyring"));
+        // A malformed relay is called that, and never suggests a re-pin.
+        let mut malformed = endpoint(&owner, 2);
+        malformed.org_keyring.as_mut().unwrap().signature = "not-hex".to_string();
+        let malformed = refusal(&malformed);
+        assert!(malformed.contains("is malformed"), "{malformed}");
+        assert!(!malformed.contains("--replace"), "{malformed}");
 
         // The pinned owner's keyring is accepted and becomes the floor: an
         // older owner-signed keyring, where a since-removed deployer may

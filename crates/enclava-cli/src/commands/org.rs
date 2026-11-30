@@ -481,6 +481,15 @@ async fn run_keyring(cmd: KeyringCommand) -> Result<(), Box<dyn std::error::Erro
             }
             pin_trusted_owner(&org, pinned.as_ref(), &pk)?;
             println!("Owner pubkey cached at ~/.enclava/state/{org}/owner_pubkey");
+            if pinned.is_some() {
+                // The cached keyring is still the one the old owner signed.
+                // It stays as the version floor, but `enclava deploy` checks
+                // it against the pin before fetching a newer one.
+                println!(
+                    "Run `enclava org keyring fetch` before deploying from this machine, so the \
+                     cached keyring is the one the new owner signed."
+                );
+            }
         }
         KeyringCommand::Fetch { org } => {
             let (api, _paths, cli_config) = build_api_client_with_paths()?;
