@@ -14,7 +14,7 @@ use crate::commands::{counted_progress, format_duration, timed_progress};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use clap::Subcommand;
-use enclava_cli::api_client::{ApiClient, ApiError};
+use enclava_cli::api_client::{ApiClient, ApiError, is_deferred_idempotency_in_progress};
 use enclava_cli::api_types::*;
 use enclava_cli::app_config::{AppConfig, AppConfigError};
 use enclava_cli::config::{self, CliPaths};
@@ -118,13 +118,15 @@ fn build_api_client() -> Result<(ApiClient, CliPaths, config::CliConfig), Box<dy
     Ok((api, paths, cli_config))
 }
 
-/// Parse KEY=VALUE pairs from --set flags.
+/// Parse KEY=VALUE pairs from --set flags. Reserved keys are refused here
+/// (cap#410 C4), before any network call or file read.
 fn parse_config_vars(vars: &[String]) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
     vars.iter()
         .map(|v| {
             let (key, value) = v
                 .split_once('=')
                 .ok_or_else(|| format!("invalid config format '{v}': expected KEY=VALUE"))?;
+            crate::commands::config::validate_config_key(key)?;
             Ok((key.to_string(), value.to_string()))
         })
         .collect()
@@ -134,6 +136,16 @@ pub(crate) fn parse_config_inputs(
     vars: &[String],
     file_vars: &[String],
 ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    // Key-only preflight (cap#410 C4, review 4729741722): every key —
+    // inline and file — is validated before any file is opened, so a
+    // reserved key later in the list is reported even when an earlier
+    // --set-file entry's path is missing or unreadable.
+    for entry in file_vars {
+        let (key, _) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("invalid config file format '{entry}': expected KEY=PATH"))?;
+        crate::commands::config::validate_config_key(key)?;
+    }
     let mut pairs = parse_config_vars(vars)?;
     for entry in file_vars {
         let (key, path) = entry
@@ -2021,6 +2033,23 @@ fn template_deployment_failure_message(
         .error_message
         .as_deref()
         .unwrap_or("deployment failed");
+    // The durable apply job publishes the pre-claim cc_init_data render skew
+    // (#392, named by #377) as the bare `signed_artifact_mismatch` code —
+    // the public projection redacts any non-code string, so the hashes stay
+    // in the operator log. Name the skew family and the remedy here, the
+    // same way compose_api_error does for the sync 400 path.
+    if detail == "signed_artifact_mismatch" {
+        let pinned = enclava_engine::manifest::cc_init_data::CC_INIT_DATA_CONTRACT_VERSION;
+        return format!(
+            "deployment {deployment_id} failed: {detail} \
+             (the signed workload artifact does not match the platform's \
+             cc_init_data render; this CLI pins cc_init_data contract \
+             {pinned}. If this deploy failed after a CLI or platform \
+             upgrade, the usual cause is engine-contract skew: upgrade this \
+             CLI from a trusted source if the platform was upgraded, or wait \
+             for the platform rollout if you upgraded the CLI first)"
+        );
+    }
     format!("deployment {deployment_id} failed: {detail}")
 }
 
@@ -2716,10 +2745,30 @@ pub struct StatusArgs {
 
 fn status_with_attested_tee_state(api_status: &str, tee_state: &str) -> String {
     match tee_state {
-        "locked" if api_status == "running" => "locked".to_string(),
+        // `partial` is the platform observation of a locked guest (its live
+        // probe cannot classify one) — the attested TEE state is the stronger
+        // evidence, and `locked` is the word that names the owner action.
+        "locked" if matches!(api_status, "running" | "partial") => "locked".to_string(),
         "unlocked" if api_status == "running" => api_status.to_string(),
         "unclaimed" if api_status == "failed" => "creating".to_string(),
         _ => api_status.to_string(),
+    }
+}
+
+/// The owner-actionable unlock command; shared by the human report and
+/// `--json` `next_actions` so the two can never drift.
+fn unlock_command(app_name: &str) -> String {
+    format!("enclava unlock --app {app_name}")
+}
+
+/// The `Evidence:` line for a platform observation. A locked app's probe is
+/// inconclusive by nature; qualify the token instead of printing a bare
+/// failure word next to an attested `TEE: locked`.
+fn evidence_line(status: &str, reason: &str) -> String {
+    if status == "locked" && reason == "tee_unavailable" {
+        "tee_unavailable (platform probe inconclusive; the TEE state above is attested)".to_string()
+    } else {
+        reason.to_string()
     }
 }
 
@@ -2759,6 +2808,11 @@ fn status_json_payload(
     out["missing_config_keys"] = match missing_config_keys {
         Some(keys) => serde_json::json!(keys),
         None => serde_json::Value::Null,
+    };
+    // Always present: agents act on this instead of parsing prose.
+    out["next_actions"] = match status.status.as_str() {
+        "locked" => serde_json::json!([unlock_command(&status.app_name)]),
+        _ => serde_json::json!([]),
     };
     Ok(out)
 }
@@ -2854,7 +2908,11 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
 
     let status_colored = match status.status.as_str() {
         "running" | "ready" | "healthy" => status.status.green().to_string(),
-        "creating" | "deploying" | "applying" | "pending" => status.status.yellow().to_string(),
+        // `locked` is attention, not failure: the owner can fix it with one
+        // command.
+        "creating" | "deploying" | "applying" | "pending" | "locked" => {
+            status.status.yellow().to_string()
+        }
         "failed" | "stopped" => status.status.red().to_string(),
         _ => status.status.clone(),
     };
@@ -2892,6 +2950,12 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
         // Already passed through `bounded_tee_error` (controls stripped, capped).
         println!("TEE error: {}", tee_error.red());
     }
+    if status.status == "locked" {
+        println!(
+            "Next:    {} (add --password-file PATH for unattended runs)",
+            unlock_command(&status.app_name)
+        );
+    }
     if let Some(retry_after) = &tee_acme_retry_after {
         println!("TEE wait:  acme_rate_limited, retrying after {retry_after}");
     }
@@ -2907,7 +2971,7 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
             println!("Observed: {observed_at}");
         }
         if let Some(reason) = &observation.reason {
-            println!("Evidence: {reason}");
+            println!("Evidence: {}", evidence_line(&status.status, reason));
         }
     }
     if let Some(missing) = &missing_config_keys
@@ -3461,7 +3525,7 @@ pub(crate) async fn generate_log_key_for_app(
         });
     }
 
-    let keypair = generate_log_keypair();
+    let keypair = generate_log_keypair()?;
     write_private_log_key(&private_key_file, &keypair.private_key_base64url)?;
     let key =
         register_log_keypair(api, app_name, key_id, label, activate_for_app, &keypair).await?;
@@ -3909,7 +3973,7 @@ pub async fn signer(cmd: SignerCommand) -> Result<(), Box<dyn std::error::Error>
                 issuer: issuer.clone(),
                 email_confirmation_token: None,
             };
-            let _ = api.set_signer(&app_name, &req).await?;
+            let _ = set_signer_explaining(&api, &app_name, &req).await?;
             println!("Signer identity set for {app_name}.");
             println!("  Subject: {subject}");
             println!("  Issuer:  {issuer}");
@@ -3945,7 +4009,7 @@ pub async fn signer(cmd: SignerCommand) -> Result<(), Box<dyn std::error::Error>
                 issuer: issuer.clone(),
                 email_confirmation_token: Some(confirmation_token),
             };
-            let _ = api.set_signer(&app_name, &req).await?;
+            let _ = set_signer_explaining(&api, &app_name, &req).await?;
             println!("Signer identity rotated for {app_name}.");
             println!("  Subject: {subject}");
             println!("  Issuer:  {issuer}");
@@ -4217,6 +4281,16 @@ fn destroy_failure_hint(code: Option<&str>, message: &str, app_name: &str) -> Op
             "the confidential workload is locked and the app remains intact; unlock it with its storage password (`enclava unlock --app {app_name}`), then retry destroy. If the unlock cannot reach the workload at all (the TEE endpoint never came up, e.g. every attempt fails the TEE TLS handshake -- not a transient network error), retrying will not help: contact the operator, or as a last resort `destroy --abandon-teardown` (it leaves the previous owner seed in KBS, which blocks recreating this app name until an operator cleans it up)"
         ));
     }
+    // Teardown-live-pod disposition (#375): the authorization site's
+    // refusals carry the reason marker (apps.rs:2464-2475), the first
+    // site's and older servers' do not, so the suffix is empty there.
+    let live_pod_disposition = if message.contains("(app_restored)") {
+        " (the app was restored to its previous state)"
+    } else if message.contains("(app_kept_deleting)") {
+        " (the app remains in the deleting state; the destroy stays retryable)"
+    } else {
+        ""
+    };
     match code {
         Some("app_delete_teardown_unavailable") => Some(if message.contains("(app_restored)") {
             "the confidential workload teardown did not complete and the app was restored to its previous state -- retry destroy when the workload becomes reachable, or contact the operator if it keeps failing".to_string()
@@ -4225,6 +4299,34 @@ fn destroy_failure_hint(code: Option<&str>, message: &str, app_name: &str) -> Op
         } else {
             "the confidential workload teardown did not complete -- retry destroy when the workload becomes reachable, or contact the operator if it keeps failing".to_string()
         }),
+        // Teardown-live-pod refusals (#375): the first probe site (the pin
+        // observation) answers with `{"error": <code>}` only, but the
+        // authorization site's refusals carry a `reason` marker
+        // (app_restored / app_kept_deleting, apps.rs:2464-2475) that
+        // compose_api_error folds into `message` -- so the disposition
+        // suffix is appended when the server sent it and the prose stays
+        // neutral when it did not. All three refusals happen before any
+        // teardown act, at one of the two probe sites the delete route
+        // guards with `!abandon_teardown`, so the retry is always safe and
+        // the abandon override genuinely skips the refusing probe
+        // (verified: the pin probe at apps.rs:1914 and the authorization
+        // probe at :2377 are both behind that guard). The override names
+        // the app so a bare `destroy --abandon-teardown` cannot silently
+        // pick a different app from the local configuration.
+        Some("app_delete_teardown_live_pod_unavailable") => Some(format!(
+            "the live-pod probe could not read the cluster, so the destroy was refused before any teardown -- retry destroy once the cluster API answers, or contact the operator if it keeps failing (the cause class is on the cap-api log, not on the wire){live_pod_disposition}; as a last resort `enclava destroy --app {app_name} --abandon-teardown` skips this probe"
+        )),
+        Some("app_delete_teardown_live_pod_unnamed") => Some(format!(
+            "a pod holds the app's ordinal-0 name but its deployment identity cannot be proved, so the teardown refused to guess -- retry destroy once the publication settles, or contact the operator{live_pod_disposition}; as a last resort `enclava destroy --app {app_name} --abandon-teardown` skips this probe"
+        )),
+        // The uncovered refusal also fires when the pod changed AFTER the
+        // last publication (kbs.rs: publication proves the StatefulSet
+        // write, not that the rollout settled -- the retry records the new
+        // pin before the next one), so the guidance must not assume a
+        // pending publication: a retry is the fix in both shapes.
+        Some("app_delete_teardown_live_pod_uncovered") => Some(format!(
+            "the live pod's artifact is not in the published teardown unit, so the destroy was refused -- retry destroy (it re-observes the live pod and records the new pin before the next publication), or contact the operator{live_pod_disposition}; as a last resort `enclava destroy --app {app_name} --abandon-teardown` skips this probe"
+        )),
         // Lane etiquette (#83/#194): the 409 answers either carry the
         // server's lease hints in `message` (held by / retry after) or
         // come from an older server without them -- the prose stays
@@ -4237,4 +4339,64 @@ fn destroy_failure_hint(code: Option<&str>, message: &str, app_name: &str) -> Op
         ),
         _ => None,
     }
+}
+
+/// `signer set` and `signer rotate` share the PATCH; a deferred-409 that
+/// survives the client's same-key retries means one of two server cases,
+/// told apart only by the in-band `cause` the deferral body carries (the
+/// same convention `destroy_failure_hint` matches on):
+/// `signer_rotation_publication_pending` (or a cause-less deferral from an
+/// older server) - the identity change is COMMITTED and only its KBS key
+/// publication is settling; `kbs_publication_not_configured` - the request
+/// was rejected by preflight and NOTHING was committed. Explain which on
+/// stderr before the error propagates (the command still exits non-zero),
+/// the same pattern as `destroy_failure_hint`: without it the raw API code
+/// is the only signal an operator gets.
+async fn set_signer_explaining(
+    api: &ApiClient,
+    app_name: &str,
+    req: &SetSignerRequest,
+) -> Result<serde_json::Value, ApiError> {
+    match api.set_signer(app_name, req).await {
+        Ok(value) => Ok(value),
+        Err(error) if is_deferred_idempotency_in_progress(&error) => {
+            eprintln!(
+                "Hint: {}",
+                signer_deferred_hint_for(deferred_cause_of(&error))
+            );
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The in-band `cause` a deferred signer 409 carries, if any (the composed
+/// message renders it as "(cause: <cause>)").
+fn deferred_cause_of(error: &ApiError) -> Option<&str> {
+    let ApiError::Api { message, .. } = error else {
+        return None;
+    };
+    message
+        .split("(cause: ")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+}
+
+fn signer_deferred_hint_for(cause: Option<&str>) -> String {
+    match cause {
+        // Preflight rejection: CAP released the idempotency lease as
+        // known-not-applied -- the original signer stands and no token was
+        // consumed. Saying "COMMITTED" here would be a lie.
+        Some("kbs_publication_not_configured") =>
+            "the signer identity change was NOT applied: KBS key publication is not configured for this app, so CAP rejected the request before committing; configure KBS publication, then re-run (the app still has its previous signer and no confirmation token was consumed)".to_string(),
+        // The publication checkpoint case (and a cause-less deferral from
+        // an older server): committed, only publication settling.
+        _ => signer_deferred_hint(),
+    }
+}
+
+/// Pure so the exact wording stays pinned by unit tests before other
+/// surfaces match on it.
+fn signer_deferred_hint() -> String {
+    "the signer rotation IS COMMITTED and the new signer is authoritative (in signed-policy mode it takes effect at the next deploy, which must be signed by it); the KBS policy publication is pending and completes on the next deploy or the next CAP restart (the startup KBS reconciliation clears the fence) - no action is needed for publication; running `signer rotate` again starts a NEW rotation (fresh confirmation token) and replaces the current signer, it does not only retry publication".to_string()
 }

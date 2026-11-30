@@ -983,6 +983,151 @@ fn customer_app_descriptor() -> DeploymentDescriptor {
         }
 }
 
+/// A descriptor whose only storage bind points at `destination` (subpath
+/// form, like the fixture's /data mount).
+fn descriptor_with_storage_destination(destination: &str) -> DeploymentDescriptor {
+    let mut descriptor = customer_app_descriptor();
+    descriptor.oci_runtime_spec.mounts = vec![
+        Mount {
+            source: "state-mount".to_string(),
+            destination: "/state".to_string(),
+            mount_type: "kubernetes-volume".to_string(),
+            options: vec!["rw".to_string()],
+        },
+        Mount {
+            source: format!("state-mount:{}", destination.trim_start_matches('/')),
+            destination: destination.to_string(),
+            mount_type: "kubernetes-volume-subpath".to_string(),
+            options: vec!["rw".to_string()],
+        },
+    ];
+    descriptor
+}
+
+#[test]
+fn storage_destination_equal_to_reserved_subtree_is_rejected() {
+    let err = validate_descriptor_storage_destinations(&descriptor_with_storage_destination(
+        "/state/.enclava",
+    ))
+    .unwrap_err();
+    assert_eq!(err.public_code(), "deployment_validation_error");
+}
+
+#[test]
+fn storage_destination_one_level_under_reserved_subtree_is_rejected() {
+    assert!(
+        validate_descriptor_storage_destinations(&descriptor_with_storage_destination(
+            "/state/.enclava/x"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn storage_destination_two_levels_under_reserved_subtree_is_rejected() {
+    assert!(
+        validate_descriptor_storage_destinations(&descriptor_with_storage_destination(
+            "/state/.enclava/x/y"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn storage_destination_sibling_prefix_is_accepted() {
+    // Component comparison, not a string prefix: /state/.enclava-x is a
+    // sibling of the reserved subtree, not a descendant.
+    assert_eq!(
+        descriptor_storage_paths(&descriptor_with_storage_destination("/state/.enclava-x")),
+        vec!["/state/.enclava-x".to_string()]
+    );
+    assert!(
+        validate_descriptor_storage_destinations(&descriptor_with_storage_destination(
+            "/state/.enclava-x"
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn storage_destination_trailing_slash_form_is_rejected() {
+    assert!(
+        validate_descriptor_storage_destinations(&descriptor_with_storage_destination(
+            "/state/.enclava/"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn literal_state_destination_is_still_accepted() {
+    // The literal /state keeps its existing meaning (the state volume
+    // itself); the guard must not widen that rejection.
+    let descriptor = descriptor_with_storage_destination("/state");
+    assert!(validate_descriptor_storage_destinations(&descriptor).is_ok());
+    assert_eq!(descriptor_storage_paths(&descriptor), Vec::<String>::new());
+}
+
+#[test]
+fn every_state_root_alias_is_refused_with_a_targeted_error() {
+    // Review threads 4730043913 + 4730156663: `/state/` (and `/state/.`,
+    // and a `..`-route like `/data/../state`) previously escaped the
+    // literal-`/state` filter and became an app bind OVER the state root,
+    // hiding the reserved `/state/.enclava` subtree through its parent —
+    // and, because the CLI signs its raw storage list while the API
+    // filtered the destination out, the cc_init_data parity check would
+    // reject the signed request as a hash mismatch instead. Every alias
+    // spelling is now refused at descriptor validation with a message that
+    // names the state root and the reserved subtree, so a signed request
+    // (including an older artifact) gets the actionable error and never
+    // reaches the hash check. The mount-level filter stays as the backstop:
+    // an alias can never become a bind even if validation is bypassed.
+    for destination in ["/state/", "/state/.", "/state/././", "/data/../state"] {
+        let descriptor = descriptor_with_storage_destination(destination);
+        let err = validate_descriptor_storage_destinations(&descriptor).unwrap_err();
+        assert_eq!(err.public_code(), "deployment_validation_error");
+        let message = err.to_string();
+        assert!(message.contains("/state"), "{destination}: {message}");
+        assert!(message.contains(".enclava"), "{destination}: {message}");
+        assert_eq!(
+            descriptor_storage_paths(&descriptor),
+            Vec::<String>::new(),
+            "no app bind for the state-root alias {destination}"
+        );
+    }
+}
+
+#[test]
+fn ordinary_storage_destination_is_accepted() {
+    let descriptor = descriptor_with_storage_destination("/data");
+    assert!(validate_descriptor_storage_destinations(&descriptor).is_ok());
+    assert_eq!(
+        descriptor_storage_paths(&descriptor),
+        vec!["/data".to_string()]
+    );
+}
+
+#[test]
+fn reserved_subtree_rejection_names_the_subtree_and_never_a_value() {
+    // The message must name the reserved subtree (so the refusal is
+    // actionable) and must never carry a stored value: a sentinel value in
+    // the descriptor's env — the only value-shaped content in scope —
+    // must stay out of the message.
+    let mut descriptor = descriptor_with_storage_destination("/state/.enclava/customer-keys");
+    descriptor.oci_runtime_spec.env = vec![EnvVar {
+        name: "CONFIG".to_string(),
+        value: "sentinel-config-value-9f2a".to_string(),
+    }];
+    let err = validate_descriptor_storage_destinations(&descriptor).unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("/state/.enclava"), "{message}");
+    assert!(message.contains("reserved"), "{message}");
+    assert!(
+        !message.contains("sentinel-config-value-9f2a"),
+        "the rejection must never echo a value: {message}"
+    );
+}
+
 #[test]
 fn signed_descriptor_runtime_fields_match_descriptor_expectations() {
     let descriptor = customer_app_descriptor();
