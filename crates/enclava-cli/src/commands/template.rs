@@ -556,6 +556,12 @@ async fn deploy_with_timings(
         template_slug: args.template.clone(),
         instance_name: instance_name.clone(),
         config: template_create_config(explicit_stable_endpoint.as_deref()),
+        // The same fresh `get_app` read above: the descriptor embeds the
+        // domain at signing time, so a domain change must retire a stored
+        // attempt rather than replay it (cap#419).
+        custom_domain: existing_app
+            .as_ref()
+            .and_then(|app| app.custom_domain.clone()),
         bootstrap_pubkey_hash: enclava_cli::template_deploy_retry::bootstrap_hash_for_resume_match(
             &loaded,
             &catalog_unlock_mode,
@@ -773,6 +779,7 @@ async fn deploy_with_timings(
                 &trusted_deployment.deploy_id,
                 &request,
                 &enclava_cli::template_deploy_retry::NewTemplateDeployAttempt {
+                    custom_domain: stable.custom_domain.clone(),
                     unlock_mode: template.unlock_mode.clone(),
                     paas_managed_config_keys: template.paas_managed_config_keys.clone(),
                     customer_config_keys: customer_config_pairs

@@ -1090,6 +1090,7 @@ fn destroy_removes_the_template_deploy_resume_file_for_that_name() {
         "deploy-1",
         &request,
         &enclava_cli::template_deploy_retry::NewTemplateDeployAttempt {
+            custom_domain: None,
             unlock_mode: "password".to_string(),
             paas_managed_config_keys: Vec::new(),
             customer_config_keys: Vec::new(),
@@ -1106,6 +1107,7 @@ fn destroy_removes_the_template_deploy_resume_file_for_that_name() {
         "deploy-1",
         &request,
         &enclava_cli::template_deploy_retry::NewTemplateDeployAttempt {
+            custom_domain: None,
             unlock_mode: "password".to_string(),
             paas_managed_config_keys: Vec::new(),
             customer_config_keys: Vec::new(),
@@ -1140,6 +1142,7 @@ fn destroy_removes_the_template_deploy_resume_file_for_that_name() {
         "deploy-1",
         &request,
         &enclava_cli::template_deploy_retry::NewTemplateDeployAttempt {
+            custom_domain: None,
             unlock_mode: "password".to_string(),
             paas_managed_config_keys: Vec::new(),
             customer_config_keys: Vec::new(),
