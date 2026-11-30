@@ -18,11 +18,12 @@ use uuid::Uuid;
 
 use enclava_cli::api_client::ApiClient;
 use enclava_cli::config::{self, CliPaths};
-use enclava_cli::tee_client::TeeClient;
+use enclava_cli::descriptor::TrustedDeploymentExpectation;
+use enclava_cli::tee_client::{TeeClient, VerifiedSnpLaunchIdentity};
 
 /// One app's TEE read (attestation plus `/status`) may take this long before
-/// the row falls back to what the platform reports.
-const TEE_READ_BUDGET: Duration = Duration::from_secs(30);
+/// the row falls back to what the platform reports; that read gets as long.
+const READ_BUDGET: Duration = Duration::from_secs(30);
 /// Attestation fetches AMD certificates per app, so a large organization is
 /// read a few apps at a time.
 const CONCURRENT_APPS: usize = 4;
@@ -186,17 +187,44 @@ async fn app_lock_status(
     trusted_owner: Option<&VerifyingKey>,
     app: String,
 ) -> AppLockStatus {
-    let tee_read = tokio::time::timeout(
-        TEE_READ_BUDGET,
-        read_from_tee(api, org_id, trusted_owner, &app),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        Err(format!(
-            "TEE did not answer within {}s",
-            TEE_READ_BUDGET.as_secs()
-        ))
-    });
+    let tee_read =
+        match tokio::time::timeout(READ_BUDGET, read_from_tee(api, org_id, trusted_owner, &app))
+            .await
+        {
+            Ok(read) => read,
+            Err(_) => Err(format!(
+                "TEE did not answer within {}s",
+                READ_BUDGET.as_secs()
+            )),
+        };
+    let platform = match &tee_read {
+        Ok(_) => None,
+        Err(_) => platform_report(api, &app).await,
+    };
+    lock_status_row(app, tee_read, platform)
+}
+
+/// What one TEE read established: the lock state, and the org-signed
+/// deployment that TEE runs (`Ok(deploy_id)`) or why that is unproven.
+type TeeRead = (LockState, Result<String, String>);
+
+/// The platform reads the TEE from inside the cluster, so it can still
+/// answer when this machine cannot reach it. Its answer is a hint, never a
+/// verified state, and it gets the same budget as the direct read so a slow
+/// platform cannot hold the report.
+async fn platform_report(api: &ApiClient, app: &str) -> Option<LockState> {
+    let status = tokio::time::timeout(READ_BUDGET, api.get_unlock_status(app))
+        .await
+        .ok()?
+        .ok()?;
+    status.ownership_state.map(|state| LockState::parse(&state))
+}
+
+fn lock_status_row(
+    app: String,
+    tee_read: Result<TeeRead, String>,
+    platform: Option<LockState>,
+) -> AppLockStatus {
     match tee_read {
         Ok((state, Ok(deploy_id))) => AppLockStatus {
             action: owner_action(state, &app),
@@ -205,7 +233,8 @@ async fn app_lock_status(
             verified: true,
             source: Some(Source::Tee),
             deploy_id: Some(deploy_id),
-            reason: None,
+            reason: (state == LockState::Unknown)
+                .then(|| "TEE reported a state this CLI does not recognize".to_string()),
         },
         Ok((state, Err(unbound))) => AppLockStatus {
             app,
@@ -216,39 +245,27 @@ async fn app_lock_status(
             reason: Some(unbound),
             action: None,
         },
-        Err(unreachable) => {
-            // The platform reads the TEE from inside the cluster, so it can
-            // still answer when this machine cannot reach it. Its answer is
-            // a hint, never a verified state.
-            let reported = api
-                .get_unlock_status(&app)
-                .await
-                .ok()
-                .and_then(|status| status.ownership_state)
-                .map(|state| LockState::parse(&state));
-            AppLockStatus {
-                app,
-                state: reported.unwrap_or(LockState::Unknown),
-                verified: false,
-                source: reported.map(|_| Source::Platform),
-                deploy_id: None,
-                reason: Some(unreachable),
-                action: None,
-            }
-        }
+        Err(unreachable) => AppLockStatus {
+            app,
+            state: platform.unwrap_or(LockState::Unknown),
+            verified: false,
+            source: platform.map(|_| Source::Platform),
+            deploy_id: None,
+            reason: Some(unreachable),
+            action: None,
+        },
     }
 }
 
 /// The TEE's lock state over an attested channel, and whether that TEE runs
-/// an org-signed deployment (`Ok(deploy_id)`) or why that is unproven. No
-/// secret is involved, so unlike `enclava unlock` the read happens before
-/// the binding is settled.
+/// an org-signed deployment. No secret is involved, so unlike
+/// `enclava unlock` the read happens before the binding is settled.
 async fn read_from_tee(
     api: &ApiClient,
     org_id: Uuid,
     trusted_owner: Option<&VerifyingKey>,
     app: &str,
-) -> Result<(LockState, Result<String, String>), String> {
+) -> Result<TeeRead, String> {
     let endpoint = api
         .get_unlock_endpoint(app)
         .await
@@ -260,34 +277,61 @@ async fn read_from_tee(
         .bounded_status_json()
         .await
         .map_err(|error| plain(format!("TEE status read failed: {error}")))?;
-    let state = LockState::parse(super::app::tee_unlock_state(&status));
 
     let binding = match trusted_owner {
         None => Err("org owner key is not trusted on this machine".to_string()),
-        Some(trusted_owner) => {
-            let deployments = enclava_cli::descriptor::verify_signed_deployments(
+        Some(trusted_owner) => launch_binding(
+            tee.verified_launch_identity().as_ref(),
+            &enclava_cli::descriptor::verify_signed_deployments(
                 &endpoint.signed_deployments,
                 trusted_owner,
                 org_id,
                 app,
-            );
-            match super::ownership::org_signed_launch(&tee, &deployments) {
-                Some(deployment) => Ok(deployment.deploy_id.clone()),
-                None if deployments.is_empty() => Err(format!(
-                    "platform relayed no deployment signed by your organization ({} offered)",
-                    endpoint.signed_deployments.len()
-                )),
-                None => Err(
-                    "TEE launch identity matches no deployment signed by your organization"
-                        .to_string(),
-                ),
-            }
-        }
+            ),
+            endpoint.signed_deployments.len(),
+        ),
     };
-    Ok((state, binding))
+    Ok((lock_state(&status), binding))
 }
 
+/// The lock state in a TEE `/status` body. The attestation proxy reports one
+/// `state`; bodies that split it report ownership and storage separately,
+/// and there an unclaimed app reads `locked` storage. No password exists
+/// before the claim, so `unclaimed` ownership outranks the storage answer.
+fn lock_state(status: &serde_json::Value) -> LockState {
+    if status
+        .get("ownership_state")
+        .and_then(|state| state.as_str())
+        == Some("unclaimed")
+    {
+        return LockState::Unclaimed;
+    }
+    LockState::parse(super::app::tee_unlock_state(status))
+}
+
+/// The org-signed deployment (`deployments`, already verified against the
+/// pinned owner key out of `offered` relayed ones) that the TEE's verified
+/// launch identity runs, or why none is proven.
+fn launch_binding(
+    identity: Option<&VerifiedSnpLaunchIdentity>,
+    deployments: &[TrustedDeploymentExpectation],
+    offered: usize,
+) -> Result<String, String> {
+    match super::ownership::org_signed_launch(identity, deployments) {
+        Some(deployment) => Ok(deployment.deploy_id.clone()),
+        None if deployments.is_empty() => Err(format!(
+            "platform relayed no deployment signed by your organization ({offered} offered)"
+        )),
+        None => {
+            Err("TEE launch identity matches no deployment signed by your organization".to_string())
+        }
+    }
+}
+
+/// The command a verified state calls for. The name is pasted into a shell,
+/// so only a well-formed app name becomes a command.
 fn owner_action(state: LockState, app: &str) -> Option<String> {
+    enclava_common::validate::validate_app_name_legacy(app).ok()?;
     match state {
         LockState::Locked => Some(format!("enclava unlock --app {app}")),
         LockState::Unclaimed => Some(format!("enclava claim --app {app}")),
@@ -330,10 +374,11 @@ fn render(report: &UnlockStatusReport, color: bool) -> String {
         return out;
     }
 
-    let app_width = report
-        .apps
+    // App names come from the platform like every other remote string.
+    let apps: Vec<String> = report.apps.iter().map(|row| plain(&row.app)).collect();
+    let app_width = apps
         .iter()
-        .map(|row| row.app.chars().count())
+        .map(|app| app.chars().count())
         .max()
         .unwrap_or(0)
         .max("APP".len());
@@ -342,7 +387,7 @@ fn render(report: &UnlockStatusReport, color: bool) -> String {
         "\n{:<app_width$}  {:<9}  {:<8}  NOTE",
         "APP", "STATE", "VERIFIED"
     );
-    for row in &report.apps {
+    for (row, app) in report.apps.iter().zip(&apps) {
         let state = paint(
             format!("{:<9}", row.state.as_str()),
             match row.state {
@@ -365,7 +410,7 @@ fn render(report: &UnlockStatusReport, color: bool) -> String {
             (None, Some(reason), _) => reason.clone(),
             (None, None, _) => String::new(),
         };
-        let line = format!("{:<app_width$}  {state}  {verified}  {note}", row.app);
+        let line = format!("{app:<app_width$}  {state}  {verified}  {note}");
         let _ = writeln!(out, "{}", line.trim_end());
     }
 
@@ -373,22 +418,30 @@ fn render(report: &UnlockStatusReport, color: bool) -> String {
         report
             .apps
             .iter()
-            .filter(|row| keep(row))
-            .map(|row| row.app.as_str())
+            .zip(&apps)
+            .filter(|(row, _)| keep(row))
+            .map(|(_, app)| app.as_str())
             .collect::<Vec<_>>()
             .join(", ")
     };
     let locked = names(|row| row.state == LockState::Locked);
     let unverified = names(|row| !row.verified);
-    out.push('\n');
-    if locked.is_empty() && unverified.is_empty() {
-        let _ = writeln!(out, "No app needs unlocking.");
+    let mut summary = Vec::new();
+    if report
+        .apps
+        .iter()
+        .all(|row| row.verified && row.state == LockState::Unlocked)
+    {
+        summary.push("All apps are unlocked.".to_string());
     }
     if !locked.is_empty() {
-        let _ = writeln!(out, "Locked: {locked}");
+        summary.push(format!("Locked: {locked}"));
     }
     if !unverified.is_empty() {
-        let _ = writeln!(out, "Not verified: {unverified}");
+        summary.push(format!("Not verified: {unverified}"));
+    }
+    if !summary.is_empty() {
+        let _ = writeln!(out, "\n{}", summary.join("\n"));
     }
     out
 }
@@ -476,7 +529,7 @@ mod tests {
             false,
         );
         assert!(
-            all_clear.ends_with("\nNo app needs unlocking.\n"),
+            all_clear.ends_with("\n\nAll apps are unlocked.\n"),
             "{all_clear}"
         );
     }
@@ -537,6 +590,112 @@ mod tests {
                     },
                 ],
             })
+        );
+    }
+
+    #[test]
+    fn a_launch_identity_matching_an_org_signed_deployment_verifies_the_row() {
+        let deployment = TrustedDeploymentExpectation {
+            deploy_id: "deploy-1".to_string(),
+            expected_cc_init_data_hash: [0x22; 32],
+            expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
+                [0x11; 48],
+            ),
+        };
+        let deployments = std::slice::from_ref(&deployment);
+        let running = VerifiedSnpLaunchIdentity {
+            host_data: [0x22; 32],
+            firmware_measurement: [0x11; 48],
+        };
+
+        let binding = launch_binding(Some(&running), deployments, 1);
+        assert_eq!(binding.as_deref(), Ok("deploy-1"));
+        let verified = lock_status_row("api".into(), Ok((LockState::Locked, binding)), None);
+        assert!(verified.verified);
+        assert_eq!(verified.source, Some(Source::Tee));
+        assert_eq!(verified.deploy_id.as_deref(), Some("deploy-1"));
+        assert_eq!(verified.reason, None);
+        assert_eq!(verified.action.as_deref(), Some("enclava unlock --app api"));
+
+        // Anything short of both halves of the launch identity stays unverified.
+        let other_workload = VerifiedSnpLaunchIdentity {
+            host_data: [0x33; 32],
+            ..running
+        };
+        let other_firmware = VerifiedSnpLaunchIdentity {
+            firmware_measurement: [0x12; 48],
+            ..running
+        };
+        for (identity, deployments, reason) in [
+            (
+                Some(&other_workload),
+                deployments,
+                "TEE launch identity matches no deployment signed by your organization",
+            ),
+            (
+                Some(&other_firmware),
+                deployments,
+                "TEE launch identity matches no deployment signed by your organization",
+            ),
+            (
+                None,
+                deployments,
+                "TEE launch identity matches no deployment signed by your organization",
+            ),
+            (
+                Some(&running),
+                &[][..],
+                "platform relayed no deployment signed by your organization (1 offered)",
+            ),
+        ] {
+            let binding = launch_binding(identity, deployments, 1);
+            assert_eq!(binding, Err(reason.to_string()));
+            let row = lock_status_row("api".into(), Ok((LockState::Locked, binding)), None);
+            assert!(!row.verified);
+            assert_eq!((row.deploy_id, row.action), (None, None));
+        }
+    }
+
+    #[test]
+    fn an_unclaimed_app_is_told_to_claim_even_when_its_storage_reads_locked() {
+        let split = serde_json::json!({"ownership_state": "unclaimed", "unlock_state": "locked"});
+        assert_eq!(lock_state(&split), LockState::Unclaimed);
+        assert_eq!(
+            owner_action(lock_state(&split), "api").as_deref(),
+            Some("enclava claim --app api")
+        );
+        for (body, state) in [
+            (serde_json::json!({"state": "locked"}), LockState::Locked),
+            (
+                serde_json::json!({"state": "unclaimed"}),
+                LockState::Unclaimed,
+            ),
+            (
+                serde_json::json!({"ownership_state": "locked", "unlock_state": "unlocked"}),
+                LockState::Unlocked,
+            ),
+            (serde_json::json!({}), LockState::Unknown),
+        ] {
+            assert_eq!(lock_state(&body), state, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_hostile_app_name_is_neither_rendered_raw_nor_turned_into_a_command() {
+        let hostile = "api\x1b[2J; rm -rf ~";
+        let row = lock_status_row(
+            hostile.into(),
+            Ok((LockState::Locked, Ok("deploy-1".to_string()))),
+            None,
+        );
+        assert!(row.verified);
+        assert_eq!(row.action, None);
+        let rendered = render(&report(true, vec![row]), false);
+        assert!(!rendered.contains('\x1b'), "{rendered:?}");
+        assert!(rendered.contains("api[2J; rm -rf ~  locked"), "{rendered}");
+        assert!(
+            rendered.ends_with("\nLocked: api[2J; rm -rf ~\n"),
+            "{rendered}"
         );
     }
 

@@ -779,7 +779,7 @@ impl ApiClient {
     ) -> Result<UnlockEndpointResponse, ApiError> {
         let resp = self
             .http
-            .get(self.url(&format!("/apps/{app_name}/unlock/endpoint")))
+            .get(self.url(&format!("/apps/{}/unlock/endpoint", path_segment(app_name))))
             .headers(self.auth_headers()?)
             .send()
             .await?;
@@ -793,7 +793,7 @@ impl ApiClient {
     ) -> Result<UnlockStatusResponse, ApiError> {
         let resp = self
             .http
-            .get(self.url(&format!("/apps/{app_name}/unlock/status")))
+            .get(self.url(&format!("/apps/{}/unlock/status", path_segment(app_name))))
             .headers(self.auth_headers()?)
             .send()
             .await?;

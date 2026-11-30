@@ -11,7 +11,7 @@ use enclava_cli::app_config::AppConfig;
 use enclava_cli::config::{self, CliPaths};
 use enclava_cli::descriptor::TrustedDeploymentExpectation;
 use enclava_cli::keys;
-use enclava_cli::tee_client::{TeeClient, TeeError};
+use enclava_cli::tee_client::{TeeClient, TeeError, VerifiedSnpLaunchIdentity};
 use enclava_engine::types::WorkloadSecurityProfile;
 use uuid::Uuid;
 
@@ -146,16 +146,15 @@ pub(crate) fn org_signed_deployments(
     Ok(deployments)
 }
 
-/// The deployment, among those verified by [`org_signed_deployments`], whose
-/// launch identity the attested TEE runs.
+/// The deployment, among those verified by [`org_signed_deployments`], that
+/// an attested TEE's verified launch identity runs.
 pub(crate) fn org_signed_launch<'a>(
-    tee: &TeeClient,
+    identity: Option<&VerifiedSnpLaunchIdentity>,
     deployments: &'a [TrustedDeploymentExpectation],
 ) -> Option<&'a TrustedDeploymentExpectation> {
-    let identity = tee.verified_launch_identity();
     deployments.iter().find(|deployment| {
         enclava_cli::tee_client::launch_identity_binds_deployment(
-            identity.as_ref(),
+            identity,
             &deployment.expected_cc_init_data_hash,
             &deployment.expected_firmware_measurement,
         )
@@ -171,7 +170,7 @@ pub(crate) fn require_org_signed_launch(
     tee: &TeeClient,
     deployments: &[TrustedDeploymentExpectation],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if org_signed_launch(tee, deployments).is_some() {
+    if org_signed_launch(tee.verified_launch_identity().as_ref(), deployments).is_some() {
         return Ok(());
     }
     Err(
