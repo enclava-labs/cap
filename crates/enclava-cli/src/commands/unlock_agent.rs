@@ -48,8 +48,9 @@ const WEBHOOK_MAX_SIGNATURES: usize = 8;
 /// must not spend that budget on every check, so failures after the password
 /// was sent back off from one minute up to this cap.
 const UNLOCK_BACKOFF_CAP: Duration = Duration::from_secs(30 * 60);
-/// The platform's lock-state hint is only worth a short wait: it gates the
-/// periodic check, and a lock notice for the app queues behind it.
+/// The platform's lock-state hint is only worth a short wait: a lock notice
+/// for the app queues behind it, and without an answer the TEE is checked
+/// directly anyway.
 const PLATFORM_HINT_BUDGET: Duration = Duration::from_secs(30);
 /// One check of one app (attestation, status read, unlock, wait for the
 /// unlock to settle) is abandoned after this long, so a TEE that stops
@@ -223,8 +224,9 @@ async fn watch_app(
 
 /// Whether a periodic check goes on to the TEE, given what the platform
 /// reports. The platform's answer only saves an attestation when it names a
-/// state other than `locked`; no state at all is not "unlocked", and an app
-/// the platform cannot read must not stay locked for it.
+/// state other than `locked`. No state at all (a guest the platform cannot
+/// read, a failed or unanswered request) is not "unlocked", and an app must
+/// not stay locked for it.
 fn platform_hint_calls_for_tee_check(ownership_state: Option<&str>) -> bool {
     matches!(ownership_state, None | Some("locked"))
 }
@@ -238,6 +240,17 @@ async fn check_app(
     app: &mut ManagedApp,
     notified: bool,
 ) {
+    check_app_within(api, org_id, name, app, notified, PLATFORM_HINT_BUDGET).await
+}
+
+async fn check_app_within(
+    api: &ApiClient,
+    org_id: Uuid,
+    name: &str,
+    app: &mut ManagedApp,
+    notified: bool,
+    hint_budget: Duration,
+) {
     if let Some(retry_at) = app.retry_at
         && Instant::now() < retry_at
     {
@@ -250,21 +263,24 @@ async fn check_app(
         return;
     }
     if !notified {
-        match tokio::time::timeout(PLATFORM_HINT_BUDGET, api.get_unlock_status(name)).await {
-            Ok(Ok(status))
-                if platform_hint_calls_for_tee_check(status.ownership_state.as_deref()) => {}
-            Ok(Ok(_)) => return,
+        let hinted = match tokio::time::timeout(hint_budget, api.get_unlock_status(name)).await {
+            Ok(Ok(status)) => status.ownership_state,
             Ok(Err(error)) => {
-                log(format!("{name}: lock status unavailable: {error}"));
-                return;
+                log(format!(
+                    "{name}: lock status unavailable ({error}); checking the TEE directly"
+                ));
+                None
             }
             Err(_) => {
                 log(format!(
-                    "{name}: lock status not answered within {}s",
-                    PLATFORM_HINT_BUDGET.as_secs()
+                    "{name}: lock status not answered within {}s; checking the TEE directly",
+                    hint_budget.as_secs()
                 ));
-                return;
+                None
             }
+        };
+        if !platform_hint_calls_for_tee_check(hinted.as_deref()) {
+            return;
         }
     }
     let password_sent = std::cell::Cell::new(false);
@@ -555,11 +571,15 @@ mod tests {
             (serde_json::Value::Null, true),
             (serde_json::json!("locked"), true),
             (serde_json::json!("unlocked"), false),
+            // A failing status route answers with no state either.
+            (serde_json::json!("status-route-fails"), true),
         ] {
             let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let reported = ownership_state.clone();
             let api_address = spawn_json_api_stub(requests.clone(), move |path| {
-                if path == "/apps/shell/unlock/status" {
+                if path == "/apps/shell/unlock/status" && reported == "status-route-fails" {
+                    (500, serde_json::json!({"error": "database error"}))
+                } else if path == "/apps/shell/unlock/status" {
                     (
                         200,
                         serde_json::json!({
@@ -616,6 +636,72 @@ mod tests {
         assert_eq!(unlock_backoff(5), Duration::from_secs(960));
         assert_eq!(unlock_backoff(6), UNLOCK_BACKOFF_CAP);
         assert_eq!(unlock_backoff(u32::MAX), UNLOCK_BACKOFF_CAP);
+    }
+
+    /// A platform that never answers the hint must not keep the agent from
+    /// the guest: after the hint budget the periodic check goes on to the
+    /// unlock endpoint lookup, as it does when the platform reports no state.
+    #[tokio::test]
+    async fn a_stalled_platform_hint_does_not_keep_the_agent_from_the_tee() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_address = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        tokio::spawn(async move {
+            // Status requests are read and then held open, never answered.
+            let mut stalled = Vec::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = vec![0u8; 4096];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                let request_line = String::from_utf8_lossy(&request[..read])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                recorded.lock().unwrap().push(request_line.clone());
+                if request_line.contains("/unlock/status") {
+                    stalled.push(stream);
+                    continue;
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\
+                          content-length: 2\r\nconnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        });
+        let env = crate::commands::app::tests::isolated_state_env(
+            &format!("http://{api_address}"),
+            false,
+        );
+        let api = ApiClient::new(&format!("http://{api_address}"), Some("test".to_string()));
+        let mut app = ManagedApp {
+            password_file: env.paths().root.join("password"),
+            failures: 0,
+            retry_at: None,
+        };
+
+        check_app_within(
+            &api,
+            Uuid::nil(),
+            "shell",
+            &mut app,
+            false,
+            Duration::from_millis(200),
+        )
+        .await;
+
+        let requests = requests.lock().unwrap().clone();
+        let position = |path: &str| requests.iter().position(|request| request.contains(path));
+        let hint = position("/apps/shell/unlock/status").expect("the hint was asked for");
+        let lookup = position("/apps/shell/unlock/endpoint")
+            .unwrap_or_else(|| panic!("the TEE check must still start: {requests:?}"));
+        assert!(hint < lookup, "{requests:?}");
+        assert_eq!((app.failures, app.retry_at), (0, None));
     }
 
     /// Drives the real listener over TCP: only an authentic lock notice for
