@@ -1413,28 +1413,37 @@ pub async fn unlock_endpoint(
             crate::tee_attestation::load_current_signed_org_keyring(&state.db, app.org_id).await?;
         Ok::<_, crate::tee_attestation::TeeAttestError>((org_keyring, signed_deployments))
     };
-    let (org_keyring, signed_deployments, signed_evidence_unavailable) = match evidence.await {
-        Ok((org_keyring, signed_deployments)) => (org_keyring, signed_deployments, false),
-        Err(error) => {
-            tracing::warn!(
-                app_id = %app.id,
-                category = error.category(),
-                reason = error.reason(),
-                code = "unlock_endpoint_signed_evidence",
-                "unlock endpoint could not load signed evidence"
-            );
-            (None, Vec::new(), true)
-        }
-    };
+    let evidence = evidence.await.map_err(|error| {
+        tracing::warn!(
+            app_id = %app.id,
+            category = error.category(),
+            reason = error.reason(),
+            code = "unlock_endpoint_signed_evidence",
+            "unlock endpoint could not load signed evidence"
+        );
+    });
+    Ok(Json(unlock_endpoint_response(&base, evidence.ok())))
+}
 
-    Ok(Json(UnlockEndpointResponse {
-        tee_url: base.clone(),
+/// The endpoint answer for a TEE base URL. `evidence` is `None` when it
+/// could not be loaded: the URLs are still returned and the fault is flagged.
+fn unlock_endpoint_response(
+    base: &str,
+    evidence: Option<(
+        Option<crate::tee_attestation::SignedOrgKeyring>,
+        Vec<crate::tee_attestation::SignedDeployment>,
+    )>,
+) -> UnlockEndpointResponse {
+    let signed_evidence_unavailable = evidence.is_none();
+    let (org_keyring, signed_deployments) = evidence.unwrap_or_default();
+    UnlockEndpointResponse {
+        tee_url: base.to_string(),
         unlock_endpoint: format!("{base}/unlock"),
         claim_endpoint: format!("{base}/bootstrap/claim"),
         org_keyring,
         signed_deployments,
         signed_evidence_unavailable,
-    }))
+    }
 }
 
 /// PUT /apps/{name}/unlock/mode -- update CAP-owned unlock mode and re-apply manifests.
@@ -2438,6 +2447,64 @@ mod tests {
     /// `load_admissible_launch_identities` must return that generation's
     /// identity and not only the newest publication's (cap#380 review
     /// round 1: the transition coverage gap).
+    #[test]
+    fn unlock_endpoint_keeps_its_urls_and_flags_unavailable_evidence() {
+        let base = "https://tee.example.test/.well-known/confidential";
+        let keyring = crate::tee_attestation::SignedOrgKeyring {
+            keyring_payload: serde_json::json!({"version": 3}),
+            signature: "aa".to_string(),
+        };
+        let deployment = crate::tee_attestation::SignedDeployment {
+            descriptor_payload: serde_json::json!({"app_name": "demo"}),
+            descriptor_signature: "bb".to_string(),
+            descriptor_signing_key_id: "cli:test".to_string(),
+        };
+
+        // Loaded evidence is relayed as stored.
+        let loaded = serde_json::to_value(super::unlock_endpoint_response(
+            base,
+            Some((Some(keyring), vec![deployment])),
+        ))
+        .unwrap();
+        assert_eq!(
+            loaded,
+            serde_json::json!({
+                "tee_url": base,
+                "unlock_endpoint": format!("{base}/unlock"),
+                "claim_endpoint": format!("{base}/bootstrap/claim"),
+                "org_keyring": {"keyring_payload": {"version": 3}, "signature": "aa"},
+                "signed_deployments": [{
+                    "descriptor_payload": {"app_name": "demo"},
+                    "descriptor_signature": "bb",
+                    "descriptor_signing_key_id": "cli:test",
+                }],
+                "signed_evidence_unavailable": false,
+            })
+        );
+
+        // An org that signed nothing is not a fault.
+        let empty =
+            serde_json::to_value(super::unlock_endpoint_response(base, Some((None, vec![]))))
+                .unwrap();
+        assert_eq!(empty["signed_evidence_unavailable"], false);
+        assert_eq!(empty["org_keyring"], serde_json::Value::Null);
+
+        // A storage fault still answers with the URLs readiness polling
+        // needs, and says the evidence is missing for the platform's reasons.
+        let faulted = serde_json::to_value(super::unlock_endpoint_response(base, None)).unwrap();
+        assert_eq!(
+            faulted,
+            serde_json::json!({
+                "tee_url": base,
+                "unlock_endpoint": format!("{base}/unlock"),
+                "claim_endpoint": format!("{base}/bootstrap/claim"),
+                "org_keyring": null,
+                "signed_deployments": [],
+                "signed_evidence_unavailable": true,
+            })
+        );
+    }
+
     #[tokio::test]
     async fn transition_identity_loader_includes_the_older_live_generation() {
         let (_db_cleanup, pool) =
