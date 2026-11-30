@@ -153,6 +153,7 @@ pub async fn run(args: UnlockAgentArgs) -> Result<(), Box<dyn std::error::Error>
 
     // One watcher per app. A full notice slot means a check of that app is
     // already queued, so a second notice adds nothing.
+    let keyring_recorded_at = std::cell::Cell::new(None);
     let mut notices = BTreeMap::new();
     let mut watchers = Vec::new();
     let names = apps.keys().cloned().collect::<Vec<_>>().join(", ");
@@ -166,6 +167,7 @@ pub async fn run(args: UnlockAgentArgs) -> Result<(), Box<dyn std::error::Error>
             app,
             notice_rx,
             Duration::from_secs(args.poll_interval),
+            &keyring_recorded_at,
         ));
     }
     let notices = std::sync::Arc::new(notices);
@@ -210,6 +212,7 @@ async fn watch_app(
     mut app: ManagedApp,
     mut notices: mpsc::Receiver<()>,
     poll_interval: Duration,
+    keyring_recorded_at: &std::cell::Cell<Option<Instant>>,
 ) {
     let mut ticker = tokio::time::interval(poll_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -218,8 +221,32 @@ async fn watch_app(
             _ = ticker.tick() => false,
             Some(()) = notices.recv() => true,
         };
+        if !notified && keyring_floor_is_due(keyring_recorded_at, poll_interval) {
+            refresh_keyring_floor(api, org_id, &name, PLATFORM_HINT_BUDGET).await;
+        }
         check_app(api, org_id, &name, &mut app, notified).await;
     }
+}
+
+/// Claim this interval's keyring refresh. The keyring is the organization's
+/// and every app's endpoint relays the same one, so one lookup per interval
+/// covers all watchers: a fleet costs one extra platform request per
+/// interval, not one per app, and leaves the platform's per-address request
+/// budget to the checks that recover an app.
+fn keyring_floor_is_due(
+    recorded_at: &std::cell::Cell<Option<Instant>>,
+    poll_interval: Duration,
+) -> bool {
+    let now = Instant::now();
+    // Half an interval absorbs the jitter between two watchers' ticks.
+    if recorded_at
+        .get()
+        .is_some_and(|at| now.duration_since(at) < poll_interval / 2)
+    {
+        return false;
+    }
+    recorded_at.set(Some(now));
+    true
 }
 
 /// Whether a periodic check goes on to the TEE, given what the platform
@@ -239,8 +266,8 @@ fn tee_state_takes_the_password(state: &str) -> bool {
     matches!(state, "locked" | "error")
 }
 
-/// Record the organization keyring the platform relays for this app, also
-/// while the app is healthy. The check is the one an unlock makes: it
+/// Record the organization keyring the platform relays, also while every app
+/// is healthy. The check is the one an unlock makes: it
 /// advances this machine's keyring floor, so that by the time a password is
 /// needed an older keyring, which may still list a since-removed deployer,
 /// is already refused as a replay.
@@ -288,7 +315,6 @@ async fn check_app_within(
         return;
     }
     if !notified {
-        refresh_keyring_floor(api, org_id, name, hint_budget).await;
         let hinted = match tokio::time::timeout(hint_budget, api.get_unlock_status(name)).await {
             Ok(Ok(status)) => status.ownership_state,
             Ok(Err(error)) => {
@@ -635,19 +661,12 @@ mod tests {
 
             check_app(&api, Uuid::nil(), "shell", &mut app, false).await;
 
-            // Every periodic check reads the endpoint once to keep the
-            // keyring floor current; the TEE check reads it a second time.
-            let lookups = requests
+            let looked = requests
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|request| request.starts_with("GET /apps/shell/unlock/endpoint"))
-                .count();
-            assert_eq!(
-                lookups,
-                if checked { 2 } else { 1 },
-                "platform state {ownership_state}"
-            );
+                .any(|request| request.starts_with("GET /apps/shell/unlock/endpoint"));
+            assert_eq!(looked, checked, "platform state {ownership_state}");
             // The lookup fails here, before any password is read or sent.
             assert_eq!((app.failures, app.retry_at), (0, None));
         }
@@ -675,6 +694,70 @@ mod tests {
         assert_eq!(unlock_backoff(5), Duration::from_secs(960));
         assert_eq!(unlock_backoff(6), UNLOCK_BACKOFF_CAP);
         assert_eq!(unlock_backoff(u32::MAX), UNLOCK_BACKOFF_CAP);
+    }
+
+    #[test]
+    fn the_keyring_is_recorded_once_per_interval_for_the_whole_fleet() {
+        let recorded_at = std::cell::Cell::new(None);
+        let interval = Duration::from_secs(60);
+        // The first watcher to tick claims the refresh; the rest of the
+        // fleet, ticking moments later, does not repeat it.
+        assert!(keyring_floor_is_due(&recorded_at, interval));
+        for _ in 0..39 {
+            assert!(!keyring_floor_is_due(&recorded_at, interval));
+        }
+        // An interval later it is due again, once.
+        recorded_at.set(Some(Instant::now() - interval));
+        assert!(keyring_floor_is_due(&recorded_at, interval));
+        assert!(!keyring_floor_is_due(&recorded_at, interval));
+    }
+
+    /// The refresh is what makes a later replay fail: once the agent has
+    /// recorded keyring v2 while the app was healthy, an unlock endpoint
+    /// that relays v1 is refused.
+    #[tokio::test]
+    async fn a_recorded_keyring_becomes_the_floor_for_a_later_unlock() {
+        use crate::commands::app::tests::{isolated_state_env, spawn_json_api_stub};
+        use enclava_cli::keyring::{Role, sign_keyring, single_member_keyring};
+
+        let org_id = Uuid::new_v4();
+        let owner = keys::UserSigningKey::generate(Uuid::new_v4());
+        let endpoint = |version: u64| {
+            let signed = sign_keyring(
+                &owner,
+                single_member_keyring(org_id, version, &owner, Role::Owner, chrono::Utc::now()),
+            );
+            serde_json::json!({
+                "tee_url": "https://tee.example.test",
+                "unlock_endpoint": "https://tee.example.test/unlock",
+                "claim_endpoint": "https://tee.example.test/bootstrap/claim",
+                "org_keyring": {
+                    "keyring_payload": signed.keyring,
+                    "signature": hex::encode(signed.signature.to_bytes()),
+                },
+            })
+        };
+        let current = endpoint(2);
+        let api_address = spawn_json_api_stub(Default::default(), move |path| {
+            if path == "/apps/shell/unlock/endpoint" {
+                (200, current.clone())
+            } else {
+                (404, serde_json::json!({}))
+            }
+        })
+        .await;
+        let _env = isolated_state_env(&format!("http://{api_address}"), false);
+        enclava_cli::keyring::store_trusted_owner(&org_id, &owner.public).unwrap();
+        let api = ApiClient::new(&format!("http://{api_address}"), Some("test".to_string()));
+        let replayed = serde_json::from_value(endpoint(1)).unwrap();
+
+        // This machine has seen no keyring yet: without the refresh, v1 would
+        // be the first one it accepts.
+        refresh_keyring_floor(&api, org_id, "shell", Duration::from_secs(5)).await;
+
+        let refused = crate::commands::ownership::relayed_org_keyring(org_id, &replayed)
+            .expect_err("an older keyring is a replay once a newer one was recorded");
+        assert!(refused.contains("v1, older than v2"), "{refused}");
     }
 
     /// A platform that never answers the hint must not keep the agent from
@@ -747,8 +830,6 @@ mod tests {
             .iter()
             .position(|request| request.contains("/apps/shell/unlock/status"))
             .expect("the hint was asked for");
-        // The lookup before the hint keeps the keyring floor current; the
-        // one after it is the TEE check starting.
         assert!(
             requests[hint..]
                 .iter()
