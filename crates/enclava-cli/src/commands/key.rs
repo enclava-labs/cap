@@ -764,7 +764,10 @@ async fn setup(
         )?;
         keys::decrypt_recovery_backup(&backup, &passphrase)?.seed
     } else {
-        let seed = existing_seed.unwrap_or_else(keys::generate_recovery_seed);
+        let seed = match existing_seed {
+            Some(seed) => seed,
+            None => keys::generate_recovery_seed()?,
+        };
         let owner = keys::derive_org_owner_key(user_id, org_id, &seed)?;
         let passphrase = secret_from_file_or_prompt(
             new_passphrase_file,
@@ -874,7 +877,7 @@ async fn rotate_owner(
         )?;
         keys::decrypt_recovery_backup(&backup, &passphrase)?.seed
     } else {
-        let seed = keys::generate_recovery_seed();
+        let seed = keys::generate_recovery_seed()?;
         let replacement = keys::derive_org_owner_key(user_id, org_id, &seed)?;
         let passphrase = secret_from_file_or_prompt(
             new_passphrase_file,

@@ -90,7 +90,8 @@ fn encrypted_log_wrapper_forwards_sigterm_to_child() {
     fs::create_dir_all(&dir).unwrap();
     fs::write(&ready, "ready\n").unwrap();
 
-    let keypair = enclava_common::log_encryption::generate_log_keypair();
+    let keypair =
+        enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
     let script = format!(
         "trap 'exit 42' TERM; touch '{}'; while :; do sleep 1; done",
         child_ready.display()
