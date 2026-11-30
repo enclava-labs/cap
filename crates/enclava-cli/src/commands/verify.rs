@@ -10,7 +10,8 @@ use enclava_verifier::{
     parse_proof_bundle, tls_leaf_spki_sha256, verify,
 };
 use futures::StreamExt;
-use rand::{RngCore, rngs::OsRng};
+use rand::TryRng;
+use rand::rngs::SysRng;
 
 #[derive(Args)]
 pub struct VerifyArgs {
@@ -38,7 +39,9 @@ pub async fn run(args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>> {
         (Some(origin), None) => {
             let origin = normalize_origin(origin)?;
             let mut nonce = [0; 32];
-            OsRng.fill_bytes(&mut nonce);
+            SysRng
+                .try_fill_bytes(&mut nonce)
+                .map_err(|err| format!("os entropy unavailable: {err}"))?;
             let (bundle, channel_spki) = fetch_bundle(&origin, &nonce).await?;
             if let Some(path) = &args.save_bundle {
                 tokio::fs::write(path, &bundle).await?;

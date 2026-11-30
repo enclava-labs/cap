@@ -2023,7 +2023,8 @@ mod tests {
         // logging: with no handoff on the state volume the resolver returns
         // disabled, proving the raw-env path is not consulted.
         let _guard = ENV_LOCK.lock().unwrap();
-        let keypair = enclava_common::log_encryption::generate_log_keypair();
+        let keypair =
+            enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
         unsafe {
             env::set_var("ENCLAVA_LOG_ENCRYPTION_KEY_ID", "attacker-key");
             env::set_var(
@@ -2089,7 +2090,8 @@ mod tests {
     #[cfg(feature = "prod-strict")]
     fn handoff_parses_claim_and_env_deployment_label() {
         let _guard = ENV_LOCK.lock().unwrap();
-        let keypair = enclava_common::log_encryption::generate_log_keypair();
+        let keypair =
+            enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
         let path = unique_handoff_path("claim");
         let claim = serde_json::json!({
             "algorithm": enclava_common::log_encryption::LOG_ENCRYPTION_ALGORITHM.to_string(),
@@ -2138,7 +2140,8 @@ mod tests {
     #[cfg(feature = "prod-strict")]
     fn handoff_with_unsupported_algorithm_fails() {
         let _guard = ENV_LOCK.lock().unwrap();
-        let keypair = enclava_common::log_encryption::generate_log_keypair();
+        let keypair =
+            enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
         let path = unique_handoff_path("badalg");
         let claim = serde_json::json!({
             "algorithm": "x25519-xsalsa20-poly1305".to_string(),
@@ -2166,7 +2169,8 @@ mod tests {
     #[cfg(feature = "prod-strict")]
     fn handoff_without_deployment_env_label_fails() {
         let _guard = ENV_LOCK.lock().unwrap();
-        let keypair = enclava_common::log_encryption::generate_log_keypair();
+        let keypair =
+            enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
         let path = unique_handoff_path("nolabel");
         let claim = serde_json::json!({
             "algorithm": enclava_common::log_encryption::LOG_ENCRYPTION_ALGORITHM.to_string(),
@@ -2241,7 +2245,8 @@ mod tests {
     #[test]
     #[cfg(not(feature = "prod-strict"))]
     fn encrypted_log_config_requires_and_reads_routing_context() {
-        let keypair = enclava_common::log_encryption::generate_log_keypair();
+        let keypair =
+            enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
         unsafe {
             env::set_var("ENCLAVA_LOG_ENCRYPTION_KEY_ID", "logs-prod");
             env::set_var(
@@ -2305,8 +2310,12 @@ mod tests {
                 public_key_base64url: pair.public_key_base64url.clone(),
                 public_key_sha256: pair.public_key_sha256.clone(),
             };
-        let a = recipient_of(&enclava_common::log_encryption::generate_log_keypair());
-        let b = recipient_of(&enclava_common::log_encryption::generate_log_keypair());
+        let a = recipient_of(
+            &enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy"),
+        );
+        let b = recipient_of(
+            &enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy"),
+        );
         let name_a = spool_file_name("web", &a);
         let name_b = spool_file_name("web", &b);
         assert_ne!(name_a, name_b);
@@ -2428,7 +2437,8 @@ mod tests {
         let path = dir.path().join("spool.jsonl");
         let spool = Arc::new(Mutex::new(open_log_spool(&path).unwrap()));
 
-        let keypair = enclava_common::log_encryption::generate_log_keypair();
+        let keypair =
+            enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
         let recipient = validate_public_key(
             "logs-prod",
             &keypair.public_key_base64url,
@@ -2593,7 +2603,8 @@ mod tests {
         let path = dir.path().join("spool.jsonl");
         let spool = Arc::new(Mutex::new(open_log_spool(&path).unwrap()));
 
-        let keypair = enclava_common::log_encryption::generate_log_keypair();
+        let keypair =
+            enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
         let recipient = validate_public_key(
             "logs-prod",
             &keypair.public_key_base64url,
