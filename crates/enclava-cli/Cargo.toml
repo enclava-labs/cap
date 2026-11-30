@@ -52,6 +52,9 @@ tempfile = "3"
 semver = "1"
 flate2 = { workspace = true }
 tar = { version = "0.4", default-features = false }
+# `enclava unlock-agent`: webhook receiver and delivery signature check.
+axum = { workspace = true }
+hmac = { workspace = true }
 
 # Vendor OpenSSL everywhere (sev's AMD chain verification needs it): static
 # musl builds, Windows/macOS CI runners, and cross-checks all lack a usable

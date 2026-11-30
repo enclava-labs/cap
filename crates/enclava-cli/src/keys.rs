@@ -17,8 +17,9 @@ use chacha20poly1305::{
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use enclava_common::validate::validate_app_name_legacy;
 use hkdf::Hkdf;
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::TryRng;
+use rand::rng;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -69,7 +70,7 @@ pub struct UserSigningKey {
 
 impl UserSigningKey {
     pub fn generate(user_id: Uuid) -> Self {
-        let secret = SigningKey::generate(&mut OsRng);
+        let secret = SigningKey::generate(&mut rng());
         let seed = secret.to_bytes();
         let public = secret.verifying_key();
         Self {
@@ -769,15 +770,19 @@ pub fn load_or_create_recovery_seed(paths: &CliPaths) -> Result<[u8; 32], KeysEr
         return Ok(seed);
     }
     let mut seed = [0u8; 32];
-    OsRng.fill_bytes(&mut seed);
+    SysRng
+        .try_fill_bytes(&mut seed)
+        .map_err(|err| KeysError::Crypto(format!("os entropy unavailable: {err}")))?;
     store_seed_at(recovery_seed_path(paths), &seed, false)?;
     Ok(seed)
 }
 
-pub fn generate_recovery_seed() -> [u8; 32] {
+pub fn generate_recovery_seed() -> Result<[u8; 32], KeysError> {
     let mut seed = [0u8; 32];
-    OsRng.fill_bytes(&mut seed);
-    seed
+    SysRng
+        .try_fill_bytes(&mut seed)
+        .map_err(|err| KeysError::Crypto(format!("os entropy unavailable: {err}")))?;
+    Ok(seed)
 }
 
 pub fn seed_fingerprint(seed: &[u8; 32]) -> String {
@@ -1085,8 +1090,12 @@ pub fn encrypt_recovery_backup_with_metadata(
     }
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 24];
-    OsRng.fill_bytes(&mut salt);
-    OsRng.fill_bytes(&mut nonce);
+    SysRng
+        .try_fill_bytes(&mut salt)
+        .map_err(|err| KeysError::Crypto(format!("os entropy unavailable: {err}")))?;
+    SysRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|err| KeysError::Crypto(format!("os entropy unavailable: {err}")))?;
     let kdf = RecoveryBackupKdf {
         name: "argon2id".to_string(),
         salt: STANDARD.encode(salt),
