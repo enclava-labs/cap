@@ -4229,6 +4229,16 @@ fn destroy_failure_hint(code: Option<&str>, message: &str, app_name: &str) -> Op
             "the confidential workload is locked and the app remains intact; unlock it with its storage password (`enclava unlock --app {app_name}`), then retry destroy. If the unlock cannot reach the workload at all (the TEE endpoint never came up, e.g. every attempt fails the TEE TLS handshake -- not a transient network error), retrying will not help: contact the operator, or as a last resort `destroy --abandon-teardown` (it leaves the previous owner seed in KBS, which blocks recreating this app name until an operator cleans it up)"
         ));
     }
+    // Teardown-live-pod disposition (#375): the authorization site's
+    // refusals carry the reason marker (apps.rs:2464-2475), the first
+    // site's and older servers' do not, so the suffix is empty there.
+    let live_pod_disposition = if message.contains("(app_restored)") {
+        " (the app was restored to its previous state)"
+    } else if message.contains("(app_kept_deleting)") {
+        " (the app remains in the deleting state; the destroy stays retryable)"
+    } else {
+        ""
+    };
     match code {
         Some("app_delete_teardown_unavailable") => Some(if message.contains("(app_restored)") {
             "the confidential workload teardown did not complete and the app was restored to its previous state -- retry destroy when the workload becomes reachable, or contact the operator if it keeps failing".to_string()
@@ -4237,6 +4247,34 @@ fn destroy_failure_hint(code: Option<&str>, message: &str, app_name: &str) -> Op
         } else {
             "the confidential workload teardown did not complete -- retry destroy when the workload becomes reachable, or contact the operator if it keeps failing".to_string()
         }),
+        // Teardown-live-pod refusals (#375): the first probe site (the pin
+        // observation) answers with `{"error": <code>}` only, but the
+        // authorization site's refusals carry a `reason` marker
+        // (app_restored / app_kept_deleting, apps.rs:2464-2475) that
+        // compose_api_error folds into `message` -- so the disposition
+        // suffix is appended when the server sent it and the prose stays
+        // neutral when it did not. All three refusals happen before any
+        // teardown act, at one of the two probe sites the delete route
+        // guards with `!abandon_teardown`, so the retry is always safe and
+        // the abandon override genuinely skips the refusing probe
+        // (verified: the pin probe at apps.rs:1914 and the authorization
+        // probe at :2377 are both behind that guard). The override names
+        // the app so a bare `destroy --abandon-teardown` cannot silently
+        // pick a different app from the local configuration.
+        Some("app_delete_teardown_live_pod_unavailable") => Some(format!(
+            "the live-pod probe could not read the cluster, so the destroy was refused before any teardown -- retry destroy once the cluster API answers, or contact the operator if it keeps failing (the cause class is on the cap-api log, not on the wire){live_pod_disposition}; as a last resort `enclava destroy --app {app_name} --abandon-teardown` skips this probe"
+        )),
+        Some("app_delete_teardown_live_pod_unnamed") => Some(format!(
+            "a pod holds the app's ordinal-0 name but its deployment identity cannot be proved, so the teardown refused to guess -- retry destroy once the publication settles, or contact the operator{live_pod_disposition}; as a last resort `enclava destroy --app {app_name} --abandon-teardown` skips this probe"
+        )),
+        // The uncovered refusal also fires when the pod changed AFTER the
+        // last publication (kbs.rs: publication proves the StatefulSet
+        // write, not that the rollout settled -- the retry records the new
+        // pin before the next one), so the guidance must not assume a
+        // pending publication: a retry is the fix in both shapes.
+        Some("app_delete_teardown_live_pod_uncovered") => Some(format!(
+            "the live pod's artifact is not in the published teardown unit, so the destroy was refused -- retry destroy (it re-observes the live pod and records the new pin before the next publication), or contact the operator{live_pod_disposition}; as a last resort `enclava destroy --app {app_name} --abandon-teardown` skips this probe"
+        )),
         // Lane etiquette (#83/#194): the 409 answers either carry the
         // server's lease hints in `message` (held by / retry after) or
         // come from an older server without them -- the prose stays
