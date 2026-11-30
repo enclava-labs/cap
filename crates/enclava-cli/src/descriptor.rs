@@ -11,7 +11,8 @@ pub use enclava_common::descriptor::{
     canonical_sidecar_map_bytes, canonical_signer_bytes, descriptor_canonical_bytes,
     descriptor_core_canonical_bytes, descriptor_core_hash,
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::Rng;
+use rand::rng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -368,7 +369,7 @@ pub fn sign(
 
 pub fn build_descriptor(input: DeploymentDescriptorBuildInput) -> DeploymentDescriptor {
     let mut nonce = [0u8; 32];
-    OsRng.fill_bytes(&mut nonce);
+    rng().fill_bytes(&mut nonce);
     DeploymentDescriptor {
         pod_supplemental_groups: None,
         schema_version: "v1".to_string(),
