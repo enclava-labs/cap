@@ -2048,7 +2048,7 @@ fn verify_transition_quote_revocation(
     quote: &crate::api_types::TransitionSnpQuote,
     crl_der: &[u8],
     now_unix_seconds: u64,
-) -> Result<(), TeeError> {
+) -> Result<enclava_verifier::RevocationEvidence, TeeError> {
     let decode = |field: &str| {
         B64_STANDARD
             .decode(field)

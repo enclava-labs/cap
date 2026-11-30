@@ -260,24 +260,24 @@ fn independently_selected_policy_and_channel_context_fail_closed() {
     );
     assert_eq!(
         hex::encode(canonical_result_sha256(&rejected)),
-        "63f02a375ad811f5c520d294720f49ee14a951ae01b34bd616101db6e5fe331b"
+        "237db3c80fba0247300bd3f1c7a0c8dcb5eab466abed7f4ef77ac3d800a57171"
     );
 
     for (field, reason, hash) in [
         (
             "snp_report",
             "SNP_REPORT_SIGNATURE_INVALID",
-            "5a0027525995ca9741194fc2c3ca439bef21d7838e1176447cd66ccf26c80c2a",
+            "126aebf601addab6ba59042e0af6876d620a8fe45712409cbea4a8c5c719aec2",
         ),
         (
             "sigstore_material",
             "SUPPLY_CHAIN_SIGNATURE_INVALID",
-            "ce329c730ed95af1a3bade7239958c0f4ebb790a800e72c7d0afde8dfbfb85d4",
+            "acd3c866d7a105219321e411c4659fed864489591f14e990c5b2e325995de019",
         ),
         (
             "provenance_oci_material",
             "SUPPLY_CHAIN_SIGNATURE_INVALID",
-            "66b43fa8721a02bfc17481b386d1362da9549a86c3ba1b04ec1b48d28282f9a9",
+            "c274cb36a5a1a500e4663379e4f3c582afd48a0db42bac0486b66fb61af17a2a",
         ),
     ] {
         let result = verify(&mutate_record(bundle.clone(), field), &policy, context());
@@ -350,4 +350,69 @@ fn independently_selected_policy_and_channel_context_fail_closed() {
         verify(&bundle, &require_channel, mismatched_channel).verdict,
         Verdict::Fail
     );
+}
+
+#[test]
+fn revocation_freshness_populates_the_verified_deadline_on_pass() {
+    let (bundle, policy) = fixture();
+    let parsed = TrustPolicy::parse(&policy).expect("fixture policy parses");
+    let at = context();
+    let now = at.now_unix_seconds;
+    let result = verify(&bundle, &policy, at);
+    assert_eq!(result.verdict, Verdict::Pass, "{:#?}", result.checks);
+    let check = result
+        .checks
+        .iter()
+        .find(|check| check.id == "amd.revocation.freshness")
+        .expect("the fixture policy requires amd.revocation.freshness");
+    assert_eq!(check.outcome, CheckOutcome::Pass);
+    assert_eq!(check.reason_code, "OK");
+    // expected is the same `now` plus the same policy bound the verification
+    // used; observed is the earliest verified expiry, so observed <= expected
+    // holds by construction. Both are stringified unix seconds.
+    assert_eq!(
+        check.expected.as_deref(),
+        Some(
+            (now + parsed.amd.revocation_max_age_seconds)
+                .to_string()
+                .as_str(),
+        )
+    );
+    let observed: u64 = check
+        .observed
+        .as_deref()
+        .expect("the PASS arm populates observed")
+        .parse()
+        .expect("observed is a unix-seconds string");
+    let expected: u64 = check
+        .expected
+        .as_deref()
+        .unwrap()
+        .parse()
+        .expect("expected is a unix-seconds string");
+    assert!(
+        observed <= expected,
+        "observed {observed} > expected {expected}"
+    );
+    assert!(observed >= now, "a verified deadline is never in the past");
+}
+
+#[test]
+fn revocation_freshness_fails_closed_with_null_fields_when_expired() {
+    let (bundle, policy) = fixture();
+    let mut at = context();
+    // Far past the captured CRL's nextUpdate: the whole result fails, and the
+    // revocation check itself must carry no deadline on the FAIL arm.
+    at.now_unix_seconds = 1_800_000_000;
+    let result = verify(&bundle, &policy, at);
+    assert_eq!(result.verdict, Verdict::Fail);
+    let check = result
+        .checks
+        .iter()
+        .find(|check| check.id == "amd.revocation.freshness")
+        .expect("the report and endorsements parse, so the check runs");
+    assert_eq!(check.outcome, CheckOutcome::Fail);
+    assert_eq!(check.observed, None);
+    assert_eq!(check.expected, None);
+    assert_eq!(check.reason_code, "REVOCATION_DATA_EXPIRED");
 }

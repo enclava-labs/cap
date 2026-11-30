@@ -14,7 +14,7 @@ mod supply_chain;
 #[cfg(feature = "fuzzing")]
 pub use amd::verify_rsa_pss_sha384_for_fuzzing;
 pub use amd::{
-    AmdVerificationError, verify_amd_certificate_chain, verify_amd_revocation,
+    AmdVerificationError, RevocationEvidence, verify_amd_certificate_chain, verify_amd_revocation,
     verify_snp_signature, verify_vcek_report_binding,
 };
 pub use artifacts::{
@@ -258,10 +258,10 @@ fn verify_evidence(
             policy.amd.revocation_max_age_seconds,
             &trusted_ark_hashes,
         );
-        checks.push(simple_check(
-            "amd.revocation.freshness",
-            revocation.is_ok(),
-            revocation_reason_code(revocation.err().as_ref()),
+        checks.push(revocation_freshness_check(
+            revocation,
+            context.now_unix_seconds,
+            policy.amd.revocation_max_age_seconds,
         ));
         checks.push(simple_check(
             "amd.measurement",
@@ -541,6 +541,43 @@ fn simple_check(id: &str, passes: bool, reason: &str) -> CheckResult {
         observed: None,
         expected: None,
         reason_code: if passes { "OK" } else { reason }.into(),
+    }
+}
+
+/// The populated variant of [`simple_check`] for `amd.revocation.freshness`:
+/// on PASS the check carries the verified evidence deadline. `observed` is
+/// the earliest expiry among the verified revocation inputs (CRL
+/// `nextUpdate`, an ARK/ASK/VCEK `notAfter`, or `thisUpdate + maximum age`);
+/// `expected` is the same `now` plus the same policy bound the verification
+/// used, so `observed <= expected` holds by construction (every verified term
+/// is at least `now`, and the fold's minimum is at most
+/// `this_update + max age <= now + max age`). On FAIL both fields are null
+/// and the reason code is the failure's — a FAIL has no verified deadline.
+/// Both values saturate rather than overflow on an absurd policy bound.
+fn revocation_freshness_check(
+    revocation: Result<RevocationEvidence, AmdVerificationError>,
+    now_unix_seconds: u64,
+    revocation_max_age_seconds: u64,
+) -> CheckResult {
+    match revocation {
+        Ok(evidence) => CheckResult {
+            id: "amd.revocation.freshness".into(),
+            outcome: CheckOutcome::Pass,
+            observed: Some(evidence.earliest_expiry_unix_seconds.to_string()),
+            expected: Some(
+                now_unix_seconds
+                    .saturating_add(revocation_max_age_seconds)
+                    .to_string(),
+            ),
+            reason_code: "OK".into(),
+        },
+        Err(error) => CheckResult {
+            id: "amd.revocation.freshness".into(),
+            outcome: CheckOutcome::Fail,
+            observed: None,
+            expected: None,
+            reason_code: revocation_reason_code(Some(&error)).into(),
+        },
     }
 }
 
