@@ -146,6 +146,22 @@ pub(crate) fn org_signed_deployments(
     Ok(deployments)
 }
 
+/// The deployment, among those verified by [`org_signed_deployments`], whose
+/// launch identity the attested TEE runs.
+pub(crate) fn org_signed_launch<'a>(
+    tee: &TeeClient,
+    deployments: &'a [TrustedDeploymentExpectation],
+) -> Option<&'a TrustedDeploymentExpectation> {
+    let identity = tee.verified_launch_identity();
+    deployments.iter().find(|deployment| {
+        enclava_cli::tee_client::launch_identity_binds_deployment(
+            identity.as_ref(),
+            &deployment.expected_cc_init_data_hash,
+            &deployment.expected_firmware_measurement,
+        )
+    })
+}
+
 /// Refuse to continue unless the attested TEE runs one of the deployments
 /// verified by [`org_signed_deployments`]. Attestation alone proves a genuine
 /// SNP guest holds the TLS key; this proves it is this organization's
@@ -155,14 +171,7 @@ pub(crate) fn require_org_signed_launch(
     tee: &TeeClient,
     deployments: &[TrustedDeploymentExpectation],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let identity = tee.verified_launch_identity();
-    if deployments.iter().any(|deployment| {
-        enclava_cli::tee_client::launch_identity_binds_deployment(
-            identity.as_ref(),
-            &deployment.expected_cc_init_data_hash,
-            &deployment.expected_firmware_measurement,
-        )
-    }) {
+    if org_signed_launch(tee, deployments).is_some() {
         return Ok(());
     }
     Err(

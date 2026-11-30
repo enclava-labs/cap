@@ -108,6 +108,29 @@ against the org owner key pinned on the machine and compares the result with
 the TEE's SNP launch identity. A machine that has never deployed for the org
 needs the pin first: `enclava org keyring trust --org-id ORG_UUID OWNER_PUBKEY_HEX`.
 
+`enclava unlock-status` lists every app in the organization with its lock
+state (`--app NAME` narrows it, `--json` prints the same rows for scripts):
+
+```text
+Organization: acme
+Owner key:    trusted on this machine
+
+APP     STATE      VERIFIED  NOTE
+api     locked     yes       run `enclava unlock --app api`
+cache   locked     no        reported by the platform; TEE attestation error: ...
+worker  unlocked   yes
+
+Locked: api, cache
+Not verified: cache
+```
+
+The state is read from each app's TEE over an attested channel. `VERIFIED`
+is `yes` only when that TEE also runs a deployment your organization signed,
+the same proof `enclava unlock` requires. Otherwise the row says why: the
+owner key is not pinned, the TEE matches no signed deployment, or the TEE
+could not be reached, in which case the state is the platform's own report.
+The command exits 0 whenever it could produce the report.
+
 ### Unattended unlock
 
 `enclava unlock-agent` re-unlocks password-mode apps after a guest restart
