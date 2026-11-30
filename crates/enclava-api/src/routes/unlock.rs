@@ -1554,6 +1554,15 @@ pub async fn update_unlock_mode(
             crate::signing_service::SigningServiceError::ArtifactWithoutBlobs,
         ));
     }
+    if let Some(artifacts) = signing_artifacts.as_ref() {
+        // cap#447 review thread 4729741686: refuse storage destinations at
+        // or under the reserved /state/.enclava subtree here too — the
+        // unlock reapply path rebuilds the workload from this descriptor,
+        // so the same fail-closed rule must hold before any state is
+        // rebuilt. Same carrier: deployment_validation_error + detail.
+        crate::deploy::validate_descriptor_storage_destinations(&artifacts.descriptor)
+            .map_err(crate::routes::deployments::descriptor_validation_error_response)?;
+    }
     let signed_required = crate::routes::deployments::customer_signed_deploy_required(
         state.attestation.as_ref(),
         state.signing_service.is_some() || state.require_customer_signed_policy_artifact,
