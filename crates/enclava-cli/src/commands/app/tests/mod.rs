@@ -4642,7 +4642,7 @@ fn bounded_tee_error_strips_controls_and_caps_length() {
 
 /// Isolated state with dev-JSON attestation enabled and any ambient
 /// TLS-bypass env scrubbed while the shared env lock is held.
-fn pinned_tee_env(api_url: &str) -> IsolatedStateEnv {
+pub(crate) fn pinned_tee_env(api_url: &str) -> IsolatedStateEnv {
     let env = isolated_state_env(api_url, false);
     enable_dev_json_attestation();
     unsafe {
