@@ -144,7 +144,10 @@ HMAC-SHA256 over `id.timestamp.body` with the `whsec_` secret) and the body
 `{"type":"app.locked","data":{"app":"NAME"}}`. A notice only decides when to
 look: the agent attests the TEE, requires an org-signed deployment, reads the
 lock state from the TEE, and sends the password only if it is locked. After a
-failed unlock it backs off from one minute up to thirty.
+failed unlock it backs off from one minute up to thirty. Each app is watched
+on its own, so a slow unlock of one does not delay another. The password
+file is read at each unlock; the webhook secret is read once at startup, so
+restart the agent after rotating it.
 
 Anyone who can read the password file and reach the app can unlock it, so
 protect that machine like the password itself.

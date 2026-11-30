@@ -36,15 +36,22 @@ use enclava_cli::config::{self, CliPaths};
 use enclava_cli::keys;
 
 /// A delivery older or newer than this is rejected, bounding replay of a
-/// captured request. A replay inside the window only triggers one more
-/// status check.
-const WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS: i64 = 300;
+/// captured request. A replay inside the window costs one more attested read
+/// of the TEE's own lock state; it never carries or releases the password.
+const WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS: u64 = 300;
 const WEBHOOK_MAX_BODY_BYTES: usize = 64 * 1024;
-const WEBHOOK_QUEUE_DEPTH: usize = 64;
+/// Signatures checked per delivery. A sender signs once, twice while it
+/// rotates its secret; the cap keeps an unauthenticated request from buying
+/// an HMAC over the body per header entry.
+const WEBHOOK_MAX_SIGNATURES: usize = 8;
 /// The TEE allows five failed unlock attempts per minute. A wrong password
 /// must not spend that budget on every check, so failures after the password
 /// was sent back off from one minute up to this cap.
 const UNLOCK_BACKOFF_CAP: Duration = Duration::from_secs(30 * 60);
+/// One check of one app (attestation, status read, unlock, wait for the
+/// unlock to settle) is abandoned after this long, so a TEE that stops
+/// answering mid-check is looked at again instead of holding its watcher.
+const CHECK_BUDGET: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Args)]
 pub struct UnlockAgentArgs {
@@ -140,13 +147,30 @@ pub async fn run(args: UnlockAgentArgs) -> Result<(), Box<dyn std::error::Error>
         .into());
     }
 
-    let (trigger_tx, mut trigger_rx) = mpsc::channel::<String>(WEBHOOK_QUEUE_DEPTH);
+    // One watcher per app. A full notice slot means a check of that app is
+    // already queued, so a second notice adds nothing.
+    let mut notices = BTreeMap::new();
+    let mut watchers = Vec::new();
+    let names = apps.keys().cloned().collect::<Vec<_>>().join(", ");
+    for (name, app) in apps {
+        let (notice_tx, notice_rx) = mpsc::channel(1);
+        notices.insert(name.clone(), notice_tx);
+        watchers.push(watch_app(
+            &api,
+            org.org_id,
+            name,
+            app,
+            notice_rx,
+            Duration::from_secs(args.poll_interval),
+        ));
+    }
+    let notices = std::sync::Arc::new(notices);
+
     if let (Some(listen), Some(secret_file)) = (args.listen, args.webhook_secret_file.as_ref()) {
         let secret = parse_webhook_secret(&keys::read_secret_file(secret_file, "webhook secret")?)?;
         let receiver = WebhookReceiver {
             secret: secret.into(),
-            apps: apps.keys().cloned().collect::<Vec<_>>().into(),
-            trigger: trigger_tx.clone(),
+            notices: notices.clone(),
         };
         let listener = tokio::net::TcpListener::bind(listen).await?;
         log(format!(
@@ -161,36 +185,49 @@ pub async fn run(args: UnlockAgentArgs) -> Result<(), Box<dyn std::error::Error>
     }
 
     log(format!(
-        "watching {} in organization {} every {}s",
-        apps.keys().cloned().collect::<Vec<_>>().join(", "),
-        org.org_name,
-        args.poll_interval
+        "watching {names} in organization {} every {}s",
+        org.org_name, args.poll_interval
     ));
-    let mut ticker = tokio::time::interval(Duration::from_secs(args.poll_interval));
+    // The apps are watched concurrently, so a slow unlock of one never
+    // delays the check of another, and the interrupt listener is polled for
+    // the whole life of the agent, checks in flight included.
+    tokio::select! {
+        _ = futures::future::join_all(watchers) => {}
+        _ = tokio::signal::ctrl_c() => log("stopping"),
+    }
+    Ok(())
+}
+
+/// Check one app on every tick and on every lock notice, one check at a time.
+async fn watch_app(
+    api: &ApiClient,
+    org_id: Uuid,
+    name: String,
+    mut app: ManagedApp,
+    mut notices: mpsc::Receiver<()>,
+    poll_interval: Duration,
+) {
+    let mut ticker = tokio::time::interval(poll_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tokio::select! {
-            _ = ticker.tick() => {
-                for (name, app) in &mut apps {
-                    check_app(&api, org.org_id, name, app, false).await;
-                }
-            }
-            Some(name) = trigger_rx.recv() => {
-                if let Some(app) = apps.get_mut(&name) {
-                    check_app(&api, org.org_id, &name, app, true).await;
-                }
-            }
-            _ = tokio::signal::ctrl_c() => {
-                log("stopping");
-                return Ok(());
-            }
-        }
+        let notified = tokio::select! {
+            _ = ticker.tick() => false,
+            Some(()) = notices.recv() => true,
+        };
+        check_app(api, org_id, &name, &mut app, notified).await;
     }
 }
 
+/// Whether a periodic check goes on to the TEE, given what the platform
+/// reports. The platform's answer only saves an attestation when it names a
+/// state other than `locked`; no state at all is not "unlocked", and an app
+/// the platform cannot read must not stay locked for it.
+fn platform_hint_calls_for_tee_check(ownership_state: Option<&str>) -> bool {
+    matches!(ownership_state, None | Some("locked"))
+}
+
 /// One lock check of one app. `notified` is true when a verified webhook
-/// said the app is locked; the periodic check asks the platform first so an
-/// unlocked app costs one cheap read instead of an attestation.
+/// said the app is locked; the periodic check asks the platform first.
 async fn check_app(
     api: &ApiClient,
     org_id: Uuid,
@@ -211,7 +248,7 @@ async fn check_app(
     }
     if !notified {
         match api.get_unlock_status(name).await {
-            Ok(status) if status.ownership_state.as_deref() == Some("locked") => {}
+            Ok(status) if platform_hint_calls_for_tee_check(status.ownership_state.as_deref()) => {}
             Ok(_) => return,
             Err(error) => {
                 log(format!("{name}: lock status unavailable: {error}"));
@@ -219,7 +256,24 @@ async fn check_app(
             }
         }
     }
-    match unlock_if_locked(api, org_id, name, &app.password_file).await {
+    let password_sent = std::cell::Cell::new(false);
+    let outcome = match tokio::time::timeout(
+        CHECK_BUDGET,
+        unlock_if_locked(api, org_id, name, &app.password_file, &password_sent),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            let stalled = format!("no result within {}s", CHECK_BUDGET.as_secs());
+            Err(if password_sent.get() {
+                UnlockFailure::AfterPassword(stalled)
+            } else {
+                UnlockFailure::BeforePassword(stalled)
+            })
+        }
+    };
+    match outcome {
         Ok(UnlockOutcome::Unlocked) => {
             app.failures = 0;
             app.retry_at = None;
@@ -254,11 +308,14 @@ fn unlock_backoff(failures: u32) -> Duration {
     Duration::from_secs(60 * (1u64 << doublings)).min(UNLOCK_BACKOFF_CAP)
 }
 
+/// `password_sent` is set just before the password leaves this machine, so
+/// a check cut short by its budget is still classified correctly.
 async fn unlock_if_locked(
     api: &ApiClient,
     org_id: Uuid,
     name: &str,
     password_file: &std::path::Path,
+    password_sent: &std::cell::Cell<bool>,
 ) -> Result<UnlockOutcome, UnlockFailure> {
     let before =
         |error: Box<dyn std::error::Error>| UnlockFailure::BeforePassword(error.to_string());
@@ -275,6 +332,7 @@ async fn unlock_if_locked(
     }
     let password =
         keys::read_secret_file(password_file, "password").map_err(|error| before(error.into()))?;
+    password_sent.set(true);
     tee.unlock(&password)
         .await
         .map_err(|error| UnlockFailure::AfterPassword(error.to_string()))?;
@@ -297,8 +355,8 @@ async fn unlock_if_locked(
 #[derive(Clone)]
 struct WebhookReceiver {
     secret: std::sync::Arc<[u8]>,
-    apps: std::sync::Arc<[String]>,
-    trigger: mpsc::Sender<String>,
+    /// The notice slot of each managed app's watcher.
+    notices: std::sync::Arc<BTreeMap<String, mpsc::Sender<()>>>,
 }
 
 fn parse_webhook_secret(secret: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -340,15 +398,13 @@ async fn receive_webhook(
         // Authentic, but not a lock notice (ping, app.unlocked, ...).
         return StatusCode::NO_CONTENT;
     };
-    if !receiver.apps.contains(&app) {
+    let Some(notice) = receiver.notices.get(&app) else {
         log(format!("lock notice for {app} ignored: not a managed app"));
         return StatusCode::NO_CONTENT;
-    }
-    match receiver.trigger.try_send(app) {
-        Ok(()) => StatusCode::NO_CONTENT,
-        // Ask the sender to redeliver rather than drop the notice.
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
-    }
+    };
+    // A full slot already holds a notice for this app: nothing is lost.
+    let _ = notice.try_send(());
+    StatusCode::NO_CONTENT
 }
 
 fn webhook_signature_is_valid(
@@ -362,11 +418,13 @@ fn webhook_signature_is_valid(
     let Ok(sent_at) = timestamp.parse::<i64>() else {
         return false;
     };
-    if (now_unix_seconds - sent_at).abs() > WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS {
+    // `abs_diff`: the timestamp is unauthenticated here and may be any i64.
+    if now_unix_seconds.abs_diff(sent_at) > WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS {
         return false;
     }
     signatures
         .split_ascii_whitespace()
+        .take(WEBHOOK_MAX_SIGNATURES)
         .filter_map(|entry| entry.strip_prefix("v1,"))
         .filter_map(|encoded| B64.decode(encoded).ok())
         .any(|signature| {
@@ -445,8 +503,84 @@ mod tests {
         assert!(!valid("msg_1", &timestamp, "v2,AAAA", body, now));
         assert!(!valid("msg_1", "not-a-number", &signature, body, now));
         // A captured delivery stops working once it leaves the window.
-        let late = now + WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS + 1;
+        let late = now + WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS as i64 + 1;
         assert!(!valid("msg_1", &timestamp, &signature, body, late));
+        // The timestamp is checked before the signature, so any i64 an
+        // unauthenticated sender picks must be refused without overflowing.
+        for extreme in [i64::MIN, i64::MAX] {
+            let timestamp = extreme.to_string();
+            let signature = sign(SECRET, "msg_1", &timestamp, body);
+            assert!(!valid("msg_1", &timestamp, &signature, body, now));
+            assert!(!valid("msg_1", &timestamp, &signature, body, -now));
+        }
+        // Only the first few signatures are checked.
+        let padding = format!("v1,{} ", B64.encode([0u8; 32]));
+        let within = format!("{}{signature}", padding.repeat(WEBHOOK_MAX_SIGNATURES - 1));
+        assert!(valid("msg_1", &timestamp, &within, body, now));
+        let beyond = format!("{}{signature}", padding.repeat(WEBHOOK_MAX_SIGNATURES));
+        assert!(!valid("msg_1", &timestamp, &beyond, body, now));
+    }
+
+    #[test]
+    fn a_periodic_check_reaches_the_tee_unless_the_platform_names_another_state() {
+        // No state from the platform is not "unlocked": the guest is checked.
+        assert!(platform_hint_calls_for_tee_check(None));
+        assert!(platform_hint_calls_for_tee_check(Some("locked")));
+        for settled in ["unlocked", "unlocking", "unclaimed", "error"] {
+            assert!(
+                !platform_hint_calls_for_tee_check(Some(settled)),
+                "{settled}"
+            );
+        }
+    }
+
+    /// A platform that reports no lock state must not keep the agent from
+    /// looking: the periodic check goes on to the unlock endpoint lookup.
+    #[tokio::test]
+    async fn a_periodic_check_without_a_platform_state_goes_on_to_the_tee() {
+        use crate::commands::app::tests::{isolated_state_env, spawn_json_api_stub};
+
+        for (ownership_state, checked) in [
+            (serde_json::Value::Null, true),
+            (serde_json::json!("locked"), true),
+            (serde_json::json!("unlocked"), false),
+        ] {
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let reported = ownership_state.clone();
+            let api_address = spawn_json_api_stub(requests.clone(), move |path| {
+                if path == "/apps/shell/unlock/status" {
+                    (
+                        200,
+                        serde_json::json!({
+                            "unlock_mode": "password",
+                            "tee_url": "https://tee.example.test",
+                            "ownership_state": reported,
+                        }),
+                    )
+                } else {
+                    (404, serde_json::json!({}))
+                }
+            })
+            .await;
+            let env = isolated_state_env(&format!("http://{api_address}"), false);
+            let api = ApiClient::new(&format!("http://{api_address}"), Some("test".to_string()));
+            let mut app = ManagedApp {
+                password_file: env.paths().root.join("password"),
+                failures: 0,
+                retry_at: None,
+            };
+
+            check_app(&api, Uuid::nil(), "shell", &mut app, false).await;
+
+            let looked = requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.starts_with("GET /apps/shell/unlock/endpoint"));
+            assert_eq!(looked, checked, "platform state {ownership_state}");
+            // The lookup fails here, before any password is read or sent.
+            assert_eq!((app.failures, app.retry_at), (0, None));
+        }
     }
 
     #[test]
@@ -477,13 +611,12 @@ mod tests {
     /// a managed app reaches the unlock queue.
     #[tokio::test]
     async fn receiver_queues_only_authentic_lock_notices_for_managed_apps() {
-        let (trigger, mut queued) = mpsc::channel(WEBHOOK_QUEUE_DEPTH);
+        let (notice, mut queued) = mpsc::channel(1);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let router = webhook_router(WebhookReceiver {
             secret: SECRET.into(),
-            apps: vec!["shell".to_string()].into(),
-            trigger,
+            notices: std::sync::Arc::new(BTreeMap::from([("shell".to_string(), notice)])),
         });
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
@@ -518,7 +651,11 @@ mod tests {
             "nothing above may queue an unlock"
         );
 
+        // A second notice while one is queued is acknowledged and adds
+        // nothing: one check of the app is already pending.
         assert_eq!(deliver(SECRET, locked).await, 204);
-        assert_eq!(queued.recv().await.as_deref(), Some("shell"));
+        assert_eq!(deliver(SECRET, locked).await, 204);
+        assert_eq!(queued.recv().await, Some(()));
+        assert!(queued.try_recv().is_err());
     }
 }
