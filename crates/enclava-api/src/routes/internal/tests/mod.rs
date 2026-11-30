@@ -3445,7 +3445,7 @@ async fn whitelisted_known_not_applied_outcomes_preserve_binding_and_re_execute(
     let messages: Vec<&str> = TRANSIENT_RETRY_CONFLICT_MESSAGES.to_vec();
     assert_eq!(
         messages.len(),
-        8,
+        9,
         "whitelist drift: update this count when editing the constant"
     );
     // Hand-written literals pinning BOTH directions against the hosted
@@ -3564,12 +3564,15 @@ async fn permanent_conflicts_are_stamped_completed_and_cached() {
         "rollback target has no valid immutable apply snapshot",
         "external_id already exists with different security.log_encryption",
         // former substring matches, now correctly terminal (CAS-guard
-        // "changed"/"authority" + one-way deletion; same-key retry re-fails):
+        // "changed"/"authority" + one-way deletion; same-key retry re-fails).
+        // "app resource authority changed; retry deletion" left this list on
+        // cap#438 part 3: the destroy pre-flight fires before any resource
+        // teardown is applied, so it is known-not-applied and re-executes
+        // on same-key retries (and terminalized receipts revive).
         "app authority changed",
         "custom domain authority changed",
         "app deployment inputs changed while deployment was validating; retry the deployment",
         "app metadata changed while deployment was validating; retry the deployment",
-        "app resource authority changed; retry deletion",
         "app deletion is in progress",
         "rollback target changed while validating; retry the rollback",
         "rollback target authority changed; retry the rollback",
@@ -3882,6 +3885,158 @@ async fn app_delete_partial_failure_defers_and_same_key_reexecutes() {
                 .unwrap(),
         ),
         response
+    );
+}
+
+#[tokio::test]
+async fn app_delete_authority_changed_conflict_defers_and_same_key_reexecutes() {
+    // cap#438 part 3, the forward behavior: the destroy pre-flight's
+    // authority-changed 409 is known-not-applied. The body is NOT cached
+    // terminal; the caller sees the uniform in-progress deferral, and a
+    // same-key retry re-executes the authority check instead of replaying
+    // the receipt forever.
+    let (state, auth, app_name, _) = app_delete_fixture().await;
+    let key = format!("authority-changed-{}", Uuid::new_v4());
+    let headers = idempotency_headers(&key);
+    let path = format!("/internal/paas/orgs/{}/apps/{app_name}", auth.org_id);
+    let body = serde_json::json!({});
+    let lease = expect_idempotency_execution(
+        begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+            .await
+            .unwrap(),
+    );
+    let failure = complete_app_delete_result(
+        lease,
+        Err(json_error(
+            StatusCode::CONFLICT,
+            crate::routes::apps::APP_DELETE_AUTHORITY_CHANGED_MESSAGE,
+        )),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failure.0, StatusCode::CONFLICT);
+    assert_eq!(
+        failure.1.0["error"], "idempotency_request_in_progress",
+        "known-not-applied defers instead of terminalizing: {:?}",
+        failure.1.0
+    );
+    let receipt: (bool, bool, bool) = sqlx::query_as(
+        "SELECT completed_at IS NULL, response_body IS NULL, known_not_applied
+               FROM cap_internal_idempotency WHERE idempotency_key = $1",
+    )
+    .bind(&key)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        receipt,
+        (true, true, true),
+        "the authority-changed body must not be cached on the row"
+    );
+    expire_idempotency_lease(&state.db, &key).await;
+    let retry = expect_idempotency_execution(
+        begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+            .await
+            .unwrap(),
+    );
+    assert!(retry.reclaimed(), "the same-key retry re-executes");
+    complete_app_delete_result(
+        retry,
+        Ok((
+            StatusCode::NO_CONTENT,
+            serde_json::json!({"status": "deleted"}),
+        )),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn app_delete_authority_changed_receipt_revives_on_same_key() {
+    // cap#438 part 3, the receipt side: receipts terminalized BEFORE the
+    // known-not-applied reclassification cached the completion-stamped
+    // authority-changed 409. The same-key retry must EXECUTE (reopen the
+    // receipt for a fresh delete) instead of replaying it, while the app is
+    // still the same deleting incarnation.
+    let (state, auth, app_name, _) = app_delete_fixture().await;
+    let key = format!("authority-receipt-{}", Uuid::new_v4());
+    let headers = idempotency_headers(&key);
+    let path = format!("/internal/paas/orgs/{}/apps/{app_name}", auth.org_id);
+    let body = serde_json::json!({});
+    let lease = expect_idempotency_execution(
+        begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+            .await
+            .unwrap(),
+    );
+    let operation_id = lease.operation_id();
+    // The exact pre-fix terminalization: the 409 was stamped completed and
+    // cached through the completed channel.
+    let mut cached = json_error(
+        StatusCode::CONFLICT,
+        crate::routes::apps::APP_DELETE_AUTHORITY_CHANGED_MESSAGE,
+    )
+    .1
+    .0;
+    cached["idempotency_disposition"] = serde_json::json!("completed");
+    cached["retryable"] = serde_json::json!(false);
+    finish_idempotent_request(lease, StatusCode::CONFLICT, &cached)
+        .await
+        .unwrap();
+    let next = begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+        .await
+        .unwrap();
+    let recovered = expect_idempotency_execution(next);
+    assert!(recovered.reclaimed(), "the cached receipt reopens");
+    assert_eq!(recovered.operation_id(), operation_id);
+    complete_app_delete_result(
+        recovered,
+        Ok((
+            StatusCode::NO_CONTENT,
+            serde_json::json!({"status": "deleted"}),
+        )),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn known_not_applied_rewrite_carries_lease_hints() {
+    // cap#438 part 4: the conflict body assembled by apps.rs carries the
+    // in-band lease hint (held_by / retry_after). The uniform
+    // idempotency_request_in_progress rewrite must not drop it: the
+    // caller's retry decision depends on who holds the lane and for how
+    // long.
+    let pool = database_test_pool().await;
+    let state = idempotency_test_state(pool.clone());
+    let key = format!("hint-carry-{}", Uuid::new_v4());
+    let path = format!("/internal/test/hint-carry-{}", Uuid::new_v4());
+    let hash = Sha256::digest(b"hint-carry-request").to_vec();
+    let lease = expect_idempotency_execution(
+        begin_idempotent_request(&state, &key, "POST", &path, &hash)
+            .await
+            .expect("reserve hint-carry handler"),
+    );
+    let conflict = serde_json::json!({
+        "error": "app mutation already in progress",
+        "held_by": "app_delete",
+        "retry_after": 90,
+    });
+    let rewritten =
+        complete_idempotent_result(lease, Err((StatusCode::CONFLICT, Json(conflict.clone()))))
+            .await
+            .expect_err("known-not-applied defers");
+    assert_eq!(rewritten.0, StatusCode::CONFLICT);
+    assert_eq!(rewritten.1.0["error"], "idempotency_request_in_progress");
+    assert_eq!(rewritten.1.0["idempotency_disposition"], "deferred");
+    assert_eq!(
+        rewritten.1.0["held_by"], "app_delete",
+        "the holder hint must survive the rewrite: {:?}",
+        rewritten.1.0
+    );
+    assert_eq!(
+        rewritten.1.0["retry_after"], 90,
+        "the retry hint must survive the rewrite: {:?}",
+        rewritten.1.0
     );
 }
 
