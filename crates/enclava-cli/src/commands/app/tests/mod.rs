@@ -1588,6 +1588,48 @@ fn deploy_health_timeout_covers_generated_readiness_delay() {
 }
 
 #[test]
+fn parse_config_inputs_refuses_reserved_keys_before_any_io() {
+    // cap#410 C4: the deploy --set path refuses reserved keys with the
+    // name in the message; an ordinary key still passes.
+    let err = parse_config_inputs(&["LD_PRELOAD=/tmp/evil.so".to_string()], &[]).unwrap_err();
+    assert!(err.to_string().contains("LD_PRELOAD"), "{err}");
+    assert!(err.to_string().contains("reserved"), "{err}");
+    assert!(!err.to_string().contains("/tmp/evil.so"), "{err}");
+    let ok = parse_config_inputs(&["FEATURE_FLAG=enabled".to_string()], &[]).unwrap();
+    assert_eq!(
+        ok,
+        vec![("FEATURE_FLAG".to_string(), "enabled".to_string())]
+    );
+}
+
+#[test]
+fn parse_config_inputs_reports_reserved_keys_over_earlier_io_failures() {
+    // Review 4729741722: a reserved key later in the list must be
+    // reported even when an earlier --set-file entry's path is missing.
+    let err = parse_config_inputs(
+        &[],
+        &[
+            "FEATURE_FLAG=/nonexistent/earlier".to_string(),
+            "CAP_IMAGE=/also/missing".to_string(),
+        ],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("CAP_IMAGE"), "{err}");
+    assert!(err.to_string().contains("reserved"), "{err}");
+}
+
+#[test]
+fn parse_config_inputs_refuses_reserved_keys_from_files_before_reading() {
+    // The --set-file key is validated before the file is opened: the
+    // sentinel path never exists, so reading it would fail with an IO
+    // error if the refusal did not come first.
+    let err =
+        parse_config_inputs(&[], &["ENCLAVA_SECRET=/nonexistent/path".to_string()]).unwrap_err();
+    assert!(err.to_string().contains("ENCLAVA_SECRET"), "{err}");
+    assert!(err.to_string().contains("reserved"), "{err}");
+}
+
+#[test]
 fn parse_config_inputs_reads_values_from_files() {
     let temp = tempfile::tempdir().unwrap();
     let secret_path = temp.path().join("spark-api-key");

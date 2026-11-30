@@ -118,13 +118,15 @@ fn build_api_client() -> Result<(ApiClient, CliPaths, config::CliConfig), Box<dy
     Ok((api, paths, cli_config))
 }
 
-/// Parse KEY=VALUE pairs from --set flags.
+/// Parse KEY=VALUE pairs from --set flags. Reserved keys are refused here
+/// (cap#410 C4), before any network call or file read.
 fn parse_config_vars(vars: &[String]) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
     vars.iter()
         .map(|v| {
             let (key, value) = v
                 .split_once('=')
                 .ok_or_else(|| format!("invalid config format '{v}': expected KEY=VALUE"))?;
+            crate::commands::config::validate_config_key(key)?;
             Ok((key.to_string(), value.to_string()))
         })
         .collect()
@@ -134,6 +136,16 @@ pub(crate) fn parse_config_inputs(
     vars: &[String],
     file_vars: &[String],
 ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    // Key-only preflight (cap#410 C4, review 4729741722): every key —
+    // inline and file — is validated before any file is opened, so a
+    // reserved key later in the list is reported even when an earlier
+    // --set-file entry's path is missing or unreadable.
+    for entry in file_vars {
+        let (key, _) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("invalid config file format '{entry}': expected KEY=PATH"))?;
+        crate::commands::config::validate_config_key(key)?;
+    }
     let mut pairs = parse_config_vars(vars)?;
     for entry in file_vars {
         let (key, path) = entry
