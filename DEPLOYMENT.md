@@ -781,9 +781,11 @@ secret without them, so sequence the rollout:
 3. Release the CLI.
 
 A newer CLI against an older API fails closed: `enclava unlock`, `claim`,
-`recover`, `change-password` and `auto-unlock disable` stop with "the
-platform relayed no organization keyring" and send nothing. An older CLI
-against a newer API ignores the fields.
+`recover`, `change-password` and `auto-unlock disable` send nothing. On a
+machine with the org owner key pinned they stop with "the platform relayed
+no organization keyring"; on a machine without the pin they stop earlier,
+with the instruction to pin it. An older CLI against a newer API ignores
+the fields.
 
 ## Rollout Compatibility: initdata uid/gid claims
 
