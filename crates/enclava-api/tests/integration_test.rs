@@ -31,7 +31,7 @@ use enclava_common::{
 use enclava_engine::{manifest::network_policy::generate_network_policy, types::AttestationConfig};
 use http_body_util::BodyExt;
 use kube::client::Body;
-use rand::rngs::OsRng;
+use rand::rng;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -269,7 +269,7 @@ async fn setup_test_db() -> PgPool {
 
 async fn setup_test_state_with_mode(management_mode: CapManagementMode) -> (AppState, PgPool) {
     let pool = setup_test_db().await;
-    let signing_key = Arc::new(SigningKey::generate(&mut OsRng));
+    let signing_key = Arc::new(SigningKey::generate(&mut rng()));
     let hmac_key = Arc::new([0u8; 32]); // Test HMAC key
     unsafe {
         std::env::set_var(

@@ -2,8 +2,8 @@ use chrono::{Duration, Utc};
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -111,10 +111,10 @@ pub enum JwtError {
 }
 
 /// Generate a secure HMAC key for JWT signing.
-pub fn generate_hmac_key() -> [u8; 32] {
+pub fn generate_hmac_key() -> Result<[u8; 32], rand::rngs::SysError> {
     let mut key = [0u8; 32];
-    OsRng.fill_bytes(&mut key);
-    key
+    SysRng.try_fill_bytes(&mut key)?;
+    Ok(key)
 }
 
 fn new_jti() -> String {
@@ -373,10 +373,11 @@ pub fn public_key_base64(signing_key: &SigningKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::rng;
 
     #[test]
     fn issue_config_token_produces_compact_jwt() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut rng());
         let token = issue_config_token(
             &signing_key,
             Uuid::new_v4(),
@@ -392,7 +393,7 @@ mod tests {
 
     #[test]
     fn session_token_round_trip_includes_required_claims() {
-        let key = generate_hmac_key();
+        let key = generate_hmac_key().expect("hmac key entropy");
         let user = Uuid::new_v4();
         let token = issue_session_token(&key, user).unwrap();
         let claims = verify_session_token(&key, &token).unwrap();
@@ -404,7 +405,7 @@ mod tests {
 
     #[test]
     fn config_token_round_trip_includes_required_claims() {
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = SigningKey::generate(&mut rng());
         let token = issue_config_token(
             &signing,
             Uuid::new_v4(),
@@ -424,7 +425,7 @@ mod tests {
 
     #[test]
     fn deterministic_config_token_matches_receipt_and_signed_expiry_exactly() {
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = SigningKey::generate(&mut rng());
         let issued_at = chrono::DateTime::parse_from_rfc3339("2026-07-18T12:30:00Z")
             .unwrap()
             .with_timezone(&Utc);
@@ -487,7 +488,7 @@ mod tests {
 
     #[test]
     fn config_token_validator_rejects_immediately_after_signed_expiry() {
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = SigningKey::generate(&mut rng());
         let issued_at = chrono::DateTime::from_timestamp(
             Utc::now().timestamp() - CONFIG_TOKEN_TTL_SECONDS - 1,
             0,
@@ -519,8 +520,8 @@ mod tests {
     #[test]
     fn session_validator_rejects_config_token() {
         // Cross-audience swap: a config token must not pass session checks.
-        let hmac = generate_hmac_key();
-        let signing = SigningKey::generate(&mut OsRng);
+        let hmac = generate_hmac_key().expect("hmac key entropy");
+        let signing = SigningKey::generate(&mut rng());
         let config_token = issue_config_token(
             &signing,
             Uuid::new_v4(),
@@ -537,7 +538,7 @@ mod tests {
     #[test]
     fn token_with_wrong_audience_rejected() {
         use jsonwebtoken::{EncodingKey, Header};
-        let key = generate_hmac_key();
+        let key = generate_hmac_key().expect("hmac key entropy");
         let now = Utc::now();
         let claims = SessionClaims {
             sub: Uuid::new_v4().to_string(),
@@ -572,7 +573,7 @@ mod tests {
             aud: String,
             typ: String,
         }
-        let key = generate_hmac_key();
+        let key = generate_hmac_key().expect("hmac key entropy");
         let now = Utc::now();
         let claims = NoIss {
             sub: Uuid::new_v4().to_string(),
@@ -607,7 +608,7 @@ mod tests {
 
     #[test]
     fn signer_rotation_token_round_trip_is_bound_to_rotation_fields() {
-        let key = generate_hmac_key();
+        let key = generate_hmac_key().expect("hmac key entropy");
         let input = signer_rotation_input();
         let token = issue_signer_rotation_token(&key, &input, Duration::minutes(10)).unwrap();
         let claims = verify_signer_rotation_token(&key, &token, &input).unwrap();
@@ -622,7 +623,7 @@ mod tests {
 
     #[test]
     fn signer_rotation_token_rejects_session_token() {
-        let key = generate_hmac_key();
+        let key = generate_hmac_key().expect("hmac key entropy");
         let input = signer_rotation_input();
         let session = issue_session_token(&key, input.user_id).unwrap();
 
@@ -634,7 +635,7 @@ mod tests {
 
     #[test]
     fn signer_rotation_token_rejects_changed_new_subject() {
-        let key = generate_hmac_key();
+        let key = generate_hmac_key().expect("hmac key entropy");
         let input = signer_rotation_input();
         let token = issue_signer_rotation_token(&key, &input, Duration::minutes(10)).unwrap();
         let mut tampered_expected = input.clone();

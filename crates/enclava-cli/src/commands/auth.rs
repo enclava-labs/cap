@@ -177,9 +177,12 @@ fn build_nip98_login_event(
     api_url: &str,
     created_at: nostr::Timestamp,
 ) -> Result<nostr::Event, String> {
-    use rand::RngCore;
+    use rand::TryRng;
+    use rand::rngs::SysRng;
     let mut nonce = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    SysRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|err| format!("nonce entropy unavailable: {err}"))?;
 
     nostr::EventBuilder::new(nostr::Kind::HttpAuth, "")
         .tag(
