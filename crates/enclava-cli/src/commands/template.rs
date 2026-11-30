@@ -552,10 +552,16 @@ async fn deploy_with_timings(
             .map(|template| template.unlock_mode.as_str()),
         &loaded,
     );
-    let stable = enclava_cli::template_deploy_retry::StableTemplateDeployInputs {
+    let mut stable = enclava_cli::template_deploy_retry::StableTemplateDeployInputs {
         template_slug: args.template.clone(),
         instance_name: instance_name.clone(),
         config: template_create_config(explicit_stable_endpoint.as_deref()),
+        // The same fresh `get_app` read above: the descriptor embeds the
+        // domain at signing time, so a domain change must retire a stored
+        // attempt rather than replay it (cap#419).
+        custom_domain: existing_app
+            .as_ref()
+            .and_then(|app| app.custom_domain.clone()),
         bootstrap_pubkey_hash: enclava_cli::template_deploy_retry::bootstrap_hash_for_resume_match(
             &loaded,
             &catalog_unlock_mode,
@@ -702,7 +708,7 @@ async fn deploy_with_timings(
             let app = match existing_app {
                 Some(app) => app,
                 None => {
-                    fresh_app_after_absence(
+                    let discovered = fresh_app_after_absence(
                         api,
                         &ctx.paths,
                         &template,
@@ -710,7 +716,15 @@ async fn deploy_with_timings(
                         &scope,
                         &stable,
                     )
-                    .await?
+                    .await?;
+                    // The descriptor below signs `discovered`'s custom
+                    // domain; the stable inputs must mirror it so a later
+                    // retry compares the domain that was actually signed.
+                    // A 404 can race an app appearing WITH a domain: leaving
+                    // the stable domain-less would store a resume record
+                    // that disagrees with the signed descriptor.
+                    stable.custom_domain = discovered.custom_domain.clone();
+                    discovered
                 }
             };
             // The app's history was selected as Fresh. Saving the bootstrap
@@ -773,6 +787,7 @@ async fn deploy_with_timings(
                 &trusted_deployment.deploy_id,
                 &request,
                 &enclava_cli::template_deploy_retry::NewTemplateDeployAttempt {
+                    custom_domain: stable.custom_domain.clone(),
                     unlock_mode: template.unlock_mode.clone(),
                     paas_managed_config_keys: template.paas_managed_config_keys.clone(),
                     customer_config_keys: customer_config_pairs
