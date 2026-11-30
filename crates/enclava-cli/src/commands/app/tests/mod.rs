@@ -4843,6 +4843,23 @@ async fn deploy_unlock_withholds_the_password_from_a_tee_it_cannot_bind_to_the_d
         },
     )
     .await;
+    // The platform relays the org's owner-signed keyring and no deployment.
+    let org_id = Uuid::new_v4();
+    let owner = enclava_cli::keys::UserSigningKey::generate(Uuid::new_v4());
+    let keyring = enclava_cli::keyring::sign_keyring(
+        &owner,
+        enclava_cli::keyring::single_member_keyring(
+            org_id,
+            1,
+            &owner,
+            enclava_cli::keyring::Role::Owner,
+            chrono::Utc::now(),
+        ),
+    );
+    let relayed_keyring = serde_json::json!({
+        "keyring_payload": keyring.keyring,
+        "signature": hex::encode(keyring.signature.to_bytes()),
+    });
     let api_address = spawn_json_api_stub(events.clone(), move |path| {
         if path == "/apps/shell/unlock/endpoint" {
             (
@@ -4852,6 +4869,24 @@ async fn deploy_unlock_withholds_the_password_from_a_tee_it_cannot_bind_to_the_d
                     "tee_resolve_ip": "127.0.0.1",
                     "unlock_endpoint": format!("https://localhost:{}/unlock", tee_address.port()),
                     "claim_endpoint": format!("https://localhost:{}/bootstrap/claim", tee_address.port()),
+                    "org_keyring": relayed_keyring,
+                    "signed_deployments": [],
+                }),
+            )
+        } else if path == "/users/me" {
+            (
+                200,
+                serde_json::json!({
+                    "user_id": owner.user_id,
+                    "display_name": "owner",
+                    "active_org": {
+                        "id": org_id,
+                        "name": "acme",
+                        "display_name": null,
+                        "role": "owner",
+                        "is_personal": false,
+                    },
+                    "orgs": [],
                 }),
             )
         } else {
@@ -4872,12 +4907,30 @@ async fn deploy_unlock_withholds_the_password_from_a_tee_it_cannot_bind_to_the_d
             [0x11; 48],
         ),
     };
-    for deployment in [
+    for (deployment, pin_owner, refusal) in [
         // Signed by this command: nothing further is fetched.
-        DeploymentWait::trusted("deploy-1", Some(&expectation)),
-        // Resumed wait: the platform relays no org-signed deployment.
-        DeploymentWait::new("deploy-1"),
+        (
+            DeploymentWait::trusted("deploy-1", Some(&expectation)),
+            false,
+            "TEE launch identity does not match any deployment signed by your organization",
+        ),
+        // Resumed wait on a machine that never pinned the org owner key.
+        (
+            DeploymentWait::new("deploy-1"),
+            false,
+            "org owner key is not trusted on this machine",
+        ),
+        // Resumed wait with the owner pinned: the relayed keyring verifies,
+        // and the platform offers no deployment signed under it.
+        (
+            DeploymentWait::new("deploy-1"),
+            true,
+            "no deployment for shell signed by a current deployer of your organization (0 offered)",
+        ),
     ] {
+        if pin_owner {
+            enclava_cli::keyring::store_trusted_owner(&org_id, &owner.public).unwrap();
+        }
         events.lock().unwrap().clear();
         let error = ensure_password_storage_unlocked_for_config(
             &api,
@@ -4889,8 +4942,9 @@ async fn deploy_unlock_withholds_the_password_from_a_tee_it_cannot_bind_to_the_d
         .await
         .expect_err("an unbound TEE must not be unlocked")
         .to_string();
+        assert!(error.contains(refusal), "unexpected refusal: {error}");
         assert!(
-            error.contains("nothing was sent to the TEE") || error.contains("404"),
+            error.to_lowercase().contains("nothing was sent to the tee"),
             "unexpected refusal: {error}"
         );
 
