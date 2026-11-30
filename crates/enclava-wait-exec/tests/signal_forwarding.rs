@@ -169,7 +169,8 @@ fn encrypted_log_wrapper_flushes_the_guest_cache_after_child_exit() {
     fs::write(dir.join("ready"), "ready\n").unwrap();
     let flush_proof = dir.join("flush-proof");
 
-    let keypair = enclava_common::log_encryption::generate_log_keypair();
+    let keypair =
+        enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
     let mut wrapper = Command::new(env!("CARGO_BIN_EXE_enclava-wait-exec"))
         .args(["/bin/sh", "-c", "echo hello; exit 0"])
         .env("ENCLAVA_CONTAINER_NAME", "web")
