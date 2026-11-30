@@ -1922,7 +1922,7 @@ const TRANSIENT_RETRY_CONFLICT_MESSAGES: &[&str] = &[
     // receipt whose own instruction ("retry deletion") was otherwise
     // unimplementable. Terminalized pre-reclassification receipts are
     // reopened by begin_app_delete_request's revive instead.
-    "app resource authority changed; retry deletion",
+    crate::routes::apps::APP_DELETE_AUTHORITY_CHANGED_MESSAGE,
     // Code-shaped verify refusals (custom-domain paths): both fire BEFORE
     // any mutation is applied. deployment_in_progress is transient and
     // waitable — a same-key retry after the blocking deployment settles
