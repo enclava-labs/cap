@@ -1783,9 +1783,16 @@ async fn generated_log_key_retry_rejects_loose_private_key_permissions() {
 }
 
 #[test]
-fn attested_locked_state_overrides_only_running_status() {
+fn attested_locked_state_overrides_running_and_partial_status() {
     assert_eq!(
         status_with_attested_tee_state("running", "locked"),
+        "locked"
+    );
+    // The platform observation of a locked guest is `partial` (its live probe
+    // cannot classify one) — the attested TEE state must still surface as
+    // `locked`, the owner-actionable word.
+    assert_eq!(
+        status_with_attested_tee_state("partial", "locked"),
         "locked"
     );
     assert_eq!(
@@ -1793,6 +1800,67 @@ fn attested_locked_state_overrides_only_running_status() {
         "creating"
     );
     assert_eq!(status_with_attested_tee_state("failed", "locked"), "failed");
+    // A locked TEE mid-deploy is expected, not a parked app.
+    assert_eq!(
+        status_with_attested_tee_state("deploying", "locked"),
+        "deploying"
+    );
+    // Freshness is a separate axis from lock state.
+    assert_eq!(
+        status_with_attested_tee_state("partial", "unlocked"),
+        "partial"
+    );
+}
+
+#[test]
+fn evidence_line_qualifies_only_the_locked_probe_gap() {
+    // A locked guest cannot answer the platform's live probe; the TEE state
+    // in the report came from the CLI's own attested read.
+    assert_eq!(
+        evidence_line("locked", "tee_unavailable"),
+        "tee_unavailable (platform probe inconclusive; the TEE state above is attested)"
+    );
+    // Every other observation reason prints verbatim.
+    assert_eq!(
+        evidence_line("locked", "pod_evidence_incomplete"),
+        "pod_evidence_incomplete"
+    );
+    assert_eq!(
+        evidence_line("partial", "tee_unavailable"),
+        "tee_unavailable"
+    );
+}
+
+#[test]
+fn status_json_names_the_unlock_action_for_locked() {
+    let state = StableSshEndpointState::NotStableTemplate;
+    let mut status = enclava_cli::api_types::AppStatus {
+        app_name: "demo".to_string(),
+        status: "locked".to_string(),
+        pod_phase: None,
+        tee_status: Some("locked".to_string()),
+        unlock_status: Some("locked".to_string()),
+        domain: "demo.example".to_string(),
+        last_deployed: None,
+        tee_error: None,
+        observation: None,
+        deployment: None,
+    };
+    let payload = status_json_payload(&status, &state, None, None).expect("serializes");
+    assert_eq!(payload["status"], "locked");
+    assert_eq!(
+        payload["next_actions"],
+        serde_json::json!(["enclava unlock --app demo"]),
+        "a locked app names the fix"
+    );
+
+    status.status = "running".to_string();
+    let payload = status_json_payload(&status, &state, None, None).expect("serializes");
+    assert_eq!(
+        payload["next_actions"],
+        serde_json::json!([]),
+        "the key is always present; nothing needs the owner"
+    );
 }
 
 #[test]

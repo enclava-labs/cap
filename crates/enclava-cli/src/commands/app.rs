@@ -2745,10 +2745,30 @@ pub struct StatusArgs {
 
 fn status_with_attested_tee_state(api_status: &str, tee_state: &str) -> String {
     match tee_state {
-        "locked" if api_status == "running" => "locked".to_string(),
+        // `partial` is the platform observation of a locked guest (its live
+        // probe cannot classify one) — the attested TEE state is the stronger
+        // evidence, and `locked` is the word that names the owner action.
+        "locked" if matches!(api_status, "running" | "partial") => "locked".to_string(),
         "unlocked" if api_status == "running" => api_status.to_string(),
         "unclaimed" if api_status == "failed" => "creating".to_string(),
         _ => api_status.to_string(),
+    }
+}
+
+/// The owner-actionable unlock command; shared by the human report and
+/// `--json` `next_actions` so the two can never drift.
+fn unlock_command(app_name: &str) -> String {
+    format!("enclava unlock --app {app_name}")
+}
+
+/// The `Evidence:` line for a platform observation. A locked app's probe is
+/// inconclusive by nature; qualify the token instead of printing a bare
+/// failure word next to an attested `TEE: locked`.
+fn evidence_line(status: &str, reason: &str) -> String {
+    if status == "locked" && reason == "tee_unavailable" {
+        "tee_unavailable (platform probe inconclusive; the TEE state above is attested)".to_string()
+    } else {
+        reason.to_string()
     }
 }
 
@@ -2788,6 +2808,11 @@ fn status_json_payload(
     out["missing_config_keys"] = match missing_config_keys {
         Some(keys) => serde_json::json!(keys),
         None => serde_json::Value::Null,
+    };
+    // Always present: agents act on this instead of parsing prose.
+    out["next_actions"] = match status.status.as_str() {
+        "locked" => serde_json::json!([unlock_command(&status.app_name)]),
+        _ => serde_json::json!([]),
     };
     Ok(out)
 }
@@ -2883,7 +2908,11 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
 
     let status_colored = match status.status.as_str() {
         "running" | "ready" | "healthy" => status.status.green().to_string(),
-        "creating" | "deploying" | "applying" | "pending" => status.status.yellow().to_string(),
+        // `locked` is attention, not failure: the owner can fix it with one
+        // command.
+        "creating" | "deploying" | "applying" | "pending" | "locked" => {
+            status.status.yellow().to_string()
+        }
         "failed" | "stopped" => status.status.red().to_string(),
         _ => status.status.clone(),
     };
@@ -2921,6 +2950,12 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
         // Already passed through `bounded_tee_error` (controls stripped, capped).
         println!("TEE error: {}", tee_error.red());
     }
+    if status.status == "locked" {
+        println!(
+            "Next:    {} (add --password-file PATH for unattended runs)",
+            unlock_command(&status.app_name)
+        );
+    }
     if let Some(retry_after) = &tee_acme_retry_after {
         println!("TEE wait:  acme_rate_limited, retrying after {retry_after}");
     }
@@ -2936,7 +2971,7 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
             println!("Observed: {observed_at}");
         }
         if let Some(reason) = &observation.reason {
-            println!("Evidence: {reason}");
+            println!("Evidence: {}", evidence_line(&status.status, reason));
         }
     }
     if let Some(missing) = &missing_config_keys
