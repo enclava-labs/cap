@@ -389,13 +389,22 @@ validation stays on: if the target (or an HTTPS proxy in the path) uses a non-pu
 environment on Let's Encrypt staging, a private PKI), trust that root on this machine first; on \
 Linux, SSL_CERT_FILE=<PEM bundle> replaces the trusted roots for one invocation.";
 
+// macOS reports a chain that ends in a root it does not trust as
+// errSecNotTrusted, but uses the same status for other policy refusals, so
+// this hint names the usual cause without asserting it.
+const APPLE_NOT_TRUSTED_HINT: &str = "\nhint: macOS did not trust the TLS certificate presented \
+for this request (errSecNotTrusted), so the proof bundle was never requested. The usual cause is \
+a chain to a root this Mac does not trust: if the target (or an HTTPS proxy in the path) uses a \
+non-public CA (a test environment on Let's Encrypt staging, a private PKI), trust that root in \
+the keychain first. CA validation stays on.";
+
 /// A failed proof-bundle request names its whole cause chain. reqwest's own
 /// message stops at "error sending request for url (…)", which hides whether
 /// DNS, TCP, or the TLS chain check refused — cap#458 was misread as an
 /// origin rejecting the nonce when the CLI had refused an untrusted issuer.
 fn proof_request_error(error: &reqwest::Error) -> String {
     let mut message = error.to_string();
-    let mut untrusted_issuer = false;
+    let mut hint = None;
     let mut source = std::error::Error::source(error);
     while let Some(cause) = source {
         let text = cause.to_string();
@@ -403,40 +412,54 @@ fn proof_request_error(error: &reqwest::Error) -> String {
             message.push_str(": ");
             message.push_str(&text);
         }
-        untrusted_issuer |= is_untrusted_issuer(cause);
+        hint = hint.or_else(|| trust_hint(cause));
         source = cause.source();
     }
-    if untrusted_issuer {
-        message.push_str(UNTRUSTED_ISSUER_HINT);
+    if let Some(hint) = hint {
+        message.push_str(hint);
     }
     message
 }
 
-/// An untrusted issuer is `UnknownIssuer` and nothing else: every platform
-/// verifier reports a chain that reaches no trusted root that way (webpki on
-/// Linux, `CERT_E_UNTRUSTEDROOT` on Windows, `errSecCreateChainFailed` on
-/// macOS; rustls-platform-verifier's own unknown-root test pins all three).
-/// Expired, wrong-name, revoked or wrong-usage certificates, and the macOS
-/// codes the verifier leaves unmapped as `Other` (expiry among them), are not
-/// trust-store problems: they keep their cause without the hint.
+/// The trust-store hint for a certificate rejection, if it is one.
+///
+/// - `UnknownIssuer`: the chain reaches no trusted root. webpki (Linux) says
+///   so directly, Windows through `CERT_E_UNTRUSTEDROOT`, macOS through
+///   `errSecCreateChainFailed` when the chain cannot be completed.
+/// - macOS `errSecNotTrusted` (-67843): the chain ends in a root the keychain
+///   does not trust, e.g. a server that sends its private root.
+///   rustls-platform-verifier leaves that status unmapped, as an `Other`
+///   whose text ends with the code, so it is matched by that suffix.
+///
+/// Everything else keeps its cause without a hint: expired, wrong-name,
+/// revoked or wrong-usage certificates, and every other `Other` (macOS expiry
+/// among them), are not trust-store problems.
 ///
 /// rustls reaches the reqwest chain inside nested `io::Error`s (the
 /// connector's `Other` around tokio-rustls's `InvalidData`), and
 /// `io::Error::source()` skips the error it wraps, so unwrap them explicitly.
-fn is_untrusted_issuer(mut error: &(dyn std::error::Error + 'static)) -> bool {
+fn trust_hint(mut error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    use rustls::CertificateError;
     loop {
         if let Some(tls) = error.downcast_ref::<rustls::Error>() {
-            return matches!(
-                tls,
-                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
-            );
+            return match tls {
+                rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer) => {
+                    Some(UNTRUSTED_ISSUER_HINT)
+                }
+                rustls::Error::InvalidCertificate(CertificateError::Other(other))
+                    if other.0.to_string().ends_with(": -67843") =>
+                {
+                    Some(APPLE_NOT_TRUSTED_HINT)
+                }
+                _ => None,
+            };
         }
         match error
             .downcast_ref::<std::io::Error>()
             .and_then(std::io::Error::get_ref)
         {
             Some(inner) => error = inner,
-            None => return false,
+            None => return None,
         }
     }
 }
@@ -521,10 +544,15 @@ mod tests {
         let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
         let ca_key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
         let leaf_key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
-        let mut root = X509NameBuilder::new().unwrap();
-        root.append_entry_by_text("CN", "untrusted test root")
-            .unwrap();
-        let root = root.build();
+        let name = |cn: &str| {
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_text("CN", cn).unwrap();
+            name.build()
+        };
+        let root = name("untrusted test root");
+        // A leaf named like its issuer reads as self-signed: Windows then
+        // reports a bad signature instead of an untrusted root.
+        let leaf_name = name("untrusted test leaf");
         // `leaf_san = None` mints the self-signed root; `Some` a leaf it signs.
         let certificate = |serial: u32, key: &PKey<Private>, leaf_san: Option<&str>| {
             let mut builder = X509::builder().unwrap();
@@ -532,7 +560,13 @@ mod tests {
             builder
                 .set_serial_number(&BigNum::from_u32(serial).unwrap().to_asn1_integer().unwrap())
                 .unwrap();
-            builder.set_subject_name(&root).unwrap();
+            builder
+                .set_subject_name(if leaf_san.is_some() {
+                    &leaf_name
+                } else {
+                    &root
+                })
+                .unwrap();
             builder.set_issuer_name(&root).unwrap();
             builder.set_pubkey(key).unwrap();
             builder
@@ -614,7 +648,12 @@ mod tests {
         assert!(error.contains("invalid peer certificate"), "{error}");
         #[cfg(target_os = "linux")]
         assert!(error.contains("UnknownIssuer"), "{error}");
-        assert!(error.ends_with(UNTRUSTED_ISSUER_HINT), "{error}");
+        // The server sends its root: macOS reports that as errSecNotTrusted.
+        assert!(
+            error.ends_with(UNTRUSTED_ISSUER_HINT)
+                || (cfg!(target_vendor = "apple") && error.ends_with(APPLE_NOT_TRUSTED_HINT)),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -632,38 +671,55 @@ mod tests {
         assert!(!error.contains("hint:"), "{error}");
     }
 
-    // Only a chain to no trusted root earns the trust-store hint. Expired or
-    // wrong-name certificates, and the platform failures rustls-platform-
-    // verifier leaves as `Other` (macOS expiry, wrong EKU), keep their cause
-    // alone: re-trusting a root would not fix them.
+    // Only a chain to no trusted root earns a trust-store hint. Expired or
+    // wrong-name certificates, and the other platform failures
+    // rustls-platform-verifier leaves as `Other` (macOS expiry, wrong EKU),
+    // keep their cause alone: re-trusting a root would not fix them.
     #[test]
-    fn only_an_unknown_issuer_is_an_untrusted_issuer() {
+    fn only_untrusted_roots_earn_a_trust_hint() {
         use rustls::{CertificateError, Error as TlsError, OtherError};
         // The connector's io::Error(Other) around tokio-rustls's InvalidData.
-        let nested = |tls: TlsError| {
-            std::io::Error::other(std::io::Error::new(std::io::ErrorKind::InvalidData, tls))
+        let nested = |cause: CertificateError| {
+            std::io::Error::other(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                TlsError::InvalidCertificate(cause),
+            ))
         };
-        let platform_other = || {
-            CertificateError::Other(OtherError(std::sync::Arc::new(std::io::Error::other(
-                "certificate expired: -67818",
-            ))))
+        // rustls-platform-verifier's unmapped form: "<description>: <code>".
+        let platform_other = |text: &str| {
+            CertificateError::Other(OtherError(std::sync::Arc::from(Box::<
+                dyn std::error::Error + Send + Sync,
+            >::from(text))))
         };
 
-        assert!(is_untrusted_issuer(&nested(TlsError::InvalidCertificate(
-            CertificateError::UnknownIssuer
-        ))));
+        assert_eq!(
+            trust_hint(&nested(CertificateError::UnknownIssuer)),
+            Some(UNTRUSTED_ISSUER_HINT)
+        );
+        // macOS CI, a server that sends its untrusted root.
+        assert_eq!(
+            trust_hint(&nested(platform_other(
+                "\u{201c}untrusted test root\u{201d} certificate is not trusted: -67843"
+            ))),
+            Some(APPLE_NOT_TRUSTED_HINT)
+        );
         for cause in [
             CertificateError::Expired,
             CertificateError::NotValidForName,
             CertificateError::Revoked,
             CertificateError::InvalidPurpose,
-            platform_other(),
+            platform_other("\u{201c}example.com\u{201d} certificate is expired: -67818"),
+            // Windows CI, a leaf named like its issuer.
+            platform_other(
+                "The signature of the certificate cannot be verified. (os error -2146869244)",
+            ),
         ] {
-            let error = nested(TlsError::InvalidCertificate(cause));
-            assert!(!is_untrusted_issuer(&error), "{error}");
+            let error = nested(cause);
+            assert_eq!(trust_hint(&error), None, "{error}");
         }
-        assert!(!is_untrusted_issuer(&std::io::Error::other(
-            "connection refused"
-        )));
+        assert_eq!(
+            trust_hint(&std::io::Error::other("connection refused")),
+            None
+        );
     }
 }
