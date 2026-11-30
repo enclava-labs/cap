@@ -11,7 +11,6 @@
 use std::time::Duration;
 
 use clap::Args;
-use ed25519_dalek::VerifyingKey;
 use futures::StreamExt as _;
 use serde::Serialize;
 use uuid::Uuid;
@@ -129,7 +128,7 @@ pub async fn run(args: UnlockStatusArgs) -> Result<(), Box<dyn std::error::Error
         &config::load_credentials(&paths)?,
     );
     let org = super::app::resolve_current_user_org(&api).await?;
-    let trusted_owner = enclava_cli::keyring::load_trusted_owner(&org.org_id)?;
+    let owner_key_trusted = enclava_cli::keyring::load_trusted_owner(&org.org_id)?.is_some();
 
     let mut known: Vec<String> = api
         .list_apps()
@@ -157,8 +156,8 @@ pub async fn run(args: UnlockStatusArgs) -> Result<(), Box<dyn std::error::Error
 
     let apps = futures::stream::iter(names)
         .map(|name| {
-            let (api, trusted_owner) = (&api, trusted_owner.as_ref());
-            async move { app_lock_status(api, org.org_id, trusted_owner, name).await }
+            let api = &api;
+            async move { app_lock_status(api, org.org_id, owner_key_trusted, name).await }
         })
         .buffered(CONCURRENT_APPS)
         .collect()
@@ -166,7 +165,7 @@ pub async fn run(args: UnlockStatusArgs) -> Result<(), Box<dyn std::error::Error
     let report = UnlockStatusReport {
         org: org.org_name,
         org_id: org.org_id,
-        owner_key_trusted: trusted_owner.is_some(),
+        owner_key_trusted,
         apps,
     };
 
@@ -184,19 +183,21 @@ pub async fn run(args: UnlockStatusArgs) -> Result<(), Box<dyn std::error::Error
 async fn app_lock_status(
     api: &ApiClient,
     org_id: Uuid,
-    trusted_owner: Option<&VerifyingKey>,
+    owner_key_trusted: bool,
     app: String,
 ) -> AppLockStatus {
-    let tee_read =
-        match tokio::time::timeout(READ_BUDGET, read_from_tee(api, org_id, trusted_owner, &app))
-            .await
-        {
-            Ok(read) => read,
-            Err(_) => Err(format!(
-                "TEE did not answer within {}s",
-                READ_BUDGET.as_secs()
-            )),
-        };
+    let tee_read = match tokio::time::timeout(
+        READ_BUDGET,
+        read_from_tee(api, org_id, owner_key_trusted, &app),
+    )
+    .await
+    {
+        Ok(read) => read,
+        Err(_) => Err(format!(
+            "TEE did not answer within {}s",
+            READ_BUDGET.as_secs()
+        )),
+    };
     let platform = match &tee_read {
         Ok(_) => None,
         Err(_) => platform_report(api, &app).await,
@@ -263,7 +264,7 @@ fn lock_status_row(
 async fn read_from_tee(
     api: &ApiClient,
     org_id: Uuid,
-    trusted_owner: Option<&VerifyingKey>,
+    owner_key_trusted: bool,
     app: &str,
 ) -> Result<TeeRead, String> {
     let endpoint = api
@@ -278,18 +279,21 @@ async fn read_from_tee(
         .await
         .map_err(|error| plain(format!("TEE status read failed: {error}")))?;
 
-    let binding = match trusted_owner {
-        None => Err("org owner key is not trusted on this machine".to_string()),
-        Some(trusted_owner) => launch_binding(
-            tee.verified_launch_identity().as_ref(),
-            &enclava_cli::descriptor::verify_signed_deployments(
-                &endpoint.signed_deployments,
-                trusted_owner,
-                org_id,
-                app,
-            ),
-            endpoint.signed_deployments.len(),
-        ),
+    // The header already carries the command that pins the owner key.
+    let binding = if owner_key_trusted {
+        super::ownership::relayed_org_keyring(org_id, &endpoint).and_then(|keyring| {
+            launch_binding(
+                tee.verified_launch_identity().as_ref(),
+                &enclava_cli::descriptor::verify_signed_deployments(
+                    &endpoint.signed_deployments,
+                    &keyring,
+                    app,
+                ),
+                endpoint.signed_deployments.len(),
+            )
+        })
+    } else {
+        Err("org owner key is not trusted on this machine".to_string())
     };
     Ok((lock_state(&status), binding))
 }
@@ -309,9 +313,9 @@ fn lock_state(status: &serde_json::Value) -> LockState {
     LockState::parse(super::app::tee_unlock_state(status))
 }
 
-/// The org-signed deployment (`deployments`, already verified against the
-/// pinned owner key out of `offered` relayed ones) that the TEE's verified
-/// launch identity runs, or why none is proven.
+/// The deployment (`deployments`, already verified under the org's current
+/// keyring out of `offered` relayed ones) that the TEE's verified launch
+/// identity runs, or why none is proven.
 fn launch_binding(
     identity: Option<&VerifiedSnpLaunchIdentity>,
     deployments: &[TrustedDeploymentExpectation],
@@ -320,7 +324,8 @@ fn launch_binding(
     match super::ownership::org_signed_launch(identity, deployments) {
         Some(deployment) => Ok(deployment.deploy_id.clone()),
         None if deployments.is_empty() => Err(format!(
-            "platform relayed no deployment signed by your organization ({offered} offered)"
+            "platform relayed no deployment signed by a current deployer of your organization \
+             ({offered} offered)"
         )),
         None => {
             Err("TEE launch identity matches no deployment signed by your organization".to_string())
@@ -645,7 +650,8 @@ mod tests {
             (
                 Some(&running),
                 &[][..],
-                "platform relayed no deployment signed by your organization (1 offered)",
+                "platform relayed no deployment signed by a current deployer of your \
+                 organization (1 offered)",
             ),
         ] {
             let binding = launch_binding(identity, deployments, 1);
@@ -744,15 +750,15 @@ mod tests {
         let _env = pinned_tee_env(&format!("http://{api_address}"));
         let api = ApiClient::new(&format!("http://{api_address}"), Some("test".to_string()));
         let owner = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+        enclava_cli::keyring::store_trusted_owner(&Uuid::nil(), &owner).unwrap();
 
-        for (trusted_owner, reason) in [
-            (None, "org owner key is not trusted on this machine"),
-            (
-                Some(&owner),
-                "platform relayed no deployment signed by your organization (0 offered)",
-            ),
+        for (owner_key_trusted, reason) in [
+            (false, "org owner key is not trusted on this machine"),
+            // Pinned, but this platform relays no keyring to verify.
+            (true, "the platform relayed no organization keyring"),
         ] {
-            let status = app_lock_status(&api, Uuid::nil(), trusted_owner, "shell".into()).await;
+            let status =
+                app_lock_status(&api, Uuid::nil(), owner_key_trusted, "shell".into()).await;
             assert_eq!(status.state, LockState::Locked);
             assert_eq!(status.source, Some(Source::Tee));
             assert!(!status.verified);
@@ -777,14 +783,14 @@ mod tests {
         let _env = pinned_tee_env(&format!("http://{api_address}"));
         let api = ApiClient::new(&format!("http://{api_address}"), Some("test".to_string()));
 
-        let status = app_lock_status(&api, Uuid::nil(), None, "shell".into()).await;
+        let status = app_lock_status(&api, Uuid::nil(), false, "shell".into()).await;
         assert_eq!(status.state, LockState::Locked);
         assert_eq!(status.source, Some(Source::Platform));
         assert!(!status.verified);
         let reason = status.reason.expect("the failed TEE read is explained");
         assert!(reason.starts_with("TEE "), "{reason}");
 
-        let missing = app_lock_status(&api, Uuid::nil(), None, "absent".into()).await;
+        let missing = app_lock_status(&api, Uuid::nil(), false, "absent".into()).await;
         assert_eq!(missing.state, LockState::Unknown);
         assert_eq!(missing.source, None);
         let reason = missing.reason.expect("the failed lookup is explained");
