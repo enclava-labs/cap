@@ -11,7 +11,9 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::rng;
+use rand::rngs::SysRng;
+use rand::{Rng, TryRng};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::WebPkiSupportedAlgorithms;
@@ -172,6 +174,27 @@ pub const TERMINAL_BOOTSTRAP_ERROR_CODES: [&str; 3] = [
     "enclava_init_failed",
 ];
 
+/// The exact fixed-vocabulary failing steps the init may report on the
+/// `bootstrap_error.failed_step` sibling (cap#428). The step is a SIBLING
+/// of the code, never a replacement for it: recognition stays keyed on the
+/// `error` code alone, so an unknown step can never turn a recognized
+/// diagnostic into `None`. PAIRED COPIES of this contract: the producer's
+/// `InitFailedStep::as_str` (enclava-labs/cap#433,
+/// crates/enclava-init/src/safe_diagnostics.rs) and the proxy's
+/// `INIT_FAILED_STEPS` (enclava-labs/attestation-proxy#21, src/handlers.rs)
+/// — the same deliberate trust-boundary rule as the other vocabularies,
+/// pinned across the three copies by the contract tests in each repo.
+pub const TERMINAL_BOOTSTRAP_FAILED_STEPS: [&str; 8] = [
+    "tls_decode_failed",
+    "tls_validate_failed",
+    "tls_write_failed",
+    "tls_handoff_failed",
+    "bind_sentinel_failed",
+    "bind_source_failed",
+    "bind_target_create_failed",
+    "bind_mount_failed",
+];
+
 /// The exact fixed-vocabulary init phases the attestation proxy may report
 /// inside `bootstrap_error.last_init_stage` (enclava-init `record_stage`, in
 /// boot order). Duplicated from cap-api's `routes::status::LAST_INIT_STAGES`
@@ -227,6 +250,7 @@ pub struct TerminalBootstrapError {
     code: &'static str,
     retry_after: Option<DateTime<Utc>>,
     stage: Option<&'static str>,
+    step: Option<&'static str>,
 }
 
 impl TerminalBootstrapError {
@@ -245,6 +269,14 @@ impl TerminalBootstrapError {
         self.stage
     }
 
+    /// The instrumented failing step the proxy reported on the
+    /// `failed_step` sibling, when it is an exact
+    /// [`TERMINAL_BOOTSTRAP_FAILED_STEPS`] match; unknown or malformed
+    /// steps never reach here and never affect recognition.
+    pub fn failed_step(&self) -> Option<&'static str> {
+        self.step
+    }
+
     /// Stable, safe-to-print summary: the recognized code plus the validated
     /// deadline and init stage, re-serialized as UTC RFC3339 seconds (`Z`)
     /// rather than echoed from the response body.
@@ -258,6 +290,9 @@ impl TerminalBootstrapError {
         }
         if let Some(stage) = self.stage {
             summary.push_str(&format!(" (init stage: {stage})"));
+        }
+        if let Some(step) = self.step {
+            summary.push_str(&format!(" (failed step: {step})"));
         }
         summary
     }
@@ -279,7 +314,9 @@ pub struct TeeBootstrapStatus {
 /// Recognizes a diagnostic only when the `error` code is exactly one of
 /// [`TERMINAL_BOOTSTRAP_ERROR_CODES`], `terminal` is exactly `true`, and
 /// `retry_after` is absent, `null`, or a strictly valid UTC RFC3339 deadline
-/// within the broker's 365-day bound. The optional `last_init_stage` the
+/// within the broker's 365-day bound. The optional `failed_step` sibling is
+/// carried only on an exact [`TERMINAL_BOOTSTRAP_FAILED_STEPS`] match and
+/// never influences recognition. The optional `last_init_stage` the
 /// proxy merges into the same object (attestation-proxy
 /// `bootstrap_diagnostics_for_status`) is carried only on an exact
 /// [`LAST_INIT_STAGES`] match. Absent, unknown, or malformed fields yield
@@ -320,10 +357,23 @@ pub fn parse_terminal_bootstrap_error(body: &serde_json::Value) -> Option<Termin
                 .find(|known| **known == stage)
                 .copied()
         });
+    // The failing step (cap#428): a sibling read AFTER recognition, so an
+    // unknown, malformed, or missing step can never turn a recognized
+    // diagnostic into None — the fast terminal path is preserved.
+    let step = field
+        .get("failed_step")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|step| {
+            TERMINAL_BOOTSTRAP_FAILED_STEPS
+                .iter()
+                .find(|known| **known == step)
+                .copied()
+        });
     Some(TerminalBootstrapError {
         code,
         retry_after,
         stage,
+        step,
     })
 }
 
@@ -865,7 +915,9 @@ impl TeeClient {
         )?;
 
         let mut nonce = [0u8; 32];
-        OsRng.fill_bytes(&mut nonce);
+        SysRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|err| TeeError::Attestation(format!("nonce entropy unavailable: {err}")))?;
         let nonce_b64 = URL_SAFE_NO_PAD.encode(nonce);
         let leaf_spki_hex = hex::encode(leaf_spki_sha256);
         let mut attestation_url = reqwest::Url::parse(&self.url("/attestation"))
@@ -1415,7 +1467,7 @@ fn amd_kds_vcek_sleep_duration(attempt: usize, retry_after: Option<Duration>) ->
     if let Some(delay) = retry_after {
         return delay.min(AMD_KDS_VCEK_RETRY_AFTER_CAP);
     }
-    let jitter = (OsRng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+    let jitter = (rng().next_u64() >> 11) as f64 / (1u64 << 53) as f64;
     amd_kds_vcek_retry_delay(attempt).mul_f64(0.5 + jitter)
 }
 
