@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rand::{RngCore, rngs::OsRng};
+use rand::Rng;
 use sev::parser::ByteParser;
 
 use crate::{
@@ -396,7 +396,7 @@ fn sleep_duration(attempt: usize, retry_after: Option<Duration>) -> Duration {
     if let Some(delay) = retry_after {
         return delay.min(RETRY_AFTER_CAP);
     }
-    let jitter = (OsRng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+    let jitter = (rand::rng().next_u64() >> 11) as f64 / (1u64 << 53) as f64;
     retry_delay(attempt).mul_f64(0.5 + jitter)
 }
 

@@ -9,7 +9,7 @@ fuzzing = []
 [dependencies]
 base64 = { workspace = true }
 chrono = { workspace = true }
-ed25519-dalek = { version = "2", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc"] }
 enclava-common = { path = "../enclava-common", default-features = false, features = ["descriptor"] }
 hex = { workspace = true }
 p384 = { workspace = true }

@@ -1255,6 +1255,35 @@ pub struct UnlockEndpointResponse {
     pub tee_resolve_ip: Option<IpAddr>,
     pub unlock_endpoint: String,
     pub claim_endpoint: String,
+    /// The org's current owner-signed keyring. Untrusted until verified
+    /// against the locally pinned org owner key.
+    #[serde(default)]
+    pub org_keyring: Option<SignedOrgKeyring>,
+    /// Signed deployments the app's TEE may be running. Untrusted until
+    /// verified under that keyring (`descriptor::verify_signed_deployments`).
+    #[serde(default)]
+    pub signed_deployments: Vec<SignedDeployment>,
+    /// The platform could not load the two fields above: empty for a
+    /// platform fault, not because the organization signed nothing.
+    #[serde(default)]
+    pub signed_evidence_unavailable: bool,
+}
+
+/// The org's current keyring as its owner signed it, relayed by the platform
+/// API.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SignedOrgKeyring {
+    pub keyring_payload: serde_json::Value,
+    /// Org owner's Ed25519 signature over the canonical keyring bytes, hex.
+    pub signature: String,
+}
+
+/// One deployment as its deployer signed it, relayed by the platform API.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SignedDeployment {
+    pub descriptor_payload: serde_json::Value,
+    /// Ed25519 signature over the canonical descriptor bytes, hex.
+    pub descriptor_signature: String,
 }
 
 // --- Errors ---
