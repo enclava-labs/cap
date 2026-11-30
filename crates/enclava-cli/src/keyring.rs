@@ -43,6 +43,8 @@ pub enum KeyringError {
     Divergent { version: u64 },
     #[error("keyring not yet trusted; run `enclava org keyring trust` to confirm owner pubkey")]
     Untrusted,
+    #[error("keyring belongs to another organization")]
+    OtherOrg,
     #[error("hex: {0}")]
     Hex(#[from] hex::FromHexError),
 }
@@ -227,12 +229,10 @@ pub fn verify_relayed_keyring(
         signature: Signature::from_bytes(&signature),
         signing_pubkey: *trusted_owner,
     };
-    verify_keyring(&envelope, trusted_owner)?;
     if envelope.keyring.org_id != org_id {
-        return Err(KeyringError::Verify(
-            "keyring belongs to another organization".to_string(),
-        ));
+        return Err(KeyringError::OtherOrg);
     }
+    verify_keyring(&envelope, trusted_owner)?;
     Ok(envelope)
 }
 
