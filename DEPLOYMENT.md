@@ -768,6 +768,23 @@ claim fence does not make mixed-binary policy writers safe. Public
 login, config delivery, release, replacement HTTPS, and persistence must
 pass on the explicitly selected environment before rollout acceptance.
 
+## Rollout Compatibility: signed unlock evidence
+
+`GET /apps/{name}/unlock/endpoint` (and its PaaS-internal variant) relays
+`org_keyring`, `signed_deployments` and `signed_evidence_unavailable`. A CLI
+that binds the TEE to an org-signed deployment refuses to send an ownership
+secret without them, so sequence the rollout:
+
+1. Update and test enclava-paas for the response shape (it forwards the
+   body unchanged; its OpenAPI file and CLI API test carry the fields).
+2. Deploy this API.
+3. Release the CLI.
+
+A newer CLI against an older API fails closed: `enclava unlock`, `claim`,
+`recover`, `change-password` and `auto-unlock disable` stop with "the
+platform relayed no organization keyring" and send nothing. An older CLI
+against a newer API ignores the fields.
+
 ## Rollout Compatibility: initdata uid/gid claims
 
 `cc_init_data` uid/gid claims (`app_uid`, `app_gid`, `caddy_uid`,
