@@ -1,5 +1,5 @@
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -23,6 +23,7 @@ use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction
 const DEFAULT_STARTED_DIR: &str = "/run/enclava/containers";
 const DEFAULT_READY_FILE: &str = "/run/enclava/init-ready";
 const DEFAULT_STARTUP: &str = "/startup/startup.sh";
+const DEFAULT_CONFIG_DIR: &str = "/state/.enclava/config";
 const DEFAULT_LOG_SPOOL_DIR: &str = "/run/enclava-logs";
 const STARTED_DIR_MODE: u32 = 0o2770;
 const O_NOFOLLOW: i32 = 0o400000;
@@ -108,6 +109,253 @@ fn ready_file_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_READY_FILE))
 }
 
+/// Directory of the per-key config file store the attestation proxy
+/// writes for the workload (cap#410). Prod-strict binds this to the
+/// compiled default only, same rule as [`started_dir_path`] and
+/// [`ready_file_path`]: the pod environment is host-controlled and
+/// unbound to the signed cc_init_data, so honoring `CAP_CONFIG_DIR`
+/// there would let a tampered host point this process at a planted
+/// directory and inject arbitrary environment (e.g. `LD_PRELOAD`) into
+/// the workload.
+fn config_dir_path() -> PathBuf {
+    env_override("CAP_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_DIR))
+}
+
+/// Per-key and total size limits for injected config values (cap#410 C3).
+const MAX_CONFIG_VALUE_BYTES: usize = 64 * 1024;
+const MAX_CONFIG_TOTAL_BYTES: usize = 256 * 1024;
+
+/// Reserved workload-environment name prefixes and exact names (C3):
+/// container/infrastructure surface a config key must never touch.
+const RESERVED_CONFIG_PREFIXES: [&str; 8] = [
+    "CAP_",
+    "ENCLAVA_",
+    "ATTESTATION_",
+    "KBS_",
+    "OWNER_",
+    "STORAGE_",
+    "TEE_",
+    "VOLUME_",
+];
+const RESERVED_CONFIG_NAMES: [&str; 3] = ["PATH", "HOME", "IFS"];
+
+fn reserved_config_key(key: &str) -> bool {
+    key.starts_with("LD_")
+        || RESERVED_CONFIG_PREFIXES.iter().any(|p| key.starts_with(p))
+        || RESERVED_CONFIG_NAMES.contains(&key)
+}
+
+/// The proxy's own config-name rule, re-implemented locally: the file
+/// name on disk is not trusted to have passed it.
+fn valid_config_key_name(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 256
+        && key
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && key
+            .bytes()
+            .skip(1)
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Validated `(key, value)` entries from the config store, ready for
+/// injection, plus per-reason skip counts. Pure function of the store
+/// directory and the set of environment keys the child already carries,
+/// so the unit tests also run under the prod-strict CI invocation.
+#[derive(Default)]
+struct CollectedConfigEnv {
+    entries: Vec<(String, OsString)>,
+    value_bytes: usize,
+    reserved: usize,
+    invalid_name: usize,
+    nul_value: usize,
+    oversize: usize,
+    existing: usize,
+    total_cap: usize,
+    not_regular: usize,
+    unreadable: usize,
+}
+
+impl CollectedConfigEnv {
+    /// Skip warnings (C5): reason and count only — no key names, never
+    /// values. wait-exec's own stderr is host-visible on both paths.
+    fn warning_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (count, reason) in [
+            (self.reserved, "reserved prefix or name"),
+            (self.invalid_name, "invalid name"),
+            (self.nul_value, "value contains NUL"),
+            (self.oversize, "value over 64 KiB"),
+            (self.existing, "already set in the container spec"),
+            (self.total_cap, "store total over 256 KiB"),
+            (self.not_regular, "not a regular file"),
+            (self.unreadable, "unreadable"),
+        ] {
+            if count > 0 {
+                lines.push(format!(
+                    "enclava-wait-exec: skipped {count} config key(s) ({reason})"
+                ));
+            }
+        }
+        lines
+    }
+
+    fn warn_if_skipped(&self) {
+        for line in self.warning_lines() {
+            eprintln!("{line}");
+        }
+    }
+}
+
+/// Values are arbitrary bytes: the store is written by the proxy, not
+/// parsed here. Only the NUL exclusion (setenv cannot carry it) applies.
+#[cfg(unix)]
+fn os_string_from_vec(value: Vec<u8>) -> OsString {
+    use std::os::unix::ffi::OsStringExt;
+    OsString::from_vec(value)
+}
+
+#[cfg(not(unix))]
+fn os_string_from_vec(value: Vec<u8>) -> OsString {
+    // Non-UTF-8 values have no lossless representation off Unix; the NUL
+    // check above still guards the common hazard. (wait-exec is Unix-only
+    // in practice; this keeps the pure collector compilable elsewhere.)
+    String::from_utf8(value)
+        .map(OsString::from)
+        .unwrap_or_default()
+}
+
+/// Collect the validated config-store entries from `dir`. Container-spec
+/// variables always win: a key the child already carries (`existing`)
+/// is skipped, never overridden. A bad key never bricks the boot: every
+/// refusal is a skip with a counted reason (C3). Non-regular files and
+/// subdirectories in the store dir are skipped, not read.
+fn collect_config_env(
+    dir: &Path,
+    existing: &std::collections::HashSet<String>,
+) -> CollectedConfigEnv {
+    let mut out = CollectedConfigEnv::default();
+    let read = match fs::read_dir(dir) {
+        Ok(read) => read,
+        // An absent (or unreadable) store directory is the empty case:
+        // plain exec, nothing injected, nothing warned.
+        Err(_) => return out,
+    };
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in read.flatten() {
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => {}
+            _ => {
+                out.not_regular += 1;
+                continue;
+            }
+        }
+        match entry.file_name().into_string() {
+            Ok(name) => files.push((name, entry.path())),
+            Err(_) => out.invalid_name += 1,
+        }
+    }
+    // Deterministic order: the total-size cap must not depend on
+    // directory-listing order.
+    files.sort();
+    for (key, path) in files {
+        if reserved_config_key(&key) {
+            out.reserved += 1;
+            continue;
+        }
+        if !valid_config_key_name(&key) {
+            out.invalid_name += 1;
+            continue;
+        }
+        if existing.contains(&key) {
+            out.existing += 1;
+            continue;
+        }
+        // Size pre-check on metadata before reading (review 4729741825):
+        // the cap bounds injected values, and an oversized file in the
+        // store should not be read into memory just to be rejected. The
+        // post-read check stays (the file can grow between stat and read).
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.len() > MAX_CONFIG_VALUE_BYTES as u64
+        {
+            out.oversize += 1;
+            continue;
+        }
+        let value = match fs::read(&path) {
+            Ok(value) => value,
+            Err(_) => {
+                out.unreadable += 1;
+                continue;
+            }
+        };
+        if value.len() > MAX_CONFIG_VALUE_BYTES {
+            out.oversize += 1;
+            continue;
+        }
+        if value.contains(&0u8) {
+            out.nul_value += 1;
+            continue;
+        }
+        if out.value_bytes + value.len() > MAX_CONFIG_TOTAL_BYTES {
+            out.total_cap += 1;
+            continue;
+        }
+        out.value_bytes += value.len();
+        out.entries.push((key, os_string_from_vec(value)));
+    }
+    out
+}
+
+/// Inject the validated config-store keys into a workload command (C2:
+/// called at BOTH spawn sites). Container-spec variables always win. A
+/// skipped key only warns (C5); the exec itself never fails on the store.
+fn apply_config_env(command: &mut Command) {
+    use std::collections::HashSet;
+    let mut existing: HashSet<String> = env::vars_os()
+        .filter_map(|(key, _)| key.into_string().ok())
+        .collect();
+    for (key, _) in command.get_envs() {
+        if let Some(key) = key.to_str() {
+            existing.insert(key.to_owned());
+        }
+    }
+    let collected = collect_config_env(&config_dir_path(), &existing);
+    for (key, value) in &collected.entries {
+        command.env(key, value);
+    }
+    collected.warn_if_skipped();
+}
+
+/// The plain (non-encrypted-logs) workload command: without encrypted
+/// logging there is no permitted output reader, so both pipes are nulled
+/// (inheriting them eventually blocks a chatty payload on write), and
+/// the config-store keys are injected into the child environment.
+fn plain_workload_command(program: &OsStr, args: &[OsString]) -> Command {
+    let mut command = Command::new(program);
+    command.args(args);
+    command.stdout(Stdio::null());
+    command.stderr(Stdio::null());
+    apply_config_env(&mut command);
+    command
+}
+
+/// The encrypted-logs workload child command: stdio wired to the wrapper
+/// (stdin inherited, stdout/stderr piped for the spool), with the same
+/// config-store injection.
+fn encrypted_logs_child_command(program: &OsStr, args: &[OsString]) -> Command {
+    let mut command = Command::new(program);
+    command.args(args);
+    command.stdin(Stdio::inherit());
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    apply_config_env(&mut command);
+    command
+}
+
 fn main() {
     if let Err(err) = run(env::args_os().skip(1).collect()) {
         eprintln!("enclava-wait-exec: {err}");
@@ -133,11 +381,7 @@ fn run(argv: Vec<OsString>) -> Result<(), String> {
     // Without encrypted logging there is no permitted output reader:
     // ReadStreamRequest is denied by the agent policy. Inheriting those pipes
     // eventually blocks a chatty payload (and its recovery path) on write.
-    let err = Command::new(&program)
-        .args(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .exec();
+    let err = plain_workload_command(&program, &args).exec();
     Err(format!(
         "failed to exec {}: {err}",
         PathBuf::from(program).display()
@@ -438,11 +682,7 @@ fn run_with_encrypted_logs(
     let spool = Arc::new(Mutex::new(spool));
     let sequence_sidecar = Arc::new(Mutex::new(sequence_sidecar));
     let sequence = Arc::new(AtomicU64::new(sequence_start));
-    let mut child = Command::new(&program)
-        .args(&args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+    let mut child = encrypted_logs_child_command(&program, &args)
         .spawn()
         .map_err(|err| {
             format!(
@@ -2993,6 +3233,229 @@ mod tests {
         let r3 = read_capped_record(&mut reader, &mut buf, &mut pending_cr).unwrap();
         assert_eq!(buf, b"line-three\r\n");
         assert!(!r3.capped);
+    }
+
+    // ---- cap#410: config-store delivery to the workload environment ----
+
+    use std::collections::HashSet;
+
+    fn config_fixture() -> PathBuf {
+        let dir = unique_dir();
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn existing_set(keys: &[&str]) -> HashSet<String> {
+        keys.iter().map(|k| k.to_string()).collect()
+    }
+
+    #[test]
+    fn config_env_delivers_present_keys() {
+        let dir = config_fixture();
+        fs::write(dir.join("FEATURE_FLAG"), b"enabled").unwrap();
+        let collected = collect_config_env(&dir, &existing_set(&[]));
+        assert_eq!(
+            collected.entries,
+            vec![("FEATURE_FLAG".to_string(), OsString::from("enabled"))]
+        );
+        assert!(collected.warning_lines().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn config_env_skips_reserved_keys_with_counted_reasons() {
+        let dir = config_fixture();
+        for key in [
+            "CAP_SECRET",
+            "ENCLAVA_X",
+            "LD_PRELOAD",
+            "PATH",
+            "HOME",
+            "IFS",
+            "KBS_URL",
+        ] {
+            fs::write(dir.join(key), b"v").unwrap();
+        }
+        fs::write(dir.join("OK_KEY"), b"v").unwrap();
+        let collected = collect_config_env(&dir, &existing_set(&[]));
+        assert_eq!(collected.entries.len(), 1, "only the ordinary key survives");
+        assert_eq!(collected.reserved, 7);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn config_env_skips_values_with_nul() {
+        let dir = config_fixture();
+        fs::write(dir.join("WITH_NUL"), b"a\0b").unwrap();
+        let collected = collect_config_env(&dir, &existing_set(&[]));
+        assert!(collected.entries.is_empty());
+        assert_eq!(collected.nul_value, 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn config_env_skips_oversize_values_and_caps_the_total() {
+        let dir = config_fixture();
+        // One key over the per-key cap.
+        fs::write(dir.join("TOO_BIG"), vec![b'x'; MAX_CONFIG_VALUE_BYTES + 1]).unwrap();
+        // Five keys whose values individually fit the per-key cap but
+        // together exceed the 256 KiB total: at 64 KiB each, the first
+        // four fill the budget exactly and the fifth is the one that
+        // would push the running total past it.
+        let near = MAX_CONFIG_VALUE_BYTES;
+        for key in ["A_KEY", "B_KEY", "C_KEY", "D_KEY", "E_KEY"] {
+            fs::write(dir.join(key), vec![b'y'; near]).unwrap();
+        }
+        let collected = collect_config_env(&dir, &existing_set(&[]));
+        assert_eq!(collected.oversize, 1);
+        // Deterministic order: A..D inject (exactly 256 KiB), E_KEY is
+        // skipped by the total cap.
+        assert_eq!(collected.entries.len(), 4, "only the budget fits");
+        assert_eq!(
+            collected.value_bytes, MAX_CONFIG_TOTAL_BYTES,
+            "the budget fills exactly"
+        );
+        assert_eq!(collected.total_cap, 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn config_env_never_overrides_container_spec_keys() {
+        let dir = config_fixture();
+        fs::write(dir.join("FEATURE_FLAG"), b"from-store").unwrap();
+        let collected = collect_config_env(&dir, &existing_set(&["FEATURE_FLAG"]));
+        assert!(collected.entries.is_empty());
+        assert_eq!(collected.existing, 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn empty_config_dir_is_the_plain_exec_case() {
+        let dir = config_fixture();
+        let collected = collect_config_env(&dir, &existing_set(&[]));
+        assert!(collected.entries.is_empty());
+        assert!(collected.warning_lines().is_empty());
+        // An absent directory behaves the same: nothing injected, no
+        // warning, plain exec.
+        let absent = collect_config_env(&dir.join("nope"), &existing_set(&[]));
+        assert!(absent.entries.is_empty());
+        assert!(absent.warning_lines().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn config_env_skips_invalid_names_and_non_regular_files() {
+        let dir = config_fixture();
+        fs::write(dir.join("1_STARTS_DIGIT"), b"v").unwrap();
+        fs::write(dir.join("has-dash"), b"v").unwrap();
+        fs::write(dir.join("ok_key"), b"v").unwrap();
+        fs::create_dir(dir.join("subdir")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::net::UnixListener::bind(dir.join("fifo-like-socket")).unwrap();
+        let collected = collect_config_env(&dir, &existing_set(&[]));
+        assert_eq!(collected.entries.len(), 1);
+        assert_eq!(collected.invalid_name, 2);
+        assert!(
+            collected.not_regular >= 2,
+            "subdir and socket skipped, not read"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn skip_warnings_carry_no_key_names_and_never_values() {
+        let dir = config_fixture();
+        fs::write(dir.join("CAP_SECRET_VALUE"), b"secret-value-never-logged").unwrap();
+        fs::write(dir.join("PATH"), b"/bin:/usr/bin").unwrap();
+        fs::write(dir.join("1_BAD"), b"v").unwrap();
+        let collected = collect_config_env(&dir, &existing_set(&[]));
+        let lines = collected.warning_lines();
+        assert_eq!(
+            lines.len(),
+            2,
+            "reserved and invalid-name reasons: {lines:?}"
+        );
+        for line in &lines {
+            assert!(
+                !line.contains("CAP_SECRET_VALUE"),
+                "key name leaked: {line}"
+            );
+            assert!(!line.contains("PATH"), "key name leaked: {line}");
+            assert!(!line.contains("secret-value"), "value leaked: {line}");
+            assert!(line.starts_with("enclava-wait-exec: skipped "));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn config_dir_resolver_binds_prod_strict_to_the_compiled_default() {
+        // SAFETY: process-global env mutation; the CI suite runs with
+        // --test-threads=1, matching every other env-mutating test here.
+        unsafe { env::set_var("CAP_CONFIG_DIR", "/nonexistent-config-override") };
+        let resolved = config_dir_path();
+        if cfg!(feature = "prod-strict") {
+            assert_eq!(resolved, PathBuf::from(DEFAULT_CONFIG_DIR));
+        } else {
+            assert_eq!(resolved, PathBuf::from("/nonexistent-config-override"));
+        }
+        unsafe { env::remove_var("CAP_CONFIG_DIR") };
+    }
+
+    // The two spawn-site tests steer the store with CAP_CONFIG_DIR, which
+    // prod-strict deliberately ignores (the resolver test pins that
+    // binding); the pure collector tests above run in BOTH modes.
+    #[cfg(all(unix, not(feature = "prod-strict")))]
+    #[test]
+    fn plain_exec_site_child_carries_config_keys() {
+        let dir = config_fixture();
+        fs::write(dir.join("FEATURE_FLAG"), b"enabled").unwrap();
+        let out = dir.join("child-env");
+        // SAFETY: as above.
+        unsafe { env::set_var("CAP_CONFIG_DIR", &dir) };
+        let mut command = plain_workload_command(
+            OsString::from("/bin/sh").as_os_str(),
+            &[
+                OsString::from("-c"),
+                OsString::from(format!("printenv > {}", out.display())),
+            ],
+        );
+        let child = command.spawn().expect("spawn the plain workload command");
+        child.wait_with_output().unwrap();
+        let observed = fs::read_to_string(&out).unwrap();
+        assert!(
+            observed.contains("FEATURE_FLAG=enabled"),
+            "child env missing the config key: {observed}"
+        );
+        unsafe { env::remove_var("CAP_CONFIG_DIR") };
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(unix, not(feature = "prod-strict")))]
+    #[test]
+    fn encrypted_logs_spawn_site_child_carries_config_keys() {
+        let dir = config_fixture();
+        fs::write(dir.join("FEATURE_FLAG"), b"enabled").unwrap();
+        let out = dir.join("child-env");
+        // SAFETY: as above.
+        unsafe { env::set_var("CAP_CONFIG_DIR", &dir) };
+        let mut command = encrypted_logs_child_command(
+            OsString::from("/bin/sh").as_os_str(),
+            &[
+                OsString::from("-c"),
+                OsString::from(format!("printenv > {}", out.display())),
+            ],
+        );
+        let child = command
+            .spawn()
+            .expect("spawn the encrypted-logs workload command");
+        child.wait_with_output().unwrap();
+        let observed = fs::read_to_string(&out).unwrap();
+        assert!(
+            observed.contains("FEATURE_FLAG=enabled"),
+            "child env missing the config key: {observed}"
+        );
+        unsafe { env::remove_var("CAP_CONFIG_DIR") };
+        fs::remove_dir_all(dir).unwrap();
     }
 }
 
