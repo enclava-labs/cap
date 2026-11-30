@@ -552,7 +552,7 @@ async fn deploy_with_timings(
             .map(|template| template.unlock_mode.as_str()),
         &loaded,
     );
-    let stable = enclava_cli::template_deploy_retry::StableTemplateDeployInputs {
+    let mut stable = enclava_cli::template_deploy_retry::StableTemplateDeployInputs {
         template_slug: args.template.clone(),
         instance_name: instance_name.clone(),
         config: template_create_config(explicit_stable_endpoint.as_deref()),
@@ -708,7 +708,7 @@ async fn deploy_with_timings(
             let app = match existing_app {
                 Some(app) => app,
                 None => {
-                    fresh_app_after_absence(
+                    let discovered = fresh_app_after_absence(
                         api,
                         &ctx.paths,
                         &template,
@@ -716,7 +716,15 @@ async fn deploy_with_timings(
                         &scope,
                         &stable,
                     )
-                    .await?
+                    .await?;
+                    // The descriptor below signs `discovered`'s custom
+                    // domain; the stable inputs must mirror it so a later
+                    // retry compares the domain that was actually signed.
+                    // A 404 can race an app appearing WITH a domain: leaving
+                    // the stable domain-less would store a resume record
+                    // that disagrees with the signed descriptor.
+                    stable.custom_domain = discovered.custom_domain.clone();
+                    discovered
                 }
             };
             // The app's history was selected as Fresh. Saving the bootstrap
