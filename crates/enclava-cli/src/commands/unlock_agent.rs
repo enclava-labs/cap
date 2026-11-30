@@ -48,6 +48,9 @@ const WEBHOOK_MAX_SIGNATURES: usize = 8;
 /// must not spend that budget on every check, so failures after the password
 /// was sent back off from one minute up to this cap.
 const UNLOCK_BACKOFF_CAP: Duration = Duration::from_secs(30 * 60);
+/// The platform's lock-state hint is only worth a short wait: it gates the
+/// periodic check, and a lock notice for the app queues behind it.
+const PLATFORM_HINT_BUDGET: Duration = Duration::from_secs(30);
 /// One check of one app (attestation, status read, unlock, wait for the
 /// unlock to settle) is abandoned after this long, so a TEE that stops
 /// answering mid-check is looked at again instead of holding its watcher.
@@ -247,11 +250,19 @@ async fn check_app(
         return;
     }
     if !notified {
-        match api.get_unlock_status(name).await {
-            Ok(status) if platform_hint_calls_for_tee_check(status.ownership_state.as_deref()) => {}
-            Ok(_) => return,
-            Err(error) => {
+        match tokio::time::timeout(PLATFORM_HINT_BUDGET, api.get_unlock_status(name)).await {
+            Ok(Ok(status))
+                if platform_hint_calls_for_tee_check(status.ownership_state.as_deref()) => {}
+            Ok(Ok(_)) => return,
+            Ok(Err(error)) => {
                 log(format!("{name}: lock status unavailable: {error}"));
+                return;
+            }
+            Err(_) => {
+                log(format!(
+                    "{name}: lock status not answered within {}s",
+                    PLATFORM_HINT_BUDGET.as_secs()
+                ));
                 return;
             }
         }

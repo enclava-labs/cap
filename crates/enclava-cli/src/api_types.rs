@@ -1263,6 +1263,10 @@ pub struct UnlockEndpointResponse {
     /// verified under that keyring (`descriptor::verify_signed_deployments`).
     #[serde(default)]
     pub signed_deployments: Vec<SignedDeployment>,
+    /// The platform could not load the two fields above: empty for a
+    /// platform fault, not because the organization signed nothing.
+    #[serde(default)]
+    pub signed_evidence_unavailable: bool,
 }
 
 /// The org's current keyring as its owner signed it, relayed by the platform

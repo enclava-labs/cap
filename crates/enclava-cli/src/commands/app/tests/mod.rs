@@ -5115,7 +5115,7 @@ fn log_key_json_entries_share_one_stable_shape_across_scopes() {
 // discovery in the CLI signing flow.
 // ---------------------------------------------------------------------------
 
-fn pod_groups_descriptor_fixture() -> enclava_cli::descriptor::DeploymentDescriptor {
+pub(crate) fn pod_groups_descriptor_fixture() -> enclava_cli::descriptor::DeploymentDescriptor {
     serde_json::from_value(serde_json::json!({
         "schema_version": "v1",
         "org_id": "11111111-1111-1111-1111-111111111111",
