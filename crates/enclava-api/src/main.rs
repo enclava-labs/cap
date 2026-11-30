@@ -5,7 +5,8 @@ use ed25519_dalek::pkcs8::DecodePrivateKey;
 use enclava_common::image::ImageRef;
 use enclava_engine::apply::{engine::ApplyEngine, types::ApplyConfig};
 use enclava_engine::types::{AttestationConfig, CaddyTlsMode};
-use rand::rngs::OsRng;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use std::sync::Arc;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -260,7 +261,11 @@ fn load_signing_key() -> anyhow::Result<SigningKey> {
 
     if env_flag("ALLOW_EPHEMERAL_KEYS") {
         tracing::warn!("ALLOW_EPHEMERAL_KEYS enabled: generating ephemeral API signing key");
-        return Ok(SigningKey::generate(&mut OsRng));
+        let mut secret = [0u8; 32];
+        SysRng
+            .try_fill_bytes(&mut secret)
+            .map_err(|err| anyhow::anyhow!("ephemeral key entropy unavailable: {err}"))?;
+        return Ok(SigningKey::from_bytes(&secret));
     }
 
     anyhow::bail!(
@@ -314,7 +319,7 @@ fn load_hmac_key() -> anyhow::Result<[u8; 32]> {
 
     if env_flag("ALLOW_EPHEMERAL_KEYS") {
         tracing::warn!("ALLOW_EPHEMERAL_KEYS enabled: generating ephemeral JWT HMAC key");
-        return Ok(jwt::generate_hmac_key());
+        return Ok(jwt::generate_hmac_key()?);
     }
 
     anyhow::bail!("missing session HMAC key: set SESSION_HMAC_KEY_PATH or SESSION_HMAC_KEY_BASE64")
@@ -1204,6 +1209,7 @@ async fn main() {
     }
     if !edge_reconciliation_disabled {
         enclava_api::edge::spawn_haproxy_reconciler(state.clone(), shutdown.clone());
+        enclava_api::edge::spawn_custom_domain_swap_settler(state.clone(), shutdown.clone());
     }
     enclava_api::kbs::spawn_signed_policy_reconciler(state.clone(), shutdown.clone());
     enclava_api::routes::auth::spawn_device_login_reaper(state.db.clone(), shutdown.clone());
