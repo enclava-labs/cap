@@ -159,6 +159,7 @@ fn test_deployment_context() -> DeploymentContextResponse {
         current_platform_release_id: None,
         platform_release_envelope: None,
         log_spool_state_bind_supported: false,
+        cc_init_data_contract_version: None,
         pod_supplemental_groups_supported: false,
     }
 }
@@ -229,6 +230,7 @@ fn deployment_context_platform_release_is_verified_and_selected() {
         current_platform_release_id: Some(expected_release_id.clone()),
         platform_release_envelope: Some(envelope),
         log_spool_state_bind_supported: false,
+        cc_init_data_contract_version: None,
         pod_supplemental_groups_supported: false,
     };
 
@@ -256,6 +258,7 @@ fn deployment_context_platform_release_tampering_fails_closed() {
         current_platform_release_id: Some(envelope.payload.platform_release_version.clone()),
         platform_release_envelope: Some(envelope),
         log_spool_state_bind_supported: false,
+        cc_init_data_contract_version: None,
         pod_supplemental_groups_supported: false,
     };
 
@@ -269,6 +272,58 @@ fn deployment_context_platform_release_tampering_fails_closed() {
     assert!(
         err.contains("invalid platform_release_envelope"),
         "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn cc_hash_refuses_published_engine_contract_skew_with_a_named_remedy() {
+    let mut context = test_deployment_context();
+    context.cc_init_data_contract_version = Some(cc_init_data::CC_INIT_DATA_CONTRACT_VERSION + 1);
+    let err = confidential_app_for_cc_hash(
+        &test_app_response(),
+        &test_app_config(),
+        ConfidentialAppForCcHash {
+            pod_supplemental_groups: None,
+            image: enclava_common::image::ImageRef::parse(
+                "ghcr.io/acme/demo@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            )
+            .unwrap(),
+            deployment_id: uuid::Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap(),
+            release: &test_release(),
+            workload_artifact_binding: WorkloadArtifactBinding {
+                descriptor_core_hash: [1; 32],
+                descriptor_signing_pubkey: [2; 32],
+                org_keyring_fingerprint: [3; 32],
+                omit_log_encryption_claim: false,
+                legacy_collapsed_trustee_key: false,
+                omit_luks2_header_seal_claim: false,
+                omit_log_spool_bind_claim: false,
+            },
+            generated_agent_policy: GeneratedAgentPolicy {
+                policy_text: "package agent_policy\n".to_string(),
+                policy_sha256: Sha256::digest(b"package agent_policy\n").into(),
+                genpolicy_version_pin: "test-genpolicy".to_string(),
+            },
+            deployment_context: context,
+            unlock_mode: "password",
+            tenant_id: "org".to_string(),
+            tenant_instance_identity_hash: [4; 32],
+            bootstrap_owner_pubkey_hash: "33".repeat(32),
+            workload_security_profile: WorkloadSecurityProfile::Restricted,
+            log_encryption: None,
+        },
+    )
+    .expect_err("a published contract ahead of this CLI must refuse before hashing");
+    let err = err.to_string();
+    assert!(err.contains("engine-contract skew"), "{err}");
+    assert!(err.contains("this CLI is older than the platform"), "{err}");
+    assert!(
+        err.contains("upgrade this CLI from a trusted source"),
+        "{err}"
+    );
+    assert!(
+        err.contains(&cc_init_data::CC_INIT_DATA_CONTRACT_VERSION.to_string()),
+        "{err}"
     );
 }
 
@@ -300,7 +355,12 @@ fn signed_cc_hash_app_uses_local_artifact_urls_like_live_apply() {
                     policy_sha256: Sha256::digest(b"package agent_policy\n").into(),
                     genpolicy_version_pin: "test-genpolicy".to_string(),
                 },
-                deployment_context: test_deployment_context(),
+                deployment_context: {
+                    let mut context = test_deployment_context();
+                    context.cc_init_data_contract_version =
+                        Some(cc_init_data::CC_INIT_DATA_CONTRACT_VERSION);
+                    context
+                },
                 unlock_mode: "password",
                 tenant_id: "org".to_string(),
                 tenant_instance_identity_hash: [4; 32],
@@ -347,6 +407,7 @@ fn signed_cc_hash_app_uses_api_deployment_context_without_env_exports() {
         current_platform_release_id: None,
         platform_release_envelope: None,
         log_spool_state_bind_supported: false,
+        cc_init_data_contract_version: None,
         pod_supplemental_groups_supported: false,
     };
 
@@ -726,6 +787,118 @@ fn lost_destroy_hint_only_claims_the_app_exists_when_the_server_said_so() {
 }
 
 #[test]
+fn destroy_failure_hint_covers_teardown_live_pod_refusals() {
+    // One block per #375 arm: each 502 answers with the bare code (no
+    // reason, no message), so the hint is the only operator prose the
+    // CLI offers for these refusals.
+    let unavailable = destroy_failure_hint(
+        Some("app_delete_teardown_live_pod_unavailable"),
+        "",
+        "shell",
+    )
+    .expect("the unavailable live-pod refusal gets operator prose");
+    assert!(
+        unavailable.contains("refused before any teardown")
+            && unavailable.contains("retry destroy"),
+        "got: {unavailable}"
+    );
+    assert!(
+        unavailable.contains("the cause class is on the cap-api log"),
+        "got: {unavailable}"
+    );
+    assert!(
+        unavailable.contains("contact the operator"),
+        "got: {unavailable}"
+    );
+    assert!(
+        unavailable.contains("--abandon-teardown"),
+        "got: {unavailable}"
+    );
+
+    let unnamed = destroy_failure_hint(Some("app_delete_teardown_live_pod_unnamed"), "", "shell")
+        .expect("the unnamed live-pod refusal gets operator prose");
+    assert!(
+        unnamed.contains("refused to guess") && unnamed.contains("publication"),
+        "got: {unnamed}"
+    );
+    assert!(unnamed.contains("retry destroy"), "got: {unnamed}");
+    assert!(unnamed.contains("contact the operator"), "got: {unnamed}");
+    assert!(unnamed.contains("--abandon-teardown"), "got: {unnamed}");
+
+    let uncovered =
+        destroy_failure_hint(Some("app_delete_teardown_live_pod_uncovered"), "", "shell")
+            .expect("the uncovered live-pod refusal gets operator prose");
+    assert!(
+        uncovered.contains("teardown unit") && uncovered.contains("publication"),
+        "got: {uncovered}"
+    );
+    assert!(uncovered.contains("retry destroy"), "got: {uncovered}");
+    assert!(
+        uncovered.contains("contact the operator"),
+        "got: {uncovered}"
+    );
+    assert!(uncovered.contains("--abandon-teardown"), "got: {uncovered}");
+
+    // The code set is closed: an unknown teardown_live_pod code still
+    // falls through to None instead of half-matching an arm.
+    let unknown = destroy_failure_hint(Some("app_delete_teardown_live_pod_collider"), "", "shell");
+    assert_eq!(unknown, None, "got: {unknown:?}");
+
+    // The override names the app (a bare destroy would resolve the app
+    // from local configuration and could pick a different one).
+    assert!(
+        unnamed.contains("enclava destroy --app shell --abandon-teardown"),
+        "got: {unnamed}"
+    );
+
+    // The authorization site's refusals carry the disposition marker, and
+    // the first site's (plus older servers) do not: the suffix appears
+    // only when the server sent it, on every code.
+    let restored = destroy_failure_hint(
+        Some("app_delete_teardown_live_pod_unavailable"),
+        "app_delete_teardown_live_pod_unavailable (app_restored)",
+        "shell",
+    )
+    .expect("restored disposition gets the suffix");
+    assert!(
+        restored.contains("restored to its previous state"),
+        "got: {restored}"
+    );
+    let kept = destroy_failure_hint(
+        Some("app_delete_teardown_live_pod_unnamed"),
+        "app_delete_teardown_live_pod_unnamed (app_kept_deleting)",
+        "shell",
+    )
+    .expect("kept-deleting disposition gets the suffix");
+    assert!(
+        kept.contains("remains in the deleting state"),
+        "got: {kept}"
+    );
+    // Uncovered guidance must not assume a pending publication: a retry
+    // is the fix in both the pending and the changed-pod shapes.
+    assert!(
+        uncovered.contains("records the new pin"),
+        "got: {uncovered}"
+    );
+
+    // Uncovered is produced only by the authorization probe, whose caller
+    // always appends the disposition (kbs.rs:2079 is its sole source; the
+    // pin probe never yields it) -- so the realistic fixture carries the
+    // marker, and the suffix must appear on the uncovered arm too.
+    let uncovered_restored = destroy_failure_hint(
+        Some("app_delete_teardown_live_pod_uncovered"),
+        "app_delete_teardown_live_pod_uncovered (app_restored)",
+        "shell",
+    )
+    .expect("the realistic uncovered refusal gets operator prose");
+    assert!(
+        uncovered_restored.contains("records the new pin")
+            && uncovered_restored.contains("restored to its previous state"),
+        "got: {uncovered_restored}"
+    );
+}
+
+#[test]
 fn destroy_failure_hint_covers_lane_conflicts_and_teardown_failures() {
     let busy = destroy_failure_hint(
         Some("app mutation already in progress"),
@@ -794,6 +967,80 @@ fn destroy_failure_hint_covers_lane_conflicts_and_teardown_failures() {
 
     assert!(destroy_failure_hint(Some("other_error"), "", "shell").is_none());
     assert!(destroy_failure_hint(None, "", "shell").is_none());
+}
+
+#[test]
+fn signer_deferred_hint_pins_the_committed_rotation_wording() {
+    // A deferred 409 that survives the client's bounded same-key retries
+    // means the identity change is already COMMITTED and only the KBS policy
+    // publication is pending. The hint must carry the load-bearing facts:
+    // committed-and-authoritative (in signed-policy mode the new signer
+    // takes effect at the next deploy, which must be signed by it),
+    // publication completes WITHOUT user action (next deploy / next CAP
+    // restart), and a re-run is a NEW rotation, not a publication retry — it
+    // replaces the current signer (rework of the original wording: a re-run
+    // was presented as the remedy).
+    let hint = signer_deferred_hint_for(Some("signer_rotation_publication_pending"));
+    assert!(hint.contains("IS COMMITTED"), "got: {hint}");
+    assert!(hint.contains("new signer is authoritative"), "got: {hint}");
+    assert!(hint.contains("must be signed by it"), "got: {hint}");
+    assert!(!hint.contains("is live"), "got: {hint}");
+    assert!(hint.contains("KBS policy publication"), "got: {hint}");
+    assert!(hint.contains("pending"), "got: {hint}");
+    assert!(hint.contains("next deploy"), "got: {hint}");
+    assert!(hint.contains("next CAP restart"), "got: {hint}");
+    assert!(hint.contains("no action is needed"), "got: {hint}");
+    assert!(hint.contains("NEW rotation"), "got: {hint}");
+    assert!(hint.contains("fresh confirmation token"), "got: {hint}");
+    assert!(hint.contains("replaces the current signer"), "got: {hint}");
+    assert!(
+        hint.contains("does not only retry publication"),
+        "got: {hint}"
+    );
+    assert!(!hint.contains("safe to re-run"), "got: {hint}");
+    assert!(!hint.contains("still settling"), "got: {hint}");
+
+    // A cause-less deferral (an older server that does not stamp the
+    // cause) keeps the committed wording: the publication checkpoint case
+    // is the deferral this contract was designed around.
+    let causeless = signer_deferred_hint_for(None);
+    assert_eq!(causeless, signer_deferred_hint());
+
+    // The preflight rejection carries the same deferred 409 but releases
+    // the lease as known-not-applied: NOTHING was committed, and the
+    // committed wording would be a lie (review follow-up on PR #437).
+    let rejected = signer_deferred_hint_for(Some("kbs_publication_not_configured"));
+    assert!(rejected.contains("NOT applied"), "got: {rejected}");
+    assert!(rejected.contains("not configured"), "got: {rejected}");
+    assert!(rejected.contains("previous signer"), "got: {rejected}");
+    assert!(
+        rejected.contains("no confirmation token was consumed"),
+        "got: {rejected}"
+    );
+    assert!(!rejected.contains("COMMITTED"), "got: {rejected}");
+}
+
+#[test]
+fn deferred_cause_of_reads_the_in_band_cause_from_the_composed_message() {
+    let with_cause = ApiError::Api {
+        status: 409,
+        code: Some("idempotency_request_in_progress".to_string()),
+        message: "idempotency_request_in_progress (cause: kbs_publication_not_configured) (retry after ~5s)".to_string(),
+        idempotency_disposition: Some("deferred".to_string()),
+    };
+    assert_eq!(
+        deferred_cause_of(&with_cause),
+        Some("kbs_publication_not_configured")
+    );
+
+    let without_cause = ApiError::Api {
+        status: 409,
+        code: Some("idempotency_request_in_progress".to_string()),
+        message: "idempotency_request_in_progress (retry after ~5s)".to_string(),
+        idempotency_disposition: Some("deferred".to_string()),
+    };
+    assert_eq!(deferred_cause_of(&without_cause), None);
+    assert_eq!(deferred_cause_of(&ApiError::NotAuthenticated), None);
 }
 
 #[test]
@@ -965,6 +1212,52 @@ fn deployment_failure_message_includes_api_error_code_detail() {
     assert_eq!(
         template_deployment_failure_message(&deployment, "deploy-123"),
         "deployment deploy-123 failed: signed_policy_budget_exceeded"
+    );
+}
+
+#[test]
+fn deployment_failure_message_names_the_engine_contract_for_render_mismatch() {
+    // #377/#392: the durable apply job catches a signed-vs-rendered
+    // cc_init_data hash skew pre-claim and publishes the bare
+    // `signed_artifact_mismatch` code (the projection redacts anything
+    // else); the failure text must carry the skew family and the remedy.
+    let deployment = DeploymentEntry {
+        id: "deploy-123".to_string(),
+        status: "failed".to_string(),
+        image_digest: None,
+        reconciled_status: None,
+        error_message: Some("signed_artifact_mismatch".to_string()),
+        template_slug: None,
+        template_version: None,
+        template_expected: Default::default(),
+        created_at: "2026-07-03T15:48:25Z".to_string(),
+        completed_at: None,
+    };
+
+    let message = template_deployment_failure_message(&deployment, "deploy-123");
+    assert!(
+        message.starts_with("deployment deploy-123 failed: signed_artifact_mismatch"),
+        "{message}"
+    );
+    assert!(message.contains("cc_init_data contract"), "{message}");
+    assert!(
+        message.contains("upgrade this CLI from a trusted source"),
+        "{message}"
+    );
+    assert!(
+        message.contains("wait for the platform rollout"),
+        "{message}"
+    );
+
+    // Unknown strings still render unchanged — the remedy is keyed on the
+    // exact code, never on free-form text.
+    let other = DeploymentEntry {
+        error_message: Some("kbs_policy_error".to_string()),
+        ..deployment
+    };
+    assert_eq!(
+        template_deployment_failure_message(&other, "deploy-123"),
+        "deployment deploy-123 failed: kbs_policy_error"
     );
 }
 
@@ -1490,9 +1783,16 @@ async fn generated_log_key_retry_rejects_loose_private_key_permissions() {
 }
 
 #[test]
-fn attested_locked_state_overrides_only_running_status() {
+fn attested_locked_state_overrides_running_and_partial_status() {
     assert_eq!(
         status_with_attested_tee_state("running", "locked"),
+        "locked"
+    );
+    // The platform observation of a locked guest is `partial` (its live probe
+    // cannot classify one) — the attested TEE state must still surface as
+    // `locked`, the owner-actionable word.
+    assert_eq!(
+        status_with_attested_tee_state("partial", "locked"),
         "locked"
     );
     assert_eq!(
@@ -1500,6 +1800,67 @@ fn attested_locked_state_overrides_only_running_status() {
         "creating"
     );
     assert_eq!(status_with_attested_tee_state("failed", "locked"), "failed");
+    // A locked TEE mid-deploy is expected, not a parked app.
+    assert_eq!(
+        status_with_attested_tee_state("deploying", "locked"),
+        "deploying"
+    );
+    // Freshness is a separate axis from lock state.
+    assert_eq!(
+        status_with_attested_tee_state("partial", "unlocked"),
+        "partial"
+    );
+}
+
+#[test]
+fn evidence_line_qualifies_only_the_locked_probe_gap() {
+    // A locked guest cannot answer the platform's live probe; the TEE state
+    // in the report came from the CLI's own attested read.
+    assert_eq!(
+        evidence_line("locked", "tee_unavailable"),
+        "tee_unavailable (platform probe inconclusive; the TEE state above is attested)"
+    );
+    // Every other observation reason prints verbatim.
+    assert_eq!(
+        evidence_line("locked", "pod_evidence_incomplete"),
+        "pod_evidence_incomplete"
+    );
+    assert_eq!(
+        evidence_line("partial", "tee_unavailable"),
+        "tee_unavailable"
+    );
+}
+
+#[test]
+fn status_json_names_the_unlock_action_for_locked() {
+    let state = StableSshEndpointState::NotStableTemplate;
+    let mut status = enclava_cli::api_types::AppStatus {
+        app_name: "demo".to_string(),
+        status: "locked".to_string(),
+        pod_phase: None,
+        tee_status: Some("locked".to_string()),
+        unlock_status: Some("locked".to_string()),
+        domain: "demo.example".to_string(),
+        last_deployed: None,
+        tee_error: None,
+        observation: None,
+        deployment: None,
+    };
+    let payload = status_json_payload(&status, &state, None, None).expect("serializes");
+    assert_eq!(payload["status"], "locked");
+    assert_eq!(
+        payload["next_actions"],
+        serde_json::json!(["enclava unlock --app demo"]),
+        "a locked app names the fix"
+    );
+
+    status.status = "running".to_string();
+    let payload = status_json_payload(&status, &state, None, None).expect("serializes");
+    assert_eq!(
+        payload["next_actions"],
+        serde_json::json!([]),
+        "the key is always present; nothing needs the owner"
+    );
 }
 
 #[test]
@@ -1511,6 +1872,48 @@ fn deploy_health_timeout_covers_generated_readiness_delay() {
         deploy_health_timeout >= generated_readiness_delay_with_jitter,
         "deploy health timeout must cover the 180s generated readiness delay plus rollout jitter"
     );
+}
+
+#[test]
+fn parse_config_inputs_refuses_reserved_keys_before_any_io() {
+    // cap#410 C4: the deploy --set path refuses reserved keys with the
+    // name in the message; an ordinary key still passes.
+    let err = parse_config_inputs(&["LD_PRELOAD=/tmp/evil.so".to_string()], &[]).unwrap_err();
+    assert!(err.to_string().contains("LD_PRELOAD"), "{err}");
+    assert!(err.to_string().contains("reserved"), "{err}");
+    assert!(!err.to_string().contains("/tmp/evil.so"), "{err}");
+    let ok = parse_config_inputs(&["FEATURE_FLAG=enabled".to_string()], &[]).unwrap();
+    assert_eq!(
+        ok,
+        vec![("FEATURE_FLAG".to_string(), "enabled".to_string())]
+    );
+}
+
+#[test]
+fn parse_config_inputs_reports_reserved_keys_over_earlier_io_failures() {
+    // Review 4729741722: a reserved key later in the list must be
+    // reported even when an earlier --set-file entry's path is missing.
+    let err = parse_config_inputs(
+        &[],
+        &[
+            "FEATURE_FLAG=/nonexistent/earlier".to_string(),
+            "CAP_IMAGE=/also/missing".to_string(),
+        ],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("CAP_IMAGE"), "{err}");
+    assert!(err.to_string().contains("reserved"), "{err}");
+}
+
+#[test]
+fn parse_config_inputs_refuses_reserved_keys_from_files_before_reading() {
+    // The --set-file key is validated before the file is opened: the
+    // sentinel path never exists, so reading it would fail with an IO
+    // error if the refusal did not come first.
+    let err =
+        parse_config_inputs(&[], &["ENCLAVA_SECRET=/nonexistent/path".to_string()]).unwrap_err();
+    assert!(err.to_string().contains("ENCLAVA_SECRET"), "{err}");
+    assert!(err.to_string().contains("reserved"), "{err}");
 }
 
 #[test]
@@ -5067,4 +5470,35 @@ fn default_storage_path_warning_fires_only_for_the_default() {
     )
     .unwrap();
     assert!(!default_storage_path_in_play(&empty_paths));
+}
+#[test]
+fn terminal_failure_message_with_a_step_keeps_the_pinned_prefix_and_shape() {
+    // The message prefix a verifier matches stays byte-identical; the step
+    // rides the stable summary after the stage, and the bind-stage hint is
+    // unchanged.
+    let diagnostic = enclava_cli::tee_client::parse_terminal_bootstrap_error(&serde_json::json!({
+        "bootstrap_error": {
+            "error": "enclava_init_failed",
+            "terminal": true,
+            "retry_after": null,
+            "last_init_stage": "binding workload mount namespaces",
+            "failed_step": "bind_target_create_failed",
+        }
+    }))
+    .unwrap();
+    let message = terminal_bootstrap_failure_message("demo", &diagnostic);
+    assert!(
+        message.starts_with("terminal bootstrap failure for app demo: enclava_init_failed"),
+        "the verifier-matched prefix is unchanged: {message}"
+    );
+    assert_eq!(
+        message,
+        "terminal bootstrap failure for app demo: enclava_init_failed \
+             (init stage: binding workload mount namespaces) \
+             (failed step: bind_target_create_failed); \
+             run `enclava status --app demo` for the latest state\n\
+             hint: a common cause of a failure at this stage is a [storage] paths entry \
+             the image does not contain -- the restricted profile runs a read-only root \
+             filesystem, so the bind stage cannot create it"
+    );
 }

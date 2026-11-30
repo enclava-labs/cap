@@ -399,6 +399,10 @@ async fn deploy_with_timings(
         );
     }
 
+    // cap#410 C4 (review 4729741722): parse the --set/--set-file inputs
+    // BEFORE any network call, so a reserved config key is refused with
+    // its message instead of a credential or catalog error masking it.
+    let set_pairs = parse_config_inputs(&args.set, &args.set_file)?;
     let ctx = build_api_context()?;
     let api = &ctx.api;
     let templates = api.list_templates().await?;
@@ -427,7 +431,6 @@ async fn deploy_with_timings(
     if takes_ssh_keys || has_ssh_input {
         validate_ssh_public_keys(&public_keys, ssh_key_metadata)?;
     }
-    let set_pairs = parse_config_inputs(&args.set, &args.set_file)?;
     reject_inline_secret_config_keys(catalog.as_ref(), &args.set)?;
     let customer_config_pairs =
         template_customer_config_pairs(catalog.as_ref(), &public_keys, &set_pairs)?;
@@ -5199,6 +5202,19 @@ mod tests {
     use super::*;
     use crate::commands::app::should_retry_template_deployment_status_error;
     use std::io::{Read, Write};
+
+    #[test]
+    fn template_set_path_refuses_reserved_config_keys() {
+        // cap#410 C4: the template deploy's --set path goes through the
+        // shared parse_config_inputs, so a reserved key is refused there
+        // too — before any network call — with the key name in the
+        // message.
+        let err = parse_config_inputs(&["CAP_IMAGE=x".to_string()], &[]).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("CAP_IMAGE"), "{message}");
+        assert!(message.contains("reserved"), "{message}");
+        assert!(!message.contains("=x"), "values must not appear: {message}");
+    }
     use terminal_delivery_support::deployment_entry_json;
 
     #[tokio::test]
