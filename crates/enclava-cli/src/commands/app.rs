@@ -2726,6 +2726,23 @@ fn status_with_attested_tee_state(api_status: &str, tee_state: &str) -> String {
     }
 }
 
+/// The owner-actionable unlock command; shared by the human report and
+/// `--json` `next_actions` so the two can never drift.
+fn unlock_command(app_name: &str) -> String {
+    format!("enclava unlock --app {app_name}")
+}
+
+/// The `Evidence:` line for a platform observation. A locked app's probe is
+/// inconclusive by nature; qualify the token instead of printing a bare
+/// failure word next to an attested `TEE: locked`.
+fn evidence_line(status: &str, reason: &str) -> String {
+    if status == "locked" && reason == "tee_unavailable" {
+        "tee_unavailable (platform probe inconclusive; the TEE state above is attested)".to_string()
+    } else {
+        reason.to_string()
+    }
+}
+
 /// Machine-readable status payload: the API status object plus the CLI-derived
 /// diagnostics, with a stable shape — every key is always present and absent or
 /// unverified values are `null` (never a value that reads as a verified result).
@@ -2765,7 +2782,7 @@ fn status_json_payload(
     };
     // Always present: agents act on this instead of parsing prose.
     out["next_actions"] = match status.status.as_str() {
-        "locked" => serde_json::json!([format!("enclava unlock --app {}", status.app_name)]),
+        "locked" => serde_json::json!([unlock_command(&status.app_name)]),
         _ => serde_json::json!([]),
     };
     Ok(out)
@@ -2906,8 +2923,8 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
     }
     if status.status == "locked" {
         println!(
-            "Next:    enclava unlock --app {} (add --password-file PATH for unattended runs)",
-            status.app_name
+            "Next:    {} (add --password-file PATH for unattended runs)",
+            unlock_command(&status.app_name)
         );
     }
     if let Some(retry_after) = &tee_acme_retry_after {
@@ -2925,15 +2942,7 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
             println!("Observed: {observed_at}");
         }
         if let Some(reason) = &observation.reason {
-            if status.status == "locked" && reason == "tee_unavailable" {
-                // A locked guest cannot answer the platform's live probe; the
-                // TEE state above came from this CLI's own attested read.
-                println!(
-                    "Evidence: tee_unavailable (platform probe inconclusive; the TEE state above is attested)"
-                );
-            } else {
-                println!("Evidence: {reason}");
-            }
+            println!("Evidence: {}", evidence_line(&status.status, reason));
         }
     }
     if let Some(missing) = &missing_config_keys
