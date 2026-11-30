@@ -171,12 +171,18 @@ pub struct StoredTemplateDeployAttempt {
     instance_name: String,
     config: serde_json::Value,
     bootstrap_pubkey_hash: Option<String>,
-    /// The app's custom domain when this request was signed. Absent on
-    /// files written by older CLIs, which load as `None` and compare as
-    /// "no domain" — conservative: a domain added after them retires the
-    /// stored request instead of replaying it.
+    /// The app's custom domain when this request was signed (`None` = the
+    /// descriptor was signed without a domain).
     #[serde(default)]
     custom_domain: Option<String>,
+    /// Whether `custom_domain` reflects what was actually signed. Absent on
+    /// files written before this field: their domain is UNKNOWN, not None,
+    /// so the retry selector skips the domain comparison for them and keeps
+    /// the pre-fix resume semantics (a legacy file replays exactly as the
+    /// old CLI replayed it; cap's own descriptor-vs-app check still guards
+    /// the wire). Always `true` on files this CLI writes.
+    #[serde(default)]
+    custom_domain_recorded: bool,
     customer_descriptor_blob: String,
     org_keyring_blob: String,
     signed_policy_artifact: String,
@@ -226,7 +232,14 @@ impl StoredTemplateDeployAttempt {
             && self.instance_name == stable.instance_name
             && self.config == stable.config
             && self.bootstrap_pubkey_hash == stable.bootstrap_pubkey_hash
-            && self.custom_domain == stable.custom_domain
+            // cap#419 rework, ruling (b): the domain is a stable input only
+            // for files that RECORDED it. A legacy file (marker false, no
+            // `custom_domain` key) has an unknown domain — skip the
+            // comparison and keep the legacy resume semantics. Deliberately
+            // not gated on `custom_domain.is_none()`: a NEW file stored with
+            // None (signed without a domain) must still refuse when the app
+            // has a domain now (a domain was added since signing).
+            && (!self.custom_domain_recorded || self.custom_domain == stable.custom_domain)
     }
 
     /// Whether every stable input except the custom domain matches, used to
@@ -1409,6 +1422,7 @@ pub fn save_template_deploy_attempt(
         config: request.config.clone(),
         bootstrap_pubkey_hash: request.bootstrap_pubkey_hash.clone(),
         custom_domain: record.custom_domain.clone(),
+        custom_domain_recorded: true,
         customer_descriptor_blob: customer_descriptor_blob.to_string(),
         org_keyring_blob: org_keyring_blob.to_string(),
         signed_policy_artifact: signed_policy_artifact.to_string(),
@@ -1674,6 +1688,7 @@ mod tests {
             config: request.config,
             bootstrap_pubkey_hash: request.bootstrap_pubkey_hash,
             custom_domain: stable.custom_domain.clone(),
+            custom_domain_recorded: true,
             customer_descriptor_blob: request.customer_descriptor_blob.unwrap(),
             org_keyring_blob: request.org_keyring_blob.unwrap(),
             signed_policy_artifact: request.signed_policy_artifact.unwrap(),
@@ -3460,28 +3475,80 @@ mod tests {
         );
     }
 
+    fn with_domain_stable() -> StableTemplateDeployInputs {
+        let mut stable = stable();
+        stable.custom_domain = Some("app.example.com".to_string());
+        stable
+    }
+
+    /// A file as an older CLI wrote it: neither `custom_domain` nor
+    /// `custom_domain_recorded` present.
+    fn legacy_file(stored: StoredTemplateDeployAttempt) -> StoredTemplateDeployAttempt {
+        let mut json = serde_json::to_value(&stored).unwrap();
+        let object = json.as_object_mut().unwrap();
+        assert!(object.remove("custom_domain").is_some());
+        assert!(object.remove("custom_domain_recorded").is_some());
+        serde_json::from_value(json).expect("an older CLI's file must still load")
+    }
+
     #[test]
     fn a_stored_file_without_the_domain_field_loads_as_none() {
-        // (6) Files written by older CLIs have no `custom_domain`; they must
-        // deserialize and compare as "no domain".
-        let with_domain = {
-            let mut stable = stable();
-            stable.custom_domain = Some("app.example.com".to_string());
-            stable
-        };
-        let stored_with_domain = stored(&with_domain, "deploy-1");
-        let mut legacy_json = serde_json::to_value(&stored_with_domain).unwrap();
-        assert!(
-            legacy_json
-                .as_object_mut()
-                .unwrap()
-                .remove("custom_domain")
-                .is_some()
-        );
-        let legacy: StoredTemplateDeployAttempt =
-            serde_json::from_value(legacy_json).expect("an older CLI's file must still load");
+        // (6) Files written by older CLIs have neither `custom_domain` nor
+        // `custom_domain_recorded`; they must deserialize, load the domain
+        // as `None`, and NOT be domain-compared (ruling (b): their domain
+        // is unknown, not None — the legacy selector semantics are kept).
+        let legacy = legacy_file(stored(&stable(), "deploy-1"));
         assert_eq!(legacy.custom_domain, None);
-        assert!(!legacy.matches_inputs(&with_domain));
+        assert!(!legacy.custom_domain_recorded);
+        assert!(
+            legacy.matches_inputs(&with_domain_stable()),
+            "a legacy file must not be domain-compared: the domain is unknown, not None"
+        );
         assert!(legacy.matches_inputs(&stable()));
+    }
+
+    #[test]
+    fn a_legacy_file_with_a_domain_on_the_app_replays() {
+        // (7) Ruling (b): a file written before this PR (no domain fields)
+        // replayed under the old CLI even when the app has a domain now —
+        // the domain was simply not a stable input then. Keeping that
+        // semantics for legacy files avoids refusing a mid-rollout CLI
+        // upgrade with a misleading "custom domain changed" message; cap's
+        // own descriptor-vs-app check still guards the wire exactly as
+        // before this PR.
+        let legacy = legacy_file(stored(&stable(), "deploy-1"));
+        let attempt = select(
+            LoadedTemplateDeployAttempt::Ready(Box::new(legacy)),
+            &with_domain_stable(),
+            &listed(vec![row("deploy-1", "watching", Some("watching"))]),
+        );
+        let TemplateDeployAttempt::Replay { request, .. } = attempt else {
+            panic!("a legacy file must keep the pre-fix resume semantics (replay)");
+        };
+        assert_eq!(
+            request.customer_descriptor_blob.as_deref(),
+            Some("descriptor-a"),
+            "the replayed request must be the stored one"
+        );
+    }
+
+    #[test]
+    fn a_legacy_file_without_a_domain_on_the_app_replays() {
+        // (8) The domain-less legacy mirror: no domain on the app, no domain
+        // fields on the file — the plain legacy resume.
+        let legacy = legacy_file(stored(&stable(), "deploy-1"));
+        let attempt = select(
+            LoadedTemplateDeployAttempt::Ready(Box::new(legacy)),
+            &stable(),
+            &listed(vec![row("deploy-1", "watching", Some("watching"))]),
+        );
+        let TemplateDeployAttempt::Replay { request, .. } = attempt else {
+            panic!("a legacy file must replay when nothing changed");
+        };
+        assert_eq!(
+            request.customer_descriptor_blob.as_deref(),
+            Some("descriptor-a"),
+            "the replayed request must be the stored one"
+        );
     }
 }
