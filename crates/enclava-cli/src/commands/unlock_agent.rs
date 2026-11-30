@@ -98,7 +98,7 @@ struct ManagedApp {
 
 enum UnlockOutcome {
     Unlocked,
-    /// The attested TEE reported a state other than `locked`.
+    /// The attested TEE reported a state an unlock request cannot clear.
     NotLocked(String),
 }
 
@@ -224,11 +224,36 @@ async fn watch_app(
 
 /// Whether a periodic check goes on to the TEE, given what the platform
 /// reports. The platform's answer only saves an attestation when it names a
-/// state other than `locked`. No state at all (a guest the platform cannot
+/// state an unlock request cannot clear. No state at all (a guest the platform cannot
 /// read, a failed or unanswered request) is not "unlocked", and an app must
 /// not stay locked for it.
 fn platform_hint_calls_for_tee_check(ownership_state: Option<&str>) -> bool {
-    matches!(ownership_state, None | Some("locked"))
+    ownership_state.is_none_or(tee_state_takes_the_password)
+}
+
+/// The TEE states an unlock request can clear. `locked` is the state after a
+/// restart. `error` is what the TEE latches when it could not reach its key
+/// service while starting; it re-probes only when an unlock request arrives,
+/// so an agent that waited for `locked` would leave that app down for good.
+fn tee_state_takes_the_password(state: &str) -> bool {
+    matches!(state, "locked" | "error")
+}
+
+/// Record the organization keyring the platform relays for this app, also
+/// while the app is healthy. The check is the one an unlock makes: it
+/// advances this machine's keyring floor, so that by the time a password is
+/// needed an older keyring, which may still list a since-removed deployer,
+/// is already refused as a replay.
+async fn refresh_keyring_floor(api: &ApiClient, org_id: Uuid, name: &str, budget: Duration) {
+    let Ok(Ok(endpoint)) = tokio::time::timeout(budget, api.get_unlock_endpoint(name)).await else {
+        return;
+    };
+    if endpoint.org_keyring.is_none() {
+        return;
+    }
+    if let Err(reason) = super::ownership::relayed_org_keyring(org_id, &endpoint) {
+        log(format!("{name}: {reason}"));
+    }
 }
 
 /// One lock check of one app. `notified` is true when a verified webhook
@@ -263,6 +288,7 @@ async fn check_app_within(
         return;
     }
     if !notified {
+        refresh_keyring_floor(api, org_id, name, hint_budget).await;
         let hinted = match tokio::time::timeout(hint_budget, api.get_unlock_status(name)).await {
             Ok(Ok(status)) => status.ownership_state,
             Ok(Err(error)) => {
@@ -354,7 +380,7 @@ async fn unlock_if_locked(
         .await
         .map_err(|error| before(error.into()))?;
     let state = super::app::tee_unlock_state(&status);
-    if state != "locked" {
+    if !tee_state_takes_the_password(state) {
         return Ok(UnlockOutcome::NotLocked(state.to_string()));
     }
     let password =
@@ -553,7 +579,13 @@ mod tests {
         // No state from the platform is not "unlocked": the guest is checked.
         assert!(platform_hint_calls_for_tee_check(None));
         assert!(platform_hint_calls_for_tee_check(Some("locked")));
-        for settled in ["unlocked", "unlocking", "unclaimed", "error"] {
+        // A latched `error` clears only on an unlock request, so it is
+        // checked, and unlocked, like `locked`.
+        assert!(platform_hint_calls_for_tee_check(Some("error")));
+        assert!(tee_state_takes_the_password("locked"));
+        assert!(tee_state_takes_the_password("error"));
+        for settled in ["unlocked", "unlocking", "unclaimed"] {
+            assert!(!tee_state_takes_the_password(settled), "{settled}");
             assert!(
                 !platform_hint_calls_for_tee_check(Some(settled)),
                 "{settled}"
@@ -603,12 +635,19 @@ mod tests {
 
             check_app(&api, Uuid::nil(), "shell", &mut app, false).await;
 
-            let looked = requests
+            // Every periodic check reads the endpoint once to keep the
+            // keyring floor current; the TEE check reads it a second time.
+            let lookups = requests
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|request| request.starts_with("GET /apps/shell/unlock/endpoint"));
-            assert_eq!(looked, checked, "platform state {ownership_state}");
+                .filter(|request| request.starts_with("GET /apps/shell/unlock/endpoint"))
+                .count();
+            assert_eq!(
+                lookups,
+                if checked { 2 } else { 1 },
+                "platform state {ownership_state}"
+            );
             // The lookup fails here, before any password is read or sent.
             assert_eq!((app.failures, app.retry_at), (0, None));
         }
@@ -704,11 +743,18 @@ mod tests {
         .await;
 
         let requests = requests.lock().unwrap().clone();
-        let position = |path: &str| requests.iter().position(|request| request.contains(path));
-        let hint = position("/apps/shell/unlock/status").expect("the hint was asked for");
-        let lookup = position("/apps/shell/unlock/endpoint")
-            .unwrap_or_else(|| panic!("the TEE check must still start: {requests:?}"));
-        assert!(hint < lookup, "{requests:?}");
+        let hint = requests
+            .iter()
+            .position(|request| request.contains("/apps/shell/unlock/status"))
+            .expect("the hint was asked for");
+        // The lookup before the hint keeps the keyring floor current; the
+        // one after it is the TEE check starting.
+        assert!(
+            requests[hint..]
+                .iter()
+                .any(|request| request.contains("/apps/shell/unlock/endpoint")),
+            "the TEE check must still start: {requests:?}"
+        );
         assert_eq!((app.failures, app.retry_at), (0, None));
     }
 

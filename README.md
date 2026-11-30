@@ -145,7 +145,9 @@ the check immediately; put TLS in front of it and point the webhook at `/`.
 HMAC-SHA256 over `id.timestamp.body` with the `whsec_` secret) and the body
 `{"type":"app.locked","data":{"app":"NAME"}}`. A notice only decides when to
 look: the agent attests the TEE, requires an org-signed deployment, reads the
-lock state from the TEE, and sends the password only if it is locked. After a
+lock state from the TEE, and sends the password only if it is locked (or in
+the `error` state a TEE latches when it could not reach its key service at
+start, which only an unlock request clears). After a
 failed unlock it backs off from one minute up to thirty. Each app is watched
 on its own, so a slow unlock of one does not delay another. The password
 file is read at each unlock; the webhook secret is read once at startup, so
