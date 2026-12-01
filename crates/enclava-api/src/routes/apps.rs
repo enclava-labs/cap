@@ -518,6 +518,10 @@ async fn request_workload_teardown(
                 .attestation
                 .as_ref()
                 .and_then(|config| config.amd_kds_base_url.as_deref()),
+            // cap#474: the decommission channel binds the possibly-serving
+            // generation's identity even after a rotation withdrew the
+            // artifact, so a rotated app stays destroyable.
+            crate::tee_attestation::TeeAdmission::Teardown,
         )
         .await
         {

@@ -106,19 +106,43 @@ pub(crate) async fn load_current_signed_org_keyring(
     .transpose()
 }
 
+/// Which admission rules an attest path binds (cap#474).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TeeAdmission {
+    /// The published-policy rules: a withdrawn signer's artifact is
+    /// inadmissible. Every read path except the teardown channel —
+    /// unlock transitions, config tokens, `unlock_status`, tenant-side
+    /// verification.
+    Current,
+    /// Teardown-only: a deleting app's possibly-serving generation stays
+    /// admissible to its own decommission channel even after a signer
+    /// rotation withdrew the artifact, so a rotated app stays
+    /// destroyable. Nothing but the workload-teardown call site may pass
+    /// this mode.
+    Teardown,
+}
+
 /// Load the stored artifact rows of the app's required KBS policy authority
 /// (kbs.rs): the artifact of the latest admitted operation (a rollback's
 /// older source artifact included), the prior healthy workload while a
 /// replacement is unconfirmed, and every possibly-serving generation of a
 /// deleting app. Held, withdrawn, removed-signer and artifact-less
 /// operations contribute nothing. Empty when no workload is admitted.
+/// cap#474: in [`TeeAdmission::Teardown`] mode a deleting app's withdrawn
+/// artifact stays admitted (its TEE is still running and must stay
+/// decommissionable); every other consumer keeps the rules above.
 async fn load_admitted_artifact_rows(
     pool: &sqlx::PgPool,
     app: &crate::models::App,
+    admission: TeeAdmission,
 ) -> Result<Vec<(DeploymentDescriptor, AdmittedArtifactRow)>, TeeAttestError> {
-    let artifacts = crate::kbs::load_required_app_artifacts(pool, app.id)
-        .await
-        .map_err(|_| TeeAttestError::Storage)?;
+    let artifacts = match admission {
+        TeeAdmission::Current => crate::kbs::load_required_app_artifacts(pool, app.id).await,
+        TeeAdmission::Teardown => {
+            crate::kbs::load_required_app_artifacts_for_teardown(pool, app.id).await
+        }
+    }
+    .map_err(|_| TeeAttestError::Storage)?;
     if artifacts.is_empty() {
         return Ok(Vec::new());
     }
@@ -166,12 +190,26 @@ async fn load_admitted_artifact_rows(
 /// Load the launch identities the app's live TEE may legitimately attest to.
 /// Empty when no workload is admitted. Authority is
 /// [`load_admitted_artifact_rows`], so nothing is sent to a TEE KBS would not
-/// admit.
+/// admit. cap#474: the admission mode selects which withdrawal rules the
+/// authority applies; the plain name keeps the current rules for every
+/// existing consumer.
 pub(crate) async fn load_admissible_launch_identities(
     pool: &sqlx::PgPool,
     app: &crate::models::App,
 ) -> Result<Vec<LaunchIdentity>, TeeAttestError> {
-    Ok(load_admitted_artifact_rows(pool, app)
+    load_admissible_launch_identities_for_admission(pool, app, TeeAdmission::Current).await
+}
+
+/// The mode-aware form of [`load_admissible_launch_identities`] used by the
+/// attest paths: the workload-teardown channel passes
+/// [`TeeAdmission::Teardown`] (cap#474), every other caller the current
+/// mode.
+pub(crate) async fn load_admissible_launch_identities_for_admission(
+    pool: &sqlx::PgPool,
+    app: &crate::models::App,
+    admission: TeeAdmission,
+) -> Result<Vec<LaunchIdentity>, TeeAttestError> {
+    Ok(load_admitted_artifact_rows(pool, app, admission)
         .await?
         .iter()
         .map(|(descriptor, _)| descriptor.launch_identity())
@@ -184,15 +222,17 @@ pub(crate) async fn load_admissible_signed_deployments(
     pool: &sqlx::PgPool,
     app: &crate::models::App,
 ) -> Result<Vec<SignedDeployment>, TeeAttestError> {
-    Ok(load_admitted_artifact_rows(pool, app)
-        .await?
-        .into_iter()
-        .map(|(_, row)| SignedDeployment {
-            descriptor_payload: row.descriptor_payload,
-            descriptor_signature: hex::encode(row.descriptor_signature),
-            descriptor_signing_key_id: row.descriptor_signing_key_id,
-        })
-        .collect())
+    Ok(
+        load_admitted_artifact_rows(pool, app, TeeAdmission::Current)
+            .await?
+            .into_iter()
+            .map(|(_, row)| SignedDeployment {
+                descriptor_payload: row.descriptor_payload,
+                descriptor_signature: hex::encode(row.descriptor_signature),
+                descriptor_signing_key_id: row.descriptor_signing_key_id,
+            })
+            .collect(),
+    )
 }
 
 /// Build the attested, SPKI-pinned channel to the app's TEE endpoint for
@@ -203,8 +243,9 @@ pub(crate) async fn attested_tee_channel(
     pool: &sqlx::PgPool,
     kube_client: &kube::Client,
     kds_base_url: Option<&str>,
+    admission: TeeAdmission,
 ) -> Result<reqwest::Client, TeeAttestError> {
-    let identities = load_admissible_launch_identities(pool, app).await?;
+    let identities = load_admissible_launch_identities_for_admission(pool, app, admission).await?;
     // attest_tee rejects an empty set before connecting; skip the bounded
     // Gateway lookup so a workload with no admissible identity fails fast.
     if identities.is_empty() {
