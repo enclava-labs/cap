@@ -6180,9 +6180,26 @@ resource_bindings := {
         )
         .await
         .expect("repair the overwritten ConfigMap outside a reconcile pass");
+        // The interrupted state, made observable: the live ConfigMap carries
+        // a fresh token the durable applied record does not know, and no
+        // reconcile pass has touched it. If the simulated interruption were
+        // removed (the repair folded into the next pass instead), this
+        // assertion still holds but the pass below would repair in-pass and
+        // the fence would never be consulted — pinned by the request count.
+        let live_token = fake.configmap_publication().await.2;
+        assert_ne!(
+            token_before.as_deref(),
+            Some(live_token.as_str()),
+            "the interrupted repair minted a fresh token"
+        );
+        let requests_before_reconcile = metrics.requests();
         reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
             .await
             .expect("the interrupted repair is reconverged by the next pass");
+        assert!(
+            metrics.requests() > requests_before_reconcile,
+            "the pass consulted the fence: the shortcut was not taken over the interrupted repair"
+        );
 
         assert!(
             fake.configmap_writes().await > writes_before,
