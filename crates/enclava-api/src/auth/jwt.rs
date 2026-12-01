@@ -108,10 +108,12 @@ pub enum JwtError {
     Invalid,
     #[error("key encoding failed: {0}")]
     KeyEncoding(String),
+    #[error("hmac key entropy source unavailable: {0}")]
+    Entropy(#[from] rand::rngs::SysError),
 }
 
 /// Generate a secure HMAC key for JWT signing.
-pub fn generate_hmac_key() -> Result<[u8; 32], rand::rngs::SysError> {
+pub fn generate_hmac_key() -> Result<[u8; 32], JwtError> {
     let mut key = [0u8; 32];
     SysRng.try_fill_bytes(&mut key)?;
     Ok(key)

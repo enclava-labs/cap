@@ -172,9 +172,18 @@ pub async fn attest_tee(
     let client = builder.build().map_err(|error| map_reqwest_error(&error))?;
 
     let mut nonce = [0u8; 32];
-    SysRng
-        .try_fill_bytes(&mut nonce)
-        .map_err(|_| AttestError::Attestation("os entropy source unavailable"))?;
+    SysRng.try_fill_bytes(&mut nonce).map_err(|error| {
+        // AttestError deliberately carries only static text (transport
+        // and TLS strings can interpolate tenant-controlled endpoints),
+        // so the entropy failure's detail goes to the diagnosability
+        // chain instead of the error, per the #454 review.
+        tracing::warn!(
+            code = "tee_attestation_entropy",
+            %error,
+            "os entropy source unavailable"
+        );
+        AttestError::Attestation("os entropy source unavailable")
+    })?;
     let nonce_b64 = URL_SAFE_NO_PAD.encode(nonce);
     let leaf_spki_hex = hex::encode(leaf_spki_sha256);
     let mut attestation_url = attestation_url(&host, port);
