@@ -869,6 +869,18 @@ impl Admission {
         use rand::Rng;
         use rand::rng;
         let mut bytes = [0u8; 32];
+        // Rationale for `rand::rng()` (ThreadRng) rather than SysRng here,
+        // recorded per the #454 review so the next rand migration finds it:
+        // the admission secret is a process-local bearer credential,
+        // generated once at startup, held only in memory and constant-time
+        // compared by the in-process listener, so even a fully predictable
+        // value would only be usable by code already running inside this
+        // process - the RNG is not the security boundary at this site.
+        // ThreadRng is ChaCha12-backed, seeded from the OS entropy source,
+        // satisfies the CryptoRng bound, and panics on seeding failure
+        // rather than silently degrading; the API server does not fork, so
+        // the documented no-reseed-on-fork caveat does not apply. A future
+        // process model that forks should switch this site to SysRng.
         rng().fill_bytes(&mut bytes);
         Self {
             secret_hex: hex::encode(bytes),
