@@ -37,7 +37,10 @@ const CADDY_RUNTIME_SYNC_INTERVAL_SECONDS: u64 = 5;
 /// 15-minute tick leaves thousands of attempts before a 90-day
 /// certificate's renewal window closes while letting a deferred
 /// rate-limited renewal retry within 15 minutes of the cooldown ending.
-const TLS_RENEWAL_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
+// TLS_RENEWAL_CHECK_INTERVAL lives in the library
+// (tls_certificate.rs) so both the stay-alive loop here and the
+// coverage re-order backoff horizon derive from ONE definition.
+use enclava_init::tls_certificate::TLS_RENEWAL_CHECK_INTERVAL;
 /// Broker-mode readiness cadence for the dedicated served-TLS readiness
 /// watch thread: readiness follows the certificate caddy actually
 /// serves, so it is re-evaluated on a short tick of its own — apart from
