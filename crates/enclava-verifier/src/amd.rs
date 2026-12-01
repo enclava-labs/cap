@@ -71,6 +71,19 @@ const MAX_RSA_MODULUS_BITS: u64 = 8192;
 /// Maximum accepted RSA public-exponent size (AMD uses 65537).
 const MAX_RSA_EXPONENT_BITS: u64 = 64;
 
+/// Verified revocation evidence surfaced by [`verify_amd_revocation`] on
+/// success: the CRL update window plus the earliest deadline at which any
+/// verified revocation input expires — the CRL `nextUpdate`, an ARK/ASK/VCEK
+/// certificate `notAfter`, or the policy's maximum-age bound on `thisUpdate`.
+/// A failed verification carries no evidence (a FAIL has no verified
+/// deadline), which is why the type rides the `Ok` side only.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RevocationEvidence {
+    pub this_update: u64,
+    pub next_update: u64,
+    pub earliest_expiry_unix_seconds: u64,
+}
+
 pub fn verify_amd_revocation(
     ark_der: &[u8],
     ask_der: &[u8],
@@ -79,7 +92,7 @@ pub fn verify_amd_revocation(
     now_unix_seconds: u64,
     maximum_age_seconds: u64,
     trusted_ark_sha256: &[[u8; 32]],
-) -> Result<(), AmdVerificationError> {
+) -> Result<RevocationEvidence, AmdVerificationError> {
     // The CRL is verified with the ARK's RSA key. Only a policy-pinned ARK may
     // reach that math: an unpinned, bundle-supplied ARK is attacker-chosen
     // input (the certificate-chain path already enforces the same pin).
@@ -95,13 +108,17 @@ pub fn verify_amd_revocation(
         Certificate::from_der(ask_der).map_err(|_| AmdVerificationError::InvalidCertificate)?;
     let vcek =
         Certificate::from_der(vcek_der).map_err(|_| AmdVerificationError::InvalidCertificate)?;
-    for certificate in [&ark, &ask, &vcek] {
+    // The loop keeps its CertificateTimeInvalid gate and additionally yields
+    // each certificate's `notAfter` — a term of the evidence deadline below.
+    let mut certificate_not_after = [0u64; 3];
+    for (index, certificate) in [&ark, &ask, &vcek].into_iter().enumerate() {
         let validity = &certificate.tbs_certificate.validity;
         if now_unix_seconds < validity.not_before.to_unix_duration().as_secs()
             || now_unix_seconds > validity.not_after.to_unix_duration().as_secs()
         {
             return Err(AmdVerificationError::CertificateTimeInvalid);
         }
+        certificate_not_after[index] = validity.not_after.to_unix_duration().as_secs();
     }
     let crl = CertificateList::from_der(crl_der)
         .map_err(|_| AmdVerificationError::InvalidRevocationList)?;
@@ -124,7 +141,8 @@ pub fn verify_amd_revocation(
     {
         return Err(AmdVerificationError::InvalidRevocationList);
     }
-    verify_revocation_times(&crl, now_unix_seconds, maximum_age_seconds)?;
+    let (this_update, next_update) =
+        verify_revocation_times(&crl, now_unix_seconds, maximum_age_seconds)?;
     // Defense-in-depth serial walk over the single ARK-signed product CRL
     // that AMD KDS publishes per product line. Today that list carries ASK
     // serials (the Genoa CRL's only entry, 020001, is the retired ASK); AMD
@@ -156,14 +174,33 @@ pub fn verify_amd_revocation(
             }
         }
     }
-    Ok(())
+    // The verified evidence deadline: the earliest expiry among every input
+    // this Ok path actually verified. Each term is >= `now` (the gates above
+    // rejected anything earlier), so the fold cannot land in the past, and it
+    // is <= `this_update + maximum_age` <= `now + maximum_age`, so callers
+    // deriving a cache bound from it stay inside the freshness policy.
+    let earliest_expiry_unix_seconds = [
+        next_update,
+        certificate_not_after[0],
+        certificate_not_after[1],
+        certificate_not_after[2],
+        this_update.saturating_add(maximum_age_seconds),
+    ]
+    .into_iter()
+    .min()
+    .expect("the deadline fold has a non-empty input");
+    Ok(RevocationEvidence {
+        this_update,
+        next_update,
+        earliest_expiry_unix_seconds,
+    })
 }
 
 fn verify_revocation_times(
     crl: &CertificateList,
     now_unix_seconds: u64,
     maximum_age_seconds: u64,
-) -> Result<(), AmdVerificationError> {
+) -> Result<(u64, u64), AmdVerificationError> {
     let this_update = crl.tbs_cert_list.this_update.to_unix_duration().as_secs();
     let next_update = crl
         .tbs_cert_list
@@ -179,7 +216,7 @@ fn verify_revocation_times(
     {
         return Err(AmdVerificationError::RevocationDataStale);
     }
-    Ok(())
+    Ok((this_update, next_update))
 }
 
 fn verify_rsa_certificate_list_signature(
@@ -559,6 +596,7 @@ fn mgf1_sha384(seed: &[u8], len: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use base64::Engine as _;
+    use x509_cert::{der::asn1::UtcTime, time::Time};
 
     use super::*;
     use crate::parse_snp_report;
@@ -953,9 +991,80 @@ mod tests {
         let crl = fixture("crl");
         let pinned: [u8; 32] = Sha256::digest(&ark).into();
         let trusted = &[pinned];
+        let parsed_crl = CertificateList::from_der(&crl).unwrap();
+        let this_update = parsed_crl
+            .tbs_cert_list
+            .this_update
+            .to_unix_duration()
+            .as_secs();
+        let next_update = parsed_crl
+            .tbs_cert_list
+            .next_update
+            .unwrap()
+            .to_unix_duration()
+            .as_secs();
+
+        // Policy-bound dominance: a 30-day maximum age is shorter than the
+        // fixture CRL's window, so `this_update + maximum age` wins the fold
+        // and the evidence deadline is that bound, not next_update.
         assert_eq!(
             verify_amd_revocation(&ark, &ask, &vcek, &crl, 1_785_844_800, 30 * 86_400, trusted),
-            Ok(())
+            Ok(RevocationEvidence {
+                this_update,
+                next_update,
+                earliest_expiry_unix_seconds: this_update + 30 * 86_400,
+            })
+        );
+
+        // CRL nextUpdate dominance: 45 days of allowed age is longer than the
+        // CRL window, so next_update wins; one minute before next_update the
+        // deadline is exactly `now + 45`, and one second past it the check
+        // fails closed as expired.
+        let t0 = next_update - 45;
+        let evidence = verify_amd_revocation(&ark, &ask, &vcek, &crl, t0, 45 * 86_400, trusted);
+        assert_eq!(
+            evidence,
+            Ok(RevocationEvidence {
+                this_update,
+                next_update,
+                earliest_expiry_unix_seconds: t0 + 45,
+            })
+        );
+        assert_eq!(
+            verify_amd_revocation(&ark, &ask, &vcek, &crl, t0 + 46, 45 * 86_400, trusted),
+            Err(AmdVerificationError::RevocationDataExpired)
+        );
+
+        // VCEK notAfter dominance: a VCEK whose notAfter falls inside the
+        // freshness window wins the fold. The fixture certificates are valid
+        // for years, so the notAfter is narrowed by mutation (only the
+        // validity window is under test; the serial stays off the CRL).
+        let mut short_vcek = Certificate::from_der(&vcek).unwrap();
+        short_vcek.tbs_certificate.validity.not_after = Time::UtcTime(
+            UtcTime::from_unix_duration(core::time::Duration::from_secs(1_785_844_860)).unwrap(),
+        );
+        assert_eq!(
+            verify_amd_revocation(
+                &ark,
+                &ask,
+                &short_vcek.to_der().unwrap(),
+                &crl,
+                1_785_844_800,
+                30 * 86_400,
+                trusted,
+            ),
+            Ok(RevocationEvidence {
+                this_update,
+                next_update,
+                earliest_expiry_unix_seconds: 1_785_844_860,
+            })
+        );
+
+        // CertificateTimeInvalid: past every certificate notAfter reachable
+        // by now (the VCEK expires in 2033, the ARK/ASK in 2047/2048).
+        assert_eq!(
+            verify_amd_revocation(&ark, &ask, &vcek, &crl, 2_100_000_000, 30 * 86_400, trusted),
+            Err(AmdVerificationError::CertificateTimeInvalid)
         );
         assert_eq!(
             verify_amd_revocation(&ask, &ask, &vcek, &crl, 1_785_844_800, 30 * 86_400, trusted),
@@ -970,6 +1079,9 @@ mod tests {
             Err(AmdVerificationError::RevocationDataExpired)
         );
 
+        // A CRL without nextUpdate has no expiry window to check against:
+        // the failure is the missing field, surfaced by the pair-returning
+        // gate exactly as before.
         let mut parsed_crl = CertificateList::from_der(&crl).unwrap();
         parsed_crl.tbs_cert_list.next_update = None;
         assert_eq!(
