@@ -6115,17 +6115,23 @@ resource_bindings := {
 
     #[tokio::test]
     async fn an_interrupted_same_generation_repair_reconverges_trustee_not_the_idle_shortcut() {
-        // Phase B proves the live body through the fence (applied recorded
-        // with its publication token, migration 0095). Then the ConfigMap is
-        // overwritten externally and CAP's repair lands but is interrupted
-        // before Trustee convergence — the repaired body carries a FRESH
-        // token, so the next pass must not treat the pre-repair applied
-        // record as proof: it re-converges (here: the fence times out on a
-        // flat counter, the fallback roll fires) and records the new token.
-        let metrics = ReloadMetricsServer::spawn(vec![5]).await;
+        // Phase B first CONVERGES through the fence: generation 2 is applied
+        // with its publication token recorded (migration 0095), so the idle
+        // shortcut is live. Then the ConfigMap is overwritten externally and
+        // CAP's repair lands but is interrupted before Trustee convergence —
+        // the repaired body carries a FRESH token, so the next pass must not
+        // treat the pre-repair applied record as proof: it re-converges
+        // (here: the fence times out on a flat counter, the fallback roll
+        // fires) and records the new token. Removing the token check from
+        // the shortcut would let this pass report success over the
+        // corruption, so this test fails without it.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
         let (fake, config, pool, _cleanup) =
             reload_fence_publication_fixture("kbs_reload_fence_repair", metrics.probe_config())
                 .await;
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("phase B converges through the fence before the corruption");
         let token_before: Option<String> = sqlx::query_scalar(
             "SELECT applied_publication_token
                FROM kbs_signed_policy_reconciliation WHERE singleton",
@@ -6137,6 +6143,17 @@ resource_bindings := {
         let rolls_before = fake.trustee_rolls().await;
         let writes_before = fake.configmap_writes().await;
 
+        // The desired body as the last converged publication left it (B2).
+        let desired_body = {
+            let state = fake.0.lock().await;
+            state
+                .configmap
+                .as_ref()
+                .and_then(|configmap| configmap.data.as_ref())
+                .and_then(|data| data.get(&config.policy_key))
+                .cloned()
+                .expect("converged body present")
+        };
         // The external overwrite: an unknown writer replaces the body behind
         // CAP's back at the same resourceVersion.
         {
@@ -6148,6 +6165,21 @@ resource_bindings := {
                     .to_string(),
             );
         }
+        // CAP's repair of that overwrite, performed OUTSIDE a full reconcile
+        // pass: the ConfigMap write lands (minting a fresh publication
+        // token) and the process stops before Trustee convergence — the
+        // interrupted repair the durable applied record must not vouch for.
+        let cm_api: Api<ConfigMap> = Api::namespaced(fake.client(), &config.namespace);
+        converge_signed_policy_configmap(
+            &cm_api,
+            &config,
+            2,
+            &desired_body,
+            &policy_sha(&desired_body),
+            false,
+        )
+        .await
+        .expect("repair the overwritten ConfigMap outside a reconcile pass");
         reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
             .await
             .expect("the interrupted repair is reconverged by the next pass");
