@@ -1462,6 +1462,13 @@ mod tests {
         daemonset_patch_attempts: usize,
         configmap_resource_version: u64,
         daemonset_resource_version: u64,
+        /// T-C3 seam: when set, the next DaemonSet GET serves the CURRENT
+        /// object and then silently advances the stored resourceVersion,
+        /// simulating an intervening write between the read and the patch.
+        bump_daemonset_resource_version_on_next_get: bool,
+        /// The resourceVersion each DaemonSet PATCH actually carried, in
+        /// order (T-C3's assertion that the retry re-reads the fresh one).
+        daemonset_patch_resource_versions: Vec<String>,
         pause_next_configmap_replace: bool,
         configmap_replace_entered: Arc<tokio::sync::Notify>,
         configmap_replace_release: Arc<tokio::sync::Notify>,
@@ -1479,6 +1486,8 @@ mod tests {
                 daemonset_patch_attempts: 0,
                 configmap_resource_version: 1,
                 daemonset_resource_version: 1,
+                bump_daemonset_resource_version_on_next_get: false,
+                daemonset_patch_resource_versions: Vec::new(),
                 pause_next_configmap_replace: false,
                 configmap_replace_entered: Arc::new(tokio::sync::Notify::new()),
                 configmap_replace_release: Arc::new(tokio::sync::Notify::new()),
@@ -1573,12 +1582,27 @@ mod tests {
                     .expect("fake Kubernetes state poisoned")
                     .configmap(),
             )),
-            (Method::GET, DAEMONSET_PATH) => Ok(json_response(
-                state
+            (Method::GET, DAEMONSET_PATH) => {
+                let response = {
+                    let locked = state.lock().expect("fake Kubernetes state poisoned");
+                    json_response(locked.daemonset())
+                };
+                // One-shot intervening write (T-C3): the GET response
+                // carries the old resourceVersion, and the store moves
+                // forward immediately after, so a PATCH built from this
+                // GET answers 409 Conflict until the CAS loop re-reads the
+                // fresh one within the same call.
+                if state
                     .lock()
                     .expect("fake Kubernetes state poisoned")
-                    .daemonset(),
-            )),
+                    .bump_daemonset_resource_version_on_next_get
+                {
+                    let mut locked = state.lock().expect("fake Kubernetes state poisoned");
+                    locked.bump_daemonset_resource_version_on_next_get = false;
+                    locked.daemonset_resource_version += 1;
+                }
+                Ok(response)
+            }
             (Method::PUT, CONFIGMAP_PATH) => {
                 let replacement: Value =
                     serde_json::from_slice(&body).expect("valid ConfigMap replacement");
@@ -1648,6 +1672,14 @@ mod tests {
                     serde_json::from_slice(&body).expect("valid DaemonSet merge patch");
                 let mut locked = state.lock().expect("fake Kubernetes state poisoned");
                 locked.daemonset_patch_attempts += 1;
+                if let Some(resource_version) = patch
+                    .pointer("/metadata/resourceVersion")
+                    .and_then(Value::as_str)
+                {
+                    locked
+                        .daemonset_patch_resource_versions
+                        .push(resource_version.to_string());
+                }
                 let outcome = locked
                     .daemonset_patch_outcomes
                     .pop_front()
@@ -1928,6 +1960,134 @@ mod tests {
                 .expect("mixed pods verdict"),
             DaemonSetPodsRollout::Incomplete
         ));
+    }
+
+    // T-C2 (cap#470 review round 2, thread 4749807370): the marker shape is
+    // pinned to the producer, not re-derived here. These two lines are
+    // copied VERBATIM from enclava-infra @ 4733689c,
+    // ansible/roles/envoy-gateway/templates/haproxy-tenant.yaml.j2:272-273
+    // (the stamp_error function). If the watcher's emitted shape changes,
+    // this constant is what to update - the test below fails until the
+    // constant and the parsing agree with the new producer output.
+    const WATCHER_STAMP_ERROR_ESCAPE_LINE: &str = r#"esc=$(printf '%s' "$text" | awk '{ gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); printf "%s", $0 }')"#;
+    const WATCHER_STAMP_ERROR_PATCH_LINE: &str = r#"api_patch_pod "$(printf '{"metadata":{"annotations":{"%s":"%s %s"}}}' "$ERROR_ANN" "$hash" "$esc")""#;
+
+    /// The awk gsub semantics of WATCHER_STAMP_ERROR_ESCAPE_LINE: the
+    /// marker's text part has backslashes doubled and double quotes
+    /// backslash-escaped, because it is embedded in a JSON patch payload.
+    fn watcher_escape(text: &str) -> String {
+        text.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
+    #[test]
+    fn reload_error_marker_pinned_to_the_watchers_literal_emitted_shape() {
+        // The annotation value the watcher writes is
+        // `<sha256 of the attempted cfg> <escaped first ALERT line>` - one
+        // literal space, the escaped text, nothing else. Pin that shape at
+        // the producer's own printf line before consuming it.
+        assert!(
+            WATCHER_STAMP_ERROR_PATCH_LINE.contains("%s %s"),
+            "the watcher's stamp_error printf must still emit `<hash> <text>` with one literal space"
+        );
+        assert!(
+            WATCHER_STAMP_ERROR_ESCAPE_LINE.contains(r#"gsub(/\\/, "\\\\")"#)
+                && WATCHER_STAMP_ERROR_ESCAPE_LINE.contains(r#"gsub(/"/, "\\\"")"#),
+            "the watcher's stamp_error awk must still double backslashes and escape quotes"
+        );
+
+        let state = Arc::new(Mutex::new(FakeKubeState::new("global\n")));
+        let ready: DaemonSet = serde_json::from_value(state.lock().unwrap().daemonset())
+            .expect("valid ready DaemonSet");
+        let expected = haproxy_config_generation("global\n");
+        // A realistic HAProxy alert whose text contains exactly the two
+        // characters the watcher's escape transformation touches, so the
+        // consumed marker is genuinely the watcher's emitted shape rather
+        // than a hand-rolled plain string.
+        let alert = "[ALERT] 2847/10 (812) : config : parsing [haproxy.cfg:23] : unknown keyword \"balance\\uvw\"";
+        let escaped_alert = watcher_escape(alert);
+        let base_pod: Pod = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "haproxy-marker-shape",
+                "namespace": "tenant-envoy",
+                "annotations": {
+                    HAPROXY_CONFIG_APPLIED_ANNOTATION: "old",
+                    HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION:
+                        format!("{expected} {escaped_alert}"),
+                },
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "DaemonSet",
+                    "name": "haproxy-tenant",
+                    "uid": "fake-haproxy-daemonset",
+                    "controller": true,
+                }],
+            },
+            "status": { "conditions": [{ "type": "Ready", "status": "True" }] },
+        }))
+        .expect("valid marker-shape pod");
+
+        // Hash-matching marker in the watcher's literal emitted shape: the
+        // wait must fail fast and carry the ESCAPED text (that is what the
+        // annotation actually holds).
+        let error =
+            daemonset_pods_rollout_complete(&ready, std::slice::from_ref(&base_pod), &expected)
+                .expect_err("matching-generation marker fails fast");
+        match error {
+            EdgeRouteError::GenerationNotApplied { actual, .. } => {
+                let actual = actual.expect("per-pod summary");
+                assert!(actual.contains("haproxy-marker-shape"), "{actual}");
+                assert!(actual.contains(&escaped_alert), "{actual}");
+            }
+            error => panic!("expected GenerationNotApplied, got {error:?}"),
+        }
+
+        // Hash-mismatching marker (a stale generation's failure, still on
+        // the pod while the corrected config is in flight): keep polling.
+        let mut stale = base_pod.clone();
+        stale.metadata.name = Some("haproxy-marker-stale".to_string());
+        stale.metadata.annotations.as_mut().unwrap().insert(
+            HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION.to_string(),
+            format!(
+                "{} {escaped_alert}",
+                haproxy_config_generation("global\n  stale\n")
+            ),
+        );
+        assert!(matches!(
+            daemonset_pods_rollout_complete(&ready, std::slice::from_ref(&stale), &expected,)
+                .expect("stale-shape pods verdict"),
+            DaemonSetPodsRollout::Incomplete
+        ));
+    }
+
+    #[tokio::test]
+    async fn daemonset_patch_conflict_retries_with_fresh_resource_version_within_the_call() {
+        // T-C3 (cap#470 review round 2, thread 4749807500): the first
+        // DaemonSet PATCH answers 409 Conflict because an intervening
+        // write advances the resourceVersion after the GET; the CAS loop
+        // must re-read the fresh resourceVersion and retry WITHIN the same
+        // reconcile_haproxy_config call, and the second PATCH must carry
+        // that fresh resourceVersion.
+        let desired = "global\n  maxconn 4096\n";
+        let state = Arc::new(Mutex::new(FakeKubeState::new("global\n")));
+        state
+            .lock()
+            .unwrap()
+            .bump_daemonset_resource_version_on_next_get = true;
+        let client = fake_kube_client(Arc::clone(&state));
+
+        assert!(reconcile_to(client, desired).await.unwrap());
+
+        let converged = state.lock().unwrap();
+        assert_eq!(converged.daemonset_patch_attempts, 2);
+        // The first PATCH carried the stale resourceVersion (1) and was
+        // refused with 409; the second carried the fresh one (2).
+        assert_eq!(converged.daemonset_patch_resource_versions, ["1", "2"]);
+        assert_eq!(
+            converged.generation.as_deref(),
+            Some(haproxy_config_generation(desired).as_str())
+        );
     }
 
     async fn edge_database_test_pool() -> PgPool {
