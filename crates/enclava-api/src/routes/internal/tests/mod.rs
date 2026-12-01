@@ -4396,6 +4396,24 @@ async fn app_delete_retry_finishes_after_namespace_removal() {
                         resources.lock().unwrap().insert(path, resource.clone());
                         return (StatusCode::OK, Json(resource));
                     }
+
+                    if method == axum::http::Method::PATCH {
+                        // CAP merge-patches the DaemonSet's top-level annotations
+                        // (never PUTs the object, never touches spec).
+                        let bytes = axum::body::to_bytes(request.into_body(), 1_048_576).await.unwrap();
+                        let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        assert!(patch.get("spec").is_none(), "CAP must never patch a spec: {patch}");
+                        let base = resources
+                            .lock()
+                            .unwrap()
+                            .get(&path)
+                            .cloned()
+                            .unwrap_or_else(|| default_kube_resource(&path, metadata.clone()));
+                        let mut merged = base;
+                        merge_json_patch(&mut merged, &patch);
+                        resources.lock().unwrap().insert(path, merged.clone());
+                        return (StatusCode::OK, Json(merged));
+                    }
                     if let Some(resource) = resources.lock().unwrap().get(&path).cloned() {
                         return (StatusCode::OK, Json(resource));
                     }
@@ -4688,6 +4706,24 @@ async fn app_delete_retry_finishes_after_teardown_completion_marker() {
                             resources.lock().unwrap().insert(path, resource.clone());
                             return (StatusCode::OK, Json(resource));
                         }
+
+                        if method == axum::http::Method::PATCH {
+                            // CAP merge-patches the DaemonSet's top-level annotations
+                            // (never PUTs the object, never touches spec).
+                            let bytes = axum::body::to_bytes(request.into_body(), 1_048_576).await.unwrap();
+                            let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                            assert!(patch.get("spec").is_none(), "CAP must never patch a spec: {patch}");
+                            let base = resources
+                                .lock()
+                                .unwrap()
+                                .get(&path)
+                                .cloned()
+                                .unwrap_or_else(|| default_kube_resource(&path, metadata.clone()));
+                            let mut merged = base;
+                            merge_json_patch(&mut merged, &patch);
+                            resources.lock().unwrap().insert(path, merged.clone());
+                            return (StatusCode::OK, Json(merged));
+                        }
                         if let Some(resource) = resources.lock().unwrap().get(&path).cloned() {
                             return (StatusCode::OK, Json(resource));
                         }
@@ -4948,6 +4984,24 @@ async fn abandoned_destroy_records_waiver_and_blocks_recreate() {
                             let resource: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                             resources.lock().unwrap().insert(path, resource.clone());
                             return (StatusCode::OK, Json(resource));
+                        }
+
+                        if method == axum::http::Method::PATCH {
+                            // CAP merge-patches the DaemonSet's top-level annotations
+                            // (never PUTs the object, never touches spec).
+                            let bytes = axum::body::to_bytes(request.into_body(), 1_048_576).await.unwrap();
+                            let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                            assert!(patch.get("spec").is_none(), "CAP must never patch a spec: {patch}");
+                            let base = resources
+                                .lock()
+                                .unwrap()
+                                .get(&path)
+                                .cloned()
+                                .unwrap_or_else(|| default_kube_resource(&path, metadata.clone()));
+                            let mut merged = base;
+                            merge_json_patch(&mut merged, &patch);
+                            resources.lock().unwrap().insert(path, merged.clone());
+                            return (StatusCode::OK, Json(merged));
                         }
                         if let Some(resource) = resources.lock().unwrap().get(&path).cloned() {
                             return (StatusCode::OK, Json(resource));
@@ -9628,6 +9682,40 @@ impl std::io::Write for CapturedErrorLogWriter {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+/// The default resource this fake's GET fallthrough fabricates, shared
+/// with the PATCH branch so an unstored DaemonSet merges correctly.
+fn default_kube_resource(path: &str, metadata: serde_json::Value) -> serde_json::Value {
+    if path.contains("/configmaps/") {
+        serde_json::json!({"apiVersion":"v1", "kind":"ConfigMap", "metadata":metadata,
+            "data":{"haproxy.cfg":"", "policy.rego":"package policy\nresource_bindings := {}\nowner_resource_bindings := {}\n"}})
+    } else {
+        assert!(
+            path.contains("/daemonsets/") || path.contains("/deployments/"),
+            "unexpected provider request {path}"
+        );
+        serde_json::json!({"apiVersion":"apps/v1", "kind": if path.contains("/daemonsets/") {"DaemonSet"} else {"Deployment"},
+            "metadata":metadata, "spec":{"replicas":1, "selector":{}, "template":{"metadata":{}, "spec":{"containers":[]}}},
+            "status":{"replicas":1, "readyReplicas":1, "availableReplicas":1, "updatedReplicas":1, "observedGeneration":1}})
+    }
+}
+
+/// RFC 7386-ish merge: objects merge recursively, everything else replaces.
+fn merge_json_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
+    match (target, patch) {
+        (serde_json::Value::Object(target), serde_json::Value::Object(patch)) => {
+            for (key, value) in patch {
+                match target.get_mut(key) {
+                    Some(existing) => merge_json_patch(existing, value),
+                    None => {
+                        target.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (target, patch) => *target = patch.clone(),
     }
 }
 
