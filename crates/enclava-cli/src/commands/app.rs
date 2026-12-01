@@ -4412,3 +4412,34 @@ fn signer_deferred_hint_for(cause: Option<&str>) -> String {
 fn signer_deferred_hint() -> String {
     "the signer rotation IS COMMITTED and the new signer is authoritative (in signed-policy mode it takes effect at the next deploy, which must be signed by it); the KBS policy publication is pending and completes on the next deploy or the next CAP restart (the startup KBS reconciliation clears the fence) - no action is needed for publication; running `signer rotate` again starts a NEW rotation (fresh confirmation token) and replaces the current signer, it does not only retry publication".to_string()
 }
+
+// ---- TEE chip pin (cap#379) ----
+
+#[derive(Subcommand)]
+pub enum TeeChipPinCommand {
+    /// Clear the app's pinned TEE chip so the next attested unlock-mode
+    /// transition re-pins it (owner authorization of a node/chip change).
+    Clear {
+        /// App name (defaults to enclava.toml app.name)
+        #[arg(long)]
+        app: Option<String>,
+    },
+}
+
+/// Thin wrapper over DELETE /apps/{name}/tee-chip-pin: the owner authorizes
+/// the NEXT attested transition to re-pin; the owner never sources a
+/// chip_id.
+pub async fn tee_chip_pin(cmd: TeeChipPinCommand) -> Result<(), Box<dyn std::error::Error>> {
+    let (api, _paths, _cli_config) = build_api_client()?;
+    match cmd {
+        TeeChipPinCommand::Clear { app } => {
+            let app_name = resolve_app_name(&app)?;
+            api.clear_tee_chip_pin(&app_name).await?;
+            println!(
+                "TEE chip pin cleared for {app_name}: the next attested unlock-mode \
+                 transition re-pins the reporting chip."
+            );
+            Ok(())
+        }
+    }
+}

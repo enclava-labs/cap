@@ -839,6 +839,19 @@ impl ApiClient {
         read_bounded_json(resp).await
     }
 
+    /// Clear the app's pinned TEE chip (cap#379): the next attested
+    /// unlock-mode transition re-pins.
+    pub async fn clear_tee_chip_pin(&self, app_name: &str) -> Result<serde_json::Value, ApiError> {
+        let resp = self
+            .http
+            .delete(self.url(&format!("/apps/{}/tee-chip-pin", path_segment(app_name))))
+            .headers(self.auth_headers()?)
+            .send()
+            .await?;
+        let resp = self.check_response(resp).await?;
+        read_bounded_json(resp).await
+    }
+
     // --- Orgs ---
 
     pub async fn create_org(&self, req: &CreateOrgRequest) -> Result<OrgResponse, ApiError> {

@@ -114,6 +114,9 @@ pub enum Command {
     /// Manage the per-app cosign Fulcio signer identity
     #[command(subcommand)]
     Signer(app::SignerCommand),
+    /// Manage the app's pinned TEE chip (cap#379)
+    #[command(subcommand)]
+    TeeChipPin(app::TeeChipPinCommand),
     /// Manage organizations
     #[command(subcommand)]
     Org(org::OrgCommand),
@@ -143,6 +146,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Create(args) => app::create(args).await,
         Command::Deploy(args) => app::deploy(args).await,
         Command::Status(args) => app::status(args).await,
+        Command::TeeChipPin(cmd) => app::tee_chip_pin(cmd).await,
         Command::Logs(args) => app::logs(args).await,
         Command::LogKey(cmd) => app::log_key(cmd).await,
         Command::Config(cmd) => config::run(cmd).await,
