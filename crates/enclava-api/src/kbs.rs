@@ -11420,22 +11420,65 @@ resource_bindings := {
         // exactly as stored: not deleted, not rewritten (Clear never
         // writes), because a deleting retry already contributes that row
         // to the admission selector and replacing it would change required
-        // authority with no generation bump.
+        // authority with no generation bump. The fixture carries a
+        // completed live generation, a pinned intermediate publication and
+        // a newest publication, so the pin decision takes the kube-read
+        // path (app_has_intermediate_publications is true) and the probe
+        // actually runs — asserted on the recorded request.
         let (_db_cleanup, pool) =
             crate::test_support::isolated_database_test_pool("cap435_vanished_ns_retry").await;
         let signer = "bb";
         let (org_id, app_id) = insert_teardown_pending_app(&pool).await;
         insert_test_keyring_version(&pool, org_id, 1, &[signer.repeat(32).as_str()]).await;
+        let now = Utc::now();
 
-        // The deleting arm needs a possibly-serving generation, and the pin
-        // decision needs intermediate publications to exist.
+        // The completed live generation.
+        let live = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, live, "healthy", now).await;
+        let live_artifact = insert_test_artifact_signed_by(&pool, app_id, live, "11", signer).await;
+        insert_test_job(
+            &pool,
+            org_id,
+            app_id,
+            live,
+            live,
+            Some((live, &live_artifact)),
+        )
+        .await;
+
+        // The pinned intermediate publication: the generation the retry's
+        // stored pin names.
         let pinned_deploy = Uuid::new_v4();
-        insert_test_deployment(&pool, org_id, app_id, pinned_deploy, "failed", Utc::now()).await;
+        insert_test_deployment(&pool, org_id, app_id, pinned_deploy, "failed", now).await;
         set_test_setup_state(&pool, pinned_deploy, "accepted").await;
         mark_test_workload_published(&pool, pinned_deploy).await;
-        let artifact =
+        let pinned_artifact =
             insert_test_artifact_signed_by(&pool, app_id, pinned_deploy, "ff", signer).await;
-        insert_failed_apply_job(&pool, org_id, app_id, pinned_deploy, &artifact, 6).await;
+        insert_failed_apply_job(&pool, org_id, app_id, pinned_deploy, &pinned_artifact, 6).await;
+
+        // The newest publication, so the pinned one is a true intermediate.
+        let newest_deploy = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            org_id,
+            app_id,
+            newest_deploy,
+            "failed",
+            now + chrono::Duration::seconds(1),
+        )
+        .await;
+        set_test_setup_state(&pool, newest_deploy, "accepted").await;
+        mark_test_workload_published(&pool, newest_deploy).await;
+        let newest_artifact =
+            insert_test_artifact_signed_by(&pool, app_id, newest_deploy, "33", signer).await;
+        insert_failed_apply_job(&pool, org_id, app_id, newest_deploy, &newest_artifact, 7).await;
+
+        assert!(
+            app_has_intermediate_publications(&pool, app_id)
+                .await
+                .expect("probe the intermediate-publication flag"),
+            "the fixture must take the kube-read path so the probe runs"
+        );
         replace_teardown_live_pin(&pool, app_id, Some(pinned_deploy))
             .await
             .expect("store the retry's pin");
@@ -11459,6 +11502,15 @@ resource_bindings := {
             TeardownPinDecision::Clear,
             "the 404->Absent decision admits the retry"
         );
+        {
+            let requests = fake.queries.lock().await;
+            assert!(
+                requests
+                    .iter()
+                    .any(|request| request.starts_with("GET /api/v1/namespaces/tenant-ns/pods?")),
+                "the probe actually read Kubernetes: {requests:?}"
+            );
+        }
 
         let stored: (Uuid, Option<Uuid>) = sqlx::query_as(
             "SELECT app_id, deployment_id FROM teardown_live_deployment_pins WHERE app_id = $1",
