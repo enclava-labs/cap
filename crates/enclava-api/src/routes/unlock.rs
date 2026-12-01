@@ -1009,7 +1009,7 @@ async fn commit_unlock_mode_transition(
                 request.api_signing_pubkey,
                 request.descriptor_platform_binding,
             )
-            .map_err(crate::routes::deployments::signing_error_response)?;
+            .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
         // #424 admission: a group-bearing signed descriptor is refused before
         // the first write of this transaction (the `UPDATE apps` further
         // below), so a rejection leaves the database byte-identical. The
@@ -1022,7 +1022,7 @@ async fn commit_unlock_mode_transition(
         artifacts
             .validate_customer_authority_in_tx(&mut tx)
             .await
-            .map_err(crate::routes::deployments::signing_error_response)?;
+            .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
         // Policy artifacts are produced by the off-cluster signing service,
         // so its key is the acceptance authority (cap#118 note: the trustee
         // policy key is a separate in-TEE authority, not a /sign producer).
@@ -1034,7 +1034,7 @@ async fn commit_unlock_mode_transition(
         ))?;
         artifacts
             .validate_signed_artifact(signed_policy_artifact, policy_authority_pubkey_hex)
-            .map_err(crate::routes::deployments::signing_error_response)?;
+            .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
 
         let locked_profile = locked_primary
             .workload_security_profile
@@ -1051,6 +1051,7 @@ async fn commit_unlock_mode_transition(
                         crate::signing_service::SigningServiceError::Mismatch(
                             "workload_security_profile".to_string(),
                         ),
+                        None,
                     )
                 })?;
         if signed_profile != locked_profile {
@@ -1058,6 +1059,7 @@ async fn commit_unlock_mode_transition(
                 crate::signing_service::SigningServiceError::Mismatch(
                     "workload_security_profile".to_string(),
                 ),
+                None,
             ));
         }
     }
@@ -1141,14 +1143,14 @@ async fn commit_unlock_mode_transition(
         app_spec.generated_agent_policy = Some(
             artifacts
                 .generated_agent_policy(signed_policy_artifact)
-                .map_err(crate::routes::deployments::signing_error_response)?,
+                .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?,
         );
         // Accept either the modern render (with the log_encryption_json claim)
         // or, for artifacts signed before the claim existed, the legacy render
         // without it; a legacy match pins the app to the legacy byte layout.
         artifacts
             .validate_and_pin_cc_init_data_render(&mut app_spec)
-            .map_err(crate::routes::deployments::signing_error_response)?;
+            .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
     }
 
     let primary = containers
@@ -1834,10 +1836,11 @@ pub async fn update_unlock_mode(
         body.customer_descriptor_blob.clone(),
         body.org_keyring_blob.clone(),
     )
-    .map_err(crate::routes::deployments::signing_error_response)?;
+    .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
     if body.signed_policy_artifact.is_some() && signing_artifacts.is_none() {
         return Err(crate::routes::deployments::signing_error_response(
             crate::signing_service::SigningServiceError::ArtifactWithoutBlobs,
+            None,
         ));
     }
     if let Some(artifacts) = signing_artifacts.as_ref() {
@@ -1978,9 +1981,9 @@ pub async fn update_unlock_mode(
                     &state,
                     &observed_resources.memory_limit,
                 )
-                .map_err(crate::routes::deployments::signing_error_response)?,
+                .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?,
             )
-            .map_err(crate::routes::deployments::signing_error_response)?;
+            .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
         let workload_command = artifacts.descriptor.oci_runtime_spec.args.clone();
         signed_workload_command = crate::deploy::serialize_workload_command(&workload_command)
             .map_err(|_| {
@@ -2026,12 +2029,13 @@ pub async fn update_unlock_mode(
             body.signed_policy_artifact.clone(),
             signing_service_pubkey_hex,
             log_encryption.clone(),
+            None,
         )
         .await?;
         app_spec.generated_agent_policy = Some(
             artifacts
                 .generated_agent_policy(&signed)
-                .map_err(crate::routes::deployments::signing_error_response)?,
+                .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?,
         );
         crate::routes::deployments::select_local_signed_artifact_delivery(
             &mut app_spec.attestation,
@@ -2041,7 +2045,7 @@ pub async fn update_unlock_mode(
         // without it; a legacy match pins the app to the legacy byte layout.
         artifacts
             .validate_and_pin_cc_init_data_render(&mut app_spec)
-            .map_err(crate::routes::deployments::signing_error_response)?;
+            .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
         signed_policy_artifact = Some(signed);
     }
 
@@ -2049,7 +2053,7 @@ pub async fn update_unlock_mode(
         &state,
         &observed_resources.memory_limit,
     )
-    .map_err(crate::routes::deployments::signing_error_response)?;
+    .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
     let receipt_json = serde_json::to_value(receipt).map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
