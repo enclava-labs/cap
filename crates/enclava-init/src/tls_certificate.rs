@@ -119,6 +119,22 @@ const MAX_BROKER_RESPONSE_BYTES: usize = 64 * 1024;
 /// bootstrap for an operator-invisible span. Four hours comfortably covers
 /// the Let's Encrypt rate-limit windows observed in production telemetry
 /// (~40-minute order spacing) while still bounding the certificate phase.
+/// Overall clock-time budget for retrying the broker POST on TRANSPORT
+/// errors only (cap#471): connect refused, reset, or timed out — never a
+/// broker-returned failure body. Sized to ride out a cap-api rollout stop
+/// (observed 1-4 minutes of producer downtime on every ops-manifests
+/// merge) without killing the app's first boot.
+const TLS_BROKER_TRANSPORT_RETRY_BUDGET_SECS: i64 = 300;
+/// Connect timeout for the broker POST: a refused or unroutable broker
+/// must fail in seconds, not eat the 180 s request timeout, so the retry
+/// loop gets its attempts inside the budget.
+const TLS_BROKER_CONNECT_TIMEOUT_SECS: u64 = 5;
+/// Backoff between transport attempts: exponential from
+/// [`TLS_BROKER_TRANSPORT_RETRY_BACKOFF_START_SECS`], doubling up to
+/// [`TLS_BROKER_TRANSPORT_RETRY_BACKOFF_MAX_SECS`].
+const TLS_BROKER_TRANSPORT_RETRY_BACKOFF_START_SECS: i64 = 1;
+const TLS_BROKER_TRANSPORT_RETRY_BACKOFF_MAX_SECS: i64 = 15;
+
 const ACME_RETRY_MAX_WAIT_SECS: i64 = 4 * 60 * 60;
 
 /// Most rate-limit waits honored per provisioning call. A provider that
@@ -898,6 +914,10 @@ fn issue_via_broker(
     }
 
     let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(TLS_BROKER_CONNECT_TIMEOUT_SECS))
+        // Per-attempt request timeout: the client-level default stays the
+        // 180 s contract; each transport attempt narrows it to the retry
+        // budget's remainder so one hung send cannot eat the whole window.
         .timeout(Duration::from_secs(180))
         .build()
         .context("building TLS certificate broker client")?;
@@ -916,31 +936,84 @@ fn issue_via_broker(
             Duration::from_secs(15),
         )
         .context("resolving KBS attestation token for TLS certificate broker")?;
-        let mut response = match client
-            .post(broker_url)
-            .header("Authorization", format!("Attestation {token}"))
-            .json(&request)
-            .send()
-        {
-            Ok(response) => response,
-            Err(error) => {
-                // A transport failure (timeout, refused, reset) can land
-                // AFTER the broker already created the ACME order — only
-                // the response never arrived. The coverage re-order arm
-                // persists its backoff here too, so the volume bound holds
-                // for transport failures as well, not only answered ones.
-                if let Some(backoff) = coverage_reissue_backoff {
-                    persist_coverage_reissue_backoff(
-                        persistent_root,
-                        &request_sha256,
-                        (wait.now)(),
-                        backoff,
-                        &retained_chain_pem,
+        // Bounded transport-only retry (cap#471): a broker restart under
+        // the POST used to be a terminal generic failure that killed the
+        // app's first boot mid-rollout. Transport errors (refused, reset,
+        // timeout) are retried inside one shared clock-time budget; a
+        // broker-ANSWERED failure (the loop's body handling below) is
+        // never retried here, and the coverage re-order arm keeps its own
+        // immediate persist-and-defer so its volume bound is unchanged.
+        let transport_started = (wait.now)();
+        let transport_deadline =
+            transport_started + TimeDelta::seconds(TLS_BROKER_TRANSPORT_RETRY_BUDGET_SECS);
+        let mut transport_attempts: u32 = 0;
+        let mut transport_backoff_secs = TLS_BROKER_TRANSPORT_RETRY_BACKOFF_START_SECS;
+        let mut response = loop {
+            let now = (wait.now)();
+            let remaining_secs = (transport_deadline - now).num_seconds();
+            if remaining_secs <= 0 {
+                // Budget exhausted with no broker answer at all.
+                let elapsed_ms = ((now - transport_started).num_milliseconds()).max(0) as u64;
+                return Err(anyhow::Error::new(TlsBrokerFailure {
+                    diagnostic: SafeBootstrapDiagnostic::transport_failed(
+                        transport_attempts,
+                        elapsed_ms,
+                    ),
+                }));
+            }
+            transport_attempts += 1;
+            let attempt_timeout = Duration::from_secs(remaining_secs.clamp(1, 180) as u64);
+            match client
+                .post(broker_url)
+                .header("Authorization", format!("Attestation {token}"))
+                .json(&request)
+                .timeout(attempt_timeout)
+                .send()
+            {
+                Ok(response) => break response,
+                Err(error) => {
+                    tracing::warn!(
+                        error_code = "tls_broker_transport_attempt_failed",
+                        attempt = transport_attempts,
+                        backoff_secs = transport_backoff_secs,
+                        remaining_secs = remaining_secs,
+                        "TLS certificate broker unreachable at the transport layer; retrying"
                     );
+                    // A transport failure (timeout, refused, reset) can land
+                    // AFTER the broker already created the ACME order — only
+                    // the response never arrived. The coverage re-order arm
+                    // persists its backoff here too, so the volume bound
+                    // holds for transport failures as well, not only
+                    // answered ones, and never sleeps the window out at boot.
+                    if let Some(backoff) = coverage_reissue_backoff {
+                        persist_coverage_reissue_backoff(
+                            persistent_root,
+                            &request_sha256,
+                            (wait.now)(),
+                            backoff,
+                            &retained_chain_pem,
+                        );
+                        return Err(anyhow::Error::new(error)
+                            .context("requesting TLS certificate from broker"));
+                    }
+                    let now = (wait.now)();
+                    if now + TimeDelta::seconds(transport_backoff_secs) >= transport_deadline {
+                        let elapsed_ms =
+                            ((now - transport_started).num_milliseconds()).max(0) as u64;
+                        return Err(anyhow::Error::new(TlsBrokerFailure {
+                            diagnostic: SafeBootstrapDiagnostic::transport_failed(
+                                transport_attempts,
+                                elapsed_ms,
+                            ),
+                        }));
+                    }
+                    // Sleep the backoff through the same injectable wait
+                    // the rate-limit rounds use (tests drive it with a fake
+                    // clock), then back off exponentially up to the cap.
+                    (wait.sleep_until)(now + TimeDelta::seconds(transport_backoff_secs));
+                    transport_backoff_secs = (transport_backoff_secs * 2)
+                        .min(TLS_BROKER_TRANSPORT_RETRY_BACKOFF_MAX_SECS);
                 }
-                return Err(
-                    anyhow::Error::new(error).context("requesting TLS certificate from broker")
-                );
             }
         };
         let status = response.status();
@@ -2766,6 +2839,8 @@ hkdf-info = "tls-state-luks-key"
                 "retry_after": deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 "failed_stage": null,
                 "failed_step": serde_json::Value::Null,
+                "transport_attempts": serde_json::Value::Null,
+                "transport_elapsed_ms": serde_json::Value::Null,
             })
         );
     }
@@ -2796,6 +2871,8 @@ hkdf-info = "tls-state-luks-key"
                 "retry_after": elapsed.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 "failed_stage": null,
                 "failed_step": serde_json::Value::Null,
+                "transport_attempts": serde_json::Value::Null,
+                "transport_elapsed_ms": serde_json::Value::Null,
             })
         );
     }
@@ -3004,6 +3081,8 @@ hkdf-info = "tls-state-luks-key"
                 "retry_after": null,
                 "failed_stage": null,
                 "failed_step": serde_json::Value::Null,
+                "transport_attempts": serde_json::Value::Null,
+                "transport_elapsed_ms": serde_json::Value::Null,
             })
         );
     }
@@ -3084,6 +3163,102 @@ hkdf-info = "tls-state-luks-key"
         let (base, handle, _bodies) =
             spawn_scripted_broker_with_body_capture(broker_script, events, None);
         (base, handle)
+    }
+
+    /// One step of a transport-scripted broker: either answer the POST with
+    /// a scripted HTTP response, or accept the request and close the
+    /// connection WITHOUT answering — a transport-layer failure the client
+    /// sees as a connection error, exactly the cap#471 failure mode.
+    enum TransportStep {
+        Drop,
+        Respond(String, String),
+    }
+
+    /// Scripted broker for the cap#471 transport-retry tests: every POST
+    /// either gets its scripted response or is dropped at the transport
+    /// layer; the token GET is always answered. Records `post` events so
+    /// tests can assert the exact attempt count, and counts drops.
+    fn spawn_transport_scripted_broker(
+        script: Vec<TransportStep>,
+        events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> (
+        String,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<usize>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let script = std::sync::Arc::new(std::sync::Mutex::new(
+            script
+                .into_iter()
+                .collect::<std::collections::VecDeque<_>>(),
+        ));
+        let drops = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let drops_counter = drops.clone();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(0) => break,
+                        Ok(_) => head.push(byte[0]),
+                        Err(_) => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let content_length = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut request_body = vec![0u8; content_length];
+                if content_length > 0 {
+                    stream.read_exact(&mut request_body).ok();
+                }
+                if head.starts_with("GET /kbs-token") {
+                    let body = "{\"token\":\"test-token\"}".to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).ok();
+                    stream.flush().ok();
+                    continue;
+                }
+                events.lock().unwrap().push("post".to_string());
+                let step = {
+                    let mut script = script.lock().unwrap();
+                    match script.len() {
+                        0 => TransportStep::Respond(
+                            "503 Service Unavailable".to_string(),
+                            "{\"error\":\"acme_certificate_issuance_failed\",\"terminal\":true,\"retry_after\":null}".to_string(),
+                        ),
+                        _ => script.pop_front().unwrap(),
+                    }
+                };
+                match step {
+                    TransportStep::Drop => {
+                        *drops_counter.lock().unwrap() += 1;
+                        // No response bytes: the client sees a transport error.
+                        drop(stream);
+                    }
+                    TransportStep::Respond(status_line, body) => {
+                        let response = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        stream.write_all(response.as_bytes()).ok();
+                        stream.flush().ok();
+                    }
+                }
+            }
+        });
+        (base, handle, drops)
     }
 
     /// Scripted broker that ALSO captures every POSTed request body, so a
@@ -3239,6 +3414,195 @@ hkdf-info = "tls-state-luks-key"
         .unwrap();
         let full_chain = full_chain_pem(&[&chain_pem, &root.cert.pem()]);
         (root, full_chain, persistent)
+    }
+
+    #[test]
+    fn transport_retry_rides_out_a_broker_restart_then_succeeds() {
+        // cap#471 (a): two transport failures (connection dropped with no
+        // response) inside the bounded window, then the broker answers —
+        // the issuance succeeds and no terminal error is raised.
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, chain_pem, persistent) = seed_retained_key_and_chain(dir.path(), TEST_HOSTNAMES);
+        let anchors = [root.anchor()];
+        let success_body = json!({"certificate_chain_pem": chain_pem}).to_string();
+        let (base, _server, drops) = spawn_transport_scripted_broker(
+            vec![
+                TransportStep::Drop,
+                TransportStep::Drop,
+                TransportStep::Respond("200 OK".to_string(), success_body),
+            ],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let cooldown = dir.path().join("init-acme-cooldown");
+        let (wait, clock) = fake_wait(cooldown.clone(), start, events.clone());
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        // Three broker POSTs (two dropped, one answered) with exactly the
+        // two transport backoffs between them.
+        assert_eq!(*drops.lock().unwrap(), 2);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["post", "sleep", "post", "sleep", "post"]
+        );
+        assert_eq!(clock.sleeps.lock().unwrap().len(), 2);
+        // The certificate landed and the cooldown marker never appeared.
+        assert!(cert_path(&persistent).exists());
+        assert!(!cooldown.exists());
+    }
+
+    #[test]
+    fn transport_retry_exhaustion_is_typed_never_generic() {
+        // cap#471 (b): the broker stays unreachable past the whole bounded
+        // window — the failure is `tls_broker_transport_failed` with the
+        // attempt count and elapsed time, never the generic
+        // `enclava_init_failed`.
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, _chain_pem, persistent) =
+            seed_retained_key_and_chain(dir.path(), TEST_HOSTNAMES);
+        let anchors = [root.anchor()];
+        let drops: Vec<TransportStep> = (0..40).map(|_| TransportStep::Drop).collect();
+        let (base, _server, drop_count) = spawn_transport_scripted_broker(drops, events.clone());
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, clock) = fake_wait(dir.path().join("init-acme-cooldown"), start, events);
+
+        let error = provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap_err();
+
+        let failure = error
+            .downcast_ref::<TlsBrokerFailure>()
+            .expect("the exhaustion must be the typed broker failure");
+        assert_eq!(
+            failure.diagnostic.code,
+            SafeDiagnosticCode::TlsBrokerTransportFailed
+        );
+        assert_ne!(
+            failure.diagnostic.code,
+            SafeDiagnosticCode::EnclavaInitFailed
+        );
+        // The recorded attempt count matches the dropped POSTs exactly.
+        assert_eq!(
+            failure.diagnostic.transport_attempts(),
+            Some(*drop_count.lock().unwrap() as u32)
+        );
+        // The elapsed clock time is inside the bounded window (the last
+        // backoff would have carried the clock past the deadline, so the
+        // failure is raised just short of it).
+        let elapsed = failure
+            .diagnostic
+            .transport_elapsed_ms()
+            .expect("elapsed recorded");
+        assert!(
+            (280_000..300_000).contains(&elapsed),
+            "elapsed {elapsed} must sit inside the bounded window"
+        );
+        // Every sleep advanced the fake clock; the total stayed under the
+        // budget by construction.
+        let sleeps = clock.sleeps.lock().unwrap().clone();
+        assert!(
+            sleeps
+                .iter()
+                .all(|wake| *wake < start + TimeDelta::seconds(300))
+        );
+    }
+
+    #[test]
+    fn broker_answered_failure_is_never_transport_retried() {
+        // cap#471 (c): a broker-RETURNED failure body (an `acme_*` code) is
+        // terminal on the first answer — zero transport retries, the
+        // mapping is the unchanged acme code.
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (root, _chain_pem, persistent) =
+            seed_retained_key_and_chain(dir.path(), TEST_HOSTNAMES);
+        let anchors = [root.anchor()];
+        let body = json!({
+            "error": "acme_certificate_issuance_failed",
+            "terminal": true,
+            "retry_after": null,
+        })
+        .to_string();
+        let (base, _server, drops) = spawn_transport_scripted_broker(
+            vec![TransportStep::Respond(
+                "503 Service Unavailable".to_string(),
+                body,
+            )],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let cooldown = dir.path().join("init-acme-cooldown");
+        let (wait, _clock) = fake_wait(
+            cooldown,
+            DateTime::from_timestamp(1789000000, 0).unwrap(),
+            events.clone(),
+        );
+
+        let error = provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap_err();
+
+        let failure = error.downcast_ref::<TlsBrokerFailure>().unwrap();
+        assert_eq!(
+            failure.diagnostic.code,
+            SafeDiagnosticCode::AcmeCertificateIssuanceFailed
+        );
+        // Exactly one POST, no drops, no sleeps: the answered-body path
+        // never entered the transport retry arm.
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["post"],
+            "an answered failure body must not be retried"
+        );
+        assert_eq!(*drops.lock().unwrap(), 0);
+        assert_eq!(failure.diagnostic.transport_attempts(), None);
+        assert_eq!(failure.diagnostic.transport_elapsed_ms(), None);
+    }
+
+    #[test]
+    fn transport_failure_shape_carries_only_allowlisted_fields() {
+        // cap#471 (e): the safe diagnostic for the new code renders the
+        // exact allowlisted key set with two small integers — no URL, host,
+        // or provider bytes can appear, because none exist on the type.
+        let diagnostic = SafeBootstrapDiagnostic::transport_failed(23, 285_000);
+        let rendered = diagnostic.render_json();
+        let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "error": "tls_broker_transport_failed",
+                "terminal": true,
+                "retry_after": null,
+                "failed_stage": null,
+                "failed_step": null,
+                "transport_attempts": serde_json::Value::Null,
+                "transport_elapsed_ms": serde_json::Value::Null,
+                "transport_attempts": 23,
+                "transport_elapsed_ms": 285_000,
+            })
+        );
+        // The broker-body parser never recognizes the new code: it is
+        // init-local, never produced from a broker answer.
+        assert_eq!(
+            SafeDiagnosticCode::from_broker_code("tls_broker_transport_failed"),
+            None
+        );
     }
 
     #[test]
@@ -5065,7 +5429,7 @@ hkdf-info = "tls-state-luks-key"
         assert_eq!(
             rendered,
             format!(
-                "{{\"error\":\"enclava_init_failed\",\"failed_stage\":null,\"failed_step\":\"{}\",\"retry_after\":null,\"terminal\":true}}",
+                "{{\"error\":\"enclava_init_failed\",\"failed_stage\":null,\"failed_step\":\"{}\",\"retry_after\":null,\"terminal\":true,\"transport_attempts\":null,\"transport_elapsed_ms\":null}}",
                 step.as_str()
             ),
             "the rendered contract must carry the step literal and nothing else"
