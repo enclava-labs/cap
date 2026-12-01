@@ -1914,6 +1914,15 @@ async fn finish_idempotent_request(
 /// never grants re-execution authority.
 const TRANSIENT_RETRY_CONFLICT_MESSAGES: &[&str] = &[
     "app mutation already in progress",
+    // cap#438 part 3: the destroy pre-flight's authority re-check fires
+    // BEFORE any resource teardown is applied (apps.rs: the phase
+    // transaction is rolled into the mutation finish and no DNS/kube
+    // deletion has run), so this is a known-not-applied outcome: same-key
+    // retries must re-execute the check instead of replaying the cached
+    // receipt whose own instruction ("retry deletion") was otherwise
+    // unimplementable. Terminalized pre-reclassification receipts are
+    // reopened by begin_app_delete_request's revive instead.
+    crate::routes::apps::APP_DELETE_AUTHORITY_CHANGED_MESSAGE,
     // Code-shaped verify refusals (custom-domain paths): both fire BEFORE
     // any mutation is applied. deployment_in_progress is transient and
     // waitable — a same-key retry after the blocking deployment settles
@@ -2060,7 +2069,20 @@ async fn complete_idempotent_result(
             match idempotency_error_disposition(status, &body) {
                 IdempotencyErrorDisposition::KnownNotApplied => {
                     release_known_not_applied_idempotent_request(lease).await?;
-                    return Err(idempotency_in_progress_error());
+                    // cap#438 part 4: the conflict body can carry the
+                    // in-band lease hint (held_by / retry_after -- apps.rs's
+                    // "app mutation already in progress" assembly). The
+                    // uniform in-progress rewrite used to drop it; carrying
+                    // the two hint fields through lets the CLI and the
+                    // hosted observer see who holds the lane and when a
+                    // same-key retry can re-execute.
+                    let (status, Json(mut rewritten)) = idempotency_in_progress_error();
+                    for field in ["held_by", "retry_after"] {
+                        if let Some(value) = body.get(field) {
+                            rewritten[field] = value.clone();
+                        }
+                    }
+                    return Err((status, Json(rewritten)));
                 }
                 IdempotencyErrorDisposition::OutcomeUnknown => {
                     // cap#422: a 5xx masked as recovery_required used to be
@@ -4020,11 +4042,34 @@ async fn begin_app_delete_request(
         if row.method != "DELETE" || row.path != path || row.request_hash != hash {
             return Err(idempotency_key_reused_error());
         }
+        // cap#438 part 3: the known-not-applied path never caches the
+        // authority-changed body, so NEW occurrences re-execute directly
+        // through the incomplete-row handling below. Receipts terminalized
+        // BEFORE that reclassification cached the completion-stamped
+        // authority-changed body; the exact-match compare against the
+        // generic recovery body excluded them, so a same-key retry replayed
+        // the receipt forever and its own instruction ("retry deletion")
+        // was unimplementable. Accept the code-shaped receipt as well: the
+        // same-incarnation guards below still apply unchanged.
+        let authority_changed_receipt = row
+            .response_body
+            .as_ref()
+            .is_some_and(crate::routes::apps::is_app_delete_authority_changed_receipt);
         if row.recovery_kind.as_deref() == Some("retry_safe")
             && row.response_status == Some(409)
-            && row.response_body.as_ref() == Some(&idempotency_recovery_required_body())
             && row.completed_at.is_some()
+            && (row.response_body.as_ref() == Some(&idempotency_recovery_required_body())
+                || authority_changed_receipt)
         {
+            // $7 below binds the exact body this guard accepted: the generic
+            // recovery body, or the terminalized authority-changed receipt.
+            let revivable_body = if authority_changed_receipt {
+                row.response_body
+                    .clone()
+                    .unwrap_or_else(idempotency_recovery_required_body)
+            } else {
+                idempotency_recovery_required_body()
+            };
             let app_id: Option<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM apps
                   WHERE org_id = $1 AND name = $2
@@ -4082,7 +4127,7 @@ async fn begin_app_delete_request(
                     .bind(row.reservation_token)
                     .bind(path)
                     .bind(&hash)
-                    .bind(idempotency_recovery_required_body())
+                    .bind(&revivable_body)
                     .execute(&mut *tx)
                     .await
                     .map_err(|_| db_error())?;
