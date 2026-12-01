@@ -10,7 +10,7 @@ use enclava_common::canonical::ce_v1_decode;
 
 use crate::bundle::{
     BundleError, MAX_PROOF_BUNDLE_BYTES, MAX_STATIC_VERIFICATION_MATERIAL_BYTES,
-    STATIC_FIELD_SPECS, parse_challenge_nonce, parse_creation_time, validate_target_origin,
+    STATIC_FIELD_SPECS, parse_challenge_nonce, validate_target_origin,
 };
 
 pub const PROOF_BUNDLE_V2_MEDIA_TYPE: &str = "application/vnd.enclava.proof-bundle.v2";
@@ -59,13 +59,19 @@ pub struct ProofBundleV2<'a> {
     pub static_material_sha256: [u8; 32],
 }
 
-/// Canonical unsigned decimal, at most `max_digits` digits, at most
-/// `max_value`. Mirrors the v1 creation-time canonicality rule so every
-/// decimal field in a v2 response has one encoding.
+/// Canonical unsigned decimal: ASCII digits only (no sign — Rust's
+/// `u64::from_str` would otherwise accept a `+` prefix), `0` or no
+/// leading zero. Stricter than the v1 creation-time rule (a pre-existing
+/// v1 acceptance left untouched: the v1 bundle bytes must not change),
+/// so every decimal field in a v2 response has exactly one encoding.
 fn parse_decimal(value: &[u8]) -> Result<u64, BundleError> {
     std::str::from_utf8(value)
         .ok()
-        .filter(|text| *text == "0" || !text.starts_with('0'))
+        .filter(|text| {
+            !text.is_empty()
+                && text.bytes().all(|byte| byte.is_ascii_digit())
+                && (*text == "0" || !text.starts_with('0'))
+        })
         .and_then(|text| text.parse().ok())
         .ok_or(BundleError::InvalidEncoding(
             "field is not canonical unsigned decimal".into(),
@@ -110,7 +116,10 @@ pub fn parse_proof_bundle_v2(bytes: &[u8]) -> Result<ProofBundleV2<'_>, BundleEr
     }
     let target_origin = validate_target_origin(records[2].value)?;
     let challenge_nonce = parse_challenge_nonce(records[3].value)?;
-    let created_at_unix_seconds = parse_creation_time(records[4].value)?;
+    // created_at is a v2 decimal field: the strict canonical rule, not
+    // the shared v1 creation-time helper (which tolerates a `+` prefix —
+    // pre-existing v1 behavior this parser does not inherit).
+    let created_at_unix_seconds = parse_decimal(records[4].value)?;
     let nonce_tree_size = parse_decimal(records[6].value)?;
     if nonce_tree_size == 0 || nonce_tree_size > MAX_NONCE_TREE_SIZE {
         return Err(BundleError::InvalidNonceTreeSize);
@@ -319,6 +328,32 @@ mod tests {
         assert!(matches!(
             rebuild(b"4", b"5"),
             BundleError::InvalidNonceLeafIndex
+        ));
+        // A `+` prefix is accepted by Rust's u64 parser but is NOT a
+        // canonical decimal (devin review, PR #479): rejected in every
+        // v2 decimal field.
+        assert!(matches!(
+            rebuild(b"+4", b"0"),
+            BundleError::InvalidEncoding(_)
+        ));
+        assert!(matches!(
+            rebuild(b"4", b"+0"),
+            BundleError::InvalidEncoding(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_a_plus_prefixed_creation_time() {
+        let bytes = valid_v2_bundle();
+        let decoded = ce_v1_decode(&bytes).unwrap();
+        let mut records = decoded
+            .iter()
+            .map(|record| (record.label, record.value))
+            .collect::<Vec<_>>();
+        records[4].1 = b"+1770000000";
+        assert!(matches!(
+            parse_proof_bundle_v2(&ce_v1_bytes(&records)),
+            Err(BundleError::InvalidEncoding(_))
         ));
     }
 

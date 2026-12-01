@@ -49,8 +49,9 @@ credential-free CORS, and CE-v1 fields exactly once in this order:
 | `amd_endorsements_sha256` | 32 exactly |
 | `static_material_sha256` | 32 exactly |
 
-Every decimal field is canonical (no leading zeros; `tree_size` 1 to
-16,384; `leaf_index` strictly below `tree_size`).
+Every decimal field is canonical (ASCII digits only — no sign or `+`
+prefix, no leading zeros; `tree_size` 1 to 16,384; `leaf_index`
+strictly below `tree_size`).
 
 ## The nonce tree and report data v2
 
@@ -127,16 +128,23 @@ signature check.
 Check identifiers, the trust policy schema, and `VerificationContext`
 do not change; the v2-only check ids are `material.*_sha256`,
 `material.static_material_structure`, and `binding.nonce_inclusion`.
-Reason codes: `MATERIAL_DIGEST_MISMATCH`, `MATERIAL_MALFORMED`,
-`NONCE_INCLUSION_INVALID` (plus `REPORT_DATA_MISMATCH` as in v1).
+Reason codes: `MATERIAL_DIGEST_MISMATCH`, `MATERIAL_TOO_LARGE` (a blob
+beyond the v1 field limit, rejected before any parsing),
+`MATERIAL_MALFORMED`, `NONCE_INCLUSION_INVALID` (plus
+`REPORT_DATA_MISMATCH` as in v1).
 
 ## Consumers
 
 - **CLI**: `enclava verify <origin>` negotiates v2-first and dispatches
   on the response media type; `--save-bundle` saves the exact v2
   response bytes; a saved v2 bundle re-verifies by re-fetching its
-  material from the bundle's own origin. `--describe` is v1-only and
-  names a v2 answer explicitly.
+  material from the bundle's own origin (that fetch reveals the
+  operator's interest in that origin to that origin's server — the
+  digest is content-addressed, so nothing else leaks; a no-network
+  historical mode is a consumer decision, not a contract change).
+  `--describe` advertises v1 ONLY (a v2 proxy answers v1
+  byte-identically, so describe keeps working across a proxy upgrade)
+  and names a v2 answer explicitly if one arrives anyway.
 - **Appraiser** (`/v1/appraise`): the request gains an OPTIONAL
   `material_base64` object (`tls_leaf_der_base64`,
   `amd_endorsements_base64`, `static_material_base64`), required when

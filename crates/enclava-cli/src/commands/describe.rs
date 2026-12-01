@@ -75,15 +75,16 @@ pub async fn run(args: DescribeArgs) -> Result<(), Box<dyn std::error::Error>> {
         SysRng
             .try_fill_bytes(&mut nonce)
             .map_err(|err| format!("os entropy unavailable: {err}"))?;
-        let (bytes, media, channel_spki) = fetch_bundle(&origin, &nonce).await?;
+        // --describe observes the v1 bundle shape, so it advertises v1
+        // ONLY (devin review, PR #479): a v2 proxy answers v1
+        // byte-identically to a v1-only Accept, keeping describe working
+        // across a proxy upgrade. The v2 guard below stays as defense
+        // against a proxy that answers v2 anyway.
+        let (bytes, media, channel_spki) =
+            fetch_bundle(&origin, &nonce, crate::commands::verify::BundleMedia::V1).await?;
         if media == crate::commands::verify::BundleMedia::V2 {
-            // cap#459: --describe observes the v1 bundle shape; a v2
-            // endpoint answer is verified by `enclava verify`, which
-            // fetches the content-addressed material and runs the full
-            // v2 appraisal. Fail loudly rather than misparse the
-            // 13-field response as a malformed v1 bundle.
             return Err(
-                "the endpoint answered with a v2 proof bundle; --describe is v1-only — use `enclava verify` for the v2 path"
+                "the endpoint answered with a v2 proof bundle against a v1-only request; --describe is v1-only — use `enclava verify` for the v2 path"
                     .into(),
             );
         }

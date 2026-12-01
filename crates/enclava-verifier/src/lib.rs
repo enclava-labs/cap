@@ -211,6 +211,12 @@ struct NonceProofView<'a> {
     inclusion_path: &'a [[u8; 32]],
 }
 
+/// The material route's per-blob caps (cap#459): the v1 field limits —
+/// the reassembled bundle enforces them, so capping at the entry point
+/// is the same contract applied before any parsing.
+pub const MAX_TLS_LEAF_DER_BLOB_BYTES: usize = 16_384;
+pub const MAX_AMD_ENDORSEMENTS_BLOB_BYTES: usize = 131_072;
+
 /// The three content-addressed blobs a v2 verification fetches from the
 /// proxy's material route (`/.well-known/confidential/proof-material/`).
 /// The caller owns the fetching (I/O-free core); each blob is checked
@@ -292,28 +298,44 @@ pub fn verify_v2(
         }
     };
 
-    // The three blobs are verified against their digests, then decoded;
-    // on any material failure the evidence checks are skipped exactly
-    // as a v1 parse failure skips them.
+    // The three blobs are verified against their digests and bounded by
+    // the v1 field limits (the reassembled bundle enforces them anyway;
+    // bounding at the entry point keeps every consumer — wasm, the
+    // appraiser, the CLI — on one limit set, devin review PR #479), then
+    // decoded; on any material failure the evidence checks are skipped
+    // exactly as a v1 parse failure skips them.
     let material_ok = v2.as_ref().is_some_and(|bundle| {
-        let digests = [
+        let blobs = [
             (
                 "material.tls_leaf_sha256",
                 &bundle.tls_leaf_sha256,
                 material.tls_leaf_der,
+                MAX_TLS_LEAF_DER_BLOB_BYTES,
             ),
             (
                 "material.amd_endorsements_sha256",
                 &bundle.amd_endorsements_sha256,
                 material.amd_endorsements,
+                MAX_AMD_ENDORSEMENTS_BLOB_BYTES,
             ),
             (
                 "material.static_material_sha256",
                 &bundle.static_material_sha256,
                 material.static_material,
+                MAX_STATIC_VERIFICATION_MATERIAL_BYTES,
             ),
         ];
-        for (id, expected, blob) in digests {
+        for (id, expected, blob, max_bytes) in blobs {
+            if blob.len() > max_bytes {
+                checks.push(CheckResult {
+                    id: id.into(),
+                    outcome: CheckOutcome::Fail,
+                    observed: Some(blob.len().to_string()),
+                    expected: Some(max_bytes.to_string()),
+                    reason_code: "MATERIAL_TOO_LARGE".into(),
+                });
+                continue;
+            }
             let actual: [u8; 32] = Sha256::digest(blob).into();
             checks.push(equality_check(
                 id,
@@ -1128,17 +1150,20 @@ mod tests {
             })
             .collect();
 
-        // Reference RFC 6962 tree over the leaves, fixture at
-        // fixture_index, and the audit path for that index.
-        let mut tree: Vec<[u8; 32]> = Vec::with_capacity(leaves);
-        for (i, leaf) in std::iter::once(fixture_leaf)
-            .chain(other_leaves.iter().copied())
-            .enumerate()
-        {
-            tree.insert(if i == fixture_index { fixture_index } else { i }, leaf);
+        // Reference RFC 6962 tree over the leaves, the FIXTURE'S leaf at
+        // fixture_index (devin review, PR #479: an earlier version left
+        // the fixture at slot 0, so a multi-leaf test walked a
+        // self-pairing instead of the real tree), and the audit path
+        // for that index.
+        let mut tree = vec![[0u8; 32]; leaves];
+        let mut others = other_leaves.iter().copied();
+        for (slot, leaf_slot) in tree.iter_mut().enumerate() {
+            *leaf_slot = if slot == fixture_index {
+                fixture_leaf
+            } else {
+                others.next().expect("leaf count matches the tree size")
+            };
         }
-        // (The insert above is an identity permutation; written out for
-        // clarity: tree[fixture_index] = fixture_leaf, others in order.)
         fn mth(tree: &[[u8; 32]], start: usize, end: usize) -> [u8; 32] {
             if end - start == 1 {
                 return tree[start];
@@ -1394,6 +1419,72 @@ mod tests {
             );
         }
         assert_eq!(result.verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn verify_v2_rejects_oversized_material_with_the_v1_limits() {
+        // devin review (PR #479): a hostile proxy can publish a huge
+        // blob WITH its matching digest. The core bounds every blob at
+        // the v1 field limit before any parsing, for every consumer.
+        let (v2_bytes, tls_leaf_der, amd_endorsements, static_material) = v2_fixture_twin(1, 0);
+        let mut oversized = tls_leaf_der.clone();
+        oversized.resize(MAX_TLS_LEAF_DER_BLOB_BYTES + 1, 0);
+        let digest: [u8; 32] = {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(&oversized).into()
+        };
+        // Re-point the response's digest at the oversized blob so ONLY
+        // the size rule rejects it.
+        let decoded = enclava_common::canonical::ce_v1_decode(&v2_bytes).unwrap();
+        let mut records = decoded
+            .iter()
+            .map(|record| (record.label, record.value))
+            .collect::<Vec<_>>();
+        records[10].1 = &digest;
+        let v2_bytes = ce_v1_bytes(&records);
+        let fixture_bytes = live_fixture();
+        let fixture = parse_proof_bundle(&fixture_bytes).unwrap();
+        let result = verify_v2(
+            &v2_bytes,
+            ProofMaterial {
+                tls_leaf_der: &oversized,
+                amd_endorsements: &amd_endorsements,
+                static_material: &static_material,
+            },
+            &fixture_policy(),
+            VerificationContext {
+                challenge_nonce: fixture.challenge_nonce,
+                expected_target_origin: fixture.target_origin.to_owned(),
+                now_unix_seconds: fixture.created_at_unix_seconds,
+                observed_channel_spki_sha256: None,
+            },
+        );
+        let size_check = result
+            .checks
+            .iter()
+            .find(|check| check.id == "material.tls_leaf_sha256")
+            .expect("material check present");
+        assert_eq!(
+            (
+                size_check.outcome,
+                size_check.reason_code.as_str(),
+                size_check.observed.as_deref(),
+                size_check.expected.as_deref()
+            ),
+            (
+                CheckOutcome::Fail,
+                "MATERIAL_TOO_LARGE",
+                Some("16385"),
+                Some("16384")
+            )
+        );
+        // The evidence checks do not run on unbounded bytes.
+        assert!(
+            result
+                .checks
+                .iter()
+                .all(|check| check.id != "amd.report_structure")
+        );
     }
 
     #[test]

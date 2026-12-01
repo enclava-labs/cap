@@ -43,7 +43,8 @@ pub async fn run(args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>> {
             SysRng
                 .try_fill_bytes(&mut nonce)
                 .map_err(|err| format!("os entropy unavailable: {err}"))?;
-            let (bundle, media, channel_spki) = fetch_bundle(&origin, &nonce).await?;
+            let (bundle, media, channel_spki) =
+                fetch_bundle(&origin, &nonce, BundleMedia::V2).await?;
             if let Some(path) = &args.save_bundle {
                 tokio::fs::write(path, &bundle).await?;
             }
@@ -181,6 +182,7 @@ pub(crate) fn bundle_media_from_content_type(value: Option<&str>) -> Option<Bund
 pub(crate) async fn fetch_bundle(
     origin: &str,
     nonce: &[u8; 32],
+    advertise: BundleMedia,
 ) -> Result<(Vec<u8>, BundleMedia, [u8; 32]), Box<dyn std::error::Error>> {
     let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce);
     let url = format!("{origin}/.well-known/confidential/proof-bundle?nonce={nonce}");
@@ -189,12 +191,17 @@ pub(crate) async fn fetch_bundle(
         .timeout(Duration::from_secs(30))
         .tls_info(true)
         .build()?;
+    // A v2-capable caller advertises v2 first with v1 as the fallback;
+    // a v1-only caller (describe) advertises v1 alone, and a v2 proxy
+    // answers v1 byte-identically (the compatibility matrix) — so a
+    // v1-only consumer keeps working across a proxy upgrade.
+    let accept = match advertise {
+        BundleMedia::V2 => format!("{PROOF_BUNDLE_V2_MEDIA_TYPE}, {PROOF_BUNDLE_MEDIA_TYPE}"),
+        BundleMedia::V1 => PROOF_BUNDLE_MEDIA_TYPE.to_string(),
+    };
     let response = client
         .get(url)
-        .header(
-            reqwest::header::ACCEPT,
-            format!("{PROOF_BUNDLE_V2_MEDIA_TYPE}, {PROOF_BUNDLE_MEDIA_TYPE}"),
-        )
+        .header(reqwest::header::ACCEPT, accept)
         .send()
         .await?;
     let media = bundle_media_from_content_type(
