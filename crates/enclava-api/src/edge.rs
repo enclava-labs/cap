@@ -1974,9 +1974,40 @@ mod tests {
 
     /// The awk gsub semantics of WATCHER_STAMP_ERROR_ESCAPE_LINE: the
     /// marker's text part has backslashes doubled and double quotes
-    /// backslash-escaped, because it is embedded in a JSON patch payload.
+    /// backslash-escaped, because it is embedded in a JSON patch payload
+    /// (api_patch_pod PATCHes `{"metadata":{"annotations":{...}}}` with the
+    /// value interpolated directly into the JSON string).
     fn watcher_escape(text: &str) -> String {
         text.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
+    /// The JSON string the watcher's patch payload carries is DECODED by
+    /// the API server before the annotation is stored, so the value CAP
+    /// reads back is the original text, not the wire form: undo exactly the
+    /// two escapes the awk produced (the only escapes it can produce, so
+    /// this decode is total on watcher-escaped input).
+    fn decode_json_string(text: &str) -> String {
+        let mut decoded = String::with_capacity(text.len());
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => decoded.push('\\'),
+                    Some('"') => decoded.push('"'),
+                    // Not reachable for watcher-escaped input; keep the
+                    // escaped byte literally rather than silently dropping
+                    // it.
+                    Some(other) => {
+                        decoded.push('\\');
+                        decoded.push(other);
+                    }
+                    None => decoded.push('\\'),
+                }
+            } else {
+                decoded.push(ch);
+            }
+        }
+        decoded
     }
 
     #[test]
@@ -2004,7 +2035,14 @@ mod tests {
         // consumed marker is genuinely the watcher's emitted shape rather
         // than a hand-rolled plain string.
         let alert = "[ALERT] 2847/10 (812) : config : parsing [haproxy.cfg:23] : unknown keyword \"balance\\uvw\"";
-        let escaped_alert = watcher_escape(alert);
+        // Round-trip the watcher's wire form exactly as it travels: the
+        // awk escape makes the value a valid JSON string, and Kubernetes
+        // decodes the patch before storing the annotation, so the marker
+        // CAP reads is the DECODED text (review thread 4750751490: the
+        // fixture must exercise the value CAP reads, not the wire form).
+        let wire_escaped_alert = watcher_escape(alert);
+        let decoded_alert = decode_json_string(&wire_escaped_alert);
+        assert_eq!(decoded_alert, alert, "the wire escape must round-trip");
         let base_pod: Pod = serde_json::from_value(json!({
             "apiVersion": "v1",
             "kind": "Pod",
@@ -2014,7 +2052,7 @@ mod tests {
                 "annotations": {
                     HAPROXY_CONFIG_APPLIED_ANNOTATION: "old",
                     HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION:
-                        format!("{expected} {escaped_alert}"),
+                        format!("{expected} {decoded_alert}"),
                 },
                 "ownerReferences": [{
                     "apiVersion": "apps/v1",
@@ -2028,9 +2066,9 @@ mod tests {
         }))
         .expect("valid marker-shape pod");
 
-        // Hash-matching marker in the watcher's literal emitted shape: the
-        // wait must fail fast and carry the ESCAPED text (that is what the
-        // annotation actually holds).
+        // Hash-matching marker in the watcher's literal emitted shape,
+        // as decoded by the API server: the wait must fail fast and carry
+        // the original alert text (that is what the annotation holds).
         let error =
             daemonset_pods_rollout_complete(&ready, std::slice::from_ref(&base_pod), &expected)
                 .expect_err("matching-generation marker fails fast");
@@ -2038,7 +2076,7 @@ mod tests {
             EdgeRouteError::GenerationNotApplied { actual, .. } => {
                 let actual = actual.expect("per-pod summary");
                 assert!(actual.contains("haproxy-marker-shape"), "{actual}");
-                assert!(actual.contains(&escaped_alert), "{actual}");
+                assert!(actual.contains(&decoded_alert), "{actual}");
             }
             error => panic!("expected GenerationNotApplied, got {error:?}"),
         }
@@ -2050,7 +2088,7 @@ mod tests {
         stale.metadata.annotations.as_mut().unwrap().insert(
             HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION.to_string(),
             format!(
-                "{} {escaped_alert}",
+                "{} {decoded_alert}",
                 haproxy_config_generation("global\n  stale\n")
             ),
         );
