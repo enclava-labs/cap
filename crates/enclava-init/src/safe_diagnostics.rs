@@ -15,7 +15,7 @@
 //! Contract shared with the attestation proxy worker and CLI consumers:
 //!
 //! ```json
-//! {"error":"acme_rate_limited"|"acme_certificate_issuance_failed"|"enclava_init_failed",
+//! {"error":"acme_rate_limited"|"acme_certificate_issuance_failed"|"tls_broker_transport_failed"|"enclava_init_failed",
 //!  "terminal":true,"retry_after":null|"2026-09-10T09:30:00Z",
 //!  "failed_stage":null|"binding workload mount namespaces",
 //!  "failed_step":null|"tls_decode_failed"|"tls_validate_failed"|"tls_write_failed"|
@@ -28,6 +28,15 @@
 //! failing step rides its own allowlisted field and every old consumer
 //! that reads by key keeps working unchanged. It is `null` whenever the
 //! failing site is not instrumented.
+//!
+//! `transport_attempts` and `transport_elapsed_ms` are the same kind of
+//! sibling pair, and are only ever non-`null` for
+//! `tls_broker_transport_failed` (the bounded broker-retry arm of cap#471):
+//! two small content-free integers — how many transport attempts were made
+//! and how much (clock) time the bounded retry window consumed before the
+//! failure was raised. They follow the `failed_step` precedent so old
+//! consumers that do not know them keep working unchanged (the attestation
+//! proxy collapses unknown fields exactly like an unknown code).
 //!
 //! Only exact recognized codes and a validated UTC deadline are ever
 //! emitted; unknown, malformed, or out-of-bounds input degrades to the
@@ -83,6 +92,13 @@ pub enum SafeDiagnosticCode {
     /// safe degradation for unknown, malformed, or unbounded broker
     /// responses.
     AcmeCertificateIssuanceFailed,
+    /// The TLS certificate broker was unreachable at the transport layer
+    /// (connect refused, reset, or timed out) for the whole bounded retry
+    /// window (cap#471): no broker answer was ever received, so no `acme_*`
+    /// classification exists. Surfaced with the retry statistics as the
+    /// `transport_attempts`/`transport_elapsed_ms` siblings. Never produced
+    /// from a broker body — `from_broker_code` does not recognize it.
+    TlsBrokerTransportFailed,
     /// Every other bootstrap failure (IO, LUKS, KBS, trustee policy, ...).
     EnclavaInitFailed,
 }
@@ -103,6 +119,7 @@ impl SafeDiagnosticCode {
         match self {
             Self::AcmeRateLimited => "acme_rate_limited",
             Self::AcmeCertificateIssuanceFailed => "acme_certificate_issuance_failed",
+            Self::TlsBrokerTransportFailed => "tls_broker_transport_failed",
             Self::EnclavaInitFailed => "enclava_init_failed",
         }
     }
@@ -214,6 +231,15 @@ pub struct SafeBootstrapDiagnostic {
     /// The instrumented failing step, when the error chain carried a typed
     /// [`InitStepError`] (a broker failure never carries one).
     step: Option<InitFailedStep>,
+    /// Transport attempts made inside the bounded broker-retry window
+    /// (cap#471); `Some` only for
+    /// [`SafeDiagnosticCode::TlsBrokerTransportFailed`]. Content-free: a
+    /// small count, never provider text.
+    transport_attempts: Option<u32>,
+    /// Clock time the bounded broker-retry window consumed before the
+    /// transport failure was raised (cap#471); `Some` only for
+    /// [`SafeDiagnosticCode::TlsBrokerTransportFailed`]. Content-free.
+    transport_elapsed_ms: Option<u64>,
     /// Bounded diagnostic code for the failure.
     pub code: SafeDiagnosticCode,
     /// Validated UTC instant after which the bootstrap may be retried, or
@@ -234,8 +260,27 @@ impl SafeBootstrapDiagnostic {
     pub fn new(code: SafeDiagnosticCode, retry_after: Option<DateTime<Utc>>) -> Self {
         Self {
             step: None,
+            transport_attempts: None,
+            transport_elapsed_ms: None,
             code,
             retry_after,
+            stage: None,
+        }
+    }
+
+    /// The bounded broker-retry exhaustion (cap#471): the broker was never
+    /// reached at the transport layer. `attempts` counts every POST send
+    /// (including the final failed one); `elapsed_ms` is the clock time
+    /// from the first attempt to the failure being raised. Both ride the
+    /// safe shape as the `transport_attempts`/`transport_elapsed_ms`
+    /// siblings.
+    pub fn transport_failed(attempts: u32, elapsed_ms: u64) -> Self {
+        Self {
+            step: None,
+            transport_attempts: Some(attempts),
+            transport_elapsed_ms: Some(elapsed_ms),
+            code: SafeDiagnosticCode::TlsBrokerTransportFailed,
+            retry_after: None,
             stage: None,
         }
     }
@@ -251,6 +296,18 @@ impl SafeBootstrapDiagnostic {
         self.step
     }
 
+    /// The transport attempts recorded for
+    /// [`SafeDiagnosticCode::TlsBrokerTransportFailed`] (cap#471), if any.
+    pub fn transport_attempts(&self) -> Option<u32> {
+        self.transport_attempts
+    }
+
+    /// The bounded retry window's elapsed clock time for
+    /// [`SafeDiagnosticCode::TlsBrokerTransportFailed`] (cap#471), if any.
+    pub fn transport_elapsed_ms(&self) -> Option<u64> {
+        self.transport_elapsed_ms
+    }
+
     /// Attach the stage the tracker currently holds. Not a caller-supplied
     /// string: the only production writer is `record_stage`.
     fn with_recorded_stage(mut self) -> Self {
@@ -263,6 +320,8 @@ impl SafeBootstrapDiagnostic {
     pub fn acme_failed() -> Self {
         Self {
             step: None,
+            transport_attempts: None,
+            transport_elapsed_ms: None,
             code: SafeDiagnosticCode::AcmeCertificateIssuanceFailed,
             retry_after: None,
             stage: None,
@@ -273,6 +332,8 @@ impl SafeBootstrapDiagnostic {
     pub fn generic() -> Self {
         Self {
             step: None,
+            transport_attempts: None,
+            transport_elapsed_ms: None,
             code: SafeDiagnosticCode::EnclavaInitFailed,
             retry_after: None,
             stage: None,
@@ -348,6 +409,10 @@ impl SafeBootstrapDiagnostic {
             "retry_after": self.retry_after_rfc3339(),
             "failed_stage": self.stage,
             "failed_step": self.step.map(InitFailedStep::as_str),
+            "transport_attempts": serde_json::Value::Null,
+            "transport_elapsed_ms": serde_json::Value::Null,
+            "transport_attempts": self.transport_attempts,
+            "transport_elapsed_ms": self.transport_elapsed_ms,
         })
         .to_string()
     }
@@ -376,6 +441,8 @@ mod tests {
                 "terminal": true,
                 "retry_after": null,
                 "failed_step": serde_json::Value::Null,
+                "transport_attempts": serde_json::Value::Null,
+                "transport_elapsed_ms": serde_json::Value::Null,
                 "failed_stage": null,
             })
         );
@@ -391,6 +458,8 @@ mod tests {
         let deadline = now() + TimeDelta::hours(3);
         let diagnostic = SafeBootstrapDiagnostic {
             step: None,
+            transport_attempts: None,
+            transport_elapsed_ms: None,
             code: SafeDiagnosticCode::AcmeRateLimited,
             retry_after: Some(deadline),
             stage: Some("provisioning static tls certificate"),
@@ -403,6 +472,8 @@ mod tests {
                 "terminal": true,
                 "retry_after": deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 "failed_step": serde_json::Value::Null,
+                "transport_attempts": serde_json::Value::Null,
+                "transport_elapsed_ms": serde_json::Value::Null,
                 "failed_stage": "provisioning static tls certificate",
             })
         );
@@ -495,7 +566,7 @@ mod tests {
         // contract: no path, no errno text, no provider text ever rides it.
         assert_eq!(
             rendered,
-            "{\"error\":\"enclava_init_failed\",\"failed_stage\":null,\"failed_step\":\"bind_target_create_failed\",\"retry_after\":null,\"terminal\":true}"
+            "{\"error\":\"enclava_init_failed\",\"failed_stage\":null,\"failed_step\":\"bind_target_create_failed\",\"retry_after\":null,\"terminal\":true,\"transport_attempts\":null,\"transport_elapsed_ms\":null}"
         );
     }
 
@@ -580,6 +651,8 @@ mod tests {
         let deadline = now() + TimeDelta::minutes(30);
         let diagnostic = SafeBootstrapDiagnostic {
             step: None,
+            transport_attempts: None,
+            transport_elapsed_ms: None,
             code: SafeDiagnosticCode::AcmeRateLimited,
             retry_after: Some(deadline),
             stage: None,
