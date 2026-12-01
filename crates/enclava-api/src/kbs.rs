@@ -31,6 +31,46 @@ pub struct KbsPolicyConfig {
     pub required: bool,
     pub signed_policy_retention: i64,
     pub signed_policy_max_bytes: usize,
+    /// Live-served-policy probe for publication convergence (cap#439 route
+    /// O2): the Trustee `/metrics` endpoint on the same listener as the
+    /// policy body route, where the fork's policy-reload task maintains its
+    /// reload counters. `None` (the policy body URL is absent or its base
+    /// not derivable) means the fence cannot run and every publication
+    /// converges through the pod-template roll exactly as before (D-B).
+    ///
+    /// The plan checkpoint's literal fence — `GET /kbs/v0/resource-policy/
+    /// resource-policy/body`, hash the served body — is not reachable from
+    /// this process: that route requires an attestation-token-gated session
+    /// (`kbs` `api_server.rs` verifies a TEE-pubkey JWT) and cap holds no
+    /// such credential (minting one would be new trust material, D-A). The
+    /// reload counters prove the same fact transitively: a reload event
+    /// after a ConfigMap CAS write means the Trustee re-read and accepted
+    /// the mounted file, whose content the write pinned to the desired
+    /// body; the publication's ConfigMap re-read then still confirms the
+    /// body is current. The counter cannot name WHICH body was reloaded, so
+    /// a late kubelet sync of the previous body can advance it — the fence
+    /// then records `applied_generation` up to one kubelet sync (~1 min)
+    /// before the new body is live. The follow-up that closes this exactly
+    /// is a fork-side applied-policy-hash gauge; it is out of scope here
+    /// (D-C: no fork change in this PR). Boxed so the config struct — and
+    /// every `AppState` that carries it, and every clone of either on the
+    /// route call paths — stays at its pre-fence size: the api-lib test
+    /// threads run close to their 2 MiB stack budget.
+    pub policy_probe: Option<Box<PolicyReloadProbe>>,
+}
+
+/// The Trustee listener probe backing the live policy-reload fence.
+#[derive(Debug, Clone)]
+pub struct PolicyReloadProbe {
+    /// Absolute `/metrics` URL on the Trustee listener.
+    pub metrics_url: String,
+    /// HTTPS client carrying the Trustee CA, in the shape of the main
+    /// Trustee client (`build_trustee_http_client`).
+    pub client: reqwest::Client,
+    /// Bounded wait for one reload proof; tests shorten this.
+    pub fence_timeout: Duration,
+    /// Poll cadence; tests shorten this.
+    pub fence_poll: Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2521,6 +2561,18 @@ tokio::task_local! {
     pub(crate) static TEST_KUBE_CLIENT: kube::Client;
 }
 
+/// Capture the baseline the live-reload fence compares against, at the top
+/// of a CAS iteration (before any ConfigMap write of this iteration).
+async fn capture_policy_reload_baseline(config: &KbsPolicyConfig) -> PolicyReloadBaseline {
+    match config.policy_probe.as_ref() {
+        None => PolicyReloadBaseline::NotProbing,
+        Some(probe) => match probe_policy_reload_count(probe).await {
+            Some(count) => PolicyReloadBaseline::Counts(count),
+            None => PolicyReloadBaseline::Unreadable,
+        },
+    }
+}
+
 fn reconcile_kube_client(shared_client: &kube::Client) -> kube::Client {
     #[cfg(test)]
     if let Ok(client) = TEST_KUBE_CLIENT.try_with(Clone::clone) {
@@ -2540,6 +2592,11 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
     let cm_api: Api<ConfigMap> = Api::namespaced(client.clone(), &config.namespace);
     let mut publication_recovered = false;
     for _ in 0..KUBERNETES_CAS_ATTEMPTS {
+        // cap#439 route O2: capture the live reload counter BEFORE this
+        // iteration's ConfigMap CAS write — the reload task can observe the
+        // new body as soon as the kubelet syncs the volume, so the baseline
+        // must predate the write to prove a reload of the new body.
+        let policy_reload_baseline = Box::pin(capture_policy_reload_baseline(config)).await;
         let state = load_signed_policy_reconciliation(db).await?;
         if state.desired_generation == 0 {
             // A pre-0041 installation may have deleted every artifact while a
@@ -2711,14 +2768,15 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
             continue;
         }
 
-        match converge_trustee_policy_generation(
+        match Box::pin(converge_trustee_policy_generation(
             client.clone(),
             config,
             generation,
             &policy_sha256_hex,
             &publication_token,
             reset_bootstrap,
-        )
+            policy_reload_baseline,
+        ))
         .await?
         {
             GenerationDecision::Superseded => continue,
@@ -3025,6 +3083,7 @@ async fn converge_trustee_policy_generation(
     policy_sha256_hex: &str,
     publication_token: &str,
     allow_generation_reset: bool,
+    policy_reload_baseline: PolicyReloadBaseline,
 ) -> Result<GenerationDecision, KbsPolicyError> {
     let deploy_api: Api<Deployment> = Api::namespaced(client, &config.namespace);
     for _ in 0..KUBERNETES_CAS_ATTEMPTS {
@@ -3074,6 +3133,32 @@ async fn converge_trustee_policy_generation(
                 .await;
             }
             GenerationDecision::Replace => {}
+        }
+
+        // cap#439 route O2: the happy path no longer patches the pod
+        // template per publication. When the live-reload fence can prove the
+        // running Trustee re-read and accepted the newly published body
+        // (the counter advanced past the pre-write baseline), the reload IS
+        // the convergence and the patch below is skipped. Every other
+        // outcome — probe absent, baseline unreadable, or the bounded wait
+        // elapsing without a reload — falls through to the deterministic
+        // pod-template roll, so a Trustee without the reload task (or with
+        // it disabled) converges exactly as before (D-B). The fallback is
+        // recorded whenever a configured probe could not prove the reload.
+        if let PolicyReloadBaseline::Counts(baseline) = policy_reload_baseline
+            && let Some(probe) = config.policy_probe.as_deref()
+            && Box::pin(wait_for_trustee_policy_reload(probe, baseline)).await
+        {
+            return Ok(GenerationDecision::Current);
+        }
+        match policy_reload_baseline {
+            PolicyReloadBaseline::NotProbing => {}
+            PolicyReloadBaseline::Unreadable => {
+                record_policy_reload_fallback("reload baseline unreadable", generation);
+            }
+            PolicyReloadBaseline::Counts(_) => {
+                record_policy_reload_fallback("reload fence timed out", generation);
+            }
         }
 
         let template = &mut deployment
@@ -3845,7 +3930,142 @@ pub fn config_from_env() -> Option<KbsPolicyConfig> {
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|value| *value > 0)
             .unwrap_or(DEFAULT_SIGNED_POLICY_MAX_BYTES),
+        policy_probe: policy_reload_probe_from_env(),
     })
+}
+
+/// The Trustee policy body route suffix that identifies the KBS listener
+/// base for the live-reload probe (cap#439 route O2).
+const TRUSTEE_POLICY_BODY_URL_PATH: &str = "/kbs/v0/resource-policy/resource-policy/body";
+
+/// Bounded wait for the live policy-reload fence: ten reload periods (the
+/// fork's default 30 s reload interval). One kubelet ConfigMap volume sync
+/// (~1 min typical) plus one reload interval fits with margin; a Trustee
+/// without the reload task never advances the counter, so the fence
+/// degrades to this bound and the publication falls back to the
+/// pod-template roll.
+const POLICY_RELOAD_FENCE_TIMEOUT: Duration = Duration::from_secs(10 * 30);
+
+/// Poll cadence of the live policy-reload fence, matching
+/// `wait_for_deployment_policy_generation`.
+const POLICY_RELOAD_FENCE_POLL: Duration = Duration::from_secs(2);
+
+/// Process-local count of publications that fell back to the Trustee
+/// pod-template roll after the live policy-reload fence could not prove the
+/// running Trustee re-read the published body (cap#439 route O2 fallback).
+/// The crate has no metrics endpoint, so the observable alarm is the
+/// `error_code = "kbs_policy_reload_fallback_roll"` log line; the counter
+/// exists so a future exporter can lift it without touching call sites.
+static KBS_POLICY_RELOAD_FALLBACK_ROLLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Baseline of the live reload counter, captured before a ConfigMap CAS
+/// write: the reload task can observe the new body as soon as the kubelet
+/// syncs the volume, so the baseline must predate the write.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PolicyReloadBaseline {
+    /// No probe configured: publication converges via the pod-template roll
+    /// exactly as before (D-B). Not a fallback event.
+    NotProbing,
+    /// The probe is configured but its counter could not be read: the fence
+    /// cannot prove anything, so the publication takes the fallback.
+    Unreadable,
+    /// Counter value observed before this iteration's ConfigMap write.
+    Counts(u64),
+}
+
+/// Derive the live-reload probe from `TRUSTEE_POLICY_URL` (the policy body
+/// URL every overlay already sets) plus the Trustee CA the main Trustee
+/// client uses. A missing or non-matching URL means no fence — the
+/// fail-closed legacy convergence, never a new required env var.
+fn policy_reload_probe_from_env() -> Option<Box<PolicyReloadProbe>> {
+    let body_url = std::env::var("TRUSTEE_POLICY_URL").ok()?;
+    let body_url = body_url.trim();
+    if body_url.is_empty() {
+        return None;
+    }
+    let base = body_url.strip_suffix(TRUSTEE_POLICY_BODY_URL_PATH)?;
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        // The probe is a read-only metrics GET on the Trustee listener; hold
+        // it to the same transport discipline as the Trustee client.
+        .https_only(true);
+    if let Some(cert_pem) = std::env::var("TRUSTEE_KBS_CA_CERT_PEM")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        let cert_pem = cert_pem.replace("\\n", "\n");
+        let cert = reqwest::Certificate::from_pem(cert_pem.as_bytes()).ok()?;
+        builder = builder.add_root_certificate(cert);
+    }
+    if let Some(cert_path) = std::env::var("TRUSTEE_KBS_CA_CERT_PATH")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        let cert_pem = std::fs::read(&cert_path).ok()?;
+        let cert = reqwest::Certificate::from_pem(&cert_pem).ok()?;
+        builder = builder.add_root_certificate(cert);
+    }
+    let client = builder.build().ok()?;
+    Some(Box::new(PolicyReloadProbe {
+        metrics_url: format!("{base}/metrics"),
+        client,
+        fence_timeout: POLICY_RELOAD_FENCE_TIMEOUT,
+        fence_poll: POLICY_RELOAD_FENCE_POLL,
+    }))
+}
+
+/// Read the Trustee's `kbs_policy_reloads_total` counter from `/metrics`.
+/// `None` means the counter is not observable right now (endpoint
+/// unreachable, non-200, metric line absent on an image without the reload
+/// task, or unparseable) — the fence treats that as "no reload proven yet".
+async fn probe_policy_reload_count(probe: &PolicyReloadProbe) -> Option<u64> {
+    let response = probe.client.get(&probe.metrics_url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let text = response.text().await.ok()?;
+    let line = text
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some("kbs_policy_reloads_total"))?;
+    line.split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u64>().ok())
+}
+
+/// Wait, bounded, for the Trustee's reload counter to advance past the
+/// pre-write baseline: proof that the running Trustee re-read (and, per the
+/// reload task's Rego parse gate, accepted) a newly mounted policy body.
+/// False means the fence could not prove the reload within its bound and
+/// the caller must take the pod-template roll fallback.
+async fn wait_for_trustee_policy_reload(probe: &PolicyReloadProbe, baseline: u64) -> bool {
+    let start = Instant::now();
+    loop {
+        if let Some(current) = probe_policy_reload_count(probe).await
+            && current > baseline
+        {
+            return true;
+        }
+        if start.elapsed() >= probe.fence_timeout {
+            return false;
+        }
+        tokio::time::sleep(probe.fence_poll).await;
+    }
+}
+
+/// Record one fallback to the pod-template roll: the crate's alarm shape
+/// (a stable `error_code` log line) plus the process-local counter.
+fn record_policy_reload_fallback(reason: &str, generation: i64) {
+    KBS_POLICY_RELOAD_FALLBACK_ROLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tracing::warn!(
+        error_code = "kbs_policy_reload_fallback_roll",
+        reason,
+        policy_generation = generation,
+        "live policy-reload fence did not prove the publication; falling back to the Trustee pod-template roll (cap#439 route O2, kbs_policy_reload_fallback_rolls_total +1)"
+    );
 }
 
 #[cfg(test)]
@@ -4698,6 +4918,12 @@ resource_bindings := {
         /// Answer every PUT with a 500, as an API server that may or may not
         /// have persisted the write.
         fail_writes: bool,
+        /// Answer only Deployment PUTs with a 500, so a test can let the
+        /// ConfigMap publication land while the fallback pod-template roll
+        /// cannot.
+        fail_deployment_writes: bool,
+        /// Deployment PUTs rejected by `fail_deployment_writes`.
+        deployment_write_failures: usize,
     }
 
     #[derive(Clone)]
@@ -4817,8 +5043,18 @@ resource_bindings := {
                             };
                             let stale = value["metadata"]["resourceVersion"].as_str()
                                 != live_version.as_deref();
-                            if state.fail_writes || stale {
-                                let code = if state.fail_writes { 500 } else { 409 };
+                            if state.fail_writes
+                                || (state.fail_deployment_writes && is_deployment)
+                                || stale
+                            {
+                                let code = if state.fail_writes {
+                                    500
+                                } else if state.fail_deployment_writes && is_deployment {
+                                    state.deployment_write_failures += 1;
+                                    500
+                                } else {
+                                    409
+                                };
                                 return Ok::<_, std::io::Error>(
                                     axum::http::Response::builder()
                                         .status(code)
@@ -4914,6 +5150,10 @@ resource_bindings := {
             self.0.lock().await.deployment_writes
         }
 
+        async fn configmap_writes(&self) -> usize {
+            self.0.lock().await.configmap_writes
+        }
+
         async fn configmap_policy(&self) -> Option<String> {
             self.0
                 .lock()
@@ -4951,6 +5191,7 @@ resource_bindings := {
             required: true,
             signed_policy_retention: 1,
             signed_policy_max_bytes: 900 * 1024,
+            policy_probe: None,
         }
     }
 
@@ -4996,6 +5237,7 @@ resource_bindings := {
             &policy_sha(policy),
             &token,
             false,
+            PolicyReloadBaseline::NotProbing,
         )
         .await
         .expect("converge Trustee")
@@ -5116,6 +5358,7 @@ resource_bindings := {
             &policy_sha("policy-stale"),
             "forged-token",
             false,
+            PolicyReloadBaseline::NotProbing,
         )
         .await
         .expect("stale Trustee convergence");
@@ -5370,6 +5613,7 @@ resource_bindings := {
             required: true,
             signed_policy_retention: 1,
             signed_policy_max_bytes: 900 * 1024,
+            policy_probe: None,
         };
 
         // The fixture has an eligible artifact but no pending generation. The
@@ -5435,6 +5679,267 @@ resource_bindings := {
             applied,
             (1, 1),
             "the reconciler must durably converge applied_generation to desired"
+        );
+    }
+
+    /// One-shot HTTP server standing in for the Trustee `/metrics` endpoint:
+    /// serves `kbs_policy_reloads_total <counts[n]>` for the n-th GET,
+    /// repeating the last entry, so a test scripts the baseline capture
+    /// (request 0, before the ConfigMap write) and any later advance.
+    struct ReloadMetricsServer {
+        url: String,
+        requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ReloadMetricsServer {
+        async fn spawn(counts: Vec<u64>) -> Self {
+            assert!(!counts.is_empty(), "script at least the baseline");
+            let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind metrics server");
+            let port = listener.local_addr().expect("metrics port").port();
+            let served_requests = requests.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let counts = counts.clone();
+                    let requests = served_requests.clone();
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut buffer = [0u8; 2048];
+                        let mut seen = Vec::new();
+                        // Read until the end of the request headers; a GET has
+                        // no body.
+                        loop {
+                            let n = socket.read(&mut buffer).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            seen.extend_from_slice(&buffer[..n]);
+                            if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let index = requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let count = counts[index.min(counts.len() - 1)];
+                        let body = format!(
+                            "# HELP kbs_policy_reloads_total Total accepted policy reloads.\n\
+                             # TYPE kbs_policy_reloads_total counter\n\
+                             kbs_policy_reloads_total {count}\n\
+                             # HELP kbs_policy_reload_failures_total Total rejected policy reload candidates.\n\
+                             # TYPE kbs_policy_reload_failures_total counter\n\
+                             kbs_policy_reload_failures_total 0\n"
+                        );
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/plain; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                url: format!("http://127.0.0.1:{port}/metrics"),
+                requests,
+            }
+        }
+
+        fn probe_config(&self) -> PolicyReloadProbe {
+            PolicyReloadProbe {
+                metrics_url: self.url.clone(),
+                client: reqwest::Client::new(),
+                fence_timeout: Duration::from_millis(600),
+                fence_poll: Duration::from_millis(50),
+            }
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// The full publication fixture of
+    /// `pending_generation_publishes_eligible_artifact_to_kbs_policy`, with a
+    /// pending generation 1 and a probe-backed config.
+    async fn reload_fence_publication_fixture(
+        database_name: &str,
+        probe: PolicyReloadProbe,
+    ) -> (
+        FakeKubeState,
+        KbsPolicyConfig,
+        sqlx::PgPool,
+        crate::test_support::IsolatedDatabaseCleanup,
+    ) {
+        let (cleanup, pool) = crate::test_support::isolated_database_test_pool(database_name).await;
+        let (org_id, app_id) = insert_test_app(&pool, "creating").await;
+        let signer = "bb".repeat(32);
+        insert_test_keyring_version(&pool, org_id, 1, &[&signer]).await;
+        let deployment_id = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, deployment_id, "healthy", Utc::now()).await;
+        set_test_setup_state(&pool, deployment_id, "accepted").await;
+        let stored = insert_test_artifact(&pool, app_id, deployment_id, "9c").await;
+        insert_test_job(
+            &pool,
+            org_id,
+            app_id,
+            deployment_id,
+            deployment_id,
+            Some((deployment_id, &stored)),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE kbs_signed_policy_reconciliation
+                SET desired_generation = 0, configmap_generation = 0,
+                    applied_generation = 0, configmap_policy_sha256 = NULL,
+                    applied_policy_sha256 = NULL, configmap_resource_version = NULL
+              WHERE singleton",
+        )
+        .execute(&pool)
+        .await
+        .expect("reset reconciliation singleton");
+        let mut tx = pool.begin().await.expect("begin acceptance transaction");
+        enqueue_signed_policy_reconciliation(&mut tx)
+            .await
+            .expect("enqueue signed-policy reconciliation");
+        tx.commit().await.expect("commit acceptance");
+        let config = KbsPolicyConfig {
+            namespace: "trustee".to_string(),
+            configmap_name: "resource-policy".to_string(),
+            policy_key: "resource-policy".to_string(),
+            deployment_name: "trustee".to_string(),
+            required: true,
+            signed_policy_retention: 1,
+            signed_policy_max_bytes: 900 * 1024,
+            policy_probe: Some(Box::new(probe)),
+        };
+        (FakeKubeState::new(), config, pool, cleanup)
+    }
+
+    async fn reconciliation_state(pool: &sqlx::PgPool) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT desired_generation, applied_generation
+               FROM kbs_signed_policy_reconciliation WHERE singleton",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("load reconciliation state")
+    }
+
+    #[tokio::test]
+    async fn publication_converges_without_a_pod_template_roll_when_the_reload_fence_proves_the_live_body()
+     {
+        // Baseline 5 at the pre-write capture, 6 on the first post-write poll:
+        // the reload task observed the newly published body.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_reload_fence_happy", metrics.probe_config())
+                .await;
+
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("reconcile through the live-reload fence");
+
+        assert_eq!(
+            fake.trustee_rolls().await,
+            0,
+            "the happy path must not patch the Trustee pod template (cap#439 route O2)"
+        );
+        assert_eq!(
+            fake.configmap_writes().await,
+            1,
+            "the signed ConfigMap write is kept: exactly one publication"
+        );
+        assert!(
+            metrics.requests() >= 2,
+            "the fence must have captured the baseline and observed the advance"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (1, 1),
+            "applied_generation is recorded once the live body is proven"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_fence_timeout_falls_back_to_exactly_one_pod_template_roll_and_records_it() {
+        // The counter never advances: the fence cannot prove the reload (an
+        // image without the reload task, or reload disabled).
+        let metrics = ReloadMetricsServer::spawn(vec![5]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_reload_fence_fallback", metrics.probe_config())
+                .await;
+        let fallbacks_before =
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed);
+
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("the fallback roll still converges the publication");
+
+        assert_eq!(
+            fake.trustee_rolls().await,
+            1,
+            "the fallback must fire the existing pod-template roll exactly once (D-B)"
+        );
+        assert_eq!(
+            fake.configmap_writes().await,
+            1,
+            "the signed ConfigMap write is kept: one publication, then the fallback"
+        );
+        assert_eq!(
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed),
+            fallbacks_before + 1,
+            "the fallback is recorded (kbs_policy_reload_fallback_rolls_total +1)"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (1, 1),
+            "applied_generation is recorded only after the fallback roll converged"
+        );
+    }
+
+    #[tokio::test]
+    async fn applied_generation_is_not_recorded_while_the_live_body_is_unproven_and_the_roll_fails()
+    {
+        // The counter never advances AND the fallback pod-template roll
+        // cannot land: nothing proved the served body, so applied_generation
+        // must stay unrecorded (desired 1, applied 0) while the ConfigMap
+        // publication itself did land.
+        let metrics = ReloadMetricsServer::spawn(vec![5]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_reload_fence_unproven", metrics.probe_config())
+                .await;
+        fake.0.lock().await.fail_deployment_writes = true;
+
+        let result = reconcile_pending_signed_policy_artifacts_with_client(
+            &pool,
+            &config,
+            None,
+            fake.client(),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "a publication whose live body is unproven and whose fallback roll fails must not report success"
+        );
+
+        assert_eq!(
+            fake.configmap_writes().await,
+            1,
+            "the signed ConfigMap write landed before the fence"
+        );
+        assert_eq!(
+            fake.0.lock().await.deployment_write_failures,
+            1,
+            "the fallback roll was attempted exactly once and failed"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (1, 0),
+            "applied_generation is recorded only once the live body is proven or rolled"
         );
     }
 
@@ -7243,6 +7748,7 @@ resource_bindings := {
             required: true,
             signed_policy_retention: 6,
             signed_policy_max_bytes: 900 * 1024,
+            policy_probe: None,
         }
     }
 
@@ -8510,6 +9016,7 @@ resource_bindings := {
             required: false,
             signed_policy_retention: 6,
             signed_policy_max_bytes: max_policy_bytes,
+            policy_probe: None,
         }
     }
 
@@ -11991,6 +12498,7 @@ resource_bindings := {
             required: false,
             signed_policy_retention: 8,
             signed_policy_max_bytes: 1024 * 1024,
+            policy_probe: None,
         };
 
         let deferred = reconcile_pending_signed_policy_artifacts_with_client(
