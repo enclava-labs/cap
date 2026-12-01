@@ -7,7 +7,7 @@ use k8s_openapi::api::{
 };
 use kube::{
     Api, Client,
-    api::{ApiResource, DynamicObject, ListParams, PostParams},
+    api::{ApiResource, DynamicObject, ListParams, Patch, PatchParams, PostParams},
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -18,6 +18,8 @@ use uuid::Uuid;
 use crate::state::AppState;
 
 const HAPROXY_CONFIG_GENERATION_ANNOTATION: &str = "config.enclava.dev/haproxy-sha256";
+const HAPROXY_CONFIG_APPLIED_ANNOTATION: &str = "config.enclava.dev/haproxy-sha256-applied";
+const HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION: &str = "config.enclava.dev/haproxy-reload-error";
 const HAPROXY_MUTATION_GENERATION_ANNOTATION: &str =
     "config.enclava.dev/haproxy-mutation-generation";
 const HAPROXY_CONFIGMAP_SERIALIZED_BUDGET_BYTES: usize = 900 * 1024;
@@ -52,9 +54,7 @@ pub enum EdgeRouteError {
     ConfigTooLarge { actual: usize, limit: usize },
     #[error("Kubernetes accepted the HAProxy ConfigMap patch without returning the desired config")]
     ConfigNotApplied,
-    #[error(
-        "Kubernetes accepted the HAProxy DaemonSet patch without applying generation {expected} (found {actual:?})"
-    )]
+    #[error("the edge proxy did not apply config generation {expected} (per-pod: {actual:?})")]
     GenerationNotApplied {
         expected: String,
         actual: Option<String>,
@@ -765,30 +765,27 @@ where
                 name: config.configmap_name.clone(),
             })?;
         let generation = haproxy_config_generation(current);
-        let mut daemonset = ds_api.get(&config.daemonset_name).await?;
+        let daemonset = ds_api.get(&config.daemonset_name).await?;
         if daemonset_config_generation(&daemonset) == Some(generation.as_str()) {
             return Ok(changed);
         }
-        daemonset
-            .spec
-            .as_mut()
-            .ok_or_else(|| EdgeRouteError::GenerationNotApplied {
-                expected: generation.clone(),
-                actual: None,
-            })?
-            .template
-            .metadata
-            .get_or_insert_default()
-            .annotations
-            .get_or_insert_default()
-            .insert(
-                HAPROXY_CONFIG_GENERATION_ANNOTATION.to_string(),
-                generation.clone(),
-            );
-        match bounded_kube_write(ds_api.replace(
+        // C6: the DaemonSet spec belongs to ansible; CAP never replaces the
+        // object, it merge-patches exactly one top-level annotation.
+        // Daemonset-level annotations do not roll pods, so this write is a
+        // publication, not a rollout: the in-pod watcher sidecar delivers
+        // the config as a master-worker reload and stamps each pod's
+        // applied hash, which the wait below polls.
+        let patch = serde_json::json!({
+            "metadata": {
+                "annotations": {
+                    HAPROXY_CONFIG_GENERATION_ANNOTATION: generation.clone(),
+                }
+            }
+        });
+        match bounded_kube_write(ds_api.patch(
             &config.daemonset_name,
-            &PostParams::default(),
-            &daemonset,
+            &PatchParams::default(),
+            &Patch::Merge(&patch),
         ))
         .await
         {
@@ -845,12 +842,15 @@ fn configmap_mutation_generation(configmap: &ConfigMap) -> Result<i64, EdgeRoute
 }
 
 fn daemonset_config_generation(daemonset: &DaemonSet) -> Option<&str> {
+    // The hash lives on the DaemonSet's own metadata (top-level): a
+    // daemonset-level annotation does not roll pods, so writing it is a
+    // publication, not a rollout. A stale pod-template annotation of the
+    // same key may linger on live DaemonSets during the interim after the
+    // substrate PR lands (old CAP kept writing it there) and must never be
+    // read as the generation - which is also why this function never
+    // touches spec.template.
     daemonset
-        .spec
-        .as_ref()?
-        .template
         .metadata
-        .as_ref()?
         .annotations
         .as_ref()?
         .get(HAPROXY_CONFIG_GENERATION_ANNOTATION)
@@ -905,11 +905,10 @@ async fn haproxy_daemonset_rollout_complete(
     }
     let pods: Api<Pod> = Api::namespaced(client, &config.namespace);
     let pods = pods.list(&ListParams::default()).await?;
-    Ok(daemonset_pods_rollout_complete(
-        &daemonset,
-        &pods.items,
-        expected_generation,
-    ))
+    match daemonset_pods_rollout_complete(&daemonset, &pods.items, expected_generation)? {
+        DaemonSetPodsRollout::Complete => Ok(true),
+        DaemonSetPodsRollout::Incomplete => Ok(false),
+    }
 }
 
 fn daemonset_rollout_status_complete(daemonset: &DaemonSet, expected_generation: &str) -> bool {
@@ -934,13 +933,28 @@ fn daemonset_rollout_status_complete(daemonset: &DaemonSet, expected_generation:
         && status.number_misscheduled == 0
 }
 
+/// Per-pod rollout verdict for the reload-delivery model.
+///
+/// `Complete` means every owned pod's applied hash equals the expected
+/// generation (and the pods are Ready and not deleting). A reload-error
+/// marker on any owned pod is returned as `Err(GenerationNotApplied)`
+/// directly: the in-pod watcher already tried and the master rejected the
+/// config, so waiting cannot converge - the caller fails fast instead of
+/// polling to the 300 s timeout. `Incomplete` is every transient state
+/// (reload still in flight, stamp not yet written, pod briefly not
+/// Ready).
+#[derive(Debug)]
+enum DaemonSetPodsRollout {
+    Complete,
+    Incomplete,
+}
 fn daemonset_pods_rollout_complete(
     daemonset: &DaemonSet,
     pods: &[Pod],
     expected_generation: &str,
-) -> bool {
+) -> Result<DaemonSetPodsRollout, EdgeRouteError> {
     let Some(uid) = daemonset.metadata.uid.as_deref() else {
-        return false;
+        return Ok(DaemonSetPodsRollout::Incomplete);
     };
     let Some(desired) = daemonset
         .status
@@ -948,7 +962,7 @@ fn daemonset_pods_rollout_complete(
         .map(|status| status.desired_number_scheduled)
         .filter(|desired| *desired > 0)
     else {
-        return false;
+        return Ok(DaemonSetPodsRollout::Incomplete);
     };
     let owned = pods.iter().filter(|pod| {
         pod.metadata
@@ -961,14 +975,39 @@ fn daemonset_pods_rollout_complete(
             })
     });
     let mut count = 0;
+    let mut observations: Vec<String> = Vec::new();
+    let mut failed = false;
+    let mut incomplete = false;
     for pod in owned {
         count += 1;
-        let exact_generation = pod
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|annotations| annotations.get(HAPROXY_CONFIG_GENERATION_ANNOTATION))
-            .is_some_and(|generation| generation == expected_generation);
+        let annotations = pod.metadata.annotations.as_ref();
+        let applied = annotations
+            .and_then(|annotations| annotations.get(HAPROXY_CONFIG_APPLIED_ANNOTATION))
+            .map(String::as_str);
+        let reload_error = annotations
+            .and_then(|annotations| annotations.get(HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION))
+            .map(String::as_str);
+        // Only the watcher's runtime stamp counts: a leftover pod-template
+        // annotation (same key family, written by old CAP during the
+        // interim) never satisfies this check.
+        let exact_generation = applied == Some(expected_generation);
+        if !exact_generation {
+            let name = pod.metadata.name.as_deref().unwrap_or("<unnamed>");
+            let observed = match reload_error {
+                Some(error) => format!("{name}: reload-error: {error}"),
+                None => match applied {
+                    Some(applied) => format!("{name}: applied {applied}"),
+                    None => format!("{name}: no applied stamp"),
+                },
+            };
+            observations.push(observed);
+            if reload_error.is_some() {
+                // The watcher reported a failed reload: the master rejected
+                // the config and the old one keeps serving. Polling cannot
+                // converge until the config is fixed.
+                failed = true;
+            }
+        }
         let ready = pod.status.as_ref().is_some_and(|status| {
             status.conditions.as_ref().is_some_and(|conditions| {
                 conditions
@@ -977,10 +1016,24 @@ fn daemonset_pods_rollout_complete(
             })
         });
         if !exact_generation || !ready || pod.metadata.deletion_timestamp.is_some() {
-            return false;
+            incomplete = true;
         }
     }
-    count == desired as usize
+    if failed {
+        let mut summary = observations.join("; ");
+        if summary.len() > 256 {
+            summary.truncate(256);
+            summary.push('…');
+        }
+        return Err(EdgeRouteError::GenerationNotApplied {
+            expected: expected_generation.to_string(),
+            actual: Some(summary),
+        });
+    }
+    if incomplete || count != desired as usize {
+        return Ok(DaemonSetPodsRollout::Incomplete);
+    }
+    Ok(DaemonSetPodsRollout::Complete)
 }
 
 fn serialized_configmap_size_with_config(
@@ -1426,6 +1479,9 @@ mod tests {
         }
 
         fn daemonset(&self) -> Value {
+            // The generation annotation lives on the DaemonSet's own
+            // metadata (the reload-delivery model: daemonset-level
+            // annotations do not roll pods; the pod template is static).
             let annotations = self
                 .generation
                 .as_ref()
@@ -1439,13 +1495,13 @@ mod tests {
                     "resourceVersion": self.daemonset_resource_version.to_string(),
                     "generation": self.daemonset_resource_version,
                     "uid": "fake-haproxy-daemonset",
+                    "annotations": annotations,
                 },
                 "spec": {
                     "selector": { "matchLabels": { "app": "haproxy-tenant" } },
                     "template": {
                         "metadata": {
                             "labels": { "app": "haproxy-tenant" },
-                            "annotations": annotations,
                         },
                         "spec": {
                             "containers": [{ "name": "haproxy", "image": "haproxy:3" }],
@@ -1558,18 +1614,14 @@ mod tests {
                 }
                 Ok(json_response(locked.configmap()))
             }
-            (Method::PUT, DAEMONSET_PATH) => {
-                let replacement: Value =
-                    serde_json::from_slice(&body).expect("valid DaemonSet replacement");
+            (Method::PATCH, DAEMONSET_PATH) => {
+                // CAP only ever merge-patches the DaemonSet's top-level
+                // annotations (never replaces the object, never touches
+                // spec) - a PUT here must fail the fake loudly.
+                let patch: Value =
+                    serde_json::from_slice(&body).expect("valid DaemonSet merge patch");
                 let mut locked = state.lock().expect("fake Kubernetes state poisoned");
                 locked.daemonset_patch_attempts += 1;
-                let expected_resource_version = replacement
-                    .pointer("/metadata/resourceVersion")
-                    .and_then(Value::as_str);
-                let current_resource_version = locked.daemonset_resource_version.to_string();
-                if expected_resource_version != Some(current_resource_version.as_str()) {
-                    return Ok(conflict_response());
-                }
                 let outcome = locked
                     .daemonset_patch_outcomes
                     .pop_front()
@@ -1577,26 +1629,30 @@ mod tests {
                 if outcome == FakePatchOutcome::FailBeforeApply {
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionReset,
-                        "DaemonSet replacement failed before apply",
+                        "DaemonSet patch failed before apply",
                     ));
                 }
+                assert!(
+                    patch.pointer("/spec").is_none(),
+                    "CAP must never patch the DaemonSet spec"
+                );
                 locked.generation = Some(
-                    replacement
+                    patch
                         .pointer(&format!(
-                            "/spec/template/metadata/annotations/{}",
+                            "/metadata/annotations/{}",
                             HAPROXY_CONFIG_GENERATION_ANNOTATION
                                 .replace('~', "~0")
                                 .replace('/', "~1")
                         ))
                         .and_then(Value::as_str)
-                        .expect("DaemonSet replacement includes the HAProxy generation")
+                        .expect("DaemonSet merge patch includes the HAProxy generation")
                         .to_string(),
                 );
                 locked.daemonset_resource_version += 1;
                 if outcome == FakePatchOutcome::LoseResponseAfterApply {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "DaemonSet replacement response timed out after apply",
+                        "DaemonSet patch response timed out after apply",
                     ));
                 }
                 Ok(json_response(locked.daemonset()))
@@ -1650,18 +1706,14 @@ mod tests {
         let expected = haproxy_config_generation("global\n");
         assert!(daemonset_rollout_status_complete(&ready, &expected));
 
+        // daemonset_config_generation reads the DaemonSet's own metadata,
+        // never the pod template (a stale template annotation of the same
+        // key must not be read as the generation).
         let mut wrong_config = ready.clone();
         wrong_config
-            .spec
-            .as_mut()
-            .unwrap()
-            .template
             .metadata
-            .as_mut()
-            .unwrap()
             .annotations
-            .as_mut()
-            .unwrap()
+            .get_or_insert_default()
             .insert(
                 HAPROXY_CONFIG_GENERATION_ANNOTATION.to_string(),
                 "wrong".to_string(),
@@ -1709,7 +1761,7 @@ mod tests {
             "metadata": {
                 "name": "haproxy-ready",
                 "namespace": "tenant-envoy",
-                "annotations": { HAPROXY_CONFIG_GENERATION_ANNOTATION: expected },
+                "annotations": { HAPROXY_CONFIG_APPLIED_ANNOTATION: expected },
                 "ownerReferences": [{
                     "apiVersion": "apps/v1",
                     "kind": "DaemonSet",
@@ -1721,15 +1773,67 @@ mod tests {
             "status": { "conditions": [{ "type": "Ready", "status": "True" }] },
         }))
         .expect("valid ready HAProxy pod");
-        assert!(daemonset_pods_rollout_complete(
-            &ready,
-            std::slice::from_ref(&ready_pod),
-            &expected,
+        assert!(matches!(
+            daemonset_pods_rollout_complete(&ready, std::slice::from_ref(&ready_pod), &expected,)
+                .expect("ready pods verdict"),
+            DaemonSetPodsRollout::Complete
         ));
+
+        // The old shape must never satisfy the new wait: a pod carrying
+        // only the (legacy) pod-template annotation has no applied stamp.
+        let mut legacy_only = ready_pod.clone();
+        legacy_only.metadata.annotations.as_mut().unwrap().insert(
+            HAPROXY_CONFIG_GENERATION_ANNOTATION.to_string(),
+            expected.clone(),
+        );
+        legacy_only
+            .metadata
+            .annotations
+            .as_mut()
+            .unwrap()
+            .remove(HAPROXY_CONFIG_APPLIED_ANNOTATION);
+        assert!(matches!(
+            daemonset_pods_rollout_complete(&ready, std::slice::from_ref(&legacy_only), &expected)
+                .expect("legacy-only pods verdict"),
+            DaemonSetPodsRollout::Incomplete
+        ));
+
+        // A reload-error marker fails fast with the marker text instead of
+        // polling to the timeout: the watcher already tried and the master
+        // rejected the config (the applied stamp stays at the old value).
+        let mut reload_failed = ready_pod.clone();
+        reload_failed.metadata.name = Some("haproxy-reload-failed".to_string());
+        let marker =
+            "[ALERT] 123/5678 (54321) : config : parsing [haproxy.cfg:13] : unknown keyword";
+        {
+            let annotations = reload_failed.metadata.annotations.as_mut().unwrap();
+            annotations.insert(
+                HAPROXY_CONFIG_APPLIED_ANNOTATION.to_string(),
+                "old".to_string(),
+            );
+            annotations.insert(
+                HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION.to_string(),
+                marker.to_string(),
+            );
+        }
+        let error = daemonset_pods_rollout_complete(
+            &ready,
+            std::slice::from_ref(&reload_failed),
+            &expected,
+        )
+        .expect_err("reload-error marker fails fast");
+        match error {
+            EdgeRouteError::GenerationNotApplied { actual, .. } => {
+                let actual = actual.expect("per-pod summary");
+                assert!(actual.contains("haproxy-reload-failed"), "{actual}");
+                assert!(actual.contains(marker), "{actual}");
+            }
+            error => panic!("expected GenerationNotApplied, got {error:?}"),
+        }
 
         let mut old_ready = ready_pod.clone();
         old_ready.metadata.annotations.as_mut().unwrap().insert(
-            HAPROXY_CONFIG_GENERATION_ANNOTATION.to_string(),
+            HAPROXY_CONFIG_APPLIED_ANNOTATION.to_string(),
             "old".to_string(),
         );
         let mut updated_unready = ready_pod;
@@ -1742,10 +1846,10 @@ mod tests {
             .as_mut()
             .unwrap()[0]
             .status = "False".to_string();
-        assert!(!daemonset_pods_rollout_complete(
-            &ready,
-            &[old_ready, updated_unready],
-            &expected,
+        assert!(matches!(
+            daemonset_pods_rollout_complete(&ready, &[old_ready, updated_unready], &expected)
+                .expect("mixed pods verdict"),
+            DaemonSetPodsRollout::Incomplete
         ));
     }
 
