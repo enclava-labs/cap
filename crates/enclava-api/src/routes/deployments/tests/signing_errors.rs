@@ -3,6 +3,8 @@
 //! in the api log, with the signing service's own refusal text for
 //! Upstream responses.
 
+use ed25519_dalek::Signer;
+
 use super::signing_error_response;
 use crate::signing_service::SigningServiceError;
 use axum::http::StatusCode;
@@ -52,16 +54,25 @@ fn signing_service_5xx_responses_log_the_refusal_body() {
     // into 409 idempotency_recovery_required. The WARN is the only place
     // the service's refusal body survives.
     let (logs, _guard) = captured_warn_logs();
-    let (status, body) = signing_error_response(SigningServiceError::Upstream {
-        status: reqwest::StatusCode::BAD_REQUEST,
-        body: "descriptor signature verification failed: ed25519 signature".to_string(),
-    });
+    let (status, body) = signing_error_response(
+        SigningServiceError::Upstream {
+            status: reqwest::StatusCode::BAD_REQUEST,
+            body: "descriptor signature verification failed: ed25519 signature".to_string(),
+        },
+        Some("01978a2e-6f0c-7f1a-9b2d-3c8e4a5b6c7d"),
+    );
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(body.0["error"], "signing_service_unavailable");
     let text = captured_warn_text(&logs);
     assert!(
         text.contains("signing_service_unavailable"),
         "the code is logged: {text}"
+    );
+    // cap#426 follow-up: the WARN names the operation id so the refusal
+    // can be matched to the receipt a masked 5xx becomes.
+    assert!(
+        text.contains("operation_id=\"01978a2e-6f0c-7f1a-9b2d-3c8e4a5b6c7d\""),
+        "the operation id is on the line: {text}"
     );
     assert!(
         text.contains("descriptor signature verification failed"),
@@ -82,10 +93,13 @@ fn upstream_4xx_of_any_shape_logs_the_refusal_body() {
         reqwest::StatusCode::FORBIDDEN,
     ] {
         let (logs, _guard) = captured_warn_logs();
-        let (mapped, _) = signing_error_response(SigningServiceError::Upstream {
-            status,
-            body: "descriptor signature verification failed: ed25519 signature".to_string(),
-        });
+        let (mapped, _) = signing_error_response(
+            SigningServiceError::Upstream {
+                status,
+                body: "descriptor signature verification failed: ed25519 signature".to_string(),
+            },
+            Some("01978a2e-6f0c-7f1a-9b2d-3c8e4a5b6c7d"),
+        );
         assert_eq!(mapped, StatusCode::BAD_GATEWAY);
         assert!(
             captured_warn_text(&logs).contains("descriptor signature verification failed"),
@@ -104,7 +118,7 @@ fn signing_service_database_and_serialization_errors_log_too() {
         ),
     ] {
         let (logs, _guard) = captured_warn_logs();
-        let (status, _) = signing_error_response(error);
+        let (status, _) = signing_error_response(error, None);
         assert!(status.is_server_error());
         assert!(
             !captured_warn_text(&logs).is_empty(),
@@ -122,11 +136,171 @@ fn typed_4xx_signing_errors_do_not_log() {
         SigningServiceError::InvalidSignature,
     ] {
         let (logs, _guard) = captured_warn_logs();
-        let (status, _) = signing_error_response(error);
+        let (status, _) = signing_error_response(error, None);
         assert!(!status.is_server_error());
         assert!(
             captured_warn_text(&logs).is_empty(),
             "4xx signing errors stay unlogged"
         );
     }
+}
+
+#[test]
+fn signing_refusal_warn_marks_non_idempotent_callers_none() {
+    // The rule for sites with no idempotency lease in scope (the hosted
+    // policy preflight, the generic/rollback/unlock/orgs routes): the
+    // field is the stable `none`, never omitted, so the line's shape does
+    // not depend on the caller.
+    let (logs, _guard) = captured_warn_logs();
+    let (status, _) = signing_error_response(
+        SigningServiceError::Upstream {
+            status: reqwest::StatusCode::BAD_GATEWAY,
+            body: "internal signing service error".to_string(),
+        },
+        None,
+    );
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let text = captured_warn_text(&logs);
+    assert!(text.contains("operation_id=\"none\""), "{text}");
+}
+
+/// cap#426 follow-up: the shared helper threads its operation id onto the
+/// WARN. The artifacts are signature-valid (decode_optional_blobs verifies
+/// both envelopes), so the refusal comes from the keyring database lookup
+/// against a lazy pool that has no server — a database_error 5xx, exactly
+/// the class the idempotency layer masks into a 409 receipt.
+#[tokio::test]
+async fn resolve_helper_threads_the_operation_id_onto_the_warn() {
+    let deployer_key = ed25519_dalek::SigningKey::from_bytes(&[0x09; 32]);
+    let owner_key = ed25519_dalek::SigningKey::from_bytes(&[0x0b; 32]);
+    let descriptor = serde_json::json!({
+        "schema_version": "v1",
+        "org_id": "11111111-1111-1111-1111-111111111111",
+        "org_slug": "8f346820",
+        "app_id": "22222222-2222-2222-2222-222222222222",
+        "app_name": "warn-app",
+        "deploy_id": "33333333-3333-3333-3333-333333333333",
+        "created_at": "2026-11-29T08:00:00Z",
+        "nonce": "01".repeat(32),
+        "app_domain": "warn-app.8f346820.enclava.dev",
+        "tee_domain": "warn-app.8f346820.tee.enclava.dev",
+        "custom_domains": [],
+        "namespace": "cap-demo-org-warn-app",
+        "service_account": "cap-warn-app-sa",
+        "identity_hash": "02".repeat(32),
+        "image_ref": "ghcr.io/acme/warn-app@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "image_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signer_identity": {"subject": "https://github.com/acme/warn-app", "issuer": "https://token.actions.githubusercontent.com"},
+        "oci_runtime_spec": {
+            "command": ["/usr/local/bin/enclava-wait-exec"],
+            "args": ["/usr/local/bin/app"],
+            "env": [],
+            "ports": [{"container_port": 8080, "protocol": "TCP"}],
+            "mounts": [],
+            "capabilities": {"add": [], "drop": []},
+            "security_context": {
+                "run_as_user": 1000,
+                "run_as_group": 1000,
+                "read_only_root_fs": true,
+                "allow_privilege_escalation": false,
+                "privileged": false
+            },
+            "resources": {"requests": [], "limits": []}
+        },
+        "sidecars": {
+            "attestation_proxy_digest": format!("sha256:{}", "11".repeat(32)),
+            "caddy_digest": format!("sha256:{}", "22".repeat(32))
+        },
+        "api_signing_pubkey": "test-api-signing-pubkey",
+        "expected_firmware_measurement": "03".repeat(32),
+        "expected_runtime_class": "kata-qemu-snp",
+        "kbs_resource_path": "default/cap-demo-org-warn-app-owner/seed-encrypted",
+        "unlock_mode": "password",
+        "policy_template_id": "enclava-kbs-policy-v1",
+        "policy_template_sha256": "04".repeat(32),
+        "platform_release_version": "cap-test",
+        "expected_agent_policy_hash": "05".repeat(32),
+        "expected_cc_init_data_hash": "06".repeat(32),
+        "expected_kbs_policy_hash": "07".repeat(32)
+    });
+    let descriptor_typed: enclava_common::descriptor::DeploymentDescriptor =
+        serde_json::from_value(descriptor.clone()).expect("descriptor fixture");
+    let keyring = crate::signing_service::TestOrgKeyring {
+        org_id: uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
+        version: 1,
+        members: vec![
+            crate::signing_service::TestKeyringMember {
+                user_id: uuid::Uuid::new_v4(),
+                pubkey: deployer_key.verifying_key().to_bytes(),
+                role: crate::signing_service::TestKeyringRole::Deployer,
+                added_at: chrono::Utc::now(),
+            },
+            crate::signing_service::TestKeyringMember {
+                user_id: uuid::Uuid::new_v4(),
+                pubkey: owner_key.verifying_key().to_bytes(),
+                role: crate::signing_service::TestKeyringRole::Owner,
+                added_at: chrono::Utc::now(),
+            },
+        ],
+        updated_at: chrono::Utc::now(),
+    };
+    let descriptor_blob = serde_json::json!({
+        "descriptor": descriptor,
+        "signature": hex::encode(
+            deployer_key
+                .sign(&enclava_common::descriptor::descriptor_canonical_bytes(
+                    &descriptor_typed
+                ))
+                .to_bytes()
+        ),
+        "signing_key_id": "test-deployer-key",
+        "signing_pubkey": hex::encode(deployer_key.verifying_key().to_bytes()),
+    })
+    .to_string();
+    let keyring_blob = serde_json::json!({
+        "keyring": serde_json::to_value(&keyring).expect("keyring fixture"),
+        "signature": hex::encode(
+            owner_key
+                .sign(&crate::signing_service::canonical_keyring_bytes_test(&keyring))
+                .to_bytes()
+        ),
+        "signing_pubkey": hex::encode(owner_key.verifying_key().to_bytes()),
+    })
+    .to_string();
+    let artifacts =
+        crate::signing_service::decode_optional_blobs(Some(descriptor_blob), Some(keyring_blob))
+            .expect("decode test signing artifacts")
+            .expect("test signing artifacts present");
+
+    // Deterministic 5xx on every machine, without opening a connection or
+    // depending on any port: the closed-pool fixture from the deployment
+    // jobs tests (both the keyring lookup and any state.db read fail fast).
+    let unavailable = sqlx::PgPool::connect_lazy("postgresql://unused.invalid/test").unwrap();
+    unavailable.close().await;
+    let mut state = crate::test_support::lazy_state();
+    state.db = unavailable;
+
+    let (logs, _guard) = captured_warn_logs();
+    let result = super::resolve_signed_policy_artifact(
+        &state,
+        &artifacts,
+        None,
+        None,
+        None,
+        Some("01978a2e-6f0c-7f1a-9b2d-3c8e4a5b6c7d"),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "the closed pool makes the keyring lookup a database_error 5xx"
+    );
+    let text = captured_warn_text(&logs);
+    assert!(
+        text.contains("operation_id=\"01978a2e-6f0c-7f1a-9b2d-3c8e4a5b6c7d\""),
+        "the helper threads the operation id onto the WARN: {text}"
+    );
+    assert!(
+        text.contains("code=\"database_error\""),
+        "the refusal is the database_error 5xx: {text}"
+    );
 }
