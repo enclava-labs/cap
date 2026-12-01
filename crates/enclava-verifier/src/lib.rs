@@ -45,7 +45,7 @@ pub use result::{
 use sha2::{Digest, Sha256};
 #[cfg(feature = "fuzzing")]
 pub use sigstore::verify_inclusion_proof_for_fuzzing;
-pub use sigstore::{SigstoreError, verify_sigstore_and_provenance};
+pub use sigstore::{SigstoreError, rfc6962_inclusion_root, verify_sigstore_and_provenance};
 pub use snp::{SNP_REPORT_BYTES, SnpReport, SnpReportError, parse_snp_report};
 pub use supply_chain::{SupplyChainError, verify_portable_material};
 
@@ -133,37 +133,42 @@ pub fn verify(
     };
 
     if let (Some(bundle), Some(policy)) = (bundle.as_ref(), policy.as_ref()) {
-        verify_evidence(bundle, policy, &context, &mut checks, &mut warnings);
-        for required in &policy.required_checks {
-            if !checks.iter().any(|check| &check.id == required) {
-                checks.push(CheckResult {
-                    id: required.clone(),
-                    outcome: CheckOutcome::Fail,
-                    observed: None,
-                    expected: Some("supported verifier check".into()),
-                    reason_code: "UNSUPPORTED_REQUIRED_CHECK".into(),
-                });
-            }
-        }
+        verify_evidence(bundle, policy, &context, &mut checks, &mut warnings, None);
+        push_unsupported_required_checks(policy, &mut checks);
     }
 
-    // A required check only counts as satisfied by an explicit Pass. A
-    // Skipped required check (e.g. `transport.tls_channel_spki` when the
-    // appraiser cannot observe the live channel) must degrade the verdict to
-    // Fail, not Inconclusive: the policy demanded evidence the verifier did
-    // not produce. Inconclusive remains reserved for the diagnostic case
-    // where no policy was supplied at all and nothing can be appraised.
+    let verdict = finalize_verdict(policy.as_ref(), &checks);
+    AppraisalResult {
+        verdict,
+        bundle_sha256,
+        policy_sha256,
+        target_origin: context.expected_target_origin,
+        challenge_nonce,
+        verified_at: context.now_unix_seconds,
+        verifier_version: env!("CARGO_PKG_VERSION").into(),
+        checks,
+        warnings,
+    }
+}
+
+/// A required check only counts as satisfied by an explicit Pass. A
+/// Skipped required check (e.g. `transport.tls_channel_spki` when the
+/// appraiser cannot observe the live channel) must degrade the verdict to
+/// Fail, not Inconclusive: the policy demanded evidence the verifier did
+/// not produce. Inconclusive remains reserved for the diagnostic case
+/// where no policy was supplied at all and nothing can be appraised.
+fn finalize_verdict(policy: Option<&policy::TrustPolicy>, checks: &[CheckResult]) -> Verdict {
     let required_check_satisfied = |id: &str| {
         checks
             .iter()
             .any(|check| check.id == id && check.outcome == CheckOutcome::Pass)
     };
-    let verdict = if checks
+    if checks
         .iter()
         .any(|check| check.outcome == CheckOutcome::Fail)
     {
         Verdict::Fail
-    } else if let Some(policy) = policy.as_ref()
+    } else if let Some(policy) = policy
         && policy
             .required_checks
             .iter()
@@ -179,7 +184,246 @@ pub fn verify(
         Verdict::Fail
     } else {
         Verdict::Inconclusive
+    }
+}
+
+fn push_unsupported_required_checks(policy: &policy::TrustPolicy, checks: &mut Vec<CheckResult>) {
+    for required in &policy.required_checks {
+        if !checks.iter().any(|check| &check.id == required) {
+            checks.push(CheckResult {
+                id: required.clone(),
+                outcome: CheckOutcome::Fail,
+                observed: None,
+                expected: Some("supported verifier check".into()),
+                reason_code: "UNSUPPORTED_REQUIRED_CHECK".into(),
+            });
+        }
+    }
+}
+
+/// The v2 nonce-tree proof handed to the evidence checks: the leaf
+/// position and audit path from the 13-field response. `None` is the v1
+/// arm — the v1 report-data binding, unchanged.
+struct NonceProofView<'a> {
+    tree_size: u64,
+    leaf_index: u64,
+    inclusion_path: &'a [[u8; 32]],
+}
+
+/// The three content-addressed blobs a v2 verification fetches from the
+/// proxy's material route (`/.well-known/confidential/proof-material/`).
+/// The caller owns the fetching (I/O-free core); each blob is checked
+/// against its digest from the 13-field response before any v1 check
+/// runs on the reassembled fields.
+#[derive(Clone, Copy, Debug)]
+pub struct ProofMaterial<'a> {
+    pub tls_leaf_der: &'a [u8],
+    pub amd_endorsements: &'a [u8],
+    pub static_material: &'a [u8],
+}
+
+/// The dispatch helper for verifiers that receive raw bundle bytes with
+/// no media type (the appraiser): 14 records parse as v1, 13 as v2.
+/// Neither parser accepts the other's shape, so the dispatch is total.
+#[derive(Debug)]
+pub enum ParsedBundle<'a> {
+    V1(ProofBundle<'a>),
+    V2(ProofBundleV2<'a>),
+}
+
+pub fn parse_bundle(bytes: &[u8]) -> Result<ParsedBundle<'_>, BundleError> {
+    match parse_proof_bundle(bytes) {
+        Ok(bundle) => Ok(ParsedBundle::V1(bundle)),
+        Err(BundleError::FieldCount {
+            expected: 14,
+            actual: 13,
+        }) => parse_proof_bundle_v2(bytes).map(ParsedBundle::V2),
+        Err(error) => Err(error),
+    }
+}
+
+/// Proof bundle v2 verification (cap#459). The response bytes carry the
+/// quote-specific fields and the three material digests; `material` is
+/// the fetched blobs. After the digest checks, the fields are
+/// reassembled into the v1 shape and EVERY other v1 check runs
+/// unchanged — the SNP report signature, the AMD chain, revocation,
+/// measurement, TCB, guest policy, artifacts, supply chain — with the
+/// report-data binding replaced by the v2 construction: the transcript
+/// hash (v1 bytes, unchanged) is leaf-hashed and walked through the
+/// audit path, and the derived root is bound through the
+/// `enclava-tee-report-data-v2` CE-v1 purpose inside the quote.
+///
+/// `bundle_sha256` in the result is SHA-256 of the v2 RESPONSE bytes,
+/// which commit to the three blobs by hash.
+pub fn verify_v2(
+    bundle_v2_bytes: &[u8],
+    material: ProofMaterial<'_>,
+    policy_bytes: &[u8],
+    context: VerificationContext,
+) -> AppraisalResult {
+    let bundle_sha256 = hex::encode(Sha256::digest(bundle_v2_bytes));
+    let policy_sha256 = hex::encode(Sha256::digest(policy_bytes));
+    let challenge_nonce = hex::encode(context.challenge_nonce);
+    let mut checks = Vec::new();
+    let mut warnings = Vec::new();
+
+    let v2 = match parse_proof_bundle_v2(bundle_v2_bytes) {
+        Ok(bundle) => {
+            checks.push(CheckResult {
+                id: "bundle.structure".into(),
+                outcome: CheckOutcome::Pass,
+                observed: Some("enclava-proof-bundle-v2".into()),
+                expected: Some("enclava-proof-bundle-v2".into()),
+                reason_code: "OK".into(),
+            });
+            Some(bundle)
+        }
+        Err(error) => {
+            checks.push(CheckResult {
+                id: "bundle.structure".into(),
+                outcome: CheckOutcome::Fail,
+                observed: None,
+                expected: Some("enclava-proof-bundle-v2".into()),
+                reason_code: "MALFORMED_BUNDLE".into(),
+            });
+            warnings.push(error.to_string());
+            None
+        }
     };
+
+    // The three blobs are verified against their digests, then decoded;
+    // on any material failure the evidence checks are skipped exactly
+    // as a v1 parse failure skips them.
+    let material_ok = v2.as_ref().is_some_and(|bundle| {
+        let digests = [
+            (
+                "material.tls_leaf_sha256",
+                &bundle.tls_leaf_sha256,
+                material.tls_leaf_der,
+            ),
+            (
+                "material.amd_endorsements_sha256",
+                &bundle.amd_endorsements_sha256,
+                material.amd_endorsements,
+            ),
+            (
+                "material.static_material_sha256",
+                &bundle.static_material_sha256,
+                material.static_material,
+            ),
+        ];
+        for (id, expected, blob) in digests {
+            let actual: [u8; 32] = Sha256::digest(blob).into();
+            checks.push(equality_check(
+                id,
+                &actual == expected,
+                hex::encode(actual),
+                hex::encode(expected),
+                "MATERIAL_DIGEST_MISMATCH",
+            ));
+        }
+        checks
+            .iter()
+            .all(|check| !check.id.starts_with("material.") || check.outcome == CheckOutcome::Pass)
+    });
+    let static_material = match (material_ok, v2.as_ref()) {
+        (true, Some(_)) => match parse_static_material(material.static_material) {
+            Ok(decoded) => {
+                checks.push(simple_check(
+                    "material.static_material_structure",
+                    true,
+                    "MATERIAL_MALFORMED",
+                ));
+                Some(decoded)
+            }
+            Err(error) => {
+                checks.push(simple_check(
+                    "material.static_material_structure",
+                    false,
+                    "MATERIAL_MALFORMED",
+                ));
+                warnings.push(error.to_string());
+                None
+            }
+        },
+        _ => None,
+    };
+
+    if let Some(bundle) = v2.as_ref() {
+        checks.push(equality_check(
+            "binding.challenge_nonce",
+            bundle.challenge_nonce == context.challenge_nonce,
+            hex::encode(bundle.challenge_nonce),
+            challenge_nonce.clone(),
+            "NONCE_MISMATCH",
+        ));
+        checks.push(equality_check(
+            "binding.target_origin",
+            origins_equivalent(bundle.target_origin, &context.expected_target_origin),
+            bundle.target_origin.into(),
+            context.expected_target_origin.clone(),
+            "TARGET_ORIGIN_MISMATCH",
+        ));
+    }
+
+    let policy = if policy_bytes.is_empty() {
+        warnings.push("NO_POLICY_SUPPLIED".into());
+        None
+    } else if let Some(policy) = policy::TrustPolicy::parse(policy_bytes) {
+        checks.push(CheckResult {
+            id: "policy.structure".into(),
+            outcome: CheckOutcome::Pass,
+            observed: Some("enclava-trust-policy-v1".into()),
+            expected: Some("enclava-trust-policy-v1".into()),
+            reason_code: "OK".into(),
+        });
+        Some(policy)
+    } else {
+        checks.push(CheckResult {
+            id: "policy.structure".into(),
+            outcome: CheckOutcome::Fail,
+            observed: None,
+            expected: Some("enclava-trust-policy-v1".into()),
+            reason_code: "MALFORMED_POLICY".into(),
+        });
+        None
+    };
+
+    if let (Some(v2), Some(static_material), Some(policy)) =
+        (v2.as_ref(), static_material.as_ref(), policy.as_ref())
+    {
+        // The reassembled v1 field set: every v1 check below runs on
+        // exactly the values a v1 bundle would have carried.
+        let reassembled = ProofBundle {
+            target_origin: v2.target_origin,
+            challenge_nonce: v2.challenge_nonce,
+            created_at_unix_seconds: v2.created_at_unix_seconds,
+            snp_report: v2.snp_report,
+            tls_leaf_der: material.tls_leaf_der,
+            proxy_receipt_public_key: v2.proxy_receipt_public_key,
+            amd_endorsements: material.amd_endorsements,
+            cc_init_data_toml: static_material.cc_init_data_toml,
+            workload_artifacts_json: static_material.workload_artifacts_json,
+            trustee_policy_json: static_material.trustee_policy_json,
+            sigstore_material: static_material.sigstore_material,
+            provenance_oci_material: static_material.provenance_oci_material,
+        };
+        verify_evidence(
+            &reassembled,
+            policy,
+            &context,
+            &mut checks,
+            &mut warnings,
+            Some(NonceProofView {
+                tree_size: v2.nonce_tree_size,
+                leaf_index: v2.nonce_leaf_index,
+                inclusion_path: &v2.nonce_inclusion_path,
+            }),
+        );
+        push_unsupported_required_checks(policy, &mut checks);
+    }
+
+    let verdict = finalize_verdict(policy.as_ref(), &checks);
     AppraisalResult {
         verdict,
         bundle_sha256,
@@ -199,6 +443,7 @@ fn verify_evidence(
     context: &VerificationContext,
     checks: &mut Vec<CheckResult>,
     warnings: &mut Vec<String>,
+    nonce_proof: Option<NonceProofView<'_>>,
 ) {
     let report = parse_snp_report(bundle.snp_report);
     checks.push(simple_check(
@@ -287,17 +532,64 @@ fn verify_evidence(
             "SNP_POLICY_REJECTED",
         ));
         if let Ok(leaf_spki) = leaf_spki {
-            checks.push(simple_check(
-                "binding.report_data",
-                report_data_matches(
-                    report,
-                    bundle.target_origin,
-                    &bundle.challenge_nonce,
-                    &leaf_spki,
-                    bundle.proxy_receipt_public_key,
-                ),
-                "REPORT_DATA_MISMATCH",
-            ));
+            // v1: the single-quote binding, byte-identical to the
+            // pre-v2 verifier. v2: walk the nonce tree from THIS
+            // client's transcript hash, then bind the derived root
+            // through the v2 CE-v1 purpose inside the quote's
+            // report_data (cap#459).
+            match nonce_proof {
+                None => {
+                    checks.push(simple_check(
+                        "binding.report_data",
+                        report_data_matches(
+                            report,
+                            bundle.target_origin,
+                            &bundle.challenge_nonce,
+                            &leaf_spki,
+                            bundle.proxy_receipt_public_key,
+                        ),
+                        "REPORT_DATA_MISMATCH",
+                    ));
+                }
+                Some(proof) => {
+                    let inclusion_root = tee_tls_transcript_hash(
+                        bundle.target_origin,
+                        &bundle.challenge_nonce,
+                        &leaf_spki,
+                    )
+                    .ok()
+                    .map(|transcript| {
+                        let leaf = nonce_merkle_leaf_hash(&transcript);
+                        rfc6962_inclusion_root(
+                            &leaf,
+                            proof.leaf_index,
+                            proof.tree_size,
+                            proof.inclusion_path,
+                        )
+                    })
+                    .flatten();
+                    checks.push(simple_check(
+                        "binding.nonce_inclusion",
+                        inclusion_root.is_some(),
+                        "NONCE_INCLUSION_INVALID",
+                    ));
+                    let receipt_pubkey_sha256: [u8; 32] =
+                        Sha256::digest(bundle.proxy_receipt_public_key).into();
+                    let matches = inclusion_root.is_some_and(|root| {
+                        report_data_matches_v2(
+                            report,
+                            &receipt_pubkey_sha256,
+                            proof.tree_size,
+                            &root,
+                        )
+                    });
+                    checks.push(simple_check(
+                        "binding.report_data",
+                        matches,
+                        "REPORT_DATA_MISMATCH",
+                    ));
+                }
+            }
             match context.observed_channel_spki_sha256 {
                 Some(observed) => checks.push(equality_check(
                     "transport.tls_channel_spki",
@@ -667,7 +959,9 @@ fn equality_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use enclava_common::canonical::ce_v1_bytes;
+    use sha2::Digest as _;
 
     fn bundle(nonce: &[u8; 32]) -> Vec<u8> {
         ce_v1_bytes(&[
@@ -794,6 +1088,391 @@ mod tests {
         assert!(result.checks.iter().any(|check| {
             check.id == "binding.target_origin" && check.reason_code == "TARGET_ORIGIN_MISMATCH"
         }));
+    }
+
+    // ---- cap#459 piece 3: the v2 path ----
+
+    fn live_fixture() -> Vec<u8> {
+        let encoded: Vec<u8> = include_str!("../tests/fixtures/prove-it-live.bundle.b64")
+            .bytes()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &encoded)
+            .expect("fixture decodes")
+    }
+
+    fn fixture_policy() -> Vec<u8> {
+        include_str!("../tests/fixtures/prove-it-live.policy.json")
+            .as_bytes()
+            .to_vec()
+    }
+
+    /// The v2 twin of the live fixture: the same material, a nonce tree
+    /// of `leaves` transcript hashes with the fixture's leaf at
+    /// `fixture_index`, and a report whose report_data is the fixture's
+    /// REAL v1 bytes (the quote cannot be re-signed in a test).
+    fn v2_fixture_twin(
+        leaves: usize,
+        fixture_index: usize,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let fixture_bytes = live_fixture();
+        let fixture = parse_proof_bundle(&fixture_bytes).unwrap();
+        let leaf_spki = tls_leaf_spki_sha256(fixture.tls_leaf_der).unwrap();
+        let transcript =
+            tee_tls_transcript_hash(fixture.target_origin, &fixture.challenge_nonce, &leaf_spki)
+                .unwrap();
+        let fixture_leaf = nonce_merkle_leaf_hash(&transcript);
+        // Extra leaves: arbitrary distinct transcript-shaped hashes.
+        let other_leaves: Vec<[u8; 32]> = (1..leaves)
+            .map(|i| {
+                let t = Sha256::new().chain_update(i.to_le_bytes()).finalize();
+                nonce_merkle_leaf_hash(t.as_ref())
+            })
+            .collect();
+
+        // Reference RFC 6962 tree over the leaves, fixture at
+        // fixture_index, and the audit path for that index.
+        let mut tree: Vec<[u8; 32]> = Vec::with_capacity(leaves);
+        for (i, leaf) in std::iter::once(fixture_leaf)
+            .chain(other_leaves.iter().copied())
+            .enumerate()
+        {
+            tree.insert(if i == fixture_index { fixture_index } else { i }, leaf);
+        }
+        // (The insert above is an identity permutation; written out for
+        // clarity: tree[fixture_index] = fixture_leaf, others in order.)
+        fn mth(tree: &[[u8; 32]], start: usize, end: usize) -> [u8; 32] {
+            if end - start == 1 {
+                return tree[start];
+            }
+            let mut k = 1;
+            while k * 2 < end - start {
+                k *= 2;
+            }
+            let left = mth(tree, start, start + k);
+            let right = mth(tree, start + k, end);
+            Sha256::new()
+                .chain_update([1])
+                .chain_update(left)
+                .chain_update(right)
+                .finalize()
+                .into()
+        }
+        fn path_for(
+            tree: &[[u8; 32]],
+            start: usize,
+            end: usize,
+            index: usize,
+            path: &mut Vec<[u8; 32]>,
+        ) {
+            if end - start == 1 {
+                return;
+            }
+            let mut k = 1;
+            while k * 2 < end - start {
+                k *= 2;
+            }
+            if index < start + k {
+                path_for(tree, start, start + k, index, path);
+                path.push(mth(tree, start + k, end));
+            } else {
+                path_for(tree, start + k, end, index, path);
+                path.push(mth(tree, start, start + k));
+            }
+        }
+        let mut path = Vec::new();
+        path_for(&tree, 0, leaves, fixture_index, &mut path);
+
+        let static_material = ce_v1_bytes(&[
+            ("cc_init_data_toml", fixture.cc_init_data_toml),
+            ("workload_artifacts_json", fixture.workload_artifacts_json),
+            ("trustee_policy_json", fixture.trustee_policy_json),
+            ("sigstore_material", fixture.sigstore_material),
+            ("provenance_oci_material", fixture.provenance_oci_material),
+        ]);
+        let tls_leaf_der = fixture.tls_leaf_der.to_vec();
+        let amd_endorsements = fixture.amd_endorsements.to_vec();
+        let v2_bytes = ce_v1_bytes(&[
+            ("purpose", b"enclava-proof-bundle"),
+            ("schema_version", b"2"),
+            ("target_origin", fixture.target_origin.as_bytes()),
+            ("challenge_nonce", &fixture.challenge_nonce),
+            (
+                "created_at_unix_seconds",
+                fixture.created_at_unix_seconds.to_string().as_bytes(),
+            ),
+            ("snp_report", fixture.snp_report),
+            ("nonce_tree_size", leaves.to_string().as_bytes()),
+            ("nonce_leaf_index", fixture_index.to_string().as_bytes()),
+            ("nonce_inclusion_path", path.concat().as_slice()),
+            ("proxy_receipt_public_key", fixture.proxy_receipt_public_key),
+            ("tls_leaf_sha256", Sha256::digest(&tls_leaf_der).as_slice()),
+            (
+                "amd_endorsements_sha256",
+                Sha256::digest(&amd_endorsements).as_slice(),
+            ),
+            (
+                "static_material_sha256",
+                Sha256::digest(&static_material).as_slice(),
+            ),
+        ]);
+        (v2_bytes, tls_leaf_der, amd_endorsements, static_material)
+    }
+
+    #[test]
+    fn verify_v2_runs_every_v1_check_on_the_reassembled_fields() {
+        // Control: the live fixture passes v1 end to end.
+        let fixture_bytes = live_fixture();
+        let fixture = parse_proof_bundle(&fixture_bytes).unwrap();
+        let control = verify(
+            &fixture_bytes,
+            &fixture_policy(),
+            VerificationContext {
+                challenge_nonce: fixture.challenge_nonce,
+                expected_target_origin: fixture.target_origin.to_owned(),
+                now_unix_seconds: fixture.created_at_unix_seconds,
+                observed_channel_spki_sha256: None,
+            },
+        );
+        assert_eq!(control.verdict, Verdict::Pass);
+
+        // The v2 twin, one-leaf tree: same material, the fixture's
+        // report (whose report_data is the REAL v1 binding — a quote
+        // cannot be re-signed in a test, so the v2 report-data check
+        // fails and everything else must pass unchanged).
+        let (v2_bytes, tls_leaf_der, amd_endorsements, static_material) = v2_fixture_twin(1, 0);
+        let result = verify_v2(
+            &v2_bytes,
+            ProofMaterial {
+                tls_leaf_der: &tls_leaf_der,
+                amd_endorsements: &amd_endorsements,
+                static_material: &static_material,
+            },
+            &fixture_policy(),
+            VerificationContext {
+                challenge_nonce: fixture.challenge_nonce,
+                expected_target_origin: fixture.target_origin.to_owned(),
+                now_unix_seconds: fixture.created_at_unix_seconds,
+                observed_channel_spki_sha256: None,
+            },
+        );
+
+        // bundle_sha256 commits to the v2 RESPONSE bytes.
+        assert_eq!(result.bundle_sha256, hex::encode(Sha256::digest(&v2_bytes)));
+
+        let outcome = |id: &str| {
+            result
+                .checks
+                .iter()
+                .find(|check| check.id == id)
+                .map(|check| (check.outcome, check.reason_code.as_str()))
+        };
+        // The v2-specific checks.
+        assert_eq!(
+            outcome("bundle.structure"),
+            Some((CheckOutcome::Pass, "OK"))
+        );
+        assert_eq!(
+            outcome("material.tls_leaf_sha256"),
+            Some((CheckOutcome::Pass, "OK"))
+        );
+        assert_eq!(
+            outcome("material.amd_endorsements_sha256"),
+            Some((CheckOutcome::Pass, "OK"))
+        );
+        assert_eq!(
+            outcome("material.static_material_sha256"),
+            Some((CheckOutcome::Pass, "OK"))
+        );
+        assert_eq!(
+            outcome("material.static_material_structure"),
+            Some((CheckOutcome::Pass, "OK"))
+        );
+        assert_eq!(
+            outcome("binding.nonce_inclusion"),
+            Some((CheckOutcome::Pass, "OK"))
+        );
+        assert_eq!(
+            outcome("binding.report_data"),
+            Some((CheckOutcome::Fail, "REPORT_DATA_MISMATCH"))
+        );
+        // Every other v1 check keeps its v1 control outcome, byte for
+        // byte, on the reassembled fields.
+        for control_check in &control.checks {
+            if control_check.id == "binding.report_data" {
+                continue;
+            }
+            let twin = outcome(&control_check.id)
+                .unwrap_or_else(|| panic!("v2 run lost check {}", control_check.id));
+            assert_eq!(
+                (twin.0, twin.1),
+                (control_check.outcome, control_check.reason_code.as_str()),
+                "check {} changed outcome between v1 and the v2 twin",
+                control_check.id
+            );
+        }
+        assert_eq!(result.verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn verify_v2_walks_a_two_leaf_tree_at_index_one() {
+        let (v2_bytes, tls_leaf_der, amd_endorsements, static_material) = v2_fixture_twin(2, 1);
+        let fixture_bytes = live_fixture();
+        let fixture = parse_proof_bundle(&fixture_bytes).unwrap();
+        let result = verify_v2(
+            &v2_bytes,
+            ProofMaterial {
+                tls_leaf_der: &tls_leaf_der,
+                amd_endorsements: &amd_endorsements,
+                static_material: &static_material,
+            },
+            &fixture_policy(),
+            VerificationContext {
+                challenge_nonce: fixture.challenge_nonce,
+                expected_target_origin: fixture.target_origin.to_owned(),
+                now_unix_seconds: fixture.created_at_unix_seconds,
+                observed_channel_spki_sha256: None,
+            },
+        );
+        let inclusion = result
+            .checks
+            .iter()
+            .find(|check| check.id == "binding.nonce_inclusion")
+            .expect("inclusion check present");
+        // The fixture's leaf at index 1 of 2 walks to the reference
+        // root; only the (unsignable) report_data fails.
+        assert_eq!(inclusion.outcome, CheckOutcome::Pass);
+        let fails: Vec<&str> = result
+            .checks
+            .iter()
+            .filter(|check| check.outcome == CheckOutcome::Fail)
+            .map(|check| check.id.as_str())
+            .collect();
+        assert_eq!(fails, ["binding.report_data"]);
+    }
+
+    #[test]
+    fn verify_v2_rejects_tampered_material_before_any_v1_check() {
+        let (v2_bytes, mut tls_leaf_der, amd_endorsements, static_material) = v2_fixture_twin(1, 0);
+        tls_leaf_der[0] ^= 0xff;
+        let fixture_bytes = live_fixture();
+        let fixture = parse_proof_bundle(&fixture_bytes).unwrap();
+        let result = verify_v2(
+            &v2_bytes,
+            ProofMaterial {
+                tls_leaf_der: &tls_leaf_der,
+                amd_endorsements: &amd_endorsements,
+                static_material: &static_material,
+            },
+            &fixture_policy(),
+            VerificationContext {
+                challenge_nonce: fixture.challenge_nonce,
+                expected_target_origin: fixture.target_origin.to_owned(),
+                now_unix_seconds: fixture.created_at_unix_seconds,
+                observed_channel_spki_sha256: None,
+            },
+        );
+        let digest = result
+            .checks
+            .iter()
+            .find(|check| check.id == "material.tls_leaf_sha256")
+            .expect("digest check present");
+        assert_eq!(
+            (digest.outcome, digest.reason_code.as_str()),
+            (CheckOutcome::Fail, "MATERIAL_DIGEST_MISMATCH")
+        );
+        // A material failure skips the evidence checks exactly as a v1
+        // parse failure does: no AMD, artifact, or supply-chain check
+        // runs on unverified bytes.
+        for id in [
+            "amd.report_structure",
+            "amd.certificate_chain",
+            "binding.nonce_inclusion",
+            "artifacts.signatures",
+        ] {
+            assert!(
+                result.checks.iter().all(|check| check.id != id),
+                "evidence check {id} ran on tampered material"
+            );
+        }
+        assert_eq!(result.verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn verify_v2_rejects_a_shape_invalid_inclusion_path() {
+        // Index 1 of a 3-leaf tree needs a 2-hash path; a 1-hash path
+        // is shape-invalid and must fail the inclusion check.
+        let (mut v2_bytes, tls_leaf_der, amd_endorsements, static_material) = v2_fixture_twin(3, 1);
+        // Rebuild with a 1-hash path: decode, replace, re-encode.
+        let decoded = enclava_common::canonical::ce_v1_decode(&v2_bytes).unwrap();
+        let mut records = decoded
+            .iter()
+            .map(|record| (record.label, record.value))
+            .collect::<Vec<_>>();
+        records[8].1 = &[0x11; 32][..];
+        v2_bytes = ce_v1_bytes(&records);
+        let fixture_bytes = live_fixture();
+        let fixture = parse_proof_bundle(&fixture_bytes).unwrap();
+        let result = verify_v2(
+            &v2_bytes,
+            ProofMaterial {
+                tls_leaf_der: &tls_leaf_der,
+                amd_endorsements: &amd_endorsements,
+                static_material: &static_material,
+            },
+            &fixture_policy(),
+            VerificationContext {
+                challenge_nonce: fixture.challenge_nonce,
+                expected_target_origin: fixture.target_origin.to_owned(),
+                now_unix_seconds: fixture.created_at_unix_seconds,
+                observed_channel_spki_sha256: None,
+            },
+        );
+        let inclusion = result
+            .checks
+            .iter()
+            .find(|check| check.id == "binding.nonce_inclusion")
+            .expect("inclusion check present");
+        assert_eq!(
+            (inclusion.outcome, inclusion.reason_code.as_str()),
+            (CheckOutcome::Fail, "NONCE_INCLUSION_INVALID")
+        );
+        let report_data = result
+            .checks
+            .iter()
+            .find(|check| check.id == "binding.report_data")
+            .expect("report data check present");
+        assert_eq!(
+            (report_data.outcome, report_data.reason_code.as_str()),
+            (CheckOutcome::Fail, "REPORT_DATA_MISMATCH")
+        );
+    }
+
+    #[test]
+    fn parse_bundle_dispatches_on_the_record_count() {
+        assert!(matches!(
+            parse_bundle(&live_fixture()),
+            Ok(ParsedBundle::V1(_))
+        ));
+        let (v2_bytes, _, _, _) = v2_fixture_twin(1, 0);
+        assert!(matches!(parse_bundle(&v2_bytes), Ok(ParsedBundle::V2(_))));
+        // A v1-shaped 13-record bundle parses as neither.
+        let short = ce_v1_bytes(&[
+            ("purpose", b"enclava-proof-bundle"),
+            ("schema_version", b"1"),
+            ("target_origin", b"https://app.example"),
+            ("challenge_nonce", &[7; 32]),
+            ("created_at_unix_seconds", b"1770000000"),
+            ("snp_report", b"report"),
+            ("tls_leaf_der", b"certificate"),
+            ("proxy_receipt_public_key", b"public-key"),
+            ("amd_endorsements", b"endorsements"),
+            ("cc_init_data_toml", b"cc-init"),
+            ("workload_artifacts_json", b"artifacts"),
+            ("trustee_policy_json", b"trustee-policy"),
+            ("sigstore_material", b"sigstore"),
+        ]);
+        assert!(parse_bundle(&short).is_err());
     }
 
     #[test]

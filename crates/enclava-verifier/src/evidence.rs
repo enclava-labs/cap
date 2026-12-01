@@ -115,18 +115,10 @@ pub fn nonce_merkle_leaf_hash(transcript_hash: &[u8; 32]) -> [u8; 32] {
 /// derives it with `crate::rfc6962_inclusion_root` over
 /// `nonce_merkle_leaf_hash(&transcript_hash)`).
 pub fn expected_report_data_v2(
-    target_origin: &str,
-    nonce: &[u8; 32],
-    leaf_spki_sha256: &[u8; 32],
-    receipt_pubkey_sha256: &[u8; 32],
     nonce_tree_size: u64,
     nonce_root: &[u8; 32],
-) -> Result<[u8; 64], EvidenceError> {
-    let url = url::Url::parse(target_origin).map_err(|_| EvidenceError::InvalidEncoding)?;
-    if url.scheme() != "https" || url.host_str().is_none() {
-        return Err(EvidenceError::InvalidEncoding);
-    }
-    canonical_domain(&url)?;
+    receipt_pubkey_sha256: &[u8; 32],
+) -> [u8; 64] {
     let tree_size = nonce_tree_size.to_string();
     let binding_hash = ce_v1_hash(&[
         ("purpose", b"enclava-tee-report-data-v2"),
@@ -135,30 +127,20 @@ pub fn expected_report_data_v2(
         ("receipt_pubkey_sha256", receipt_pubkey_sha256),
     ]);
     let encoded = hex::encode(binding_hash);
-    Ok(encoded
+    encoded
         .as_bytes()
         .try_into()
-        .expect("SHA-256 hex is 64 bytes"))
+        .expect("SHA-256 hex is 64 bytes")
 }
 
 pub fn report_data_matches_v2(
     report: &SnpReport<'_>,
-    target_origin: &str,
-    nonce: &[u8; 32],
-    leaf_spki_sha256: &[u8; 32],
     receipt_pubkey_sha256: &[u8; 32],
     nonce_tree_size: u64,
     nonce_root: &[u8; 32],
 ) -> bool {
-    expected_report_data_v2(
-        target_origin,
-        nonce,
-        leaf_spki_sha256,
-        receipt_pubkey_sha256,
-        nonce_tree_size,
-        nonce_root,
-    )
-    .is_ok_and(|expected| report.report_data == expected)
+    report.report_data
+        == expected_report_data_v2(nonce_tree_size, nonce_root, receipt_pubkey_sha256)
 }
 
 fn canonical_domain(url: &url::Url) -> Result<String, EvidenceError> {
@@ -299,9 +281,7 @@ mod tests {
         // hex(SHA-256(CE-v1[purpose = "enclava-tee-report-data-v2",
         //                    nonce_tree_size = decimal n, nonce_root,
         //                    receipt_pubkey_sha256]))
-        let nonce = [7u8; 32];
-        let spki = [0x11; 32];
-        let root = [0x22; 32];
+        let root = [0x22u8; 32];
         let key = [0x33; 32];
         let expected_binding = ce_v1_hash(&[
             ("purpose", b"enclava-tee-report-data-v2"),
@@ -310,17 +290,10 @@ mod tests {
             ("receipt_pubkey_sha256", &key),
         ]);
         let expected: [u8; 64] = hex::encode(expected_binding).as_bytes().try_into().unwrap();
-        assert_eq!(
-            expected_report_data_v2("https://app.example", &nonce, &spki, &key, 16_384, &root)
-                .unwrap(),
-            expected
-        );
+        assert_eq!(expected_report_data_v2(16_384, &root, &key), expected);
         // The tree size is bound as decimal: 4 and 16,384 differ, and a
         // proof cannot be reinterpreted against a different tree shape.
-        assert_ne!(
-            expected_report_data_v2("https://app.example", &nonce, &spki, &key, 4, &root).unwrap(),
-            expected
-        );
+        assert_ne!(expected_report_data_v2(4, &root, &key), expected);
     }
 
     #[test]
@@ -334,8 +307,7 @@ mod tests {
         let v1 =
             expected_report_data_with_pubkey_sha256("https://app.example", &nonce, &spki, &key)
                 .unwrap();
-        let v2 =
-            expected_report_data_v2("https://app.example", &nonce, &spki, &key, 1, &root).unwrap();
+        let v2 = expected_report_data_v2(1, &root, &key);
         assert_ne!(v1, v2);
         // The purposes differ, so no input pair can make them equal:
         // fixed distinct CE-v1 purpose labels pin the constructions
@@ -346,36 +318,16 @@ mod tests {
     fn v2_report_data_matches_a_report_carrying_the_v2_bytes() {
         // A structurally valid SNP report whose report_data region is
         // the v2 construction (byte comparison is the reader contract).
-        let nonce = [7u8; 32];
-        let spki = [0x11; 32];
-        let key = [0x33; 32];
-        let expected =
-            expected_report_data_v2("https://app.example", &nonce, &spki, &key, 1, &[0x44; 32])
-                .unwrap();
+        let key = [0x33u8; 32];
+        let expected = expected_report_data_v2(1, &[0x44; 32], &key);
         let mismatching = crate::snp::report_with_report_data_for_tests(&[0u8; 64]);
         let report = crate::snp::parse_snp_report(&mismatching).unwrap();
         assert_ne!(report.report_data, expected);
-        assert!(!report_data_matches_v2(
-            &report,
-            "https://app.example",
-            &nonce,
-            &spki,
-            &key,
-            1,
-            &[0x44; 32]
-        ));
+        assert!(!report_data_matches_v2(&report, &key, 1, &[0x44; 32]));
         let matching = crate::snp::report_with_report_data_for_tests(&expected);
         let report = crate::snp::parse_snp_report(&matching).unwrap();
         assert_eq!(report.report_data, expected);
-        assert!(report_data_matches_v2(
-            &report,
-            "https://app.example",
-            &nonce,
-            &spki,
-            &key,
-            1,
-            &[0x44; 32]
-        ));
+        assert!(report_data_matches_v2(&report, &key, 1, &[0x44; 32]));
     }
 
     use base64::Engine as _;
