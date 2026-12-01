@@ -3278,7 +3278,7 @@ mod tests {
         app_name: &str,
         domain: &str,
         idempotency_key: &str,
-        replace: bool,
+        replace: Option<bool>,
     ) -> Result<(StatusCode, serde_json::Value), (StatusCode, serde_json::Value)> {
         crate::routes::internal::verify_paas_domain_challenge(
             crate::routes::internal::InternalAuth {
@@ -3291,7 +3291,12 @@ mod tests {
                 domain.to_string(),
             )),
             paas_verify_headers(idempotency_key, paas_user_id),
-            Json(serde_json::json!({ "replace": replace })),
+            Json(match replace {
+                Some(replace) => serde_json::json!({ "replace": replace }),
+                // The omitted-flag form pins the relay's documented default
+                // (absent means false) that pre-F1 callers rely on.
+                None => serde_json::json!({}),
+            }),
         )
         .await
         .map(|(status, Json(body))| (status, body))
@@ -3340,7 +3345,7 @@ mod tests {
             &app.name,
             domain,
             &idempotency_key,
-            false,
+            None,
         )
         .await;
         let (first_status, first_body) = first.expect_err(
@@ -3372,7 +3377,7 @@ mod tests {
             &app.name,
             domain,
             &idempotency_key,
-            false,
+            None,
         )
         .await;
         let (second_status, second_body) = second
@@ -3426,7 +3431,7 @@ mod tests {
             &app.name,
             domain,
             &idempotency_key,
-            false,
+            None,
         )
         .await;
         let (first_status, first_body) = first.expect_err("the in-progress conflict must 409");
@@ -3449,7 +3454,7 @@ mod tests {
             &app.name,
             domain,
             &idempotency_key,
-            false,
+            None,
         )
         .await;
         let (second_status, second_body) =
@@ -3543,7 +3548,9 @@ mod tests {
             &app.name,
             domain,
             &idempotency_key,
-            false,
+            // Omitted consent: the relay's default for an absent flag is
+            // false, so this drive also pins that default.
+            None,
         )
         .await;
         let (status, body) =
@@ -3571,7 +3578,7 @@ mod tests {
             &app.name,
             domain,
             &idempotency_key,
-            true,
+            Some(true),
         )
         .await;
         let (status, body) = result.expect_err(
@@ -3631,7 +3638,7 @@ mod tests {
             &app.name,
             domain,
             &idempotency_key,
-            false,
+            None,
         )
         .await;
         let (status, body) = result.expect_err("no attestation config is staged");
