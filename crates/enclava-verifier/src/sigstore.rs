@@ -341,6 +341,70 @@ fn verify_transparency_and_fulcio(
     Err(certificate_error.unwrap_or(transparency_error))
 }
 
+/// RFC 6962 inclusion-proof root computation, shared by the Rekor log
+/// verification and the proof-bundle v2 nonce tree (cap#459).
+///
+/// `leaf_hash` is the already-computed RFC 6962 leaf hash — MTH hashes a
+/// leaf as `SHA-256(0x00 || leaf_data)`. The Rekor adapter hashes its
+/// entry body here; the v2 nonce caller hashes the client's v1 transcript
+/// hash (the proxy builds the nonce tree with that same MTH leaf rule, so
+/// each caller owns its leaf hashing and both sides agree on the 0x00
+/// prefix). Inner nodes are `SHA-256(0x01 || left || right)`.
+///
+/// The path splits at `inner` (the size of the perfect subtree containing
+/// the leaf) with `border` cofactor hashes; the formula is cross-checked
+/// against a reference tree builder in the tests
+/// (`merkle_inclusion_proof_matches_reference_implementation`, plus the
+/// nonce-tree shape) and fuzzed via
+/// `fuzz_targets/verify_inclusion_proof.rs` (cap#141), which exercises
+/// this core through the Rekor adapter.
+///
+/// Returns `None` when the proof shape is invalid: an out-of-range index,
+/// a tree of 2^63 entries or more (the MSB of `index ^ (tree_size - 1)`
+/// would overflow the inner shift — tree_size is attacker-controlled, so
+/// reject before shifting), or a sibling count that does not match the
+/// inner/border split.
+pub fn rfc6962_inclusion_root(
+    leaf_hash: &[u8; 32],
+    index: u64,
+    tree_size: u64,
+    sibling_hashes: &[[u8; 32]],
+) -> Option<[u8; 32]> {
+    if tree_size == 0 || index >= tree_size {
+        return None;
+    }
+    let mut hash = *leaf_hash;
+    let inner = u64::BITS as usize - (index ^ (tree_size - 1)).leading_zeros() as usize;
+    if inner >= u64::BITS as usize {
+        return None;
+    }
+    let border = (index >> inner).count_ones() as usize;
+    if sibling_hashes.len() != inner + border {
+        return None;
+    }
+    for (level, sibling) in sibling_hashes.iter().enumerate() {
+        hash = if level >= inner || ((index >> level) & 1) == 1 {
+            Sha256::new()
+                .chain_update([1])
+                .chain_update(sibling)
+                .chain_update(hash)
+                .finalize()
+                .into()
+        } else {
+            Sha256::new()
+                .chain_update([1])
+                .chain_update(hash)
+                .chain_update(sibling)
+                .finalize()
+                .into()
+        };
+    }
+    Some(hash)
+}
+
+/// Rekor inclusion proof: parse the JSON entry, hash the body as the RFC
+/// 6962 leaf, and let the shared core walk the path. `expected` is the
+/// checkpoint root the proof must reproduce.
 fn verify_inclusion_proof(proof: &Value, body: &[u8]) -> bool {
     let Ok(index) = pointer_str(proof, "/logIndex")
         .and_then(|value| value.parse::<u64>().map_err(|_| SigstoreError::Malformed))
@@ -361,57 +425,26 @@ fn verify_inclusion_proof(proof: &Value, body: &[u8]) -> bool {
     let Some(hashes) = proof.get("hashes").and_then(Value::as_array) else {
         return false;
     };
-    let mut hash: [u8; 32] = Sha256::new()
+    let leaf_hash: [u8; 32] = Sha256::new()
         .chain_update([0])
         .chain_update(body)
         .finalize()
         .into();
-    // RFC 6962 inclusion proof: the path splits at `inner` (size of the
-    // perfect subtree containing the leaf) with `border` cofactor
-    // hashes; the formula below is cross-checked against a reference
-    // tree builder in the tests (merkle_inclusion_proof_matches_reference)
-    // and fuzzed via fuzz_targets/verify_inclusion_proof.rs (cap#141).
-    let inner = u64::BITS as usize - (index ^ (tree_size - 1)).leading_zeros() as usize;
-    // A tree_size > 2^63 sets the MSB of `index ^ (tree_size - 1)`,
-    // making inner == 64 — `index >> inner` is then a shift overflow
-    // (panic in debug builds, silently wrapped in release). treeSize is
-    // attacker-controlled inside the bundle's Rekor entry, and no real
-    // transparency log approaches 2^63 entries, so reject before shifting
-    // (cap#141 review).
-    if inner >= u64::BITS as usize {
-        return false;
-    }
-    let border = (index >> inner).count_ones() as usize;
-    if hashes.len() != inner + border {
-        return false;
-    }
-    for (level, sibling) in hashes.iter().enumerate() {
+    let mut sibling_hashes: Vec<[u8; 32]> = Vec::with_capacity(hashes.len());
+    for sibling in hashes {
         let Some(encoded) = sibling.as_str() else {
             return false;
         };
         let Ok(sibling) = decode_b64(encoded) else {
             return false;
         };
-        if sibling.len() != 32 {
+        let Ok(sibling) = <[u8; 32]>::try_from(sibling.as_slice()) else {
             return false;
-        }
-        hash = if level >= inner || ((index >> level) & 1) == 1 {
-            Sha256::new()
-                .chain_update([1])
-                .chain_update(&sibling)
-                .chain_update(hash)
-                .finalize()
-                .into()
-        } else {
-            Sha256::new()
-                .chain_update([1])
-                .chain_update(hash)
-                .chain_update(&sibling)
-                .finalize()
-                .into()
         };
+        sibling_hashes.push(sibling);
     }
-    expected.as_slice() == hash
+    rfc6962_inclusion_root(&leaf_hash, index, tree_size, &sibling_hashes)
+        .is_some_and(|hash| expected.as_slice() == hash)
 }
 
 /// Fuzzing hook (cap#141): exposes the hand-rolled RFC 6962 inclusion
@@ -647,6 +680,120 @@ mod tests {
         // Same for the largest power-of-two tree size with a small index.
         proof["treeSize"] = serde_json::json!((1u64 << 63).to_string());
         assert!(!verify_inclusion_proof(&proof, b"body"));
+    }
+
+    #[test]
+    fn rfc6962_core_reproduces_the_nonce_tree_reference_root() {
+        // cap#459, piece 1: the nonce-tree shape. The leaves are the v1
+        // transcript hashes (32 bytes each, the "t" values), leaf-hashed
+        // with the RFC 6962 MTH rule SHA-256(0x00 || t) exactly as the
+        // v2 proxy builds the batch tree; the shared core must reproduce
+        // the reference root from any leaf's reference audit path —
+        // including the out-of-order inner/border splits — and reject a
+        // mutated path or a mis-sized sibling set.
+        let leaf_hash = |t: &[u8; 32]| -> [u8; 32] {
+            Sha256::new()
+                .chain_update([0])
+                .chain_update(t)
+                .finalize()
+                .into()
+        };
+        let node_hash = |left: &[u8; 32], right: &[u8; 32]| -> [u8; 32] {
+            Sha256::new()
+                .chain_update([1])
+                .chain_update(left)
+                .chain_update(right)
+                .finalize()
+                .into()
+        };
+        fn split(n: usize) -> usize {
+            let mut k = 1;
+            while k * 2 < n {
+                k *= 2;
+            }
+            k
+        }
+        type NodeFn<'a> = &'a dyn Fn(&[u8; 32], &[u8; 32]) -> [u8; 32];
+        fn mth(leaves: &[[u8; 32]], start: usize, end: usize, node: NodeFn<'_>) -> [u8; 32] {
+            if end - start == 1 {
+                return leaves[start];
+            }
+            let k = split(end - start);
+            node(
+                &mth(leaves, start, start + k, node),
+                &mth(leaves, start + k, end, node),
+            )
+        }
+        fn reference_path(
+            leaves: &[[u8; 32]],
+            start: usize,
+            end: usize,
+            index: usize,
+            path: &mut Vec<[u8; 32]>,
+            node: NodeFn<'_>,
+        ) {
+            if end - start == 1 {
+                return;
+            }
+            let k = split(end - start);
+            if index < start + k {
+                reference_path(leaves, start, start + k, index, path, node);
+                path.push(mth(leaves, start + k, end, node));
+            } else {
+                reference_path(leaves, start + k, end, index, path, node);
+                path.push(mth(leaves, start, start + k, node));
+            }
+        }
+        for tree_size in [1usize, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 33] {
+            let transcripts: Vec<[u8; 32]> = (0..tree_size)
+                .map(|i| {
+                    Sha256::new()
+                        .chain_update(i.to_le_bytes())
+                        .finalize()
+                        .into()
+                })
+                .collect();
+            let leaves: Vec<[u8; 32]> = transcripts.iter().map(leaf_hash).collect();
+            let root = mth(&leaves, 0, tree_size, &node_hash);
+            for (index, transcript) in transcripts.iter().enumerate() {
+                let mut path = Vec::new();
+                reference_path(&leaves, 0, tree_size, index, &mut path, &node_hash);
+                let leaf = leaf_hash(transcript);
+                assert_eq!(
+                    rfc6962_inclusion_root(&leaf, index as u64, tree_size as u64, &path),
+                    Some(root),
+                    "tree {tree_size} leaf {index}: the core must reproduce the reference root"
+                );
+                if !path.is_empty() {
+                    let mut mutated = path.clone();
+                    mutated[0][0] ^= 0x01;
+                    assert_ne!(
+                        rfc6962_inclusion_root(&leaf, index as u64, tree_size as u64, &mutated),
+                        Some(root),
+                        "tree {tree_size} leaf {index}: a mutated path must not reproduce the root"
+                    );
+                    let mut truncated = path.clone();
+                    truncated.truncate(truncated.len() - 1);
+                    assert_eq!(
+                        rfc6962_inclusion_root(&leaf, index as u64, tree_size as u64, &truncated),
+                        None,
+                        "tree {tree_size} leaf {index}: a mis-sized sibling set is rejected"
+                    );
+                }
+            }
+        }
+        // The 2^63 guard lives in the core: both callers inherit it. A
+        // tree_size strictly above 2^63 sets the MSB of index ^
+        // (tree_size - 1); 2^63 itself is a legal shape and is NOT
+        // guarded (a single-leaf proof of it fails on the sibling count
+        // long before any shift could overflow).
+        let leaf = [0x11u8; 32];
+        assert_eq!(
+            rfc6962_inclusion_root(&leaf, 0, (1u64 << 63) + 1, &[]),
+            None
+        );
+        assert_eq!(rfc6962_inclusion_root(&leaf, 1, 1, &[]), None);
+        assert_eq!(rfc6962_inclusion_root(&leaf, 0, 0, &[]), None);
     }
 
     #[test]
