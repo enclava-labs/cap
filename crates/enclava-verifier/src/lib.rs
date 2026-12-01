@@ -559,7 +559,7 @@ fn verify_evidence(
                         &leaf_spki,
                     )
                     .ok()
-                    .map(|transcript| {
+                    .and_then(|transcript| {
                         let leaf = nonce_merkle_leaf_hash(&transcript);
                         rfc6962_inclusion_root(
                             &leaf,
@@ -567,8 +567,7 @@ fn verify_evidence(
                             proof.tree_size,
                             proof.inclusion_path,
                         )
-                    })
-                    .flatten();
+                    });
                     checks.push(simple_check(
                         "binding.nonce_inclusion",
                         inclusion_root.is_some(),
@@ -960,9 +959,7 @@ fn equality_check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
     use enclava_common::canonical::ce_v1_bytes;
-    use sha2::Digest as _;
 
     fn bundle(nonce: &[u8; 32]) -> Vec<u8> {
         ce_v1_bytes(&[

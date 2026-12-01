@@ -123,10 +123,7 @@ pub fn parse_proof_bundle_v2(bytes: &[u8]) -> Result<ProofBundleV2<'_>, BundleEr
     if path_value.len() % 32 != 0 || path_value.len() / 32 > MAX_NONCE_INCLUSION_PATH_LEN {
         return Err(BundleError::InvalidNonceInclusionPath);
     }
-    let nonce_inclusion_path: Vec<[u8; 32]> = path_value
-        .chunks_exact(32)
-        .map(|chunk| chunk.try_into().expect("chunks_exact(32) is 32 bytes"))
-        .collect();
+    let nonce_inclusion_path: Vec<[u8; 32]> = path_value.as_chunks::<32>().0.to_vec();
     let tls_leaf_sha256 = parse_digest(records[10].value)?;
     let amd_endorsements_sha256 = parse_digest(records[11].value)?;
     let static_material_sha256 = parse_digest(records[12].value)?;

@@ -57,7 +57,7 @@ struct MaterialBase64 {
 }
 
 impl MaterialBase64 {
-    fn decode(&self) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), ApiError> {
+    fn decode(&self) -> Result<DecodedMaterial, ApiError> {
         let tls_leaf_der = general_purpose::STANDARD
             .decode(&self.tls_leaf_der_base64)
             .map_err(|_| ApiError::InvalidRequest)?;
@@ -67,8 +67,20 @@ impl MaterialBase64 {
         let static_material = general_purpose::STANDARD
             .decode(&self.static_material_base64)
             .map_err(|_| ApiError::InvalidRequest)?;
-        Ok((tls_leaf_der, amd_endorsements, static_material))
+        Ok(DecodedMaterial {
+            tls_leaf_der,
+            amd_endorsements,
+            static_material,
+        })
     }
+}
+
+/// The decoded v2 material blobs (cap#459).
+#[derive(Debug)]
+struct DecodedMaterial {
+    tls_leaf_der: Vec<u8>,
+    amd_endorsements: Vec<u8>,
+    static_material: Vec<u8>,
 }
 
 #[tokio::main]
@@ -160,7 +172,11 @@ async fn appraise(
             observed_channel_spki_sha256: None,
         };
         match material {
-            Some((tls_leaf_der, amd_endorsements, static_material)) => verify_v2(
+            Some(DecodedMaterial {
+                tls_leaf_der,
+                amd_endorsements,
+                static_material,
+            }) => verify_v2(
                 &bundle,
                 ProofMaterial {
                     tls_leaf_der: &tls_leaf_der,
@@ -324,6 +340,7 @@ mod tests {
 
     /// The v2 twin of the live fixture (one-leaf nonce tree), plus the
     /// fixture's own bytes for the v1 pairing test.
+    #[allow(clippy::type_complexity)]
     fn v2_fixture_twin_for_test() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
         use sha2::Digest as _;
         let encoded: Vec<u8> = include_str!(
