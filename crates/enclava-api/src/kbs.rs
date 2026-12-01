@@ -291,6 +291,10 @@ struct SignedPolicyReconciliationRow {
     applied_generation: i64,
     withdrawal_bumps_owed: i64,
     selector_bumps_owed: i64,
+    /// The publication token under which `applied_generation` was proven
+    /// (roll completed or live reload observed) — migration 0095. `None`
+    /// for every record made before it, and for a bootstrap reset.
+    applied_publication_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -954,7 +958,8 @@ async fn load_signed_policy_reconciliation(
     Ok(sqlx::query_as(
         "SELECT desired_generation, configmap_generation, applied_generation,
                 withdrawal_bumps_owed,
-                selector_bumps_owed
+                selector_bumps_owed,
+                applied_publication_token
            FROM kbs_signed_policy_reconciliation
           WHERE singleton",
     )
@@ -2786,13 +2791,21 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
         // cap#439 route O2 (D4): a generation already recorded as applied
         // was proven on the live body (fence) or rolled — and the ConfigMap
         // re-convergence above just confirmed it still carries the same
-        // body. The template annotations are not the source of truth for
-        // what the running Trustee serves, so an idle pass needs no further
-        // convergence: skipping the call avoids re-arming the reload fence
-        // for a body whose reload counter will not advance again (a fence
-        // left to time out here would hold the publication lease for the
-        // fence period on every idle pass, then roll for nothing).
-        if previously_applied && !reset_bootstrap && !configmap_replaced {
+        // body AND the same publication token as when the proof was
+        // recorded (migration 0095). The template annotations are not the
+        // source of truth for what the running Trustee serves, so an idle
+        // pass needs no further convergence: skipping the call avoids
+        // re-arming the reload fence for a body whose reload counter will
+        // not advance again (a fence left to time out here would hold the
+        // publication lease for the fence period on every idle pass, then
+        // roll for nothing). A same-generation repair mints a fresh token,
+        // so an interrupted repair never takes this shortcut: the pass
+        // below converges Trustee, exactly as it did before this change.
+        if previously_applied
+            && !reset_bootstrap
+            && !configmap_replaced
+            && state.applied_publication_token.as_deref() == Some(publication_token.as_str())
+        {
             return Ok(());
         }
 
@@ -2840,7 +2853,8 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
         {
             continue;
         }
-        let applied = record_applied_generation(db, generation, &policy_sha256).await?;
+        let applied =
+            record_applied_generation(db, generation, &policy_sha256, &publication_token).await?;
         if applied {
             if !previously_applied {
                 tracing::info!(
@@ -3086,11 +3100,13 @@ async fn record_applied_generation(
     db: &PgPool,
     generation: i64,
     policy_sha256: &[u8],
+    publication_token: &str,
 ) -> Result<bool, KbsPolicyError> {
     let result = sqlx::query(
         "UPDATE kbs_signed_policy_reconciliation
             SET applied_generation = $1,
                 applied_policy_sha256 = $2,
+                applied_publication_token = $3,
                 updated_at = clock_timestamp()
           WHERE singleton
             AND desired_generation = $1
@@ -3099,6 +3115,7 @@ async fn record_applied_generation(
     )
     .bind(generation)
     .bind(policy_sha256)
+    .bind(publication_token)
     .execute(db)
     .await?;
     Ok(result.rows_affected() == 1)
@@ -6094,6 +6111,78 @@ resource_bindings := {
             (3, 3),
             "the withdrawal generation (desired 2 + one bump) is applied through the roll"
         );
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_same_generation_repair_reconverges_trustee_not_the_idle_shortcut() {
+        // Phase B proves the live body through the fence (applied recorded
+        // with its publication token, migration 0095). Then the ConfigMap is
+        // overwritten externally and CAP's repair lands but is interrupted
+        // before Trustee convergence — the repaired body carries a FRESH
+        // token, so the next pass must not treat the pre-repair applied
+        // record as proof: it re-converges (here: the fence times out on a
+        // flat counter, the fallback roll fires) and records the new token.
+        let metrics = ReloadMetricsServer::spawn(vec![5]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_reload_fence_repair", metrics.probe_config())
+                .await;
+        let token_before: Option<String> = sqlx::query_scalar(
+            "SELECT applied_publication_token
+               FROM kbs_signed_policy_reconciliation WHERE singleton",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the applied token before the corruption");
+        assert!(token_before.is_some(), "the fence proof records its token");
+        let rolls_before = fake.trustee_rolls().await;
+        let writes_before = fake.configmap_writes().await;
+
+        // The external overwrite: an unknown writer replaces the body behind
+        // CAP's back at the same resourceVersion.
+        {
+            let mut state = fake.0.lock().await;
+            let configmap = state.configmap.as_mut().expect("live ConfigMap");
+            configmap.data.get_or_insert_with(Default::default).insert(
+                "resource-policy".to_string(),
+                "package policy\nresource_bindings := {}\nowner_resource_bindings := {}\n"
+                    .to_string(),
+            );
+        }
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("the interrupted repair is reconverged by the next pass");
+
+        assert!(
+            fake.configmap_writes().await > writes_before,
+            "the corrupted ConfigMap is repaired"
+        );
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before + 1,
+            "the repair pass must not take the idle shortcut: Trustee converges (fence flat -> fallback roll)"
+        );
+        let token_after: Option<String> = sqlx::query_scalar(
+            "SELECT applied_publication_token
+               FROM kbs_signed_policy_reconciliation WHERE singleton",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the applied token after the repair");
+        assert_ne!(token_before, token_after);
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (2, 2),
+            "the repaired generation is applied with its fresh token"
+        );
+
+        // With the fresh token durably recorded and the counter flat, the
+        // next idle pass takes the shortcut again: no fence wait, no write.
+        let requests_after_repair = metrics.requests();
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("the repaired state stays converged");
+        assert_eq!(fake.trustee_rolls().await, rolls_before + 1);
+        assert!(metrics.requests() <= requests_after_repair + 1);
     }
 
     pub(crate) async fn insert_test_app(pool: &PgPool, status: &str) -> (Uuid, Uuid) {
