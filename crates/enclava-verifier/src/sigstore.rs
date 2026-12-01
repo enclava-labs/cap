@@ -359,11 +359,17 @@ fn verify_transparency_and_fulcio(
 /// `fuzz_targets/verify_inclusion_proof.rs` (cap#141), which exercises
 /// this core through the Rekor adapter.
 ///
-/// Returns `None` when the proof shape is invalid: an out-of-range index,
-/// a tree of 2^63 entries or more (the MSB of `index ^ (tree_size - 1)`
-/// would overflow the inner shift — tree_size is attacker-controlled, so
-/// reject before shifting), or a sibling count that does not match the
-/// inner/border split.
+/// Returns `None` when the proof shape is invalid: an out-of-range
+/// index, a sibling count that does not match the inner/border split,
+/// or an `index ^ (tree_size - 1)` with its most significant bit set —
+/// that makes `inner == 64` and `index >> inner` a shift overflow
+/// (tree_size is attacker-controlled, and no real transparency log
+/// approaches 2^63 entries, so no legitimate proof is lost). The guard
+/// is on the XOR's MSB, not on tree_size alone: a tree above 2^63
+/// entries still admits its high indices — their XOR with
+/// `tree_size - 1` stays below the MSB (the last leaf of a 2^63 + 1
+/// tree has `inner == 0` and a well-formed 1-hash border path) — and
+/// those cases can never shift by 64.
 pub fn rfc6962_inclusion_root(
     leaf_hash: &[u8; 32],
     index: u64,
@@ -782,11 +788,11 @@ mod tests {
                 }
             }
         }
-        // The 2^63 guard lives in the core: both callers inherit it. A
-        // tree_size strictly above 2^63 sets the MSB of index ^
-        // (tree_size - 1); 2^63 itself is a legal shape and is NOT
-        // guarded (a single-leaf proof of it fails on the sibling count
-        // long before any shift could overflow).
+        // The shift-overflow guard lives in the core: both callers
+        // inherit it. It fires when the MSB of index ^ (tree_size - 1)
+        // is set — e.g. tree 2^63 + 1 with an index below 2^63 (inner
+        // would be 64). A tree above 2^63 is NOT rejected wholesale: its
+        // high indices XOR below the MSB and stay shift-safe.
         let leaf = [0x11u8; 32];
         assert_eq!(
             rfc6962_inclusion_root(&leaf, 0, (1u64 << 63) + 1, &[]),
@@ -794,6 +800,21 @@ mod tests {
         );
         assert_eq!(rfc6962_inclusion_root(&leaf, 1, 1, &[]), None);
         assert_eq!(rfc6962_inclusion_root(&leaf, 0, 0, &[]), None);
+        // devin's boundary case (PR #478 review): the LAST leaf of a
+        // 2^63 + 1 tree — inner 0, border 1, a well-formed 1-hash proof
+        // that must NOT be guarded away.
+        let last_leaf = [0x22u8; 32];
+        let sib = [0x33u8; 32];
+        let root = Sha256::new()
+            .chain_update([1])
+            .chain_update(sib)
+            .chain_update(last_leaf)
+            .finalize()
+            .into();
+        assert_eq!(
+            rfc6962_inclusion_root(&last_leaf, 1u64 << 63, (1u64 << 63) + 1, &[sib]),
+            Some(root)
+        );
     }
 
     #[test]
