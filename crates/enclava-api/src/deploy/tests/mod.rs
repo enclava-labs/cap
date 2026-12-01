@@ -10301,6 +10301,382 @@ async fn deleting_publication_recovery_bumps_policy_generation_with_the_stamp() 
         .expect("delete generation-bump fixture");
 }
 
+/// A routing, counting fake for the deleting-recovery pass tests: every GET
+/// is counted, and the response proves the deployment of the namespace being
+/// probed, matched off the request path like a real kube read. `fail` answers
+/// every probe with a server error instead, so a failing probe still consumes
+/// budget.
+#[allow(clippy::type_complexity)]
+fn counting_publication_recovery_client(
+    routes: Vec<(String, Uuid)>,
+    fail: bool,
+) -> (kube::Client, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::http::{Request, Response};
+    use http_body_util::BodyExt;
+    use kube::client::Body;
+    use std::sync::atomic::Ordering;
+    use tower::service_fn;
+
+    let gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let routes = std::sync::Arc::new(routes);
+    let counter = std::sync::Arc::clone(&gets);
+    let client = kube::Client::new(
+        service_fn(move |request: Request<Body>| {
+            let routes = std::sync::Arc::clone(&routes);
+            let counter = std::sync::Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let path = request.uri().path().to_string();
+                let _ = request.into_body().collect().await;
+                let deployment_id = routes
+                    .iter()
+                    .find(|(namespace, _)| path.contains(&format!("/namespaces/{namespace}/")))
+                    .map(|(_, deployment_id)| *deployment_id);
+                if fail || deployment_id.is_none() {
+                    let status = serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "status": "Failure",
+                        "reason": "ServerTimeout",
+                        "message": "timed out",
+                        "code": 500,
+                    });
+                    return Ok::<_, std::io::Error>(
+                        Response::builder()
+                            .status(500)
+                            .body(Body::from(serde_json::to_vec(&status).unwrap()))
+                            .unwrap(),
+                    );
+                }
+                let sts = serde_json::json!({
+                    "apiVersion": "apps/v1",
+                    "kind": "StatefulSet",
+                    "metadata": {
+                        "name": "queued-app",
+                        "namespace": "cap-queued-app",
+                        "annotations": {
+                            "enclava.dev/cap-provider-mutation-generation": "4",
+                            "enclava.dev/manifest-hash": "written"
+                        }
+                    },
+                    "spec": {
+                        "replicas": 1,
+                        "template": {
+                            "metadata": {
+                                "labels": {
+                                    (enclava_engine::manifest::DEPLOYMENT_ID_LABEL):
+                                        deployment_id.unwrap().to_string()
+                                }
+                            }
+                        }
+                    }
+                });
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::from(serde_json::to_vec(&sts).unwrap()))
+                    .unwrap())
+            }
+        }),
+        "default",
+    );
+    (client, gets)
+}
+
+/// Seed one deleting app with a single unstamped crash-window deployment.
+/// `age_hours` spaces `deployments.created_at` so the pass order is
+/// unambiguous: a bigger age is an older deployment.
+async fn seed_deleting_crash_window(
+    pool: &sqlx::PgPool,
+    age_hours: i64,
+) -> (crate::models::App, Uuid) {
+    let (app, deployment_id, _, _) = crate::deployment_jobs::tests::insert_job_fixture(pool).await;
+    sqlx::query(
+        "UPDATE apps
+            SET status = 'deleting',
+                workload_teardown_required = true,
+                workload_teardown_completed_at = NULL
+          WHERE id = $1",
+    )
+    .bind(app.id)
+    .execute(pool)
+    .await
+    .expect("mark deleting teardown");
+    sqlx::query(
+        "UPDATE deployments
+            SET status = 'failed',
+                apply_committed_at = clock_timestamp(),
+                manifest_hash = 'written',
+                namespace_fence_generations = ARRAY[4]::bigint[],
+                workload_spec_published_at = NULL,
+                created_at = clock_timestamp() - ($2::bigint * interval '1 hour')
+          WHERE id = $1",
+    )
+    .bind(deployment_id)
+    .bind(age_hours)
+    .execute(pool)
+    .await
+    .expect("open the crash window");
+    (app, deployment_id)
+}
+
+#[tokio::test]
+async fn deleting_publication_recovery_probes_a_newest_first_budget_per_pass() {
+    use std::sync::atomic::Ordering;
+
+    let pool = crate::test_support::database_test_pool().await;
+    // K + 1 deleting apps: index 0 is the newest crash window (age 0),
+    // index K the oldest. The budget admits only the K newest.
+    let mut apps = Vec::new();
+    for age_hours in 0..=DELETING_PUBLICATION_PROBE_BUDGET {
+        apps.push(seed_deleting_crash_window(&pool, age_hours).await);
+    }
+    let budget = DELETING_PUBLICATION_PROBE_BUDGET as usize;
+    let routes = apps
+        .iter()
+        .map(|(app, deployment_id)| (app.namespace.clone(), *deployment_id))
+        .collect();
+    let (client, gets) = counting_publication_recovery_client(routes, false);
+    let before: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation");
+
+    let stamped = recover_deleting_workload_publications(&pool, &client)
+        .await
+        .expect("bounded first pass");
+    assert!(stamped, "the first pass must stamp the budget's apps");
+    assert_eq!(
+        gets.load(Ordering::SeqCst),
+        budget,
+        "the pass must stop at the per-pass probe budget"
+    );
+    for (index, (_, deployment_id)) in apps.iter().enumerate() {
+        let published: bool = sqlx::query_scalar(
+            "SELECT workload_spec_published_at IS NOT NULL FROM deployments WHERE id = $1",
+        )
+        .bind(deployment_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read budget stamp");
+        if index < budget {
+            assert!(
+                published,
+                "pass 1 must stamp the {index}-th newest deployment"
+            );
+        } else {
+            assert!(
+                !published,
+                "the oldest app is beyond the budget and must wait for pass 2"
+            );
+        }
+    }
+    let after: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation after pass 1");
+    assert_eq!(
+        after,
+        before + 1,
+        "the bounded pass bumps the policy generation exactly once"
+    );
+
+    // Pass 2: the oldest app is the only candidate left and heals.
+    let stamped_again = recover_deleting_workload_publications(&pool, &client)
+        .await
+        .expect("second pass");
+    assert!(
+        stamped_again,
+        "pass 2 must heal the app left out by the budget"
+    );
+    assert_eq!(
+        gets.load(Ordering::SeqCst),
+        budget + 1,
+        "pass 2 probes only the remaining candidate"
+    );
+    let (_, oldest_id) = apps[budget];
+    let oldest_published: bool = sqlx::query_scalar(
+        "SELECT workload_spec_published_at IS NOT NULL FROM deployments WHERE id = $1",
+    )
+    .bind(oldest_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read oldest stamp");
+    assert!(oldest_published, "pass 2 must stamp the oldest app");
+    let after_second: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation after pass 2");
+    assert_eq!(
+        after_second,
+        before + 2,
+        "pass 2 bumps the policy generation exactly once"
+    );
+
+    for (app, _) in &apps {
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(app.org_id)
+            .execute(&pool)
+            .await
+            .expect("delete budget fixture organization");
+    }
+}
+
+#[tokio::test]
+async fn deleting_publication_recovery_budget_counts_failing_probes() {
+    use std::sync::atomic::Ordering;
+
+    let pool = crate::test_support::database_test_pool().await;
+    let mut apps = Vec::new();
+    for age_hours in 0..=DELETING_PUBLICATION_PROBE_BUDGET {
+        apps.push(seed_deleting_crash_window(&pool, age_hours).await);
+    }
+    let budget = DELETING_PUBLICATION_PROBE_BUDGET as usize;
+    let routes = apps
+        .iter()
+        .map(|(app, deployment_id)| (app.namespace.clone(), *deployment_id))
+        .collect();
+    // Every probe fails: a failed GET still consumes budget, and none of
+    // the failures may fail the global pass (BestEffort).
+    let (client, gets) = counting_publication_recovery_client(routes, true);
+    let before: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation");
+
+    let stamped = recover_deleting_workload_publications(&pool, &client)
+        .await
+        .expect("bounded failing pass");
+    assert!(!stamped, "failed probes must not stamp anything");
+    assert_eq!(
+        gets.load(Ordering::SeqCst),
+        budget,
+        "failed probes must consume the per-pass budget"
+    );
+    for (_, deployment_id) in &apps {
+        let published: bool = sqlx::query_scalar(
+            "SELECT workload_spec_published_at IS NOT NULL FROM deployments WHERE id = $1",
+        )
+        .bind(deployment_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read failed-probe stamp");
+        assert!(!published, "no stamp may land from a failed probe");
+    }
+    let after: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation after failed probes");
+    assert_eq!(
+        after, before,
+        "failed probes must not bump the policy generation"
+    );
+
+    for (app, _) in &apps {
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(app.org_id)
+            .execute(&pool)
+            .await
+            .expect("delete failed-probe fixture organization");
+    }
+}
+
+#[tokio::test]
+async fn stamp_recovered_publications_keeps_a_foreign_stamp_and_reports_only_its_own() {
+    let pool = crate::test_support::database_test_pool().await;
+    let (app, unstamped_id, _, _) = crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    let (foreign_app, foreign_id, _, _) =
+        crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    // Simulate the probe→commit window: a foreign writer (delete admission,
+    // the deployment pipeline) stamped one of the ids the pass planned,
+    // out-of-band, at a distinguishably earlier timestamp.
+    sqlx::query(
+        "UPDATE deployments
+            SET workload_spec_published_at = clock_timestamp() - interval '1 hour'
+          WHERE id = $1",
+    )
+    .bind(foreign_id)
+    .execute(&pool)
+    .await
+    .expect("stamp the foreign id out-of-band");
+    let foreign_stamp: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT workload_spec_published_at FROM deployments WHERE id = $1")
+            .bind(foreign_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the foreign stamp");
+    let before: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation");
+
+    // The reconciler's commit shape: one transaction, stamp, bump only when
+    // the pass itself stamped.
+    let mut tx = pool.begin().await.expect("begin stamp transaction");
+    let stamped = stamp_recovered_publications(&mut tx, &[unstamped_id, foreign_id])
+        .await
+        .expect("stamp the planned ids");
+    assert_eq!(
+        stamped, 1,
+        "the gate must report only the row this pass stamped"
+    );
+    assert!(stamped > 0, "the helper reports a stamp landed");
+    if stamped > 0 {
+        crate::kbs::enqueue_signed_policy_reconciliation(&mut tx)
+            .await
+            .expect("enqueue reconciliation as the reconciler does");
+    }
+    tx.commit().await.expect("commit the stamp transaction");
+
+    let kept: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT workload_spec_published_at FROM deployments WHERE id = $1")
+            .bind(foreign_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the kept foreign stamp");
+    assert_eq!(
+        kept, foreign_stamp,
+        "the pre-stamped id must keep its original stamp"
+    );
+    let own_stamp: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT workload_spec_published_at FROM deployments WHERE id = $1")
+            .bind(unstamped_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read this pass's stamp");
+    assert!(own_stamp.is_some(), "the unstamped id must be stamped");
+    let after: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation after the stamp");
+    assert_eq!(
+        after,
+        before + 1,
+        "exactly one generation bump for the pass's own stamp"
+    );
+
+    for org_id in [app.org_id, foreign_app.org_id] {
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .execute(&pool)
+            .await
+            .expect("delete stamp-gate fixture organization");
+    }
+}
+
 #[tokio::test]
 async fn recover_unpublished_workload_spec_refuses_an_unreadable_in_flight_write() {
     let pool = crate::test_support::database_test_pool().await;
