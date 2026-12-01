@@ -3,6 +3,7 @@
 mod amd;
 mod artifacts;
 mod bundle;
+mod bundle_v2;
 mod evidence;
 mod policy;
 mod receipt;
@@ -23,9 +24,14 @@ pub use artifacts::{
 pub use bundle::{
     BundleError, MAX_PROOF_BUNDLE_BYTES, PROOF_BUNDLE_MEDIA_TYPE, ProofBundle, parse_proof_bundle,
 };
+pub use bundle_v2::{
+    MAX_NONCE_INCLUSION_PATH_LEN, MAX_NONCE_TREE_SIZE, PROOF_BUNDLE_V2_MEDIA_TYPE, ProofBundleV2,
+    StaticMaterial, parse_proof_bundle_v2, parse_static_material,
+};
 pub use evidence::{
-    AmdEndorsements, EvidenceError, expected_report_data, expected_report_data_with_pubkey_sha256,
-    parse_amd_endorsements, report_data_matches, tls_leaf_spki_sha256,
+    AmdEndorsements, EvidenceError, expected_report_data, expected_report_data_v2,
+    expected_report_data_with_pubkey_sha256, nonce_merkle_leaf_hash, parse_amd_endorsements,
+    report_data_matches, report_data_matches_v2, tee_tls_transcript_hash, tls_leaf_spki_sha256,
 };
 pub use policy::{AppraiserKeyPolicy, AppraiserPolicy, SigstorePolicy, TrustPolicy};
 pub use receipt::{
