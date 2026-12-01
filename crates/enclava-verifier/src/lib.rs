@@ -22,7 +22,8 @@ pub use artifacts::{
     ArtifactError, VerifiedArtifacts, observed_artifact_anchors, verify_workload_artifacts,
 };
 pub use bundle::{
-    BundleError, MAX_PROOF_BUNDLE_BYTES, PROOF_BUNDLE_MEDIA_TYPE, ProofBundle, parse_proof_bundle,
+    BundleError, MAX_PROOF_BUNDLE_BYTES, MAX_STATIC_VERIFICATION_MATERIAL_BYTES,
+    PROOF_BUNDLE_MEDIA_TYPE, ProofBundle, parse_proof_bundle,
 };
 pub use bundle_v2::{
     MAX_NONCE_INCLUSION_PATH_LEN, MAX_NONCE_TREE_SIZE, PROOF_BUNDLE_V2_MEDIA_TYPE, ProofBundleV2,
