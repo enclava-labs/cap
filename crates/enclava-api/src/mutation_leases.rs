@@ -2823,6 +2823,20 @@ pub(crate) mod tests {
         .expect("count this test's bounded fences")
     }
 
+    async fn infinite_owned_fence_count(pool: &PgPool, resource_scope: &str, keys: &[&str]) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_resource_mutation_leases
+              WHERE resource_scope = $1 AND resource_key = ANY($2)
+                AND owner_token IS NOT NULL
+                AND reclaim_after = 'infinity'::timestamptz",
+        )
+        .bind(resource_scope)
+        .bind(keys)
+        .fetch_one(pool)
+        .await
+        .expect("count this test's still-unbounded fences")
+    }
+
     async fn bounded_fence_count_for_owner(pool: &PgPool, owner_token: Uuid) -> i64 {
         sqlx::query_scalar(
             "SELECT COUNT(*) FROM external_resource_mutation_leases
@@ -5235,9 +5249,10 @@ pub(crate) mod tests {
             .await
             .expect("reconcile retained fence against a replaced-generation namespace");
         assert_eq!(
-            owned_fence_count(&pool, "kubernetes_namespace", &[&namespace_two]).await,
+            infinite_owned_fence_count(&pool, "kubernetes_namespace", &[&namespace_two]).await,
             1,
-            "a namespace that no longer classifies as the fence's generation is never deleted"
+            "a namespace that no longer classifies as the fence's generation is never deleted \
+             nor bounded (it must stay infinite, not merely owned)"
         );
         let two_owner: Option<Uuid> =
             sqlx::query_scalar("SELECT owner_token FROM external_resource_mutation_leases WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1")
@@ -5271,9 +5286,10 @@ pub(crate) mod tests {
             .await
             .expect("reconcile retained fence against a forged post-cutover namespace");
         assert_eq!(
-            owned_fence_count(&pool, "kubernetes_namespace", &[&namespace_three]).await,
+            infinite_owned_fence_count(&pool, "kubernetes_namespace", &[&namespace_three]).await,
             1,
-            "a forged post-cutover namespace never gains delete authority (cap#272)"
+            "a forged post-cutover namespace never gains delete authority (cap#272); the fence \
+             must stay infinite, not merely owned"
         );
         let three_owner: Option<Uuid> =
             sqlx::query_scalar("SELECT owner_token FROM external_resource_mutation_leases WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1")
@@ -6180,11 +6196,12 @@ pub(crate) mod tests {
         .await
         .expect("replacement claim without the namespace fence");
 
-        let repaired = reconcile_orphaned_custom_domain_fences(&pool)
+        reconcile_orphaned_custom_domain_fences(&pool)
             .await
             .expect("reconciler run");
-        assert!(
-            repaired >= 1,
+        assert_eq!(
+            bounded_fence_count_for_owner(&pool, orphan_token).await,
+            1,
             "the fence is bounded even though its app lease was replaced"
         );
         let bounded = sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
