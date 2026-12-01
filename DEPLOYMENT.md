@@ -228,7 +228,7 @@ exhaustive reference: the source of truth is the startup code in
 | `SIGSTORE_TUF_ROOT_PATH` | unset | Path to the pinned Sigstore trusted root. Release images ship it at `/etc/enclava/sigstore/trusted_root.json`; an empty value fails closed. |
 | `TENANT_HAPROXY_NAMESPACE` | `tenant-envoy` | Namespace of the tenant edge HAProxy that CAP reconciles. |
 | `TENANT_HAPROXY_CONFIGMAP` | `haproxy-tenant` | ConfigMap holding the tenant edge HAProxy configuration. |
-| `TENANT_HAPROXY_DAEMONSET` | `haproxy-tenant` | DaemonSet restarted when the tenant edge configuration changes. |
+| `TENANT_HAPROXY_DAEMONSET` | `haproxy-tenant` | DaemonSet whose top-level `config.enclava.dev/haproxy-sha256` annotation CAP merge-patches after each tenant-edge config publication. The pod template is static: config changes reach the running HAProxy as in-place reloads driven by the in-pod watcher sidecar (see the haproxy-tenant substrate role in enclava-infra). **Upgrade order is forced:** the enclava-infra haproxy-tenant substrate change (init + watcher sidecar + RBAC) must be applied BEFORE this CAP image rolls - the in-pod watcher is what writes the per-pod `…-sha256-applied` stamps this CAP's rollout wait polls. The reverse order makes every route write time out. |
 | `TENANT_TEE_CA_CERT_PEM` or `TENANT_TEE_CA_CERT_PATH` | unset | Additional root certificates for the API's tenant TEE client. |
 | `TLS_CERTIFICATE_TRUST_ANCHORS_PEM` | unset | Fallback TLS trust anchors rendered into `cc_init_data` when the signed release installs none. Absent, the guest uses the public WebPKI roots. |
 | `CLUSTER_POD_CIDR`, `CLUSTER_SERVICE_CIDR` | unset | Comma-separated CIDRs added to the outbound-request blocklist, so tenant-chosen registry hosts cannot resolve into the cluster. |

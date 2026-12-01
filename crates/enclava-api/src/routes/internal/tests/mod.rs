@@ -4417,15 +4417,7 @@ async fn app_delete_retry_finishes_after_namespace_removal() {
                     if let Some(resource) = resources.lock().unwrap().get(&path).cloned() {
                         return (StatusCode::OK, Json(resource));
                     }
-                    let resource = if path.contains("/configmaps/") {
-                        serde_json::json!({"apiVersion":"v1", "kind":"ConfigMap", "metadata":metadata,
-                            "data":{"haproxy.cfg":"", "policy.rego":"package policy\nresource_bindings := {}\nowner_resource_bindings := {}\n"}})
-                    } else {
-                        assert!(path.contains("/daemonsets/") || path.contains("/deployments/"), "unexpected provider request {path}");
-                        serde_json::json!({"apiVersion":"apps/v1", "kind": if path.contains("/daemonsets/") {"DaemonSet"} else {"Deployment"},
-                            "metadata":metadata, "spec":{"replicas":1, "selector":{}, "template":{"metadata":{}, "spec":{"containers":[]}}},
-                            "status":{"replicas":1, "readyReplicas":1, "availableReplicas":1, "updatedReplicas":1, "observedGeneration":1}})
-                    };
+                    let resource = default_kube_resource(&path, metadata.clone());
                     (StatusCode::OK, Json(resource))
                 }
             });
@@ -4727,15 +4719,7 @@ async fn app_delete_retry_finishes_after_teardown_completion_marker() {
                         if let Some(resource) = resources.lock().unwrap().get(&path).cloned() {
                             return (StatusCode::OK, Json(resource));
                         }
-                        let resource = if path.contains("/configmaps/") {
-                            serde_json::json!({"apiVersion":"v1", "kind":"ConfigMap", "metadata":metadata,
-                                "data":{"haproxy.cfg":"", "policy.rego":"package policy\nresource_bindings := {}\nowner_resource_bindings := {}\n"}})
-                        } else {
-                            assert!(path.contains("/daemonsets/") || path.contains("/deployments/"), "unexpected provider request {path}");
-                            serde_json::json!({"apiVersion":"apps/v1", "kind": if path.contains("/daemonsets/") {"DaemonSet"} else {"Deployment"},
-                                "metadata":metadata, "spec":{"replicas":1, "selector":{}, "template":{"metadata":{}, "spec":{"containers":[]}}},
-                                "status":{"replicas":1, "readyReplicas":1, "availableReplicas":1, "updatedReplicas":1, "observedGeneration":1}})
-                        };
+                        let resource = default_kube_resource(&path, metadata.clone());
                         (StatusCode::OK, Json(resource))
                     }
                 },
@@ -5006,19 +4990,7 @@ async fn abandoned_destroy_records_waiver_and_blocks_recreate() {
                         if let Some(resource) = resources.lock().unwrap().get(&path).cloned() {
                             return (StatusCode::OK, Json(resource));
                         }
-                        let resource = if path.contains("/configmaps/") {
-                            serde_json::json!({"apiVersion":"v1", "kind":"ConfigMap", "metadata":metadata,
-                                "data":{"haproxy.cfg":"", "policy.rego":"package policy\nresource_bindings := {}\nowner_resource_bindings := {}\n"}})
-                        } else {
-                            assert!(path.contains("/daemonsets/") || path.contains("/deployments/"), "unexpected provider request {path}");
-                            // Status must include `replicas`: the rollout
-                            // readiness check treats missing status.replicas as
-                            // a not-yet-converged rollout (available replicas
-                            // may belong to the previous ReplicaSet).
-                            serde_json::json!({"apiVersion":"apps/v1", "kind": if path.contains("/daemonsets/") {"DaemonSet"} else {"Deployment"},
-                                "metadata":metadata, "spec":{"replicas":1, "selector":{}, "template":{"metadata":{}, "spec":{"containers":[]}}},
-                                "status":{"replicas":1, "readyReplicas":1, "availableReplicas":1, "updatedReplicas":1, "observedGeneration":1}})
-                        };
+                        let resource = default_kube_resource(&path, metadata.clone());
                         (StatusCode::OK, Json(resource))
                     }
                 },
@@ -9686,7 +9658,10 @@ impl std::io::Write for CapturedErrorLogWriter {
 }
 
 /// The default resource this fake's GET fallthrough fabricates, shared
-/// with the PATCH branch so an unstored DaemonSet merges correctly.
+/// with the PATCH branch so an unstored DaemonSet merges correctly. The
+/// Deployment status includes `replicas`: the rollout readiness checks
+/// treat a missing status.replicas as a not-yet-converged rollout
+/// (available replicas may belong to the previous ReplicaSet).
 fn default_kube_resource(path: &str, metadata: serde_json::Value) -> serde_json::Value {
     if path.contains("/configmaps/") {
         serde_json::json!({"apiVersion":"v1", "kind":"ConfigMap", "metadata":metadata,

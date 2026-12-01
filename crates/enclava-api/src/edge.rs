@@ -774,14 +774,19 @@ where
         // Daemonset-level annotations do not roll pods, so this write is a
         // publication, not a rollout: the in-pod watcher sidecar delivers
         // the config as a master-worker reload and stamps each pod's
-        // applied hash, which the wait below polls.
-        let patch = serde_json::json!({
-            "metadata": {
-                "annotations": {
-                    HAPROXY_CONFIG_GENERATION_ANNOTATION: generation.clone(),
-                }
+        // applied hash, which the wait below polls. The patch carries the
+        // object's current resourceVersion so an intervening DaemonSet
+        // write is a 409 the CAS loop retries on (merge patches do not
+        // otherwise compare-and-swap).
+        let mut patch_metadata = serde_json::json!({
+            "annotations": {
+                HAPROXY_CONFIG_GENERATION_ANNOTATION: generation.clone(),
             }
         });
+        if let Some(resource_version) = &daemonset.metadata.resource_version {
+            patch_metadata["resourceVersion"] = serde_json::json!(resource_version);
+        }
+        let patch = serde_json::json!({ "metadata": patch_metadata });
         match bounded_kube_write(ds_api.patch(
             &config.daemonset_name,
             &PatchParams::default(),
@@ -987,6 +992,20 @@ fn daemonset_pods_rollout_complete(
         let reload_error = annotations
             .and_then(|annotations| annotations.get(HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION))
             .map(String::as_str);
+        // Freshness: the watcher prefixes the reload-error marker with the
+        // sha256 of the config its failed reload attempted. A marker naming
+        // a different generation is a stale failure from before this
+        // publication - the correction is still in flight - so it must not
+        // fail the wait (the startup reconciler publishes the correction
+        // BEFORE polling; an unconditional fail-fast would abort startup on
+        // the previous config's marker while the watcher is already
+        // delivering the fixed one). A marker that does not parse as a
+        // hash-prefixed value is likewise not treated as fresh.
+        let fresh_reload_error = reload_error.is_some_and(|error| {
+            error
+                .split_once(' ')
+                .is_some_and(|(attempted, _)| attempted == expected_generation)
+        });
         // Only the watcher's runtime stamp counts: a leftover pod-template
         // annotation (same key family, written by old CAP during the
         // interim) never satisfies this check.
@@ -1001,10 +1020,11 @@ fn daemonset_pods_rollout_complete(
                 },
             };
             observations.push(observed);
-            if reload_error.is_some() {
-                // The watcher reported a failed reload: the master rejected
-                // the config and the old one keeps serving. Polling cannot
-                // converge until the config is fixed.
+            if fresh_reload_error {
+                // The watcher reported a failed reload of exactly this
+                // generation: the master rejected the config and the old
+                // one keeps serving. Polling cannot converge until the
+                // config is fixed.
                 failed = true;
             }
         }
@@ -1022,7 +1042,13 @@ fn daemonset_pods_rollout_complete(
     if failed {
         let mut summary = observations.join("; ");
         if summary.len() > 256 {
-            summary.truncate(256);
+            // byte 256 may fall inside a multi-byte character: back up to
+            // a char boundary (String::truncate panics otherwise)
+            let mut end = 256;
+            while end > 0 && !summary.is_char_boundary(end) {
+                end -= 1;
+            }
+            summary.truncate(end);
             summary.push('…');
         }
         return Err(EdgeRouteError::GenerationNotApplied {
@@ -1636,6 +1662,15 @@ mod tests {
                     patch.pointer("/spec").is_none(),
                     "CAP must never patch the DaemonSet spec"
                 );
+                // The merge patch carries the observed resourceVersion: a
+                // mismatch is a conflict the CAS loop retries on.
+                let expected_resource_version = patch
+                    .pointer("/metadata/resourceVersion")
+                    .and_then(Value::as_str);
+                let current_resource_version = locked.daemonset_resource_version.to_string();
+                if expected_resource_version != Some(current_resource_version.as_str()) {
+                    return Ok(conflict_response());
+                }
                 locked.generation = Some(
                     patch
                         .pointer(&format!(
@@ -1798,13 +1833,16 @@ mod tests {
             DaemonSetPodsRollout::Incomplete
         ));
 
-        // A reload-error marker fails fast with the marker text instead of
-        // polling to the timeout: the watcher already tried and the master
-        // rejected the config (the applied stamp stays at the old value).
+        // A reload-error marker naming THIS generation fails fast with the
+        // marker text instead of polling to the timeout: the watcher
+        // already tried and the master rejected the config (the applied
+        // stamp stays at the old value). The marker is hash-prefixed with
+        // the config the failed reload attempted.
         let mut reload_failed = ready_pod.clone();
         reload_failed.metadata.name = Some("haproxy-reload-failed".to_string());
-        let marker =
+        let alert =
             "[ALERT] 123/5678 (54321) : config : parsing [haproxy.cfg:13] : unknown keyword";
+        let marker = format!("{expected} {alert}");
         {
             let annotations = reload_failed.metadata.annotations.as_mut().unwrap();
             annotations.insert(
@@ -1813,7 +1851,7 @@ mod tests {
             );
             annotations.insert(
                 HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION.to_string(),
-                marker.to_string(),
+                marker.clone(),
             );
         }
         let error = daemonset_pods_rollout_complete(
@@ -1826,10 +1864,49 @@ mod tests {
             EdgeRouteError::GenerationNotApplied { actual, .. } => {
                 let actual = actual.expect("per-pod summary");
                 assert!(actual.contains("haproxy-reload-failed"), "{actual}");
-                assert!(actual.contains(marker), "{actual}");
+                assert!(actual.contains(alert), "{actual}");
             }
             error => panic!("expected GenerationNotApplied, got {error:?}"),
         }
+
+        // A STALE marker - the failure of an earlier generation, still on
+        // the pod while the corrected config is being delivered - must NOT
+        // fail the wait: the startup reconciler publishes the correction
+        // before it polls, so an unconditional fail-fast would abort
+        // startup on the previous config's marker.
+        let mut stale_marker = reload_failed.clone();
+        stale_marker.metadata.name = Some("haproxy-stale-marker".to_string());
+        let stale_generation = haproxy_config_generation("global\n  stale\n");
+        stale_marker.metadata.annotations.as_mut().unwrap().insert(
+            HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION.to_string(),
+            format!("{stale_generation} {alert}"),
+        );
+        assert!(matches!(
+            daemonset_pods_rollout_complete(
+                &ready,
+                std::slice::from_ref(&stale_marker),
+                &expected,
+            )
+            .expect("stale-marker pods verdict"),
+            DaemonSetPodsRollout::Incomplete
+        ));
+
+        // An unparseable marker (no hash prefix) is likewise not fresh.
+        let mut legacy_marker = reload_failed.clone();
+        legacy_marker.metadata.name = Some("haproxy-legacy-marker".to_string());
+        legacy_marker.metadata.annotations.as_mut().unwrap().insert(
+            HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION.to_string(),
+            alert.to_string(),
+        );
+        assert!(matches!(
+            daemonset_pods_rollout_complete(
+                &ready,
+                std::slice::from_ref(&legacy_marker),
+                &expected,
+            )
+            .expect("legacy-marker pods verdict"),
+            DaemonSetPodsRollout::Incomplete
+        ));
 
         let mut old_ready = ready_pod.clone();
         old_ready.metadata.annotations.as_mut().unwrap().insert(
