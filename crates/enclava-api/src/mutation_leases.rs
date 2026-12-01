@@ -5251,8 +5251,10 @@ pub(crate) mod tests {
         assert_eq!(
             infinite_owned_fence_count(&pool, "kubernetes_namespace", &[&namespace_two]).await,
             1,
-            "a namespace that no longer classifies as the fence's generation is never deleted \
-             nor bounded (it must stay infinite, not merely owned)"
+            "while unsettled (inside the settle window) a namespace that no longer \
+             classifies as the fence's generation is neither deleted nor bounded — \
+             it must stay infinite, not merely owned; only the settled-marker path \
+             bounds it, and that is the other test"
         );
         let two_owner: Option<Uuid> =
             sqlx::query_scalar("SELECT owner_token FROM external_resource_mutation_leases WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1")
@@ -5288,8 +5290,9 @@ pub(crate) mod tests {
         assert_eq!(
             infinite_owned_fence_count(&pool, "kubernetes_namespace", &[&namespace_three]).await,
             1,
-            "a forged post-cutover namespace never gains delete authority (cap#272); the fence \
-             must stay infinite, not merely owned"
+            "while unsettled (inside the settle window) a forged post-cutover namespace never \
+             gains delete authority (cap#272) — the fence must stay infinite, not merely owned; \
+             only the settled-marker path bounds it, and that is the other test"
         );
         let three_owner: Option<Uuid> =
             sqlx::query_scalar("SELECT owner_token FROM external_resource_mutation_leases WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1")
