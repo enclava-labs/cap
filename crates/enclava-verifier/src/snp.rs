@@ -38,6 +38,20 @@ pub enum SnpReportError {
     NoncanonicalSignature,
 }
 
+/// Test support (cap#459): a structurally valid SNP report carrying the
+/// given report_data — version 2, ECDSA-P384, VCEK key_info, every
+/// reserved range zero. The signature is NOT valid: this exists so
+/// report_data readers (byte comparers, never signature checkers) can
+/// be tested against a report with arbitrary report_data bytes.
+#[cfg(test)]
+pub(crate) fn report_with_report_data_for_tests(report_data: &[u8; 64]) -> Vec<u8> {
+    let mut bytes = vec![0u8; SNP_REPORT_BYTES];
+    bytes[0x00..0x04].copy_from_slice(&2u32.to_le_bytes());
+    bytes[0x34..0x38].copy_from_slice(&1u32.to_le_bytes());
+    bytes[0x50..0x90].copy_from_slice(report_data);
+    bytes
+}
+
 pub fn parse_snp_report(bytes: &[u8]) -> Result<SnpReport<'_>, SnpReportError> {
     if bytes.len() != SNP_REPORT_BYTES {
         return Err(SnpReportError::InvalidLength);
