@@ -1081,7 +1081,7 @@ async fn load_signed_policy_candidates(
     db: &PgPool,
     retention: i64,
 ) -> Result<Vec<SignedPolicyArtifactCandidate>, KbsPolicyError> {
-    load_signed_policy_candidates_for(db, retention, None).await
+    load_signed_policy_candidates_for(db, retention, None, false).await
 }
 
 /// Artifacts of one app's still-required workload authority (the same
@@ -1091,7 +1091,30 @@ pub(crate) async fn load_required_app_artifacts(
     db: &PgPool,
     app_id: Uuid,
 ) -> Result<Vec<crate::signing_service::SignedPolicyArtifact>, KbsPolicyError> {
-    Ok(load_signed_policy_candidates_for(db, 0, Some(app_id))
+    Ok(
+        load_signed_policy_candidates_for(db, 0, Some(app_id), false)
+            .await?
+            .into_iter()
+            .filter(|candidate| candidate.required)
+            .map(|candidate| candidate.artifact)
+            .collect(),
+    )
+}
+
+/// cap#474: the same required-artifact set as
+/// [`load_required_app_artifacts`] with ONE clause difference — the
+/// deleting app's teardown arm admits its possibly-serving generation even
+/// when a signer rotation withdrew the artifact, so the decommission
+/// channel can still bind the running TEE's identity and a rotated app
+/// stays destroyable. Every other arm and every other consumer of the
+/// selector (the published policy, unlock transitions, config tokens,
+/// tenant-side verification) keeps the current rules: a withdrawn signer
+/// is never re-admitted anywhere else.
+pub(crate) async fn load_required_app_artifacts_for_teardown(
+    db: &PgPool,
+    app_id: Uuid,
+) -> Result<Vec<crate::signing_service::SignedPolicyArtifact>, KbsPolicyError> {
+    Ok(load_signed_policy_candidates_for(db, 0, Some(app_id), true)
         .await?
         .into_iter()
         .filter(|candidate| candidate.required)
@@ -1103,6 +1126,7 @@ async fn load_signed_policy_candidates_for(
     db: &PgPool,
     retention: i64,
     app_id: Option<Uuid>,
+    teardown_admission: bool,
 ) -> Result<Vec<SignedPolicyArtifactCandidate>, KbsPolicyError> {
     let rows: Vec<SignedPolicyArtifactRow> = sqlx::query_as(
         r#"
@@ -1289,6 +1313,12 @@ async fn load_signed_policy_candidates_for(
                             FROM withdrawn_signer_artifacts AS withdrawn
                            WHERE withdrawn.descriptor_core_hash
                               = current_artifact.descriptor_core_hash
+                          -- cap#474: teardown admission binds the serving
+                          -- generation's identity even after a rotation
+                          -- withdrew the artifact; every other consumer
+                          -- keeps the published-policy rules (a withdrawn
+                          -- signer is never re-admitted anywhere else).
+                          AND NOT $3::bool
                       )
                 )
             UNION ALL
@@ -1379,6 +1409,13 @@ async fn load_signed_policy_candidates_for(
                    FROM withdrawn_signer_artifacts AS withdrawn
                   WHERE withdrawn.descriptor_core_hash
                       = artifact.descriptor_core_hash
+                  -- cap#474: the same teardown admission as the deleting
+                  -- branch's own gate — scoped to the deleting app so a
+                  -- running app's withdrawn artifact stays refused even in
+                  -- teardown mode. The admitted row set for a deleting app
+                  -- is already bounded to its own current artifact by the
+                  -- join condition above.
+                  AND NOT ($3::bool AND current.app_status = 'deleting')
              )
             -- Membership is compared case-insensitively on purpose: the
             -- keyring payload is stored verbatim from the request and
@@ -1480,6 +1517,15 @@ async fn load_signed_policy_candidates_for(
                     FROM withdrawn_signer_artifacts AS withdrawn
                    WHERE withdrawn.descriptor_core_hash
                        = artifact.descriptor_core_hash
+                  -- cap#474: the same teardown admission as the deleting
+                  -- branch, scoped to the arm's own teardown-pending
+                  -- keying so a non-deleting app's withdrawn legacy
+                  -- artifact stays refused even in teardown mode.
+                  AND NOT (
+                      $3::bool
+                      AND legacy.workload_teardown_required
+                      AND legacy.workload_teardown_completed_at IS NULL
+                  )
               )
               -- Repeated or case-equivalent member keys must not duplicate an
               -- artifact and exhaust the serialized policy budget.
@@ -1516,6 +1562,7 @@ async fn load_signed_policy_candidates_for(
     )
     .bind(retention)
     .bind(app_id)
+    .bind(teardown_admission)
     .fetch_all(db)
     .await?;
 
@@ -9996,6 +10043,279 @@ resource_bindings := {
             ],
         )
         .await;
+    }
+
+    /// cap#474: a signer rotation without a redeploy withdraws a deleting
+    /// app's only artifact. The current loader (the published policy's own
+    /// rules, shared with unlock transitions, config tokens and tenant
+    /// verification) then returns NOTHING — the live 502
+    /// `app_delete_teardown_attestation` — while the teardown-only variant
+    /// admits exactly the possibly-serving generation, and the publication
+    /// candidate set still excludes the withdrawn artifact (D3.1) and the
+    /// current loader still returns nothing (D3.6).
+    #[tokio::test]
+    async fn teardown_admission_readmits_a_rotated_deleting_apps_serving_generation() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap474_teardown_admission").await;
+        let signer = "bb";
+        let (org_id, app_id) = insert_teardown_pending_app(&pool).await;
+        insert_test_keyring_version(&pool, org_id, 1, &[signer.repeat(32).as_str()]).await;
+        let artifact = insert_job_teardown_authority(&pool, org_id, app_id, signer).await;
+        withdraw_fixture_artifact(&pool, &artifact, app_id).await;
+
+        // RED (the live 502, in-process): the current admission set is empty.
+        let current = load_required_app_artifacts(&pool, app_id)
+            .await
+            .expect("current admission set");
+        assert!(
+            current.is_empty(),
+            "the current rules must keep the withdrawn artifact refused: {current:?}"
+        );
+
+        // GREEN: the teardown variant admits exactly the serving generation.
+        let teardown = load_required_app_artifacts_for_teardown(&pool, app_id)
+            .await
+            .expect("teardown admission set");
+        assert_eq!(teardown.len(), 1, "{teardown:?}");
+        assert_eq!(
+            teardown[0].metadata.descriptor_core_hash,
+            artifact.metadata.descriptor_core_hash
+        );
+
+        // D3.1: the publication candidate set still excludes it.
+        let publication = load_signed_policy_candidates(&pool, 1)
+            .await
+            .expect("publication candidates");
+        assert!(
+            publication
+                .iter()
+                .all(|candidate| candidate.artifact.metadata.descriptor_core_hash
+                    != artifact.metadata.descriptor_core_hash),
+            "a withdrawn signer is never re-admitted into the published policy"
+        );
+    }
+
+    /// cap#474 negative arm: without the deleting + teardown stamps the
+    /// variant is unreachable — a running app's withdrawn artifact stays
+    /// refused for BOTH loaders.
+    #[tokio::test]
+    async fn teardown_admission_refuses_a_withdrawn_artifact_without_the_teardown_stamp() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap474_teardown_admission_no_stamp")
+                .await;
+        let signer = "bb";
+        let (org_id, app_id) = insert_test_app(&pool, "running").await;
+        insert_test_keyring_version(&pool, org_id, 1, &[signer.repeat(32).as_str()]).await;
+        let artifact = insert_job_teardown_authority(&pool, org_id, app_id, signer).await;
+        withdraw_fixture_artifact(&pool, &artifact, app_id).await;
+
+        let current = load_required_app_artifacts(&pool, app_id)
+            .await
+            .expect("current admission set");
+        assert!(current.is_empty(), "{current:?}");
+        let teardown = load_required_app_artifacts_for_teardown(&pool, app_id)
+            .await
+            .expect("teardown admission set");
+        assert!(
+            teardown.is_empty(),
+            "the teardown arm requires the deleting + teardown stamps: {teardown:?}"
+        );
+    }
+
+    /// cap#474: every sub-condition of the deleting arm (newest-completed
+    /// above, plus newest-published and the live pin here) admits a
+    /// withdrawn artifact for teardown only.
+    #[tokio::test]
+    async fn teardown_admission_covers_the_published_and_pinned_sub_conditions() {
+        let (_db_cleanup, pool) = crate::test_support::isolated_database_test_pool(
+            "cap474_teardown_admission_subconditions",
+        )
+        .await;
+        let signer = "bb";
+        let now = Utc::now();
+
+        // Newest-published: a published-but-unconfirmed generation with no
+        // completed job at all.
+        let (published_org, published_app) = insert_teardown_pending_app(&pool).await;
+        insert_test_keyring_version(&pool, published_org, 1, &[signer.repeat(32).as_str()]).await;
+        let published_deploy = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            published_org,
+            published_app,
+            published_deploy,
+            "failed",
+            now,
+        )
+        .await;
+        set_test_setup_state(&pool, published_deploy, "accepted").await;
+        mark_test_workload_published(&pool, published_deploy).await;
+        let published_artifact =
+            insert_test_artifact_signed_by(&pool, published_app, published_deploy, "cc", signer)
+                .await;
+        insert_failed_apply_job(
+            &pool,
+            published_org,
+            published_app,
+            published_deploy,
+            &published_artifact,
+            3,
+        )
+        .await;
+        withdraw_fixture_artifact(&pool, &published_artifact, published_app).await;
+
+        // Pin: the pinned generation is NOT the app's newest publication,
+        // so only the live pin — not the newest-published sub-condition —
+        // can admit it (the pin predicate is what the run proves).
+        let (pinned_org, pinned_app) = insert_teardown_pending_app(&pool).await;
+        insert_test_keyring_version(&pool, pinned_org, 1, &[signer.repeat(32).as_str()]).await;
+        let pinned_deploy = Uuid::new_v4();
+        insert_test_deployment(&pool, pinned_org, pinned_app, pinned_deploy, "failed", now).await;
+        set_test_setup_state(&pool, pinned_deploy, "accepted").await;
+        mark_test_workload_published(&pool, pinned_deploy).await;
+        let pinned_artifact =
+            insert_test_artifact_signed_by(&pool, pinned_app, pinned_deploy, "dd", signer).await;
+        insert_failed_apply_job(
+            &pool,
+            pinned_org,
+            pinned_app,
+            pinned_deploy,
+            &pinned_artifact,
+            4,
+        )
+        .await;
+        let unpinned_deploy = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            pinned_org,
+            pinned_app,
+            unpinned_deploy,
+            "failed",
+            now + chrono::Duration::seconds(1),
+        )
+        .await;
+        set_test_setup_state(&pool, unpinned_deploy, "accepted").await;
+        mark_test_workload_published(&pool, unpinned_deploy).await;
+        let unpinned_artifact =
+            insert_test_artifact_signed_by(&pool, pinned_app, unpinned_deploy, "ee", signer).await;
+        insert_failed_apply_job(
+            &pool,
+            pinned_org,
+            pinned_app,
+            unpinned_deploy,
+            &unpinned_artifact,
+            5,
+        )
+        .await;
+        withdraw_fixture_artifact(&pool, &pinned_artifact, pinned_app).await;
+        withdraw_fixture_artifact(&pool, &unpinned_artifact, pinned_app).await;
+        // With the pin cleared, only the newest-published sub-condition
+        // admits — the pinned (older) generation stays out; committing the
+        // pin adds exactly that generation, proving the pin predicate.
+        replace_teardown_live_pin(&pool, pinned_app, None)
+            .await
+            .expect("clear the teardown live pin");
+        let unpinned_set = load_required_app_artifacts_for_teardown(&pool, pinned_app)
+            .await
+            .expect("teardown admission set without the pin");
+        let unpinned_hashes: Vec<_> = unpinned_set
+            .iter()
+            .map(|a| a.metadata.descriptor_core_hash.clone())
+            .collect();
+        assert_eq!(
+            unpinned_hashes,
+            vec![unpinned_artifact.metadata.descriptor_core_hash.clone()],
+            "only the newest publication may admit without the pin"
+        );
+        replace_teardown_live_pin(&pool, pinned_app, Some(pinned_deploy))
+            .await
+            .expect("commit the teardown live pin");
+
+        let current = load_required_app_artifacts(&pool, published_app)
+            .await
+            .expect("current admission set");
+        assert!(current.is_empty(), "current rules refuse: {current:?}");
+        let teardown = load_required_app_artifacts_for_teardown(&pool, published_app)
+            .await
+            .expect("teardown admission set");
+        assert_eq!(teardown.len(), 1, "{teardown:?}");
+        assert_eq!(
+            teardown[0].metadata.descriptor_core_hash,
+            published_artifact.metadata.descriptor_core_hash
+        );
+
+        let current = load_required_app_artifacts(&pool, pinned_app)
+            .await
+            .expect("current admission set");
+        assert!(current.is_empty(), "current rules refuse: {current:?}");
+        let teardown = load_required_app_artifacts_for_teardown(&pool, pinned_app)
+            .await
+            .expect("teardown admission set");
+        let mut teardown_hashes: Vec<_> = teardown
+            .iter()
+            .map(|a| a.metadata.descriptor_core_hash.clone())
+            .collect();
+        teardown_hashes.sort();
+        let mut expected_hashes = vec![
+            pinned_artifact.metadata.descriptor_core_hash.clone(),
+            unpinned_artifact.metadata.descriptor_core_hash,
+        ];
+        expected_hashes.sort();
+        assert_eq!(
+            teardown_hashes, expected_hashes,
+            "the pin admits the pinned generation on top of the newest publication"
+        );
+    }
+
+    /// cap#474 (review round): the legacy arm — a healthy pre-job workload
+    /// of a teardown-pending deleting app — admits its withdrawn artifact
+    /// for teardown only; a running app's withdrawn legacy artifact stays
+    /// refused for BOTH loaders.
+    #[tokio::test]
+    async fn teardown_admission_covers_the_legacy_authority_arm() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap474_teardown_admission_legacy")
+                .await;
+        let signer = "bb";
+
+        // Teardown-pending deleting app with legacy (pre-job) authority.
+        let (org_id, app_id) = insert_teardown_pending_app(&pool).await;
+        insert_test_keyring_version(&pool, org_id, 1, &[signer.repeat(32).as_str()]).await;
+        let artifact = insert_legacy_teardown_authority(&pool, org_id, app_id, signer).await;
+        withdraw_fixture_artifact(&pool, &artifact, app_id).await;
+
+        let current = load_required_app_artifacts(&pool, app_id)
+            .await
+            .expect("current admission set");
+        assert!(current.is_empty(), "current rules refuse: {current:?}");
+        let teardown = load_required_app_artifacts_for_teardown(&pool, app_id)
+            .await
+            .expect("teardown admission set");
+        assert_eq!(teardown.len(), 1, "{teardown:?}");
+        assert_eq!(
+            teardown[0].metadata.descriptor_core_hash,
+            artifact.metadata.descriptor_core_hash
+        );
+
+        // A running app's withdrawn legacy artifact stays refused for both.
+        let (running_org, running_app) = insert_test_app(&pool, "running").await;
+        insert_test_keyring_version(&pool, running_org, 1, &[signer.repeat(32).as_str()]).await;
+        let running_artifact =
+            insert_legacy_teardown_authority(&pool, running_org, running_app, signer).await;
+        withdraw_fixture_artifact(&pool, &running_artifact, running_app).await;
+        assert!(
+            load_required_app_artifacts(&pool, running_app)
+                .await
+                .expect("current admission set")
+                .is_empty()
+        );
+        assert!(
+            load_required_app_artifacts_for_teardown(&pool, running_app)
+                .await
+                .expect("teardown admission set")
+                .is_empty(),
+            "the legacy arm's teardown admission is scoped to the teardown-pending keying"
+        );
     }
 
     /// Legacy (pre-job) teardown authority: same selector/projection parity

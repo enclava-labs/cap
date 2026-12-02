@@ -1516,6 +1516,9 @@ pub async fn unlock_status(
             .attestation
             .as_ref()
             .and_then(|config| config.amd_kds_base_url.as_deref()),
+        // A read, not a decommission: the published-policy admission rules
+        // (a withdrawn signer stays inadmissible here).
+        crate::tee_attestation::TeeAdmission::Current,
     )
     .await
     {
@@ -2742,6 +2745,153 @@ mod tests {
                 "signed_deployments": [],
                 "signed_evidence_unavailable": true,
             })
+        );
+    }
+
+    /// cap#474: after a signer rotation without a redeploy, a deleting app
+    /// still has exactly ONE admissible identity for its own teardown
+    /// channel (the serving deployment's launch identity), while every
+    /// current-mode consumer — the unlock transition / config-token loader,
+    /// tenant-side signed-deployment verification, and the `unlock_status`
+    /// read's channel — keeps seeing an empty set and failing closed with
+    /// the exact live-502 reason.
+    #[tokio::test]
+    async fn teardown_admission_keeps_a_rotated_deleting_app_attestable() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap474_attest_admission").await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        let app = &fixture.app;
+
+        // The deleting stamp (the workload teardown the rotation stranded).
+        sqlx::query(
+            "UPDATE apps
+                SET status = 'deleting'::app_status_enum,
+                    workload_teardown_required = true
+              WHERE id = $1",
+        )
+        .bind(app.id)
+        .execute(&pool)
+        .await
+        .expect("stamp the deleting teardown");
+
+        // The serving generation: healthy deployment, real descriptor.
+        let deploy_id = Uuid::new_v4();
+        crate::kbs::tests::insert_test_deployment(
+            &pool,
+            app.org_id,
+            app.id,
+            deploy_id,
+            "healthy",
+            Utc::now(),
+        )
+        .await;
+        crate::kbs::tests::set_test_setup_state(&pool, deploy_id, "accepted").await;
+        let (artifacts, signed) = test_signing_artifacts(app, deploy_id, "sha256:test-image", "");
+        let descriptor_payload =
+            serde_json::to_value(&artifacts.descriptor).expect("descriptor payload serializes");
+        sqlx::query(
+            "INSERT INTO workload_artifacts (
+                 descriptor_core_hash, app_id, deploy_id, descriptor_payload,
+                 descriptor_signature, descriptor_signing_key_id,
+                 org_keyring_payload, org_keyring_signature,
+                 signed_policy_artifact
+             ) VALUES ($1, $2, $3, $4, $5, 'test-key',
+                       '{}'::jsonb, $6, $7)",
+        )
+        .bind(artifacts.descriptor_core_hash.to_vec())
+        .bind(app.id)
+        .bind(deploy_id)
+        .bind(&descriptor_payload)
+        .bind(vec![1_u8; 64])
+        .bind(vec![2_u8; 64])
+        .bind(serde_json::to_value(&signed).expect("signed policy serializes"))
+        .execute(&pool)
+        .await
+        .expect("insert the serving workload artifact");
+        crate::kbs::tests::insert_test_keyring_version(
+            &pool,
+            app.org_id,
+            1,
+            &[&hex::encode(artifacts.descriptor_signing_pubkey)],
+        )
+        .await;
+        crate::kbs::tests::insert_test_job(
+            &pool,
+            app.org_id,
+            app.id,
+            deploy_id,
+            deploy_id,
+            Some((deploy_id, &signed)),
+        )
+        .await;
+
+        // The rotation's withdrawal (0067's one-way trigger).
+        sqlx::query(
+            "INSERT INTO withdrawn_signer_artifacts (descriptor_core_hash, app_id)
+             VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(artifacts.descriptor_core_hash.to_vec())
+        .bind(app.id)
+        .execute(&pool)
+        .await
+        .expect("withdraw the serving artifact");
+
+        // RED: every current-mode consumer sees nothing (D3.6).
+        assert!(
+            crate::tee_attestation::load_admissible_launch_identities(&pool, app)
+                .await
+                .expect("current-mode identities")
+                .is_empty(),
+            "unlock transitions and config tokens keep the current rules"
+        );
+        assert!(
+            crate::tee_attestation::load_admissible_signed_deployments(&pool, app)
+                .await
+                .expect("current-mode signed deployments")
+                .is_empty(),
+            "tenant-side verification keeps the current rules"
+        );
+        // The live 502, in-process: `unlock_status`'s current-mode channel
+        // refuses with the exact reason, before any kube I/O.
+        {
+            use axum::http::Request;
+            use kube::client::Body;
+            use tower::service_fn;
+            let never_touched = kube::Client::new(
+                service_fn(|_request: Request<Body>| async move {
+                    Err::<axum::http::Response<Body>, std::io::Error>(std::io::Error::other(
+                        "the empty admission set must fail before any kube I/O",
+                    ))
+                }),
+                "default",
+            );
+            let error = crate::tee_attestation::attested_tee_channel(
+                app,
+                &pool,
+                &never_touched,
+                None,
+                crate::tee_attestation::TeeAdmission::Current,
+            )
+            .await
+            .expect_err("current mode must fail closed on a rotated deleting app");
+            assert_eq!(
+                error.reason(),
+                "no signed deployment identity to bind TEE evidence"
+            );
+        }
+
+        // GREEN: teardown mode returns exactly the serving identity.
+        let identities = crate::tee_attestation::load_admissible_launch_identities_for_admission(
+            &pool,
+            app,
+            crate::tee_attestation::TeeAdmission::Teardown,
+        )
+        .await
+        .expect("teardown-mode identities");
+        assert_eq!(
+            identities,
+            vec![artifacts.descriptor.launch_identity()],
+            "the teardown channel binds exactly the serving deployment's identity"
         );
     }
 
