@@ -2148,6 +2148,18 @@ pub(crate) async fn spawn_json_api_stub(
     respond: impl Fn(&str) -> (u16, serde_json::Value) + Send + Sync + 'static,
 ) -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_json_api(listener, requests, respond).await
+}
+
+/// Like [`spawn_json_api_stub`], but serves on a caller-bound listener so a
+/// test can pin the API origin to a profile-trusted port (the bundled dev
+/// release profile only trusts 127.0.0.1/localhost :3000 and :4000, so a
+/// random port would fail `release_profiles::bundled().for_api`).
+pub(crate) async fn serve_json_api(
+    listener: tokio::net::TcpListener,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    respond: impl Fn(&str) -> (u16, serde_json::Value) + Send + Sync + 'static,
+) -> std::net::SocketAddr {
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

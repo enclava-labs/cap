@@ -6329,6 +6329,316 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_discovered_app_with_a_domain_mirrors_the_domain_into_the_saved_attempt() {
+        // cap#464 reviewer item 3 (this row): the command-level mirror
+        // regression test for the Fresh branch's post-404 discovery. The
+        // outer get_app 404s (the name is absent), then the fresh-app
+        // re-read observes the app APPEARED with a custom domain — the
+        // 404-race bb97f79b guards. The signed descriptor embeds the
+        // discovered domain, and the saved attempt must mirror it so a
+        // later retry compares the domain that was actually signed; a
+        // domain-less stored record would disagree with the signed
+        // descriptor. The POST is made to fail (500, a non-retiring code)
+        // so the saved attempt survives exactly as a client death during
+        // the request would leave it.
+        use chrono::Utc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        const INSTANCE: &str = "mirror-app";
+        const DISCOVERED_DOMAIN: &str = "app.example.test";
+        const TEST_USER_ID: uuid::Uuid =
+            uuid::Uuid::from_u128(0x11111111_1111_1111_1111_111111111111);
+        const TEST_ORG_ID: uuid::Uuid =
+            uuid::Uuid::from_u128(0x22222222_2222_3333_4444_555555555555);
+        const TEST_SEED: [u8; 32] = [7u8; 32];
+
+        // The bundled dev release profile only trusts 127.0.0.1:3000/4000
+        // (and localhost:3000/4000) as API origins, so the stub serves on
+        // the loopback :3000 and the isolated CLI config points at it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:3000")
+            .await
+            .expect("bind the profile-trusted API stub port 127.0.0.1:3000");
+        let api_url = "http://127.0.0.1:3000";
+
+        let release = enclava_cli::platform_release::PlatformRelease::load_verified(api_url)
+            .expect("the bundled dev profile serves the release baseline");
+        let agent_policy_text = "package agent_policy\n\ndefault CreateContainerRequest := true\n";
+        let agent_policy_sha256 = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(agent_policy_text.as_bytes()))
+        };
+
+        let owner_key = {
+            use enclava_cli::keys;
+            keys::derive_org_owner_key(TEST_USER_ID, TEST_ORG_ID, &TEST_SEED).unwrap()
+        };
+        let keyring_response = {
+            use enclava_cli::keyring::{Role, sign_keyring, single_member_keyring};
+            let keyring =
+                single_member_keyring(TEST_ORG_ID, 1, &owner_key, Role::Owner, Utc::now());
+            let envelope = serde_json::to_value(sign_keyring(&owner_key, keyring)).unwrap();
+            serde_json::json!({
+                "org_id": TEST_ORG_ID.to_string(),
+                "version": 1,
+                "keyring_payload": envelope["keyring"].clone(),
+                "signature": envelope["signature"].clone(),
+                "signing_pubkey": hex::encode(owner_key.public.to_bytes()),
+                "fingerprint": hex::encode(owner_key.public.to_bytes()),
+                "created_at": Utc::now(),
+            })
+        };
+
+        let catalog = serde_json::json!([{
+            "slug": "debian-ssh-frp",
+            "name": "Debian SSH (FRP)",
+            "description": "SSH template over the PaaS FRP relay",
+            "version": "2026-12-01",
+            "image": format!("ghcr.io/enclava-labs/debian-ssh-frp@sha256:{}", "aa".repeat(32)),
+            "signer_subject": "mirror-subject",
+            "signer_issuer": "mirror-issuer",
+            "container_name": "web",
+            "command": ["/usr/sbin/sshd", "-D"],
+            "port": 22,
+            "unlock_mode": "password",
+            "resources": {"cpu": "1", "memory": "1Gi", "storage": "5Gi", "tls_storage": "2Gi"},
+            "config_keys": [{
+                "key": "DEBIAN_SSH_AUTHORIZED_KEYS",
+                "label": "Authorized SSH keys",
+                "description": "Public keys allowed to log in",
+                "input_type": "ssh_public_keys",
+                "required": true,
+                "secret": false,
+            }],
+        }]);
+        let discovered_app = serde_json::json!({
+            "id": "44444444-4444-4444-4444-444444444444",
+            "name": INSTANCE,
+            "namespace": format!("cap-{INSTANCE}"),
+            "instance_id": format!("instance-{INSTANCE}"),
+            "service_account": format!("cap-{INSTANCE}-sa"),
+            "bootstrap_owner_pubkey_hash": "33".repeat(32),
+            "tenant_instance_identity_hash": "44".repeat(32),
+            "domain": format!("{INSTANCE}.tee.enclava.dev"),
+            "tee_domain": format!("{INSTANCE}.tee.enclava.dev"),
+            "custom_domain": DISCOVERED_DOMAIN,
+            "status": "creating",
+            "unlock_mode": "password",
+            "signer_identity_subject": "mirror-subject",
+            "signer_identity_issuer": "mirror-issuer",
+            "created_at": "2026-12-02T10:00:00Z",
+        });
+
+        // get_app is read twice: the outer read 404s (the name is absent),
+        // the fresh-app re-read inside `fresh_app_after_absence` observes
+        // the app that appeared WITH a domain.
+        let app_reads = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let counter_clone = app_reads.clone();
+        let app_json = discovered_app.clone();
+        let keyring_json = keyring_response.clone();
+        let genpolicy_pin = release.genpolicy_version.clone();
+        let address = crate::commands::app::tests::serve_json_api(
+            listener,
+            requests.clone(),
+            move |path: &str| {
+                if path == "/templates" {
+                    (200, catalog.clone())
+                } else if path == "/platform/deployment-context" {
+                    (
+                        200,
+                        serde_json::json!({
+                            "api_signing_pubkey": "11".repeat(32),
+                            "tls_certificate_broker_url": "http://broker.example.test",
+                            "log_spool_state_bind_supported": false,
+                        }),
+                    )
+                } else if path == "/users/me" {
+                    (
+                        200,
+                        serde_json::json!({
+                            "user_id": TEST_USER_ID.to_string(),
+                            "display_name": "tester",
+                            "active_org": {
+                                "id": TEST_ORG_ID.to_string(),
+                                "name": "team",
+                                "display_name": null,
+                                "role": "owner",
+                                "is_personal": false,
+                            },
+                            "orgs": [],
+                        }),
+                    )
+                } else if path == "/users/me/public-keys" {
+                    (
+                        200,
+                        serde_json::json!({
+                            "id": "key-1",
+                            "public_key": hex::encode(owner_key.public.to_bytes()),
+                        }),
+                    )
+                } else if path == "/orgs/team/keyring" {
+                    (200, keyring_json.clone())
+                } else if path == "/orgs/team/keyring/bootstrap-signing-service" {
+                    (
+                        200,
+                        serde_json::json!({
+                            "org_id": TEST_ORG_ID.to_string(),
+                            "state": "bootstrapped",
+                            "owner_pubkey_fingerprint": hex::encode(owner_key.public.to_bytes()),
+                        }),
+                    )
+                } else if path == "/template-instances" {
+                    // A non-retiring failure: the saved attempt must survive
+                    // the POST error exactly as a client death would leave it.
+                    (500, serde_json::json!({}))
+                } else if path == format!("/apps/{INSTANCE}/deployments") {
+                    (200, serde_json::json!([]))
+                } else if path == format!("/apps/{INSTANCE}/unlock-status") {
+                    (404, serde_json::json!({}))
+                } else if path == format!("/apps/{INSTANCE}/agent-policy") {
+                    (
+                        200,
+                        serde_json::json!({
+                            "agent_policy_text": agent_policy_text,
+                            "agent_policy_sha256": agent_policy_sha256,
+                            "genpolicy_version_pin": genpolicy_pin.clone(),
+                        }),
+                    )
+                } else if path == format!("/apps/{INSTANCE}") {
+                    let seen = counter_clone.fetch_add(1, Ordering::SeqCst);
+                    if seen == 0 {
+                        (404, serde_json::json!({}))
+                    } else {
+                        (200, app_json.clone())
+                    }
+                } else {
+                    (404, serde_json::json!({}))
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            address.port(),
+            3000,
+            "the stub must serve the trusted origin"
+        );
+
+        let env = crate::commands::app::tests::isolated_state_env(api_url, false);
+        enclava_cli::keys::store_seed_at(&env.paths().recovery_seed, &TEST_SEED, false).unwrap();
+
+        let ssh_key_file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(
+            &mut ssh_key_file.as_file(),
+            VALID_ED25519_PUBLIC_KEY.as_bytes(),
+        )
+        .unwrap();
+        let password_file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(
+            &mut password_file.as_file(),
+            b"storage-password-for-mirror-test\n",
+        )
+        .unwrap();
+
+        let timings = DeployTimings::new(false, |_line: &[u8]| Ok(()));
+        let args = TemplateDeployArgs {
+            template: "debian-ssh-frp".to_string(),
+            name: INSTANCE.to_string(),
+            ssh_public_keys: Vec::new(),
+            ssh_public_key_files: vec![ssh_key_file.path().to_path_buf()],
+            set: Vec::new(),
+            set_file: Vec::new(),
+            ngrok_tcp_url: None,
+            no_wait: false,
+            ssh_timeout_seconds: 1800,
+            storage_password_file: Some(password_file.path().to_path_buf()),
+            log_key: None,
+            generate_log_key: None,
+            log_private_key_file: None,
+            json: true,
+            timings: false,
+            store_mnemonic: false,
+            no_store_mnemonic: false,
+        };
+        let deploy_result = deploy_with_timings(args, &timings).await;
+        let error = deploy_result.expect_err("the POST failure must surface, after the save");
+        let message = error.to_string();
+        assert!(
+            message.contains("500"),
+            "the POST error must surface: {message}"
+        );
+
+        // The saved attempt: same scope the command computed, same file-name
+        // contract as template_deploy_retry::attempt_path (recomputed here so
+        // the test reads the stored record without touching production
+        // accessors).
+        let api = ApiClient::new(api_url, Some("test-token".to_string()));
+        let cli_config = config::load_config(&env.paths()).unwrap();
+        let creds = config::load_credentials(&env.paths()).unwrap();
+        let scope = template_deploy_resume_scope(&api, &creds, &cli_config)
+            .await
+            .expect("the resume scope the command used");
+        let attempt_file = {
+            use sha2::Digest;
+            let mut hasher = sha2::Sha256::new();
+            hasher.update((scope.len() as u64).to_be_bytes());
+            hasher.update(scope.as_bytes());
+            hasher.update((INSTANCE.len() as u64).to_be_bytes());
+            hasher.update(INSTANCE.as_bytes());
+            let digest = hex::encode(hasher.finalize());
+            env.paths()
+                .sessions_dir
+                .join(format!("template-deploy-{}.json", &digest[..32]))
+        };
+        let stored: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&attempt_file)
+                .expect("the attempt must be saved before the POST failure"),
+        )
+        .expect("the saved attempt must be valid JSON");
+        assert_eq!(
+            stored["custom_domain"], DISCOVERED_DOMAIN,
+            "the saved attempt must mirror the discovered app's custom domain"
+        );
+        assert_eq!(
+            stored["custom_domain_recorded"], true,
+            "the saved attempt must record that the domain reflects what was signed"
+        );
+        // The mirror's other half: the signed descriptor in the saved
+        // request carries the SAME domain, so a retry comparing the stored
+        // domain against the app compares the domain that was signed.
+        let descriptor_blob: serde_json::Value = serde_json::from_str(
+            stored["customer_descriptor_blob"]
+                .as_str()
+                .expect("the saved attempt carries the signed descriptor blob"),
+        )
+        .expect("the signed descriptor blob must be valid JSON");
+        assert_eq!(
+            descriptor_blob["descriptor"]["custom_domains"],
+            serde_json::json!([DISCOVERED_DOMAIN]),
+            "the signed descriptor embeds the discovered app's custom domain"
+        );
+
+        // The two get_app reads really raced: the first 404, the second the
+        // app with the domain (otherwise the mirror is trivially untested).
+        let recorded = requests.lock().unwrap().clone();
+        let app_reads: Vec<&String> = recorded
+            .iter()
+            .filter(|request| request.starts_with(&format!("GET /apps/{INSTANCE} ")))
+            .collect();
+        assert_eq!(
+            app_reads.len(),
+            2,
+            "the outer read and the fresh-app re-read: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|request| request.starts_with("POST /template-instances ")),
+            "the deploy POST must have been attempted: {recorded:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn template_create_name_conflict_still_falls_back_to_the_existing_app() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
