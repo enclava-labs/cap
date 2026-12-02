@@ -938,7 +938,6 @@ fn abandon_teardown_success_note_states_the_recorded_waiver() {
 }
 
 #[test]
-#[test]
 fn destroy_failure_hint_covers_lane_conflicts_and_teardown_failures() {
     let busy = destroy_failure_hint(
         Some("app mutation already in progress"),
