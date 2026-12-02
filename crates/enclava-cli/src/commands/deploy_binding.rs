@@ -53,15 +53,14 @@ pub(crate) fn record_app_deploy_binding(
     deploy_high_water: &DeployHighWater,
 ) -> Result<(), String> {
     let path = binding_path(paths, org_id, app_name)?;
-    if let Some(existing) = read_binding(&path)? {
-        if existing
+    if let Some(existing) = read_binding(&path)?
+        && existing
             .deploy_high_water
             .as_ref()
             .is_some_and(|recorded| recorded.created_at > deploy_high_water.created_at)
-        {
-            // Never move the high-water mark backwards.
-            return Ok(());
-        }
+    {
+        // Never move the high-water mark backwards.
+        return Ok(());
     }
     let stored = StoredAppDeployBinding {
         version: BINDING_VERSION,
@@ -148,7 +147,7 @@ pub(crate) fn enforce_org_binding(
 
 fn binding_path(paths: &CliPaths, org_id: &Uuid, app_name: &str) -> Result<PathBuf, String> {
     let state_root = paths.root.join("state");
-    Ok(app_binding_path(&state_root, org_id, app_name)?)
+    app_binding_path(&state_root, org_id, app_name)
 }
 
 fn app_binding_path(

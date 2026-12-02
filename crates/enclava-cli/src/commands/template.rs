@@ -703,7 +703,12 @@ async fn deploy_with_timings(
             // binding record is left untouched (the gates stay opt-in by
             // record presence).
             let binding_org = stored_org_id.as_deref().and_then(|org| org.parse().ok());
-            (trusted, request, binding_org, stored_deploy_high_water)
+            (
+                trusted,
+                request,
+                binding_org,
+                stored_deploy_high_water.map(|water| *water),
+            )
         }
         enclava_cli::template_deploy_retry::TemplateDeployAttempt::Fresh => {
             // Gates follow this fresh sign, not a finished password file.

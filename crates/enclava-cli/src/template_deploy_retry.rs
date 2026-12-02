@@ -168,8 +168,9 @@ pub enum TemplateDeployAttempt {
         /// predate the field: no binding record is written for those.
         stored_org_id: Option<String>,
         /// The newest deployment the stored request established. `None` on
-        /// files that predate the field.
-        stored_deploy_high_water: Option<crate::descriptor::DeployHighWater>,
+        /// files that predate the field. Boxed to keep the enum's variants
+        /// close in size.
+        stored_deploy_high_water: Option<Box<crate::descriptor::DeployHighWater>>,
     },
     /// A second signed request would race an in-flight deployment. Do not POST.
     Refuse(String),
@@ -1072,7 +1073,7 @@ fn replay(stored: Box<StoredTemplateDeployAttempt>) -> TemplateDeployAttempt {
     let customer_config_keys = stored.customer_config_keys.clone();
     let signed_log_key_id = nonempty_key_id(stored.signed_log_key_id.as_deref());
     let stored_org_id = stored.org_id.clone();
-    let stored_deploy_high_water = stored.deploy_high_water.clone();
+    let stored_deploy_high_water = stored.deploy_high_water.clone().map(Box::new);
     TemplateDeployAttempt::Replay {
         request: Box::new((*stored).into_request()),
         deploy_id,
