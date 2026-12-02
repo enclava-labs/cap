@@ -2771,6 +2771,85 @@ pub(crate) mod tests {
         pool
     }
 
+    /// These tests share one database, while the fence reconcilers scan
+    /// whole tables and return how many fences they released or bounded —
+    /// including rows left behind by other tests or earlier runs on an
+    /// accumulated database (CI never sees that: every job runs against a
+    /// fresh postgres service). The count assertions in this module are
+    /// therefore scoped to each test's own fixture keys, which keeps the
+    /// same semantics on any database state and stays correct under the
+    /// default parallel test runner: a delete-first cleanup would instead
+    /// race concurrent tests' fixtures, and the reconcilers' global return
+    /// counts can never be deterministic once the table carries foreign
+    /// rows. Release sets `owner_token` to NULL; bounding keeps the row
+    /// owned but gives `reclaim_after` a finite deadline.
+    async fn owned_fence_count(pool: &PgPool, resource_scope: &str, keys: &[&str]) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_resource_mutation_leases
+              WHERE resource_scope = $1 AND resource_key = ANY($2)
+                AND owner_token IS NOT NULL",
+        )
+        .bind(resource_scope)
+        .bind(keys)
+        .fetch_one(pool)
+        .await
+        .expect("count this test's still-owned fences")
+    }
+
+    async fn released_fence_count(pool: &PgPool, resource_scope: &str, keys: &[&str]) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_resource_mutation_leases
+              WHERE resource_scope = $1 AND resource_key = ANY($2)
+                AND owner_token IS NULL",
+        )
+        .bind(resource_scope)
+        .bind(keys)
+        .fetch_one(pool)
+        .await
+        .expect("count this test's released fences")
+    }
+
+    async fn bounded_fence_count(pool: &PgPool, resource_scope: &str, keys: &[&str]) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_resource_mutation_leases
+              WHERE resource_scope = $1 AND resource_key = ANY($2)
+                AND reclaim_after IS NOT NULL
+                AND reclaim_after <> 'infinity'::timestamptz",
+        )
+        .bind(resource_scope)
+        .bind(keys)
+        .fetch_one(pool)
+        .await
+        .expect("count this test's bounded fences")
+    }
+
+    async fn infinite_owned_fence_count(pool: &PgPool, resource_scope: &str, keys: &[&str]) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_resource_mutation_leases
+              WHERE resource_scope = $1 AND resource_key = ANY($2)
+                AND owner_token IS NOT NULL
+                AND reclaim_after = 'infinity'::timestamptz",
+        )
+        .bind(resource_scope)
+        .bind(keys)
+        .fetch_one(pool)
+        .await
+        .expect("count this test's still-unbounded fences")
+    }
+
+    async fn bounded_fence_count_for_owner(pool: &PgPool, owner_token: Uuid) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_resource_mutation_leases
+              WHERE owner_token = $1
+                AND reclaim_after IS NOT NULL
+                AND reclaim_after <> 'infinity'::timestamptz",
+        )
+        .bind(owner_token)
+        .fetch_one(pool)
+        .await
+        .expect("count this owner's bounded fences")
+    }
+
     async fn insert_app(pool: &PgPool, hostname: &str) -> (Uuid, Uuid) {
         let org_id = Uuid::new_v4();
         let app_id = Uuid::new_v4();
@@ -4439,19 +4518,37 @@ pub(crate) mod tests {
         // Error, live, and Terminating namespaces all retain the fences.
         for observe in [MOCK_NS_ERROR, MOCK_NS_LIVE, MOCK_NS_TERMINATING] {
             mode.store(observe, std::sync::atomic::Ordering::SeqCst);
-            let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+            release_retained_deployment_namespace_fences_with(&pool, client.clone())
                 .await
                 .expect("reconcile app-delete fences against unobservable/live namespace");
-            assert_eq!(released, 0, "app_delete fences must retain on live/error");
+            assert_eq!(
+                owned_fence_count(
+                    &pool,
+                    "kubernetes_namespace",
+                    &[&namespace_one, &namespace_two]
+                )
+                .await,
+                2,
+                "app_delete fences must retain on live/error"
+            );
         }
 
         // Observed absence releases both expired fences; the sibling dns
         // fence keeps the second app row owned.
         mode.store(MOCK_NS_ABSENT, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile app-delete fences after namespace deletion");
-        assert_eq!(released, 2, "both expired app_delete fences must release");
+        assert_eq!(
+            released_fence_count(
+                &pool,
+                "kubernetes_namespace",
+                &[&namespace_one, &namespace_two]
+            )
+            .await,
+            2,
+            "both expired app_delete fences must release"
+        );
         for (app, namespace, expect_owner) in [
             (app_one, &namespace_one, false),
             (app_two, &namespace_two, true),
@@ -4558,10 +4655,19 @@ pub(crate) mod tests {
         let client = mock_kube_client(&server_url);
 
         mode.store(MOCK_NS_ABSENT, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client)
+        release_retained_deployment_namespace_fences_with(&pool, client)
             .await
             .expect("reconcile app-delete fences during generation race");
-        assert_eq!(released, 0, "the raced and unexpired fences must stay");
+        assert_eq!(
+            owned_fence_count(
+                &pool,
+                "kubernetes_namespace",
+                &[&namespace_race, &namespace_live]
+            )
+            .await,
+            2,
+            "the raced and unexpired fences must stay"
+        );
         let raced_retained: bool = sqlx::query_scalar(
             "SELECT reclaim_after = 'infinity'::timestamptz
                FROM external_resource_mutation_leases
@@ -4811,20 +4917,35 @@ pub(crate) mod tests {
 
         // An unobservable namespace (GET error) must retain the fence.
         mode.store(MOCK_NS_ERROR, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile retained fence with erroring API");
         assert_eq!(
-            released, 0,
+            owned_fence_count(
+                &pool,
+                "kubernetes_namespace",
+                &[&namespace_one, &namespace_two, &namespace_three]
+            )
+            .await,
+            3,
             "an unobservable namespace must retain its fence"
         );
 
         // A live namespace (Terminating counts as existing) must retain it.
         mode.store(MOCK_NS_LIVE, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile retained fence with live namespace");
-        assert_eq!(released, 0, "a live namespace must retain its fence");
+        assert_eq!(
+            owned_fence_count(
+                &pool,
+                "kubernetes_namespace",
+                &[&namespace_one, &namespace_two, &namespace_three]
+            )
+            .await,
+            3,
+            "a live namespace must retain its fence"
+        );
         for namespace in [&namespace_one, &namespace_two, &namespace_three] {
             let still_retained: bool = sqlx::query_scalar(
                 "SELECT reclaim_after = 'infinity'::timestamptz
@@ -4843,11 +4964,17 @@ pub(crate) mod tests {
         // not (generation moved under the SELECT), and the vanished-app fence
         // releases too.
         mode.store(MOCK_NS_ABSENT, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile retained fences after namespace deletion");
         assert_eq!(
-            released, 2,
+            released_fence_count(
+                &pool,
+                "kubernetes_namespace",
+                &[&namespace_one, &namespace_three]
+            )
+            .await,
+            2,
             "only the exact fence and the vanished-app fence release"
         );
         let (one_owner, two_owner, three_owner): (Option<Uuid>, Option<Uuid>, Option<Uuid>) =
@@ -4976,11 +5103,12 @@ pub(crate) mod tests {
         // Unsettled (owner vanished ~2 s ago): fail closed. The namespace
         // is live and foreign, but the owner may still have had a DELETE in
         // flight when its heartbeat lapsed — the marker must stay infinite.
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile unsettled foreign marker");
         assert_eq!(
-            released, 0,
+            owned_fence_count(&pool, "kubernetes_namespace", &[&namespace]).await,
+            1,
             "an unsettled foreign marker must stay retained"
         );
         let still_infinite: bool = sqlx::query_scalar(
@@ -5007,11 +5135,12 @@ pub(crate) mod tests {
         .execute(&pool)
         .await
         .expect("age the stranded marker past the settle margin");
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile settled foreign marker");
         assert_eq!(
-            released, 1,
+            bounded_fence_count(&pool, "kubernetes_namespace", &[&namespace]).await,
+            1,
             "a settled foreign marker must bound, not strand"
         );
         // The marker is now bounded on a FRESH full quarantine — never
@@ -5076,11 +5205,12 @@ pub(crate) mod tests {
         let client = mock_kube_client(&server_url);
 
         mode.store(MOCK_NS_OURS, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile retained fence against a live owned namespace");
         assert_eq!(
-            released, 1,
+            released_fence_count(&pool, "kubernetes_namespace", &[&namespace_one]).await,
+            1,
             "the pinned delete retry releases the fence after confirmed absence"
         );
         let one_owner: Option<Uuid> =
@@ -5115,12 +5245,16 @@ pub(crate) mod tests {
         .await
         .expect("advance the second fixture's fence generation");
         mode.store(MOCK_NS_OURS, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile retained fence against a replaced-generation namespace");
         assert_eq!(
-            released, 0,
-            "a namespace that no longer classifies as the fence's generation is never deleted"
+            infinite_owned_fence_count(&pool, "kubernetes_namespace", &[&namespace_two]).await,
+            1,
+            "while unsettled (inside the settle window) a namespace that no longer \
+             classifies as the fence's generation is neither deleted nor bounded — \
+             it must stay infinite, not merely owned; only the settled-marker path \
+             bounds it, and that is the other test"
         );
         let two_owner: Option<Uuid> =
             sqlx::query_scalar("SELECT owner_token FROM external_resource_mutation_leases WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1")
@@ -5150,12 +5284,15 @@ pub(crate) mod tests {
         let (forged_url, forged_mode, forged_server) =
             mock_forged_post_cutover_namespace_server().await;
         let forged_client = mock_kube_client(&forged_url);
-        let released = release_retained_deployment_namespace_fences_with(&pool, forged_client)
+        release_retained_deployment_namespace_fences_with(&pool, forged_client)
             .await
             .expect("reconcile retained fence against a forged post-cutover namespace");
         assert_eq!(
-            released, 0,
-            "a forged post-cutover namespace never gains delete authority (cap#272)"
+            infinite_owned_fence_count(&pool, "kubernetes_namespace", &[&namespace_three]).await,
+            1,
+            "while unsettled (inside the settle window) a forged post-cutover namespace never \
+             gains delete authority (cap#272) — the fence must stay infinite, not merely owned; \
+             only the settled-marker path bounds it, and that is the other test"
         );
         let three_owner: Option<Uuid> =
             sqlx::query_scalar("SELECT owner_token FROM external_resource_mutation_leases WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1")
@@ -5295,14 +5432,22 @@ pub(crate) mod tests {
         // the fence's fresh generation alone would have misread it as
         // foreign and bounded the marker without ever deleting.
         mode.store(MOCK_NS_OURS, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile provenance-annotated namespace");
-        assert_eq!(
-            released,
-            if rewritten || observing { 0 } else { 1 },
-            "a recorded provenance generation authorizes the pinned delete retry"
-        );
+        if rewritten || observing {
+            assert_eq!(
+                owned_fence_count(&pool, "kubernetes_namespace", &[&namespace_one]).await,
+                1,
+                "a rewritten or watched marker stays retained, never deleted"
+            );
+        } else {
+            assert_eq!(
+                released_fence_count(&pool, "kubernetes_namespace", &[&namespace_one]).await,
+                1,
+                "a recorded provenance generation authorizes the pinned delete retry"
+            );
+        }
         assert_eq!(
             mode.load(std::sync::atomic::Ordering::SeqCst),
             if rewritten || observing {
@@ -5358,11 +5503,12 @@ pub(crate) mod tests {
         .await;
         let client_two = mock_kube_client(&server_url_two);
         mode_two.store(MOCK_NS_OURS, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client_two)
+        release_retained_deployment_namespace_fences_with(&pool, client_two)
             .await
             .expect("reconcile stranger-annotated namespace");
         assert_eq!(
-            released, 0,
+            owned_fence_count(&pool, "kubernetes_namespace", &[&namespace_two]).await,
+            1,
             "an annotation matching neither the fence nor the recorded set is never deleted"
         );
         assert_eq!(
@@ -5462,11 +5608,12 @@ pub(crate) mod tests {
         .expect("count infinite fences");
         assert_eq!(still_infinite, 1, "precondition: the fence is infinite");
 
-        let repaired = reconcile_orphaned_custom_domain_fences(&pool)
+        reconcile_orphaned_custom_domain_fences(&pool)
             .await
             .expect("reconciler run");
         assert_eq!(
-            repaired, 1,
+            bounded_fence_count_for_owner(&pool, owner_token).await,
+            1,
             "the orphaned custom_domain_set fence is bounded"
         );
         let bounded: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
@@ -5601,10 +5748,14 @@ pub(crate) mod tests {
         drop(dead);
 
         // While the owner lease is LIVE, the loop must not touch the fence.
-        let repaired = reconcile_stranded_non_delete_dns_fences(&pool)
+        reconcile_stranded_non_delete_dns_fences(&pool)
             .await
             .expect("reconciler run with a live owner");
-        assert_eq!(repaired, 0, "a live owner's fence is never bounded");
+        assert_eq!(
+            bounded_fence_count(&pool, "dns_hostname", &[&hostname]).await,
+            0,
+            "a live owner's fence is never bounded"
+        );
         assert!(
             dns_fence_is_infinite(&pool, &hostname).await,
             "precondition: the create fence is still infinite"
@@ -5621,10 +5772,14 @@ pub(crate) mod tests {
             .await
             .expect("expire the dead owner's rows");
         }
-        let repaired = reconcile_stranded_non_delete_dns_fences(&pool)
+        reconcile_stranded_non_delete_dns_fences(&pool)
             .await
             .expect("reconciler run after expiry");
-        assert_eq!(repaired, 1, "the dead owner's create fence is bounded");
+        assert_eq!(
+            bounded_fence_count(&pool, "dns_hostname", &[&hostname]).await,
+            1,
+            "the dead owner's create fence is bounded"
+        );
         assert!(
             !dns_fence_is_infinite(&pool, &hostname).await,
             "the fence is no longer infinite"
@@ -5723,10 +5878,14 @@ pub(crate) mod tests {
                 .await
                 .expect("expire the dead worker's rows");
             }
-            let repaired = reconcile_stranded_non_delete_dns_fences(&pool)
+            reconcile_stranded_non_delete_dns_fences(&pool)
                 .await
                 .unwrap_or_else(|_| panic!("reconciler run for {kind}"));
-            assert_eq!(repaired, 1, "the dead {kind} fence is bounded");
+            assert_eq!(
+                bounded_fence_count(&pool, "dns_hostname", &[&hostname]).await,
+                1,
+                "the dead {kind} fence is bounded"
+            );
             assert!(
                 !dns_fence_is_infinite(&pool, &hostname).await,
                 "the {kind} fence is no longer infinite"
@@ -5797,10 +5956,14 @@ pub(crate) mod tests {
         .execute(&pool)
         .await
         .expect("expire the retained fence's clock");
-        let repaired = reconcile_stranded_non_delete_dns_fences(&pool)
+        reconcile_stranded_non_delete_dns_fences(&pool)
             .await
             .expect("reconciler run");
-        assert_eq!(repaired, 1, "the retained fence is bounded");
+        assert_eq!(
+            bounded_fence_count(&pool, "dns_hostname", &[&hostname]).await,
+            1,
+            "the retained fence is bounded"
+        );
         // Quarantine elapses; the retry's real claim (the same call shape
         // the setup runner makes) proceeds.
         sqlx::query(
@@ -5839,10 +6002,14 @@ pub(crate) mod tests {
         let (_org_id, app_id) = insert_app(&pool, &hostname).await;
         poison_app_delete_dns_fence(&pool, &hostname, app_id).await;
 
-        let repaired = reconcile_stranded_non_delete_dns_fences(&pool)
+        reconcile_stranded_non_delete_dns_fences(&pool)
             .await
             .expect("the non-delete loop runs");
-        assert_eq!(repaired, 0, "the non-delete loop selects no app_delete row");
+        assert_eq!(
+            bounded_fence_count(&pool, "dns_hostname", &[&hostname]).await,
+            0,
+            "the non-delete loop selects no app_delete row"
+        );
         assert!(
             dns_fence_is_infinite(&pool, &hostname).await,
             "the app_delete fence stays infinite — #440's sweep owns it"
@@ -5942,10 +6109,14 @@ pub(crate) mod tests {
         .await
         .expect("keep the owner lease live");
 
-        let repaired = reconcile_stranded_non_delete_dns_fences(&pool)
+        reconcile_stranded_non_delete_dns_fences(&pool)
             .await
             .expect("reconciler run");
-        assert_eq!(repaired, 0, "a renewing owner's fence is never bounded");
+        assert_eq!(
+            bounded_fence_count(&pool, "dns_hostname", &[&hostname]).await,
+            0,
+            "a renewing owner's fence is never bounded"
+        );
         assert!(
             dns_fence_is_infinite(&pool, &hostname).await,
             "the live owner's fence stays armed to infinity"
@@ -6028,11 +6199,12 @@ pub(crate) mod tests {
         .await
         .expect("replacement claim without the namespace fence");
 
-        let repaired = reconcile_orphaned_custom_domain_fences(&pool)
+        reconcile_orphaned_custom_domain_fences(&pool)
             .await
             .expect("reconciler run");
-        assert!(
-            repaired >= 1,
+        assert_eq!(
+            bounded_fence_count_for_owner(&pool, orphan_token).await,
+            1,
             "the fence is bounded even though its app lease was replaced"
         );
         let bounded = sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
@@ -6083,11 +6255,12 @@ pub(crate) mod tests {
         .await
         .expect("lapse only the fence clock");
 
-        let repaired = reconcile_orphaned_custom_domain_fences(&pool)
+        reconcile_orphaned_custom_domain_fences(&pool)
             .await
             .expect("reconciler run");
         assert_eq!(
-            repaired, 0,
+            bounded_fence_count_for_owner(&pool, lease.token).await,
+            0,
             "a fence whose owner lease is still live is never bounded"
         );
         let still_infinite: i64 = sqlx::query_scalar(
