@@ -802,6 +802,19 @@ fn destroy_failure_hint_covers_teardown_live_pod_refusals() {
             && unavailable.contains("retry destroy"),
         "got: {unavailable}"
     );
+    // cap#477 follow-up: the vanished-workload corner — at main the
+    // vanished namespace surfaces as this code, so the hint must say
+    // that retrying will not succeed there and name the recovery.
+    assert!(
+        unavailable.contains("workload (its namespace) has already been deleted")
+            && unavailable.contains("retrying will not succeed"),
+        "got: {unavailable}"
+    );
+    assert!(
+        unavailable.contains("`destroy --abandon-teardown`, which records a KBS owner-seed waiver"),
+        "got: {unavailable}"
+    );
+    assert!(unavailable.contains("DEPLOYMENT.md"), "got: {unavailable}");
     assert!(
         unavailable.contains("the cause class is on the cap-api log"),
         "got: {unavailable}"
@@ -899,6 +912,33 @@ fn destroy_failure_hint_covers_teardown_live_pod_refusals() {
 }
 
 #[test]
+fn abandon_teardown_success_note_states_the_recorded_waiver() {
+    // cap#477 follow-up: the note must match the abandon flow's actual
+    // behaviour (apps.rs: the kbs_owner_seed_waivers insert is
+    // unconditional, the completed marker is stamped, a signed-policy
+    // revocation is enqueued when active) — the previous wording claimed
+    // no waiver is recorded when the workload was already gone.
+    let note = abandon_teardown_success_note("shell");
+    assert!(note.contains("--abandon-teardown"), "got: {note}");
+    assert!(
+        note.contains("A KBS owner-seed waiver is recorded"),
+        "got: {note}"
+    );
+    assert!(note.contains("the owner binding of 'shell'"), "got: {note}");
+    assert!(note.contains("stamped completed"), "got: {note}");
+    assert!(
+        note.contains("recreating 'shell' is refused until an operator"),
+        "got: {note}"
+    );
+    assert!(
+        !note.contains("no waiver is recorded"),
+        "the false claim must be gone: {note}"
+    );
+    assert!(note.contains("DEPLOYMENT.md"), "got: {note}");
+}
+
+#[test]
+#[test]
 fn destroy_failure_hint_covers_lane_conflicts_and_teardown_failures() {
     let busy = destroy_failure_hint(
         Some("app mutation already in progress"),
@@ -942,6 +982,18 @@ fn destroy_failure_hint_covers_lane_conflicts_and_teardown_failures() {
         .expect("failed teardown gets operator prose");
     assert!(
         unavailable.contains("did not complete") && unavailable.contains("retry destroy"),
+        "got: {unavailable}"
+    );
+    // cap#477 follow-up: the vanished-workload corner rides this code once
+    // the vanished-namespace admission lands (#477): the hint names the
+    // recovery and keeps the retry advice for the reachable case.
+    assert!(
+        unavailable.contains("workload (its namespace) has already been deleted")
+            && unavailable.contains("retrying will not succeed"),
+        "got: {unavailable}"
+    );
+    assert!(
+        unavailable.contains("`destroy --abandon-teardown`, which records a KBS owner-seed waiver"),
         "got: {unavailable}"
     );
     let restored = destroy_failure_hint(

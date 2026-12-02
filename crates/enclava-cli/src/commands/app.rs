@@ -2843,6 +2843,21 @@ fn status_json_payload(
 /// `last_init_stage` is the fixed-vocabulary channel.
 const TEE_ERROR_MAX_CHARS: usize = 512;
 
+/// The `destroy --abandon-teardown` success note, as the abandon flow
+/// actually behaves (apps.rs `abandon_teardown` arm): the waiver is
+/// recorded on the app's owner binding unconditionally, the teardown
+/// completed marker is stamped, and a signed-policy revocation is
+/// enqueued when one is active. The same-name recreation guard stays in
+/// force until an operator erases the possibly-surviving owner seed and
+/// clears the recorded waiver. (cap#477 follow-up: the previous note
+/// claimed no waiver is recorded when the workload was already gone —
+/// false, the insert is unconditional.)
+fn abandon_teardown_success_note(app_name: &str) -> String {
+    format!(
+        "Note: destroy completed with --abandon-teardown, which proceeds past a failed workload teardown. A KBS owner-seed waiver is recorded on the owner binding of '{app_name}' and the teardown is stamped completed, so recreating '{app_name}' is refused until an operator erases the possibly-surviving owner seed and clears the recorded waiver (see DEPLOYMENT.md)."
+    )
+}
+
 fn bounded_tee_error(raw: Option<&str>) -> Option<String> {
     let clean: String = raw?
         .chars()
@@ -4171,9 +4186,7 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
     spinner.finish_with_message(format!("App '{app_name}' destroyed."));
 
     if args.abandon_teardown {
-        println!(
-            "Note: destroy completed with --abandon-teardown, which proceeds past a failed workload teardown. If the teardown could not complete, the previous owner seed may remain in KBS and recreating '{app_name}' will be refused until an operator erases it and clears the recorded waiver; if the workload was already gone (or its teardown had completed), no waiver is recorded and recreation is unaffected."
-        );
+        println!("{}", abandon_teardown_success_note(&app_name));
     }
 
     Ok(())
@@ -4300,6 +4313,16 @@ fn destroy_failure_hint(code: Option<&str>, message: &str, app_name: &str) -> Op
             "the confidential workload is locked and the app remains intact; unlock it with its storage password (`enclava unlock --app {app_name}`), then retry destroy. If the unlock cannot reach the workload at all (the TEE endpoint never came up, e.g. every attempt fails the TEE TLS handshake -- not a transient network error), retrying will not help: contact the operator, or as a last resort `destroy --abandon-teardown` (it leaves the previous owner seed in KBS, which blocks recreating this app name until an operator cleans it up)"
         ));
     }
+    // cap#477 follow-up: the vanished-workload corner. A teardown-required
+    // app whose namespace is already gone can never reach its teardown
+    // endpoint — at main the refusal surfaces at the live-pod probe (the
+    // namespace 404 reads as an unreadable cluster,
+    // app_delete_teardown_live_pod_unavailable); once cap#477's
+    // vanished-namespace admission lands it moves to the teardown POST
+    // (app_delete_teardown_unavailable). In both shapes retrying never
+    // converges: the workload is not coming back. The supported recovery
+    // is the abandon override, which records a KBS owner-seed waiver.
+    let vanished_workload_note = "If the app's workload (its namespace) has already been deleted, the teardown endpoint cannot be reached and retrying will not succeed; the supported recovery is `destroy --abandon-teardown`, which records a KBS owner-seed waiver (see DEPLOYMENT.md).";
     // Teardown-live-pod disposition (#375): the authorization site's
     // refusals carry the reason marker (apps.rs:2464-2475), the first
     // site's and older servers' do not, so the suffix is empty there.
@@ -4311,13 +4334,16 @@ fn destroy_failure_hint(code: Option<&str>, message: &str, app_name: &str) -> Op
         ""
     };
     match code {
-        Some("app_delete_teardown_unavailable") => Some(if message.contains("(app_restored)") {
-            "the confidential workload teardown did not complete and the app was restored to its previous state -- retry destroy when the workload becomes reachable, or contact the operator if it keeps failing".to_string()
-        } else if message.contains("(app_kept_deleting)") {
-            "the confidential workload teardown did not complete and the app remains in the deleting state -- it stays wired and the destroy is retryable once the workload becomes reachable, or use `destroy --abandon-teardown` once recovery is ruled out".to_string()
-        } else {
-            "the confidential workload teardown did not complete -- retry destroy when the workload becomes reachable, or contact the operator if it keeps failing".to_string()
-        }),
+        Some("app_delete_teardown_unavailable") => {
+            let base = if message.contains("(app_restored)") {
+                "the confidential workload teardown did not complete and the app was restored to its previous state -- retry destroy when the workload becomes reachable, or contact the operator if it keeps failing".to_string()
+            } else if message.contains("(app_kept_deleting)") {
+                "the confidential workload teardown did not complete and the app remains in the deleting state -- it stays wired and the destroy is retryable once the workload becomes reachable, or use `destroy --abandon-teardown` once recovery is ruled out".to_string()
+            } else {
+                "the confidential workload teardown did not complete -- retry destroy when the workload becomes reachable, or contact the operator if it keeps failing".to_string()
+            };
+            Some(format!("{base} {vanished_workload_note}"))
+        }
         // Teardown-live-pod refusals (#375): the first probe site (the pin
         // observation) answers with `{"error": <code>}` only, but the
         // authorization site's refusals carry a `reason` marker
@@ -4333,7 +4359,7 @@ fn destroy_failure_hint(code: Option<&str>, message: &str, app_name: &str) -> Op
         // the app so a bare `destroy --abandon-teardown` cannot silently
         // pick a different app from the local configuration.
         Some("app_delete_teardown_live_pod_unavailable") => Some(format!(
-            "the live-pod probe could not read the cluster, so the destroy was refused before any teardown -- retry destroy once the cluster API answers, or contact the operator if it keeps failing (the cause class is on the cap-api log, not on the wire){live_pod_disposition}; as a last resort `enclava destroy --app {app_name} --abandon-teardown` skips this probe"
+            "the live-pod probe could not read the cluster, so the destroy was refused before any teardown -- retry destroy once the cluster API answers, or contact the operator if it keeps failing (the cause class is on the cap-api log, not on the wire){live_pod_disposition}; as a last resort `enclava destroy --app {app_name} --abandon-teardown` skips this probe. {vanished_workload_note}"
         )),
         Some("app_delete_teardown_live_pod_unnamed") => Some(format!(
             "a pod holds the app's ordinal-0 name but its deployment identity cannot be proved, so the teardown refused to guess -- retry destroy once the publication settles, or contact the operator{live_pod_disposition}; as a last resort `enclava destroy --app {app_name} --abandon-teardown` skips this probe"
