@@ -2284,6 +2284,7 @@ async fn customer_artifact_without_signing_service_stays_503() {
         Some(provided),
         Some(pubkey.as_str()),
         None,
+        None,
     )
     .await
     .expect_err("a supplied artifact must not be accepted without the signing service");
