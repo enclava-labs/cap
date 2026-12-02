@@ -12794,30 +12794,28 @@ resource_bindings := {
                 .expect("load the release stamp");
         assert!(released.is_none(), "the expired hold must stay unreleased");
 
-        // (d) NO roll: the apply phase was never entered (apply_started_at
-        // is the first-Kubernetes-write marker), no StatefulSet step was
-        // observed, and the serving workload is untouched.
-        let (apply_started, sts_apply_started, sts_uid, sts_created, apply_committed): (
-            Option<chrono::DateTime<chrono::Utc>>,
-            Option<chrono::DateTime<chrono::Utc>>,
-            Option<String>,
-            Option<chrono::DateTime<chrono::Utc>>,
-            Option<chrono::DateTime<chrono::Utc>>,
-        ) = sqlx::query_as(
-            "SELECT apply_started_at, sts_apply_started_at, sts_uid, sts_created_at, apply_committed_at FROM deployments WHERE id = $1",
+        // (d) NO roll: the apply phase was never entered — NONE of the
+        // deployment row's apply-entry evidence is stamped (apply_started_at
+        // is the first-Kubernetes-write marker; sts_apply_started_at marks
+        // the StatefulSet step; sts_uid/sts_created_at the proven lineage;
+        // apply_committed_at the workload write) — and the serving workload
+        // is untouched.
+        let apply_entry_recorded: bool = sqlx::query_scalar(
+            "SELECT apply_started_at IS NOT NULL
+                OR sts_apply_started_at IS NOT NULL
+                OR sts_uid IS NOT NULL
+                OR sts_created_at IS NOT NULL
+                OR apply_committed_at IS NOT NULL
+               FROM deployments WHERE id = $1",
         )
         .bind(fixture.held)
         .fetch_one(&pool)
         .await
         .expect("load the apply-entry evidence");
         assert!(
-            apply_started.is_none(),
-            "the sweeper must not enter the apply phase"
+            !apply_entry_recorded,
+            "the sweeper must not enter the apply phase: apply-entry evidence was recorded"
         );
-        assert!(sts_apply_started.is_none());
-        assert!(sts_uid.is_none());
-        assert!(sts_created.is_none());
-        assert!(apply_committed.is_none());
         let app_status: String = sqlx::query_scalar("SELECT status::text FROM apps WHERE id = $1")
             .bind(fixture.app_id)
             .fetch_one(&pool)
