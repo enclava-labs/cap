@@ -126,24 +126,71 @@ pub(crate) fn clear_deploy_high_water(
     Ok(true)
 }
 
+/// [`record_org_binding`] for the deploy commands, which call it after the
+/// platform accepted the deploy. A local write failure must not turn an
+/// accepted deploy into a failed command: the command would stop before its
+/// wait, its config delivery and the release of a customer-config hold, and
+/// a re-run would sign a second deployment. Returns the warning to print,
+/// `None` when the record was written.
+pub(crate) fn record_org_binding_after_acceptance(
+    paths: &CliPaths,
+    org_id: &Uuid,
+    app_name: &str,
+) -> Option<String> {
+    record_org_binding(paths, org_id, app_name)
+        .err()
+        .map(|error| {
+            format!(
+                "warning: could not record that {app_name} was deployed under organization \
+                 {org_id} ({error}); until a later deploy records it, this machine does not \
+                 check the organization the platform reports for {app_name} before unlocking"
+            )
+        })
+}
+
+/// [`advance_deploy_high_water`] for the deploy commands' success tails: the
+/// deployment already took over, so a local write failure is a warning, not
+/// a failed command. Returns the warning to print, `None` when recorded.
+pub(crate) fn advance_deploy_high_water_after_takeover(
+    paths: &CliPaths,
+    org_id: &Uuid,
+    app_name: &str,
+    deploy_high_water: &DeployHighWater,
+) -> Option<String> {
+    advance_deploy_high_water(paths, org_id, app_name, deploy_high_water)
+        .err()
+        .map(|error| {
+            format!(
+                "warning: could not record deployment {} as the newest for {app_name} \
+                 ({error}); until a later deploy records one, unlock from this machine does \
+                 not refuse a TEE running an older deployment of {app_name} than this one",
+                deploy_high_water.deploy_id
+            )
+        })
+}
+
 fn write_binding(path: &std::path::Path, stored: StoredAppDeployBinding) -> Result<(), String> {
+    let failed = |error: std::io::Error| {
+        format!(
+            "could not write the app deploy record {}: {error}",
+            path.display()
+        )
+    };
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("could not write the app deploy binding: {error}"))?;
+        std::fs::create_dir_all(parent).map_err(failed)?;
     }
     let tmp = path.with_extension("json.tmp");
     std::fs::write(
         &tmp,
         serde_json::to_vec_pretty(&stored).map_err(|error| error.to_string())?,
     )
-    .map_err(|error| format!("could not write the app deploy binding: {error}"))?;
+    .map_err(failed)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
-    std::fs::rename(&tmp, path)
-        .map_err(|error| format!("could not write the app deploy binding: {error}"))?;
+    std::fs::rename(&tmp, path).map_err(failed)?;
     Ok(())
 }
 
@@ -231,17 +278,33 @@ fn app_binding_path(
         .join(format!("{app_name}.json")))
 }
 
-/// Read and validate one binding file. Corrupt or version-mismatched state
-/// is treated as absent (never a new refusal class); a file whose `org_id`
-/// disagrees with its directory is ignored for the same reason.
+/// Read and validate one binding file.
+///
+/// A file that exists but cannot be read or parsed is an error naming the
+/// file and the way out: this is a security record, and quietly treating a
+/// damaged one as absent would switch the org and deployment checks off for
+/// the app. A parseable file with another format version (one a newer CLI
+/// wrote), or whose `org_id` disagrees with the directory it sits in (one
+/// copied between orgs), is ignored.
 fn read_binding(path: &std::path::Path) -> Result<Option<StoredAppDeployBinding>, String> {
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("could not read the app deploy binding: {error}")),
+        Err(error) => {
+            return Err(format!(
+                "could not read the app deploy record {}: {error}",
+                path.display()
+            ));
+        }
     };
-    let stored: StoredAppDeployBinding =
-        serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    let stored: StoredAppDeployBinding = serde_json::from_str(&raw).map_err(|error| {
+        format!(
+            "the app deploy record {} is damaged ({error}); repair it, or remove it, which \
+             drops this machine's organization and newest-deployment checks for the app until \
+             the next deploy records them again",
+            path.display()
+        )
+    })?;
     let dir_org = path
         .ancestors()
         .nth(2)
@@ -254,4 +317,87 @@ fn read_binding(path: &std::path::Path) -> Result<Option<StoredAppDeployBinding>
         return Ok(None);
     }
     Ok(Some(stored))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::app::tests::isolated_state_env;
+
+    /// A damaged record is refused, naming the file and the way out, both
+    /// under the active org and when found under another org: it is never
+    /// quietly treated as absent (that would switch the checks off).
+    #[test]
+    fn a_damaged_record_is_refused_naming_the_file() {
+        let _env = isolated_state_env("http://127.0.0.1:1", false);
+        let paths = CliPaths::resolve().unwrap();
+        let recorded_org = Uuid::new_v4();
+        let path = binding_path(&paths, &recorded_org, "demo").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+
+        for active_org in [recorded_org, Uuid::new_v4()] {
+            let refusal = enforce_org_binding(&paths, "demo", &active_org)
+                .expect_err("a damaged record must not read as absent");
+            assert!(
+                refusal.contains(&path.display().to_string())
+                    && refusal.contains("damaged")
+                    && refusal.contains("remove it"),
+                "the refusal names the file and the way out: {refusal}"
+            );
+        }
+    }
+
+    /// After the platform accepted a deploy, a record that cannot be written
+    /// is a warning naming the app and the file, never an error that would
+    /// abort the deploy command.
+    #[test]
+    fn a_record_write_failure_after_acceptance_is_a_warning() {
+        let _env = isolated_state_env("http://127.0.0.1:1", false);
+        let paths = CliPaths::resolve().unwrap();
+        let org = Uuid::new_v4();
+        let high_water = DeployHighWater {
+            deploy_id: "22222222-2222-2222-2222-222222222222".to_string(),
+            created_at: chrono::Utc::now(),
+        };
+
+        // Writable state: nothing to warn about.
+        assert_eq!(
+            record_org_binding_after_acceptance(&paths, &org, "demo"),
+            None
+        );
+        assert_eq!(
+            advance_deploy_high_water_after_takeover(&paths, &org, "demo", &high_water),
+            None
+        );
+
+        // A file where the org's `apps` directory belongs makes every write
+        // under it fail.
+        let blocked = Uuid::new_v4();
+        let apps_dir = paths
+            .root
+            .join("state")
+            .join(blocked.to_string())
+            .join("apps");
+        std::fs::create_dir_all(apps_dir.parent().unwrap()).unwrap();
+        std::fs::write(&apps_dir, "not a directory").unwrap();
+
+        let warning = record_org_binding_after_acceptance(&paths, &blocked, "demo")
+            .expect("a failed write is reported");
+        assert!(
+            warning.starts_with("warning:")
+                && warning.contains("demo")
+                && warning.contains(&apps_dir.display().to_string()),
+            "the warning names the app and the file: {warning}"
+        );
+        let warning =
+            advance_deploy_high_water_after_takeover(&paths, &blocked, "demo", &high_water)
+                .expect("a failed write is reported");
+        assert!(
+            warning.starts_with("warning:")
+                && warning.contains(&high_water.deploy_id)
+                && warning.contains(&apps_dir.display().to_string()),
+            "the warning names the deployment and the file: {warning}"
+        );
+    }
 }

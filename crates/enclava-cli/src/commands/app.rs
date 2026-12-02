@@ -578,8 +578,16 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
     // arm below), arming the `/users/me` agreement check (cap#465 gap 1).
     // The deployment high-water is advanced only at this command's success
     // tail, once the new deployment has taken over: a workload still serving
-    // while the roll is in flight must stay unlockable.
-    crate::commands::deploy_binding::record_org_binding(&paths, &signed_blobs.org_id, &app_name)?;
+    // while the roll is in flight must stay unlockable. The platform has
+    // accepted the deploy, so a local write failure is a warning: failing
+    // here would skip the wait, config delivery and hold release below.
+    if let Some(warning) = crate::commands::deploy_binding::record_org_binding_after_acceptance(
+        &paths,
+        &signed_blobs.org_id,
+        &app_name,
+    ) {
+        pb.suspend(|| eprintln!("{warning}"));
+    }
     // The platform may still be settling the deploy operation past the
     // client's settle-replay window (HTTP 202 accepted, no deployment id).
     // The operation is durable: nothing can be tracked from here without
@@ -748,13 +756,16 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
 
     // The deployment this machine signed is deployed and healthy: record it
     // as the app's high-water (cap#465 gap 3). Until this point the
-    // still-serving previous workload stays unlockable.
-    crate::commands::deploy_binding::advance_deploy_high_water(
+    // still-serving previous workload stays unlockable. The deploy succeeded,
+    // so a local write failure is a warning, not a failed command.
+    if let Some(warning) = crate::commands::deploy_binding::advance_deploy_high_water_after_takeover(
         &paths,
         &signed_blobs.org_id,
         &app_name,
         &trusted_deployment.deploy_high_water(),
-    )?;
+    ) {
+        eprintln!("{warning}");
+    }
     Ok(())
 }
 

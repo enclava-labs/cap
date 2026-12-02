@@ -882,13 +882,17 @@ async fn deploy_with_timings(
             // high-water is advanced only at this command's success tail,
             // once the new workload has taken over — a customer-config hold
             // keeps the previous workload serving until then, and its unlock
-            // must not be refused as superseded mid-roll.
-            if let Some(binding_org) = binding_org.as_ref() {
-                crate::commands::deploy_binding::record_org_binding(
+            // must not be refused as superseded mid-roll. The platform has
+            // accepted the request, so a local write failure is a warning:
+            // failing here would skip config delivery and the hold release.
+            if let Some(warning) = binding_org.as_ref().and_then(|binding_org| {
+                crate::commands::deploy_binding::record_org_binding_after_acceptance(
                     &ctx.paths,
                     binding_org,
                     &instance_name,
-                )?;
+                )
+            }) {
+                pb.suspend(|| eprintln!("{warning}"));
             }
             response
         }
@@ -1244,17 +1248,22 @@ async fn deploy_with_timings(
     .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
     // The deployment this machine signed has taken over: record it as the
     // app's high-water (cap#465 gap 3). Until this point the still-serving
-    // previous workload stays unlockable.
+    // previous workload stays unlockable. The deploy succeeded, so a local
+    // write failure is a warning, not a failed command.
     if let Some(binding_org) = binding_org.as_ref() {
         let high_water = binding_high_water
             .clone()
             .unwrap_or_else(|| trusted_deployment.deploy_high_water());
-        crate::commands::deploy_binding::advance_deploy_high_water(
-            &ctx.paths,
-            binding_org,
-            &instance_name,
-            &high_water,
-        )?;
+        if let Some(warning) =
+            crate::commands::deploy_binding::advance_deploy_high_water_after_takeover(
+                &ctx.paths,
+                binding_org,
+                &instance_name,
+                &high_water,
+            )
+        {
+            eprintln!("{warning}");
+        }
     }
     Ok(())
 }
