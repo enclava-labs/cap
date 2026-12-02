@@ -1131,10 +1131,11 @@ mod tests {
     /// of `leaves` transcript hashes with the fixture's leaf at
     /// `fixture_index`, and a report whose report_data is the fixture's
     /// REAL v1 bytes (the quote cannot be re-signed in a test).
+    #[allow(clippy::type_complexity)]
     fn v2_fixture_twin(
         leaves: usize,
         fixture_index: usize,
-    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, [u8; 32]) {
         let fixture_bytes = live_fixture();
         let fixture = parse_proof_bundle(&fixture_bytes).unwrap();
         let leaf_spki = tls_leaf_spki_sha256(fixture.tls_leaf_der).unwrap();
@@ -1203,6 +1204,7 @@ mod tests {
                 path.push(mth(tree, start, start + k));
             }
         }
+        let root = mth(&tree, 0, leaves);
         let mut path = Vec::new();
         path_for(&tree, 0, leaves, fixture_index, &mut path);
 
@@ -1239,7 +1241,13 @@ mod tests {
                 Sha256::digest(&static_material).as_slice(),
             ),
         ]);
-        (v2_bytes, tls_leaf_der, amd_endorsements, static_material)
+        (
+            v2_bytes,
+            tls_leaf_der,
+            amd_endorsements,
+            static_material,
+            root,
+        )
     }
 
     #[test]
@@ -1263,7 +1271,8 @@ mod tests {
         // report (whose report_data is the REAL v1 binding — a quote
         // cannot be re-signed in a test, so the v2 report-data check
         // fails and everything else must pass unchanged).
-        let (v2_bytes, tls_leaf_der, amd_endorsements, static_material) = v2_fixture_twin(1, 0);
+        let (v2_bytes, tls_leaf_der, amd_endorsements, static_material, _root) =
+            v2_fixture_twin(1, 0);
         let result = verify_v2(
             &v2_bytes,
             ProofMaterial {
@@ -1339,7 +1348,8 @@ mod tests {
 
     #[test]
     fn verify_v2_walks_a_two_leaf_tree_at_index_one() {
-        let (v2_bytes, tls_leaf_der, amd_endorsements, static_material) = v2_fixture_twin(2, 1);
+        let (v2_bytes, tls_leaf_der, amd_endorsements, static_material, _root) =
+            v2_fixture_twin(2, 1);
         let fixture_bytes = live_fixture();
         let fixture = parse_proof_bundle(&fixture_bytes).unwrap();
         let result = verify_v2(
@@ -1375,8 +1385,101 @@ mod tests {
     }
 
     #[test]
+    fn verify_v2_binds_the_reference_root_into_report_data() {
+        // devin review (PR #479): the two-leaf test asserted only the
+        // walk's shape. This test proves the DERIVED root equals the
+        // reference root: the report's report_data region is set to the
+        // v2 construction over the reference root, so binding.report_data
+        // passes ONLY if the walk landed on exactly that root. The
+        // negative arm (a wrong declared leaf index) must fail it.
+        let fixture_bytes = live_fixture();
+        let fixture = parse_proof_bundle(&fixture_bytes).unwrap();
+        let receipt_pubkey_sha256: [u8; 32] = {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(fixture.proxy_receipt_public_key).into()
+        };
+        let (v2_bytes, tls_leaf_der, amd_endorsements, static_material, root) =
+            v2_fixture_twin(2, 1);
+        let expected = expected_report_data_v2(2, &root, &receipt_pubkey_sha256);
+        let report = crate::snp::report_with_report_data_for_tests(&expected);
+
+        // Patch the response's snp_report with the synthetic report
+        // carrying the v2 report_data (its VCEK signature is invalid —
+        // the signature check fails; this test pins binding.report_data).
+        let decoded = enclava_common::canonical::ce_v1_decode(&v2_bytes).unwrap();
+        let mut records = decoded
+            .iter()
+            .map(|record| (record.label, record.value))
+            .collect::<Vec<_>>();
+        records[5].1 = &report;
+        let patched = ce_v1_bytes(&records);
+
+        let context = VerificationContext {
+            challenge_nonce: fixture.challenge_nonce,
+            expected_target_origin: fixture.target_origin.to_owned(),
+            now_unix_seconds: fixture.created_at_unix_seconds,
+            observed_channel_spki_sha256: None,
+        };
+        let result = verify_v2(
+            &patched,
+            ProofMaterial {
+                tls_leaf_der: &tls_leaf_der,
+                amd_endorsements: &amd_endorsements,
+                static_material: &static_material,
+            },
+            &fixture_policy(),
+            context.clone(),
+        );
+        let outcome = |id: &str| {
+            result
+                .checks
+                .iter()
+                .find(|check| check.id == id)
+                .map(|check| (check.outcome, check.reason_code.as_str()))
+        };
+        assert_eq!(
+            outcome("binding.nonce_inclusion"),
+            Some((CheckOutcome::Pass, "OK"))
+        );
+        assert_eq!(
+            outcome("binding.report_data"),
+            Some((CheckOutcome::Pass, "OK"))
+        );
+
+        // Negative arm: declare the WRONG leaf index (0) against the
+        // same report — the walk derives a different root (the leaf
+        // hashed with the wrong side), so the v2 report_data must fail.
+        let mut records = decoded
+            .iter()
+            .map(|record| (record.label, record.value))
+            .collect::<Vec<_>>();
+        records[5].1 = &report;
+        records[7].1 = b"0";
+        let wrong_index = ce_v1_bytes(&records);
+        let result = verify_v2(
+            &wrong_index,
+            ProofMaterial {
+                tls_leaf_der: &tls_leaf_der,
+                amd_endorsements: &amd_endorsements,
+                static_material: &static_material,
+            },
+            &fixture_policy(),
+            context,
+        );
+        assert_eq!(
+            result
+                .checks
+                .iter()
+                .find(|check| check.id == "binding.report_data")
+                .map(|check| (check.outcome, check.reason_code.as_str())),
+            Some((CheckOutcome::Fail, "REPORT_DATA_MISMATCH"))
+        );
+    }
+
+    #[test]
     fn verify_v2_rejects_tampered_material_before_any_v1_check() {
-        let (v2_bytes, mut tls_leaf_der, amd_endorsements, static_material) = v2_fixture_twin(1, 0);
+        let (v2_bytes, mut tls_leaf_der, amd_endorsements, static_material, _root) =
+            v2_fixture_twin(1, 0);
         tls_leaf_der[0] ^= 0xff;
         let fixture_bytes = live_fixture();
         let fixture = parse_proof_bundle(&fixture_bytes).unwrap();
@@ -1426,7 +1529,8 @@ mod tests {
         // devin review (PR #479): a hostile proxy can publish a huge
         // blob WITH its matching digest. The core bounds every blob at
         // the v1 field limit before any parsing, for every consumer.
-        let (v2_bytes, tls_leaf_der, amd_endorsements, static_material) = v2_fixture_twin(1, 0);
+        let (v2_bytes, tls_leaf_der, amd_endorsements, static_material, _root) =
+            v2_fixture_twin(1, 0);
         let mut oversized = tls_leaf_der.clone();
         oversized.resize(MAX_TLS_LEAF_DER_BLOB_BYTES + 1, 0);
         let digest: [u8; 32] = {
@@ -1491,7 +1595,8 @@ mod tests {
     fn verify_v2_rejects_a_shape_invalid_inclusion_path() {
         // Index 1 of a 3-leaf tree needs a 2-hash path; a 1-hash path
         // is shape-invalid and must fail the inclusion check.
-        let (mut v2_bytes, tls_leaf_der, amd_endorsements, static_material) = v2_fixture_twin(3, 1);
+        let (mut v2_bytes, tls_leaf_der, amd_endorsements, static_material, _root) =
+            v2_fixture_twin(3, 1);
         // Rebuild with a 1-hash path: decode, replace, re-encode.
         let decoded = enclava_common::canonical::ce_v1_decode(&v2_bytes).unwrap();
         let mut records = decoded
@@ -1543,7 +1648,7 @@ mod tests {
             parse_bundle(&live_fixture()),
             Ok(ParsedBundle::V1(_))
         ));
-        let (v2_bytes, _, _, _) = v2_fixture_twin(1, 0);
+        let (v2_bytes, _, _, _, _) = v2_fixture_twin(1, 0);
         assert!(matches!(parse_bundle(&v2_bytes), Ok(ParsedBundle::V2(_))));
         // A v1-shaped 13-record bundle parses as neither.
         let short = ce_v1_bytes(&[

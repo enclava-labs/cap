@@ -165,6 +165,19 @@ pub(crate) enum BundleMedia {
     V2,
 }
 
+/// The Accept header each consumer sends (cap#459): a v2-capable
+/// caller (verify) advertises v2 first with v1 as the fallback; a
+/// v1-only caller (describe) advertises v1 alone, and a v2 proxy
+/// answers v1 byte-identically to a v1-only Accept — so a v1-only
+/// consumer keeps working across a proxy upgrade. Extracted so the
+/// negotiation is regression-tested (devin review, PR #479).
+pub(crate) fn accept_header_for(advertise: BundleMedia) -> String {
+    match advertise {
+        BundleMedia::V2 => format!("{PROOF_BUNDLE_V2_MEDIA_TYPE}, {PROOF_BUNDLE_MEDIA_TYPE}"),
+        BundleMedia::V1 => PROOF_BUNDLE_MEDIA_TYPE.to_string(),
+    }
+}
+
 /// The fallback contract (cap#459): the client advertises v2 first,
 /// v1 as fallback; a v1 proxy ignores Accept and answers v1
 /// (Content-Type v1), a v2 proxy answers v2. The dispatch is on the
@@ -191,17 +204,9 @@ pub(crate) async fn fetch_bundle(
         .timeout(Duration::from_secs(30))
         .tls_info(true)
         .build()?;
-    // A v2-capable caller advertises v2 first with v1 as the fallback;
-    // a v1-only caller (describe) advertises v1 alone, and a v2 proxy
-    // answers v1 byte-identically (the compatibility matrix) — so a
-    // v1-only consumer keeps working across a proxy upgrade.
-    let accept = match advertise {
-        BundleMedia::V2 => format!("{PROOF_BUNDLE_V2_MEDIA_TYPE}, {PROOF_BUNDLE_MEDIA_TYPE}"),
-        BundleMedia::V1 => PROOF_BUNDLE_MEDIA_TYPE.to_string(),
-    };
     let response = client
         .get(url)
-        .header(reqwest::header::ACCEPT, accept)
+        .header(reqwest::header::ACCEPT, accept_header_for(advertise))
         .send()
         .await?;
     let media = bundle_media_from_content_type(
@@ -389,6 +394,23 @@ mod tests {
         // never a guess.
         assert_eq!(bundle_media_from_content_type(Some("text/plain")), None);
         assert_eq!(bundle_media_from_content_type(None), None);
+    }
+
+    #[test]
+    fn accept_headers_pin_the_negotiation_per_consumer() {
+        use super::BundleMedia;
+        // verify: v2 first, v1 fallback — one request, no extra round
+        // trip when the proxy is v1-only.
+        assert_eq!(
+            accept_header_for(BundleMedia::V2),
+            "application/vnd.enclava.proof-bundle.v2, application/vnd.enclava.proof-bundle.v1"
+        );
+        // describe: v1 ONLY — it cannot read a v2 answer, so it must
+        // never ask for one.
+        assert_eq!(
+            accept_header_for(BundleMedia::V1),
+            "application/vnd.enclava.proof-bundle.v1"
+        );
     }
 
     #[test]

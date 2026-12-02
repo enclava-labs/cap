@@ -118,8 +118,11 @@ pub fn parse_proof_bundle_v2(bytes: &[u8]) -> Result<ProofBundleV2<'_>, BundleEr
     let challenge_nonce = parse_challenge_nonce(records[3].value)?;
     // created_at is a v2 decimal field: the strict canonical rule, not
     // the shared v1 creation-time helper (which tolerates a `+` prefix —
-    // pre-existing v1 behavior this parser does not inherit).
-    let created_at_unix_seconds = parse_decimal(records[4].value)?;
+    // pre-existing v1 behavior this parser does not inherit). The
+    // dedicated InvalidCreationTime variant keeps the v1 error taxonomy
+    // for the same field (devin review, PR #479).
+    let created_at_unix_seconds =
+        parse_decimal(records[4].value).map_err(|_| BundleError::InvalidCreationTime)?;
     let nonce_tree_size = parse_decimal(records[6].value)?;
     if nonce_tree_size == 0 || nonce_tree_size > MAX_NONCE_TREE_SIZE {
         return Err(BundleError::InvalidNonceTreeSize);
@@ -353,7 +356,7 @@ mod tests {
         records[4].1 = b"+1770000000";
         assert!(matches!(
             parse_proof_bundle_v2(&ce_v1_bytes(&records)),
-            Err(BundleError::InvalidEncoding(_))
+            Err(BundleError::InvalidCreationTime)
         ));
     }
 
