@@ -573,6 +573,21 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
     // Phase 1: Deploy
     pb.set_message("Submitting deployment...");
     let resp = api.deploy(&app_name, &req).await?;
+    // Bind the app to the org this machine deployed it under the moment the
+    // platform accepted the signed request (also on the 202 still-settling
+    // arm below), arming the `/users/me` agreement check (cap#465 gap 1).
+    // The deployment high-water is advanced only at this command's success
+    // tail, once the new deployment has taken over: a workload still serving
+    // while the roll is in flight must stay unlockable. The platform has
+    // accepted the deploy, so a local write failure is a warning: failing
+    // here would skip the wait, config delivery and hold release below.
+    if let Some(warning) = crate::commands::deploy_binding::record_org_binding_after_acceptance(
+        &paths,
+        &signed_blobs.org_id,
+        &app_name,
+    ) {
+        pb.suspend(|| eprintln!("{warning}"));
+    }
     // The platform may still be settling the deploy operation past the
     // client's settle-replay window (HTTP 202 accepted, no deployment id).
     // The operation is durable: nothing can be tracked from here without
@@ -739,6 +754,18 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
         println!("  Config: {} key(s) set", config_pairs.len());
     }
 
+    // The deployment this machine signed is deployed and healthy: record it
+    // as the app's high-water (cap#465 gap 3). Until this point the
+    // still-serving previous workload stays unlockable. The deploy succeeded,
+    // so a local write failure is a warning, not a failed command.
+    if let Some(warning) = crate::commands::deploy_binding::advance_deploy_high_water_after_takeover(
+        &paths,
+        &signed_blobs.org_id,
+        &app_name,
+        &trusted_deployment.deploy_high_water(),
+    ) {
+        eprintln!("{warning}");
+    }
     Ok(())
 }
 
@@ -2450,14 +2477,33 @@ async fn ensure_password_storage_unlocked_for_config(
             // must first be shown to run a deployment this org signed: the
             // one this command just signed when the wait carries it, else
             // the org-signed deployments the platform relays.
-            let deployments = match deployment.expectation {
-                Some(expectation) => vec![expectation.clone()],
+            let (deployments, high_water) = match deployment.expectation {
+                Some(expectation) => (vec![expectation.clone()], None),
                 None => {
                     let org_id = resolve_current_user_org(api).await?.org_id;
-                    crate::commands::ownership::org_signed_deployments(org_id, app_name, &endpoint)?
+                    // The org `/users/me` reports must agree with the org
+                    // this machine deployed the app under (cap#465 gap 1):
+                    // this command's password is an unlock secret too.
+                    let state_paths = CliPaths::resolve()?;
+                    let high_water = crate::commands::deploy_binding::enforce_org_binding(
+                        &state_paths,
+                        app_name,
+                        &org_id,
+                    )
+                    .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
+                    (
+                        crate::commands::ownership::org_signed_deployments(
+                            org_id, app_name, &endpoint,
+                        )?,
+                        high_water,
+                    )
                 }
             };
-            crate::commands::ownership::require_org_signed_launch(&tee, &deployments)?;
+            crate::commands::ownership::require_org_signed_launch(
+                &tee,
+                &deployments,
+                high_water.as_ref(),
+            )?;
             pb.set_message("Unlocking storage before config delivery...");
             let password = storage_password.unlock_password()?;
             tee.unlock(&password).await?;
@@ -3926,7 +3972,10 @@ pub struct RollbackArgs {
 
 pub async fn rollback(args: RollbackArgs) -> Result<(), Box<dyn std::error::Error>> {
     let app_name = resolve_app_name(&args.app)?;
-    let (api, _paths, _cli_config) = build_api_client()?;
+    let (api, paths, _cli_config) = build_api_client()?;
+    // The org whose local deploy record this rollback updates (cap#465),
+    // resolved before anything changes on the platform.
+    let org_id = resolve_current_user_org(&api).await?.org_id;
 
     let deployment_id = if let Some(id) = args.to.clone() {
         id
@@ -3980,6 +4029,26 @@ pub async fn rollback(args: RollbackArgs) -> Result<(), Box<dyn std::error::Erro
 
     spinner.finish_with_message(format!("Rolled back to deployment {}", resp.rolled_back_to));
     println!("New deployment: {}", resp.deployment_id);
+
+    // A signed rollback runs the target's original signed descriptor, which
+    // is older than the newest deployment this machine recorded for the app,
+    // so the unlock high-water (cap#465 gap 3) would refuse the workload the
+    // user just rolled back to. The user asked for exactly this, from this
+    // machine: drop the mark and keep the org binding. The next deploy that
+    // takes over records a new mark. The rollback has already happened, so a
+    // local write failure is a warning, not a failed command.
+    match crate::commands::deploy_binding::clear_deploy_high_water(&paths, &org_id, &app_name) {
+        Ok(true) => println!(
+            "Cleared this machine's newest-deployment mark for {app_name} so the rolled-back \
+             workload can be unlocked; the next deploy from this machine records it again."
+        ),
+        Ok(false) => {}
+        Err(error) => eprintln!(
+            "warning: could not clear this machine's newest-deployment mark for {app_name} \
+             ({error}); `enclava unlock` from this machine will refuse the rolled-back \
+             workload as older than the recorded deployment until the next deploy"
+        ),
+    }
 
     Ok(())
 }

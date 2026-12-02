@@ -608,7 +608,7 @@ async fn deploy_with_timings(
     let output_log_key: Option<OutputLogKey>;
     let mut resume_unlock_mode: Option<String> = None;
     let mut resume_managed_keys: Option<Vec<String>> = None;
-    let (trusted_deployment, request) = match attempt {
+    let (trusted_deployment, request, binding_org, binding_high_water) = match attempt {
         enclava_cli::template_deploy_retry::TemplateDeployAttempt::Refuse(message) => {
             return Err(message.into());
         }
@@ -619,6 +619,8 @@ async fn deploy_with_timings(
             log_key,
             customer_config_keys,
             signed_log_key_id,
+            stored_org_id,
+            stored_deploy_high_water,
         } => {
             // The accepted request kept only key names; the values live in
             // this invocation. A retry that drops an original key would
@@ -696,7 +698,17 @@ async fn deploy_with_timings(
                 key_id: key.key_id,
                 private_key_file: key.private_key_file.map(PathBuf::from),
             });
-            (trusted, request)
+            // The stored attempt's org and high-water (the replayed
+            // request was signed under it); absent on legacy files, whose
+            // binding record is left untouched (the gates stay opt-in by
+            // record presence).
+            let binding_org = stored_org_id.as_deref().and_then(|org| org.parse().ok());
+            (
+                trusted,
+                request,
+                binding_org,
+                stored_deploy_high_water.map(|water| *water),
+            )
         }
         enclava_cli::template_deploy_retry::TemplateDeployAttempt::Fresh => {
             // Gates follow this fresh sign, not a finished password file.
@@ -811,6 +823,11 @@ async fn deploy_with_timings(
                         .log_encryption
                         .as_ref()
                         .map(|signed| signed.key_id.clone()),
+                    // The org and the newest deployment this request
+                    // establishes, so a resume re-applies the binding record
+                    // when its replayed POST is accepted (cap#465 gaps 1/3).
+                    org_id: Some(signed_blobs.org_id.to_string()),
+                    deploy_high_water: Some(trusted_deployment.deploy_high_water()),
                 },
             )
             .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
@@ -818,7 +835,13 @@ async fn deploy_with_timings(
                 key_id: prepared.config.key_id,
                 private_key_file: prepared.private_key_file,
             });
-            (trusted_deployment, request)
+            let fresh_high_water = trusted_deployment.deploy_high_water();
+            (
+                trusted_deployment,
+                request,
+                Some(signed_blobs.org_id),
+                Some(fresh_high_water),
+            )
         }
     };
     pb.set_position(2);
@@ -852,6 +875,25 @@ async fn deploy_with_timings(
                 &instance_name,
             )
             .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+            // The platform accepted the signed request: bind the app to
+            // the org this machine deployed it under (cap#465 gap 1). A
+            // replay uses the stored attempt's org; a legacy replay without
+            // it skips the write (the gate stays off). The deployment
+            // high-water is advanced only at this command's success tail,
+            // once the new workload has taken over — a customer-config hold
+            // keeps the previous workload serving until then, and its unlock
+            // must not be refused as superseded mid-roll. The platform has
+            // accepted the request, so a local write failure is a warning:
+            // failing here would skip config delivery and the hold release.
+            if let Some(warning) = binding_org.as_ref().and_then(|binding_org| {
+                crate::commands::deploy_binding::record_org_binding_after_acceptance(
+                    &ctx.paths,
+                    binding_org,
+                    &instance_name,
+                )
+            }) {
+                pb.suspend(|| eprintln!("{warning}"));
+            }
             response
         }
         Err(error) => {
@@ -1204,6 +1246,25 @@ async fn deploy_with_timings(
         &trusted_deployment.deploy_id,
     )
     .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+    // The deployment this machine signed has taken over: record it as the
+    // app's high-water (cap#465 gap 3). Until this point the still-serving
+    // previous workload stays unlockable. The deploy succeeded, so a local
+    // write failure is a warning, not a failed command.
+    if let Some(binding_org) = binding_org.as_ref() {
+        let high_water = binding_high_water
+            .clone()
+            .unwrap_or_else(|| trusted_deployment.deploy_high_water());
+        if let Some(warning) =
+            crate::commands::deploy_binding::advance_deploy_high_water_after_takeover(
+                &ctx.paths,
+                binding_org,
+                &instance_name,
+                &high_water,
+            )
+        {
+            eprintln!("{warning}");
+        }
+    }
     Ok(())
 }
 
@@ -9534,6 +9595,7 @@ mod tests {
             expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
                 [0x11; 48],
             ),
+            created_at: chrono::Utc::now(),
         }
     }
 
