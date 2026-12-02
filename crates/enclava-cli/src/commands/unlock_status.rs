@@ -339,13 +339,13 @@ fn launch_binding(
     deployments: &[TrustedDeploymentExpectation],
     offered: usize,
 ) -> Result<String, String> {
-    match super::ownership::org_signed_launch(identity, deployments) {
-        Some(deployment) => Ok(deployment.deploy_id.clone()),
-        None if deployments.is_empty() => Err(format!(
+    match super::ownership::org_signed_launch(identity, deployments, None) {
+        Ok(deployment) => Ok(deployment.deploy_id.clone()),
+        Err(_) if deployments.is_empty() => Err(format!(
             "platform relayed no deployment signed by a current deployer of your organization \
              ({offered} offered)"
         )),
-        None => {
+        Err(_) => {
             Err("TEE launch identity matches no deployment signed by your organization".to_string())
         }
     }
@@ -624,6 +624,7 @@ mod tests {
             expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
                 [0x11; 48],
             ),
+            created_at: chrono::Utc::now(),
         };
         let deployments = std::slice::from_ref(&deployment);
         let running = VerifiedSnpLaunchIdentity {

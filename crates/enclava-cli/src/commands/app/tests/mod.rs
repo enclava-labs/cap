@@ -1091,6 +1091,8 @@ fn destroy_removes_the_template_deploy_resume_file_for_that_name() {
         "deploy-1",
         &request,
         &enclava_cli::template_deploy_retry::NewTemplateDeployAttempt {
+            org_id: None,
+            deploy_high_water: None,
             custom_domain: None,
             unlock_mode: "password".to_string(),
             paas_managed_config_keys: Vec::new(),
@@ -1108,6 +1110,8 @@ fn destroy_removes_the_template_deploy_resume_file_for_that_name() {
         "deploy-1",
         &request,
         &enclava_cli::template_deploy_retry::NewTemplateDeployAttempt {
+            org_id: None,
+            deploy_high_water: None,
             custom_domain: None,
             unlock_mode: "password".to_string(),
             paas_managed_config_keys: Vec::new(),
@@ -1143,6 +1147,8 @@ fn destroy_removes_the_template_deploy_resume_file_for_that_name() {
         "deploy-1",
         &request,
         &enclava_cli::template_deploy_retry::NewTemplateDeployAttempt {
+            org_id: None,
+            deploy_high_water: None,
             custom_domain: None,
             unlock_mode: "password".to_string(),
             paas_managed_config_keys: Vec::new(),
@@ -2571,6 +2577,7 @@ mod terminal_diagnostics {
             expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
                 [0x11; 48],
             ),
+            created_at: chrono::Utc::now(),
         }
     }
 
@@ -4912,6 +4919,7 @@ async fn deploy_unlock_withholds_the_password_from_a_tee_it_cannot_bind_to_the_d
         expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
             [0x11; 48],
         ),
+        created_at: chrono::Utc::now(),
     };
     for (deployment, pin_owner, refusal) in [
         // Signed by this command: nothing further is fetched.

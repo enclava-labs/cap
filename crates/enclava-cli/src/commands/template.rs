@@ -608,7 +608,7 @@ async fn deploy_with_timings(
     let output_log_key: Option<OutputLogKey>;
     let mut resume_unlock_mode: Option<String> = None;
     let mut resume_managed_keys: Option<Vec<String>> = None;
-    let (trusted_deployment, request) = match attempt {
+    let (trusted_deployment, request, binding_org, binding_high_water) = match attempt {
         enclava_cli::template_deploy_retry::TemplateDeployAttempt::Refuse(message) => {
             return Err(message.into());
         }
@@ -619,6 +619,8 @@ async fn deploy_with_timings(
             log_key,
             customer_config_keys,
             signed_log_key_id,
+            stored_org_id,
+            stored_deploy_high_water,
         } => {
             // The accepted request kept only key names; the values live in
             // this invocation. A retry that drops an original key would
@@ -696,7 +698,12 @@ async fn deploy_with_timings(
                 key_id: key.key_id,
                 private_key_file: key.private_key_file.map(PathBuf::from),
             });
-            (trusted, request)
+            // The stored attempt's org and high-water (the replayed
+            // request was signed under it); absent on legacy files, whose
+            // binding record is left untouched (the gates stay opt-in by
+            // record presence).
+            let binding_org = stored_org_id.as_deref().and_then(|org| org.parse().ok());
+            (trusted, request, binding_org, stored_deploy_high_water)
         }
         enclava_cli::template_deploy_retry::TemplateDeployAttempt::Fresh => {
             // Gates follow this fresh sign, not a finished password file.
@@ -811,6 +818,11 @@ async fn deploy_with_timings(
                         .log_encryption
                         .as_ref()
                         .map(|signed| signed.key_id.clone()),
+                    // The org and the newest deployment this request
+                    // establishes, so a resume re-applies the binding record
+                    // when its replayed POST is accepted (cap#465 gaps 1/3).
+                    org_id: Some(signed_blobs.org_id.to_string()),
+                    deploy_high_water: Some(trusted_deployment.deploy_high_water()),
                 },
             )
             .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
@@ -818,7 +830,13 @@ async fn deploy_with_timings(
                 key_id: prepared.config.key_id,
                 private_key_file: prepared.private_key_file,
             });
-            (trusted_deployment, request)
+            let fresh_high_water = trusted_deployment.deploy_high_water();
+            (
+                trusted_deployment,
+                request,
+                Some(signed_blobs.org_id),
+                Some(fresh_high_water),
+            )
         }
     };
     pb.set_position(2);
@@ -852,6 +870,21 @@ async fn deploy_with_timings(
                 &instance_name,
             )
             .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+            // The platform accepted the signed request: bind the app to
+            // the org this machine deployed it under, and record the newest
+            // deployment the request established (cap#465 gaps 1/3). A
+            // replay's values come from the stored attempt; a legacy
+            // replay without them skips the write (gates stay off).
+            if let (Some(binding_org), Some(high_water)) =
+                (binding_org.as_ref(), binding_high_water.as_ref())
+            {
+                crate::commands::deploy_binding::record_app_deploy_binding(
+                    &ctx.paths,
+                    binding_org,
+                    &instance_name,
+                    high_water,
+                )?;
+            }
             response
         }
         Err(error) => {
@@ -9224,6 +9257,7 @@ mod tests {
             expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
                 [0x11; 48],
             ),
+            created_at: chrono::Utc::now(),
         }
     }
 

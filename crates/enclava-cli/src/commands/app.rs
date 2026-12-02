@@ -573,6 +573,17 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
     // Phase 1: Deploy
     pb.set_message("Submitting deployment...");
     let resp = api.deploy(&app_name, &req).await?;
+    // Record the deploy binding the moment the platform accepted the signed
+    // request (also on the 202 still-settling arm below): the org this
+    // machine deployed the app under, and the newest deployment it
+    // established (cap#465 gaps 1 and 3). The signed descriptor is ours and
+    // is the newest deployment this machine signed for the app.
+    crate::commands::deploy_binding::record_app_deploy_binding(
+        &paths,
+        &signed_blobs.org_id,
+        &app_name,
+        &trusted_deployment.deploy_high_water(),
+    )?;
     // The platform may still be settling the deploy operation past the
     // client's settle-replay window (HTTP 202 accepted, no deployment id).
     // The operation is durable: nothing can be tracked from here without
@@ -2450,14 +2461,33 @@ async fn ensure_password_storage_unlocked_for_config(
             // must first be shown to run a deployment this org signed: the
             // one this command just signed when the wait carries it, else
             // the org-signed deployments the platform relays.
-            let deployments = match deployment.expectation {
-                Some(expectation) => vec![expectation.clone()],
+            let (deployments, high_water) = match deployment.expectation {
+                Some(expectation) => (vec![expectation.clone()], None),
                 None => {
                     let org_id = resolve_current_user_org(api).await?.org_id;
-                    crate::commands::ownership::org_signed_deployments(org_id, app_name, &endpoint)?
+                    // The org `/users/me` reports must agree with the org
+                    // this machine deployed the app under (cap#465 gap 1):
+                    // this command's password is an unlock secret too.
+                    let state_paths = CliPaths::resolve()?;
+                    let high_water = crate::commands::deploy_binding::enforce_org_binding(
+                        &state_paths,
+                        app_name,
+                        &org_id,
+                    )
+                    .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
+                    (
+                        crate::commands::ownership::org_signed_deployments(
+                            org_id, app_name, &endpoint,
+                        )?,
+                        high_water,
+                    )
                 }
             };
-            crate::commands::ownership::require_org_signed_launch(&tee, &deployments)?;
+            crate::commands::ownership::require_org_signed_launch(
+                &tee,
+                &deployments,
+                high_water.as_ref(),
+            )?;
             pb.set_message("Unlocking storage before config delivery...");
             let password = storage_password.unlock_password()?;
             tee.unlock(&password).await?;

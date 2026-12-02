@@ -136,6 +136,14 @@ pub struct NewTemplateDeployAttempt {
     /// this, while output keeps the explicit preparation (including a
     /// generated private-key path).
     pub signed_log_key_id: Option<String>,
+    /// The org this request is signed under (the `/users/me` org at signing
+    /// time). Stored on the attempt so a resume knows which org the signed
+    /// artifacts belong to.
+    pub org_id: Option<String>,
+    /// The newest deployment this request establishes for the app. Stored
+    /// on the attempt and re-applied to the app's binding record when the
+    /// replayed POST is accepted.
+    pub deploy_high_water: Option<crate::descriptor::DeployHighWater>,
 }
 
 /// What this run should POST.
@@ -156,6 +164,12 @@ pub enum TemplateDeployAttempt {
         /// field; callers fall back to `log_key.key_id`, which was verified
         /// equal to the signed key when a flag was passed.
         signed_log_key_id: Option<String>,
+        /// The org the stored request was signed under. `None` on files that
+        /// predate the field: no binding record is written for those.
+        stored_org_id: Option<String>,
+        /// The newest deployment the stored request established. `None` on
+        /// files that predate the field.
+        stored_deploy_high_water: Option<crate::descriptor::DeployHighWater>,
     },
     /// A second signed request would race an in-flight deployment. Do not POST.
     Refuse(String),
@@ -212,6 +226,16 @@ pub struct StoredTemplateDeployAttempt {
     /// when it was not (the signed id is then unknown).
     #[serde(default)]
     signed_log_key_id: Option<String>,
+    /// The org this request was signed under (`/users/me` at signing time).
+    /// Absent on files written before this field: nothing may be inferred
+    /// for those, and every org-binding gate stays off.
+    #[serde(default)]
+    org_id: Option<String>,
+    /// The newest deployment this request established for the app (deploy
+    /// id + the descriptor's `created_at`). Absent on files written before
+    /// this field: the high-water gate stays off for the app.
+    #[serde(default)]
+    deploy_high_water: Option<crate::descriptor::DeployHighWater>,
     /// Set only after this command finished. A later list outage must not
     /// replay a finished request into a new server generation.
     #[serde(default)]
@@ -1047,6 +1071,8 @@ fn replay(stored: Box<StoredTemplateDeployAttempt>) -> TemplateDeployAttempt {
     let log_key = stored.log_key.clone();
     let customer_config_keys = stored.customer_config_keys.clone();
     let signed_log_key_id = nonempty_key_id(stored.signed_log_key_id.as_deref());
+    let stored_org_id = stored.org_id.clone();
+    let stored_deploy_high_water = stored.deploy_high_water.clone();
     TemplateDeployAttempt::Replay {
         request: Box::new((*stored).into_request()),
         deploy_id,
@@ -1054,6 +1080,8 @@ fn replay(stored: Box<StoredTemplateDeployAttempt>) -> TemplateDeployAttempt {
         log_key,
         customer_config_keys,
         signed_log_key_id,
+        stored_org_id,
+        stored_deploy_high_water,
     }
 }
 
@@ -1437,6 +1465,13 @@ pub fn save_template_deploy_attempt(
         }),
         log_key: stored_log_key(record),
         signed_log_key_id: nonempty_key_id(record.signed_log_key_id.as_deref()),
+        org_id: record
+            .org_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        deploy_high_water: record.deploy_high_water.clone(),
         completed: false,
     };
     write_stored(paths, &stored)
@@ -1679,6 +1714,8 @@ mod tests {
     fn stored(stable: &StableTemplateDeployInputs, deploy_id: &str) -> StoredTemplateDeployAttempt {
         let request = request_from(stable, "descriptor-a");
         StoredTemplateDeployAttempt {
+            org_id: None,
+            deploy_high_water: None,
             version: STORED_ATTEMPT_VERSION,
             scope: "org:org-1".to_string(),
             app_id: "app-uuid".to_string(),
@@ -1750,6 +1787,8 @@ mod tests {
 
     fn record() -> NewTemplateDeployAttempt {
         NewTemplateDeployAttempt {
+            org_id: None,
+            deploy_high_water: None,
             custom_domain: None,
             unlock_mode: "password".to_string(),
             paas_managed_config_keys: vec!["NGROK_AUTHTOKEN".to_string()],
@@ -1777,6 +1816,8 @@ mod tests {
             log_key,
             customer_config_keys: _,
             signed_log_key_id,
+            stored_org_id: _,
+            stored_deploy_high_water: _,
         } = attempt
         else {
             panic!("in-flight retry must replay the stored request, not sign a new one");
@@ -3142,6 +3183,8 @@ mod tests {
             "deploy-1",
             &request,
             &NewTemplateDeployAttempt {
+                org_id: None,
+                deploy_high_water: None,
                 custom_domain: None,
                 unlock_mode: "password".to_string(),
                 paas_managed_config_keys: vec!["NGROK_AUTHTOKEN".to_string()],
@@ -3257,6 +3300,8 @@ mod tests {
             "deploy-1",
             &request,
             &NewTemplateDeployAttempt {
+                org_id: None,
+                deploy_high_water: None,
                 custom_domain: None,
                 unlock_mode: "password".to_string(),
                 paas_managed_config_keys: vec!["NGROK_AUTHTOKEN".to_string()],
