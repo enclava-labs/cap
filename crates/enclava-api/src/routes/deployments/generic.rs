@@ -117,6 +117,13 @@ pub struct GenericDeploymentResponse {
     /// unrecognized, or ready, and it never influences status or readiness.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_init_stage: Option<&'static str>,
+    /// The init's failing step (cap#428), projected from the live TEE
+    /// observation. This response is the only CAP body the PaaS worker
+    /// stores, so the step rides here for the hosted snapshot; absent when
+    /// the observation carries no recognized step, never `null`, never a
+    /// fallback string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_step: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -181,6 +188,7 @@ impl GenericDeploymentResponse {
             customer_config_hold_remaining_ms: None,
             observation: LiveObservation::not_observed(),
             last_init_stage: None,
+            failed_step: None,
         }
     }
 
@@ -490,6 +498,7 @@ pub async fn get_generic_deployment(
     let mut response =
         GenericDeploymentResponse::from_deployment(deployment, &app).with_observation(observation);
     response.last_init_stage = observed.last_init_stage;
+    response.failed_step = observed.failed_step;
     if let Some(runtime_failure) = runtime_failure {
         response.status = "failed".to_string();
         response.app_status = "failed".to_string();

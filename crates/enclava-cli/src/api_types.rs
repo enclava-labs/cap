@@ -616,6 +616,14 @@ pub struct AppStatus {
     pub last_deployed: Option<String>,
     #[serde(default)]
     pub tee_error: Option<String>,
+    /// The init's failing step (cap#428), exact-match revalidated against
+    /// the CLI's local vocabulary before render or `--json`. Older API
+    /// instances do not send the key: it deserializes to `None`. Unlike the
+    /// API wire (key omitted when absent), the `--json` payload carries the
+    /// key always, `null` when absent — the documented convention of
+    /// `status_json_payload`, which serializes the whole status object.
+    #[serde(default)]
+    pub failed_step: Option<String>,
     #[serde(default)]
     pub observation: Option<AppStatusObservation>,
     /// Durable lifecycle diagnosis for the active deployment (#90).

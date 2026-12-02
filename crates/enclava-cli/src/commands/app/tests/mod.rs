@@ -589,6 +589,7 @@ fn status_projects_ready_frp_stable_ssh_endpoint() {
         domain: "demo.example".to_string(),
         last_deployed: None,
         tee_error: None,
+        failed_step: None,
         observation: None,
         deployment: None,
     };
@@ -1846,6 +1847,7 @@ fn status_json_names_the_unlock_action_for_locked() {
         domain: "demo.example".to_string(),
         last_deployed: None,
         tee_error: None,
+        failed_step: None,
         observation: None,
         deployment: None,
     };
@@ -4551,6 +4553,7 @@ fn status_json_payload_carries_diagnostics_with_stable_shape() {
         domain: "demo.example".to_string(),
         last_deployed: None,
         tee_error: None,
+        failed_step: None,
         observation: None,
         deployment: None,
     };
