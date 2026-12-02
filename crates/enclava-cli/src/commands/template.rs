@@ -6373,7 +6373,7 @@ mod tests {
         // the app that appeared WITH a domain.
         let app_reads = Arc::new(AtomicUsize::new(0));
         let requests = Arc::new(Mutex::new(Vec::<String>::new()));
-        let mut counter_clone = app_reads.clone();
+        let counter_clone = app_reads.clone();
         let app_json = discovered_app.clone();
         let keyring_json = keyring_response.clone();
         let genpolicy_pin = release.genpolicy_version.clone();
