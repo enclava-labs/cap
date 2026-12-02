@@ -3961,7 +3961,10 @@ pub struct RollbackArgs {
 
 pub async fn rollback(args: RollbackArgs) -> Result<(), Box<dyn std::error::Error>> {
     let app_name = resolve_app_name(&args.app)?;
-    let (api, _paths, _cli_config) = build_api_client()?;
+    let (api, paths, _cli_config) = build_api_client()?;
+    // The org whose local deploy record this rollback updates (cap#465),
+    // resolved before anything changes on the platform.
+    let org_id = resolve_current_user_org(&api).await?.org_id;
 
     let deployment_id = if let Some(id) = args.to.clone() {
         id
@@ -4015,6 +4018,26 @@ pub async fn rollback(args: RollbackArgs) -> Result<(), Box<dyn std::error::Erro
 
     spinner.finish_with_message(format!("Rolled back to deployment {}", resp.rolled_back_to));
     println!("New deployment: {}", resp.deployment_id);
+
+    // A signed rollback runs the target's original signed descriptor, which
+    // is older than the newest deployment this machine recorded for the app,
+    // so the unlock high-water (cap#465 gap 3) would refuse the workload the
+    // user just rolled back to. The user asked for exactly this, from this
+    // machine: drop the mark and keep the org binding. The next deploy that
+    // takes over records a new mark. The rollback has already happened, so a
+    // local write failure is a warning, not a failed command.
+    match crate::commands::deploy_binding::clear_deploy_high_water(&paths, &org_id, &app_name) {
+        Ok(true) => println!(
+            "Cleared this machine's newest-deployment mark for {app_name} so the rolled-back \
+             workload can be unlocked; the next deploy from this machine records it again."
+        ),
+        Ok(false) => {}
+        Err(error) => eprintln!(
+            "warning: could not clear this machine's newest-deployment mark for {app_name} \
+             ({error}); `enclava unlock` from this machine will refuse the rolled-back \
+             workload as older than the recorded deployment until the next deploy"
+        ),
+    }
 
     Ok(())
 }

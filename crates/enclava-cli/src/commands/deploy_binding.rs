@@ -103,6 +103,29 @@ pub(crate) fn advance_deploy_high_water(
     )
 }
 
+/// Drop the app's deploy high-water after the user rolled the app back from
+/// this machine. A signed rollback reuses the target's historical descriptor,
+/// whose `created_at` predates the recorded mark, so the high-water would
+/// refuse to unlock the workload the user just asked for. The org binding
+/// stays (the `/users/me` agreement check keeps applying); the next deploy
+/// that takes over records a new high-water. Returns whether a mark was
+/// cleared. No record under `org_id`, or a record with no mark, is a no-op.
+pub(crate) fn clear_deploy_high_water(
+    paths: &CliPaths,
+    org_id: &Uuid,
+    app_name: &str,
+) -> Result<bool, String> {
+    let path = binding_path(paths, org_id, app_name)?;
+    let Some(mut existing) = read_binding(&path)? else {
+        return Ok(false);
+    };
+    if existing.deploy_high_water.take().is_none() {
+        return Ok(false);
+    }
+    write_binding(&path, existing)?;
+    Ok(true)
+}
+
 fn write_binding(path: &std::path::Path, stored: StoredAppDeployBinding) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
