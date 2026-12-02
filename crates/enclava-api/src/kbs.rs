@@ -2053,9 +2053,20 @@ pub(crate) async fn observe_owned_ordinal_pod(
                 }
             }
         }
-        Ok(Err(error)) => Err(TeardownLivePodError::KubernetesUnavailable {
-            cause: kube_probe_cause(&error),
-        }),
+        Ok(Err(error)) => match &error {
+            // A vanished tenant namespace answers the namespaced LIST with
+            // 404 ("namespaces <ns> not found") — the named GET cap#435
+            // replaced mapped that 404 to None -> Absent, so a destroy
+            // retry after the namespace is already gone was admitted.
+            // get_opt already swallows a set-level 404 as None, and a
+            // field-selected list never 404s on an existing namespace, so
+            // an Api 404 reaching this arm is exactly the namespace-gone
+            // case. Every other error (403 included) still fails closed.
+            kube::Error::Api(api_error) if api_error.code == 404 => Ok(OwnedPodIdentity::Absent),
+            _ => Err(TeardownLivePodError::KubernetesUnavailable {
+                cause: kube_probe_cause(&error),
+            }),
+        },
         Err(_) => Err(TeardownLivePodError::KubernetesUnavailable {
             cause: KubeProbeCause::Timeout,
         }),
@@ -11495,6 +11506,7 @@ resource_bindings := {
     enum ProbePods {
         Items(Vec<k8s_openapi::api::core::v1::Pod>),
         Forbidden,
+        NotFound,
         Hang,
     }
 
@@ -11567,6 +11579,7 @@ resource_bindings := {
                                 ProbePods::Forbidden => {
                                     response(403, status_json(403, "Forbidden"))
                                 }
+                                ProbePods::NotFound => response(404, status_json(404, "NotFound")),
                                 ProbePods::Hang => std::future::pending().await,
                             }
                         } else if path.contains("/statefulsets/") {
@@ -11695,6 +11708,141 @@ resource_bindings := {
                 })
             ),
             "the 5 s bound ends a hanging apiserver with the timeout cause"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_namespaced_list_404_is_the_absent_equivalence() {
+        // cap#435 follow-up, defect A: a vanished tenant namespace answers
+        // the namespaced pods LIST with 404. The pre-#435 named GET mapped
+        // that to None -> Absent and the destroy retry was admitted; the
+        // LIST's error arm must not regress it into the 502
+        // app_delete_teardown_live_pod_unavailable (which would strand the
+        // delete on abandon_teardown). Regression pin: Absent, NOT
+        // KubernetesUnavailable.
+        let fake = ProbeFake {
+            pods: ProbePods::NotFound,
+            statefulset: Some(probe_statefulset("app-live")),
+            queries: Default::default(),
+        };
+        assert!(
+            matches!(probe_decision(&fake).await, Ok(OwnedPodIdentity::Absent)),
+            "a 404 from the namespaced LIST is the namespace-gone Absent case"
+        );
+    }
+
+    #[tokio::test]
+    async fn teardown_live_pin_survives_a_vanished_namespace_retry() {
+        // cap#435 follow-up, defect A (the #235 selector-stability pin at
+        // the decision level): a deleting retry that already stores a pin
+        // re-enters with the namespace gone. The LIST's 404 must resolve
+        // Clear — admitting the delete — while the stored pin row is left
+        // exactly as stored: not deleted, not rewritten (Clear never
+        // writes), because a deleting retry already contributes that row
+        // to the admission selector and replacing it would change required
+        // authority with no generation bump. The fixture carries a
+        // completed live generation, a pinned intermediate publication and
+        // a newest publication, so the pin decision takes the kube-read
+        // path (app_has_intermediate_publications is true) and the probe
+        // actually runs — asserted on the recorded request.
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap435_vanished_ns_retry").await;
+        let signer = "bb";
+        let (org_id, app_id) = insert_teardown_pending_app(&pool).await;
+        insert_test_keyring_version(&pool, org_id, 1, &[signer.repeat(32).as_str()]).await;
+        let now = Utc::now();
+
+        // The completed live generation.
+        let live = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, live, "healthy", now).await;
+        let live_artifact = insert_test_artifact_signed_by(&pool, app_id, live, "11", signer).await;
+        insert_test_job(
+            &pool,
+            org_id,
+            app_id,
+            live,
+            live,
+            Some((live, &live_artifact)),
+        )
+        .await;
+
+        // The pinned intermediate publication: the generation the retry's
+        // stored pin names.
+        let pinned_deploy = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, pinned_deploy, "failed", now).await;
+        set_test_setup_state(&pool, pinned_deploy, "accepted").await;
+        mark_test_workload_published(&pool, pinned_deploy).await;
+        let pinned_artifact =
+            insert_test_artifact_signed_by(&pool, app_id, pinned_deploy, "ff", signer).await;
+        insert_failed_apply_job(&pool, org_id, app_id, pinned_deploy, &pinned_artifact, 6).await;
+
+        // The newest publication, so the pinned one is a true intermediate.
+        let newest_deploy = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            org_id,
+            app_id,
+            newest_deploy,
+            "failed",
+            now + chrono::Duration::seconds(1),
+        )
+        .await;
+        set_test_setup_state(&pool, newest_deploy, "accepted").await;
+        mark_test_workload_published(&pool, newest_deploy).await;
+        let newest_artifact =
+            insert_test_artifact_signed_by(&pool, app_id, newest_deploy, "33", signer).await;
+        insert_failed_apply_job(&pool, org_id, app_id, newest_deploy, &newest_artifact, 7).await;
+
+        assert!(
+            app_has_intermediate_publications(&pool, app_id)
+                .await
+                .expect("probe the intermediate-publication flag"),
+            "the fixture must take the kube-read path so the probe runs"
+        );
+        replace_teardown_live_pin(&pool, app_id, Some(pinned_deploy))
+            .await
+            .expect("store the retry's pin");
+
+        let fake = ProbeFake {
+            pods: ProbePods::NotFound,
+            statefulset: None,
+            queries: Default::default(),
+        };
+        let decision = observe_teardown_live_deployment_pin(
+            &pool,
+            &fake.client(),
+            app_id,
+            "tenant-ns",
+            "app-live",
+        )
+        .await
+        .expect("the vanished-namespace retry resolves, not refuses");
+        assert_eq!(
+            decision,
+            TeardownPinDecision::Clear,
+            "the 404->Absent decision admits the retry"
+        );
+        {
+            let requests = fake.queries.lock().await;
+            assert!(
+                requests
+                    .iter()
+                    .any(|request| request.starts_with("GET /api/v1/namespaces/tenant-ns/pods?")),
+                "the probe actually read Kubernetes: {requests:?}"
+            );
+        }
+
+        let stored: (Uuid, Option<Uuid>) = sqlx::query_as(
+            "SELECT app_id, deployment_id FROM teardown_live_deployment_pins WHERE app_id = $1",
+        )
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the stored pin row still exists");
+        assert_eq!(
+            stored,
+            (app_id, Some(pinned_deploy)),
+            "Clear never deletes or rewrites the stored pin: {stored:?}"
         );
     }
 
