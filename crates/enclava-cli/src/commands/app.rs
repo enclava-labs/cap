@@ -28,6 +28,7 @@ use enclava_cli::keyring::{
 };
 use enclava_cli::keys;
 use enclava_cli::platform_release::{PlatformRelease, PlatformReleaseEnvelope, verify_envelope};
+use enclava_cli::tee_client::TERMINAL_BOOTSTRAP_FAILED_STEPS;
 use enclava_cli::tee_client::{
     BIND_MOUNT_NAMESPACES_STAGE, TeeBootstrapStatus, TeeClient, TeeError, TerminalBootstrapError,
     parse_terminal_bootstrap_error,
@@ -2843,6 +2844,40 @@ fn status_json_payload(
 /// `last_init_stage` is the fixed-vocabulary channel.
 const TEE_ERROR_MAX_CHARS: usize = 512;
 
+/// Re-validate the API-reported failing init step at the CLI trust
+/// boundary (cap#428): exact match against the producer vocabulary the
+/// CLI already pins for the probe path. An unknown, lookalike, prefixed,
+/// or overlong step is dropped here — before the render and before
+/// `--json` — and can never reach operator plaintext.
+fn validated_failed_step(step: Option<&str>) -> Option<&'static str> {
+    step.and_then(|step| {
+        TERMINAL_BOOTSTRAP_FAILED_STEPS
+            .iter()
+            .find(|known| **known == step)
+            .copied()
+    })
+}
+
+/// The terminal init diagnostic's human render. `tee_error` keeps its
+/// bounded free-form channel and gains the step in parentheses (the
+/// cap#434 summary wording); a step with no `tee_error` renders its own
+/// fixed-label line — the hosted flow's status body carries no `tee_error`
+/// today, so a suffix-only render would stay silent exactly where the
+/// step arrives alone. No step: byte-identical to the previous render.
+fn init_diagnostic_line(tee_error: Option<&str>, failed_step: Option<&str>) -> Option<String> {
+    use colored::Colorize;
+    match (tee_error, failed_step) {
+        (Some(tee_error), Some(step)) => Some(format!(
+            "TEE error: {} (failed step: {step})",
+            tee_error.red()
+        )),
+        // The no-step arm: byte-identical to the previous render.
+        (Some(tee_error), None) => Some(format!("TEE error: {}", tee_error.red())),
+        (None, Some(step)) => Some(format!("Init step: failed {step}")),
+        (None, None) => None,
+    }
+}
+
 fn bounded_tee_error(raw: Option<&str>) -> Option<String> {
     let clean: String = raw?
         .chars()
@@ -2862,6 +2897,9 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
     // Re-apply the API bound so an older API, or the direct probe below,
     // cannot inject terminal escapes into the render or `--json` output.
     status.tee_error = bounded_tee_error(status.tee_error.as_deref());
+    // Same trust boundary for the failing init step: exact-match against
+    // the local vocabulary, dropped before the render or `--json`.
+    status.failed_step = validated_failed_step(status.failed_step.as_deref()).map(str::to_string);
     let app_metadata = api.get_app(&app_name).await.ok();
     let stable_ssh_endpoint = app_metadata
         .as_ref()
@@ -2965,9 +3003,12 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
     if let Some(unlock) = &status.unlock_status {
         println!("Unlock:   {unlock}");
     }
-    if let Some(tee_error) = &status.tee_error {
-        // Already passed through `bounded_tee_error` (controls stripped, capped).
-        println!("TEE error: {}", tee_error.red());
+    // Already passed through `bounded_tee_error` (controls stripped, capped)
+    // and the step through `validated_failed_step` (exact vocabulary match).
+    if let Some(line) =
+        init_diagnostic_line(status.tee_error.as_deref(), status.failed_step.as_deref())
+    {
+        println!("{line}");
     }
     if status.status == "locked" {
         println!(
@@ -4182,6 +4223,12 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
 #[cfg(test)]
 #[path = "app/tests/mod.rs"]
 pub(crate) mod tests;
+
+/// cap#428 follow-up phase 1: the `enclava status` step projection pins.
+/// A sibling module so cap#434's `tests/mod.rs` stays untouched apart from
+/// the mechanical `failed_step: None` field on existing literals.
+#[cfg(test)]
+mod status_step_tests;
 
 /// Slug template deploy locks and PaaS deletes.
 ///
