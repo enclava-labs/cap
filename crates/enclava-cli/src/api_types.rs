@@ -234,8 +234,15 @@ pub struct DeployResourcesSpec {
 
 #[derive(Debug, Deserialize)]
 pub struct DeployResponse {
-    pub deployment_id: String,
+    /// The CAP deployment the platform observed for this deploy. Absent in
+    /// the HTTP 202 accepted body the hosted platform answers while the
+    /// deploy operation is still settling: that body carries `operation_id`
+    /// instead, and the identical request replays the settled outcome once
+    /// it lands (see `ApiClient::deploy`).
+    pub deployment_id: Option<String>,
     pub status: String,
+    /// Empty in the accepted body, which reports `app_name` instead.
+    #[serde(default)]
     pub app_domain: String,
 }
 
@@ -346,6 +353,10 @@ pub struct HostedTemplateConfigKey {
     pub input_type: String,
     pub required: bool,
     pub secret: bool,
+    /// Platform-generated value (e.g. the reserved stable SSH endpoint):
+    /// delivered through its dedicated flag, never customer config.
+    #[serde(default)]
+    pub generated: bool,
     #[serde(default)]
     pub default_value: Option<String>,
     #[serde(default)]
@@ -366,7 +377,7 @@ pub struct HostedTemplateConfigValidation {
     pub allowed_algorithms: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CreateTemplateInstanceRequest {
     pub template_slug: String,
     pub instance_name: String,
@@ -519,6 +530,11 @@ pub struct ManagedConfigDeliveryStatusResponse {
 #[derive(Debug, Serialize)]
 pub struct AgentPolicyRequest {
     pub descriptor: enclava_common::descriptor::DeploymentDescriptor,
+    /// Contract v1 (policy-templates#23): sent only when the API declared
+    /// the capability (deployment-context), so requests against older APIs
+    /// stay byte-for-byte legacy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_pod_supplemental_groups: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -528,6 +544,11 @@ pub struct AgentPolicyResponse {
     pub genpolicy_version_pin: String,
     #[serde(default)]
     pub log_encryption: Option<LogEncryptionConfig>,
+    /// Contract v1 (policy-templates#23): present only when the signing
+    /// service ran the guest-pull group discovery. The CLI canonicalizes
+    /// (sorted unique), sets it on the descriptor, and re-calls.
+    #[serde(default)]
+    pub pod_supplemental_groups: Option<Vec<i64>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -545,6 +566,18 @@ pub struct DeploymentContextResponse {
     /// they keep producing claim-less signed renders.
     #[serde(default)]
     pub log_spool_state_bind_supported: bool,
+    /// Engine-contract id of the cc_init_data byte layout the API renders.
+    /// Absent on older APIs. Absence is not skew: failing closed would brick
+    /// this CLI against every platform that has not rolled the field out.
+    /// A present value that differs from the CLI pin is skew.
+    #[serde(default)]
+    pub cc_init_data_contract_version: Option<u32>,
+    /// Contract v1 (policy-templates#23): this API understands the
+    /// descriptor's pod_supplemental_groups field and relays the signing
+    /// service's discovery response. Absent on older APIs, which default
+    /// to false so the CLI keeps the single-call legacy flow.
+    #[serde(default)]
+    pub pod_supplemental_groups_supported: bool,
     #[serde(default)]
     pub current_platform_release_id: Option<String>,
     #[serde(default)]
@@ -583,6 +616,14 @@ pub struct AppStatus {
     pub last_deployed: Option<String>,
     #[serde(default)]
     pub tee_error: Option<String>,
+    /// The init's failing step (cap#428), exact-match revalidated against
+    /// the CLI's local vocabulary before render or `--json`. Older API
+    /// instances do not send the key: it deserializes to `None`. Unlike the
+    /// API wire (key omitted when absent), the `--json` payload carries the
+    /// key always, `null` when absent — the documented convention of
+    /// `status_json_payload`, which serializes the whole status object.
+    #[serde(default)]
+    pub failed_step: Option<String>,
     #[serde(default)]
     pub observation: Option<AppStatusObservation>,
     /// Durable lifecycle diagnosis for the active deployment (#90).
@@ -1037,6 +1078,10 @@ pub struct ConfigKeyMeta {
 #[derive(Debug, Serialize)]
 pub struct CreateChallengeRequest {
     pub domain: String,
+    /// cap F1: the explicit replacement consent. Absent means `false`
+    /// (the server refuses a second domain without it).
+    #[serde(default)]
+    pub replace: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1044,6 +1089,15 @@ pub struct ChallengeResponse {
     pub domain: String,
     pub txt_record_name: String,
     pub txt_record_value: String,
+    /// CNAME record the tenant must also publish when the domain is
+    /// outside the platform's managed DNS zone (ACME DNS-01 delegation).
+    /// Absent on older API responses; `null` for in-zone domains.
+    #[serde(default)]
+    pub acme_cname_name: Option<String>,
+    /// The in-zone target `acme_cname_name` must point at. Absent on older
+    /// API responses; `null` for in-zone domains.
+    #[serde(default)]
+    pub acme_cname_target: Option<String>,
     pub expires_at: String,
     pub instructions: String,
 }
@@ -1093,6 +1147,10 @@ pub struct DeploymentEntry {
     pub template_expected: TemplateExpected,
     pub created_at: String,
     pub completed_at: Option<String>,
+    /// Stored deployment-row status, when the server sends it. Distinct from
+    /// `status`, which may be a freshness projection (`stale`, `partial`).
+    #[serde(default)]
+    pub reconciled_status: Option<String>,
 }
 
 // --- Orgs ---
@@ -1146,6 +1204,16 @@ pub struct OrgKeyringResponse {
     pub signature: String,
     pub signing_pubkey: String,
     pub fingerprint: String,
+    /// Creation witness of this keyring version (server-assigned at
+    /// insertion). Owner-rotation directives bind it to prove post-version
+    /// creation; the exact stored value is what gets signed.
+    /// Optional for pre-#188 servers: an API that predates the witness
+    /// simply omits the field, and keyring reads must keep decoding —
+    /// only the owner-rotation directive (which the old server cannot
+    /// verify anyway) needs it and fails with a clear message instead
+    /// of a decode error (cap#382 review round 1).
+    #[serde(default)]
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1167,6 +1235,12 @@ pub struct RotateOrgOwnerRequest {
     pub signature: String,
     pub replacement_signing_pubkey: String,
     pub current_signing_pubkey: String,
+    /// Directive binding (issue #188): the keyring version the rotation
+    /// supersedes and its creation witness, exactly as bound into the
+    /// signed directive bytes. The RFC3339 rendering sent here is the
+    /// same string the signature covers.
+    pub base_keyring_version: i64,
+    pub base_keyring_created_at: String,
     pub signed_at: String,
     pub reason: String,
     pub rotation_signature: String,
@@ -1196,6 +1270,35 @@ pub struct UnlockEndpointResponse {
     pub tee_resolve_ip: Option<IpAddr>,
     pub unlock_endpoint: String,
     pub claim_endpoint: String,
+    /// The org's current owner-signed keyring. Untrusted until verified
+    /// against the locally pinned org owner key.
+    #[serde(default)]
+    pub org_keyring: Option<SignedOrgKeyring>,
+    /// Signed deployments the app's TEE may be running. Untrusted until
+    /// verified under that keyring (`descriptor::verify_signed_deployments`).
+    #[serde(default)]
+    pub signed_deployments: Vec<SignedDeployment>,
+    /// The platform could not load the two fields above: empty for a
+    /// platform fault, not because the organization signed nothing.
+    #[serde(default)]
+    pub signed_evidence_unavailable: bool,
+}
+
+/// The org's current keyring as its owner signed it, relayed by the platform
+/// API.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SignedOrgKeyring {
+    pub keyring_payload: serde_json::Value,
+    /// Org owner's Ed25519 signature over the canonical keyring bytes, hex.
+    pub signature: String,
+}
+
+/// One deployment as its deployer signed it, relayed by the platform API.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SignedDeployment {
+    pub descriptor_payload: serde_json::Value,
+    /// Ed25519 signature over the canonical descriptor bytes, hex.
+    pub descriptor_signature: String,
 }
 
 // --- Errors ---
@@ -1221,10 +1324,129 @@ pub struct ApiErrorBody {
     pub held_by: Option<String>,
     #[serde(default)]
     pub retry_after: Option<i64>,
+    /// Expected ACME delegation records carried by the API's
+    /// `acme_delegation_missing` error so the CLI can print the exact
+    /// pair to publish. Absent on older servers and other errors.
+    #[serde(default)]
+    pub acme_cname_name: Option<String>,
+    #[serde(default)]
+    pub acme_cname_target: Option<String>,
+    /// Missing pod supplemental groups carried by the API's typed
+    /// guest-pull errors (genpolicy_guest_pull_groups_required /
+    /// pod_supplemental_groups_insufficient, contract v1,
+    /// policy-templates#23) so the CLI can print the exact remediation.
+    /// Absent on older servers and other errors.
+    #[serde(default)]
+    pub missing_pod_supplemental_groups: Option<Vec<i64>>,
+    /// CAP/PaaS idempotency completion stamp. `completed` means this key is
+    /// consumed for the replay window; `deferred` means retry the same key.
+    /// Absent on pre-handler and legacy bodies. PaaS keeps only those two
+    /// values; anything else is ignored by the client.
+    #[serde(default)]
+    pub idempotency_disposition: Option<String>,
+    /// CAP's upstream-failure receipt (cap#422): the status and code-shaped
+    /// error of the 5xx that the idempotency layer converted into a
+    /// recovery-required 409. Absent on older servers and on errors that
+    /// were not masked.
+    #[serde(default)]
+    pub outcome_cause: Option<ApiOutcomeCause>,
+}
+
+/// The upstream cause carried by an `idempotency_recovery_required` body:
+/// the masked 5xx's status plus its code-shaped error. Provider text never
+/// travels here (the API degrades it to a fixed code).
+#[derive(Debug, Deserialize)]
+pub struct ApiOutcomeCause {
+    pub status: u16,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn org_keyring_response_decodes_without_the_creation_witness() {
+        // Pre-#188 servers omit created_at. Keyring reads must keep
+        // decoding (cap#382 review round 1: a missing witness turned a
+        // successful read — and a successful upload's response — into a
+        // decode error, blocking signed deploys against older APIs).
+        let legacy: crate::api_types::OrgKeyringResponse =
+            serde_json::from_value(serde_json::json!({
+                "org_id": "018f3f61-0000-7000-8000-000000000001",
+                "version": 3,
+                "keyring_payload": {"members": []},
+                "signature": "aa".repeat(64),
+                "signing_pubkey": "bb".repeat(32),
+                "fingerprint": "cc".repeat(32),
+            }))
+            .unwrap();
+        assert!(legacy.created_at.is_none());
+
+        let current: crate::api_types::OrgKeyringResponse =
+            serde_json::from_value(serde_json::json!({
+                "org_id": "018f3f61-0000-7000-8000-000000000001",
+                "version": 4,
+                "keyring_payload": {"members": []},
+                "signature": "aa".repeat(64),
+                "signing_pubkey": "bb".repeat(32),
+                "fingerprint": "cc".repeat(32),
+                "created_at": "2026-11-20T12:00:00Z",
+            }))
+            .unwrap();
+        assert_eq!(
+            current.created_at.map(|witness| witness.to_rfc3339()),
+            Some("2026-11-20T12:00:00+00:00".to_string())
+        );
+    }
+
+    #[test]
+    fn challenge_response_acme_cname_fields_are_backward_compatible() {
+        use super::ChallengeResponse;
+        let legacy: ChallengeResponse = serde_json::from_value(serde_json::json!({
+            "domain": "app.example.com",
+            "txt_record_name": "_enclava-challenge.app.example.com",
+            "txt_record_value": "enclava-domain-verification=tok",
+            "expires_at": "2026-11-23T12:00:00Z",
+            "instructions": "publish"
+        }))
+        .unwrap();
+        assert!(legacy.acme_cname_name.is_none());
+        assert!(legacy.acme_cname_target.is_none());
+
+        let delegated: ChallengeResponse = serde_json::from_value(serde_json::json!({
+            "domain": "app.example.com",
+            "txt_record_name": "_enclava-challenge.app.example.com",
+            "txt_record_value": "enclava-domain-verification=tok",
+            "acme_cname_name": "_acme-challenge.app.example.com",
+            "acme_cname_target": "app.example.com.acme.managed.test",
+            "expires_at": "2026-11-23T12:00:00Z",
+            "instructions": "publish BOTH"
+        }))
+        .unwrap();
+        assert_eq!(
+            delegated.acme_cname_name.as_deref(),
+            Some("_acme-challenge.app.example.com")
+        );
+        assert_eq!(
+            delegated.acme_cname_target.as_deref(),
+            Some("app.example.com.acme.managed.test")
+        );
+
+        // In-zone: keys present but null.
+        let in_zone: ChallengeResponse = serde_json::from_value(serde_json::json!({
+            "domain": "app.managed.test",
+            "txt_record_name": "_enclava-challenge.app.managed.test",
+            "txt_record_value": "enclava-domain-verification=tok",
+            "acme_cname_name": null,
+            "acme_cname_target": null,
+            "expires_at": "2026-11-23T12:00:00Z",
+            "instructions": "publish"
+        }))
+        .unwrap();
+        assert!(in_zone.acme_cname_name.is_none());
+        assert!(in_zone.acme_cname_target.is_none());
+    }
+
     use super::{ConfigKeysResponse, ConfigTokenResponse, SshCommandResponse};
 
     #[test]
@@ -1264,6 +1486,17 @@ mod tests {
         }))
         .expect("deployment context with the gate field should decode");
         assert!(parsed.log_spool_state_bind_supported);
+        assert!(
+            parsed.cc_init_data_contract_version.is_none(),
+            "an older deployment-context omits the contract and must stay decodable"
+        );
+
+        let parsed: super::DeploymentContextResponse = serde_json::from_value(serde_json::json!({
+            "api_signing_pubkey": "pub",
+            "cc_init_data_contract_version": 1
+        }))
+        .expect("deployment context with the contract field should decode");
+        assert_eq!(parsed.cc_init_data_contract_version, Some(1));
     }
 
     #[test]

@@ -89,6 +89,15 @@ are CE-v1 check records with explicit presence bits for both optional fields), t
 `transport.tls_channel_spki` is `SKIPPED` with `CHANNEL_SPKI_UNAVAILABLE` when the verifier did not
 observe the live TLS connection. A policy requiring it cannot pass in that context.
 
+`amd.revocation.freshness` carries its verified evidence deadline: on `PASS`, `observed` is the
+earliest expiry (unix seconds, string) among the verified inputs — the CRL `nextUpdate`, the
+ARK/ASK/VCEK certificate `notAfter` values, and `thisUpdate` plus the policy's revocation maximum
+age — and `expected` is the verification instant plus that same maximum age, so `observed <=
+expected` on every `PASS`. On `FAIL` both fields are null and `reason_code` names the rejection.
+Clients bound any cache of the verdict by `min(configured_ttl, observed - now - skew)` and refuse
+to cache below their own skew allowance. The TLS-leaf binding is key-binding (SPKI), not a
+validity-window check.
+
 Machine-readable appraiser/result schemas are in `schema/`; stable codes are listed in
 `reason-codes-v1.md`. The canonical Rust receipt verifier is `verify_appraisal_response`.
 

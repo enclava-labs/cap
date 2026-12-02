@@ -14,7 +14,7 @@ use crate::commands::{counted_progress, format_duration, timed_progress};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use clap::Subcommand;
-use enclava_cli::api_client::{ApiClient, ApiError};
+use enclava_cli::api_client::{ApiClient, ApiError, is_deferred_idempotency_in_progress};
 use enclava_cli::api_types::*;
 use enclava_cli::app_config::{AppConfig, AppConfigError};
 use enclava_cli::config::{self, CliPaths};
@@ -28,8 +28,10 @@ use enclava_cli::keyring::{
 };
 use enclava_cli::keys;
 use enclava_cli::platform_release::{PlatformRelease, PlatformReleaseEnvelope, verify_envelope};
+use enclava_cli::tee_client::TERMINAL_BOOTSTRAP_FAILED_STEPS;
 use enclava_cli::tee_client::{
-    TeeBootstrapStatus, TeeClient, TeeError, TerminalBootstrapError, parse_terminal_bootstrap_error,
+    BIND_MOUNT_NAMESPACES_STAGE, TeeBootstrapStatus, TeeClient, TeeError, TerminalBootstrapError,
+    parse_terminal_bootstrap_error,
 };
 use enclava_common::log_encryption::{
     EncryptedLogFrame, LOG_ENCRYPTION_ALGORITHM, decrypt_log_frame, generate_log_keypair,
@@ -44,7 +46,10 @@ use enclava_engine::types::{
 use std::collections::{HashMap, VecDeque};
 use uuid::Uuid;
 
-use crate::commands::template::{normalize_ngrok_tcp_url, should_retry_api_transport_error};
+use crate::commands::template::{
+    is_supported_stable_ssh_template, normalize_stable_ssh_endpoint,
+    should_retry_api_transport_error,
+};
 
 const DEPLOY_HEALTH_TIMEOUT_SECONDS: u64 = 900;
 
@@ -87,6 +92,23 @@ fn optional_app_name_from_config_result(
     }
 }
 
+/// Only a missing `enclava.toml` gets the "run `enclava init`" hint; a file
+/// that exists but fails to parse or validate reports its own error, so the
+/// user learns which key to fix.
+fn load_deploy_app_config(
+    result: Result<AppConfig, AppConfigError>,
+) -> Result<AppConfig, Box<dyn std::error::Error>> {
+    match result {
+        Ok(config) => Ok(config),
+        Err(AppConfigError::ReadFile { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Err("no enclava.toml found -- run `enclava init` or specify --app".into())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Build an authenticated API client from stored config/credentials.
 fn build_api_client() -> Result<(ApiClient, CliPaths, config::CliConfig), Box<dyn std::error::Error>>
 {
@@ -97,22 +119,34 @@ fn build_api_client() -> Result<(ApiClient, CliPaths, config::CliConfig), Box<dy
     Ok((api, paths, cli_config))
 }
 
-/// Parse KEY=VALUE pairs from --set flags.
+/// Parse KEY=VALUE pairs from --set flags. Reserved keys are refused here
+/// (cap#410 C4), before any network call or file read.
 fn parse_config_vars(vars: &[String]) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
     vars.iter()
         .map(|v| {
             let (key, value) = v
                 .split_once('=')
                 .ok_or_else(|| format!("invalid config format '{v}': expected KEY=VALUE"))?;
+            crate::commands::config::validate_config_key(key)?;
             Ok((key.to_string(), value.to_string()))
         })
         .collect()
 }
 
-fn parse_config_inputs(
+pub(crate) fn parse_config_inputs(
     vars: &[String],
     file_vars: &[String],
 ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    // Key-only preflight (cap#410 C4, review 4729741722): every key —
+    // inline and file — is validated before any file is opened, so a
+    // reserved key later in the list is reported even when an earlier
+    // --set-file entry's path is missing or unreadable.
+    for entry in file_vars {
+        let (key, _) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("invalid config file format '{entry}': expected KEY=PATH"))?;
+        crate::commands::config::validate_config_key(key)?;
+    }
     let mut pairs = parse_config_vars(vars)?;
     for entry in file_vars {
         let (key, path) = entry
@@ -279,7 +313,10 @@ pub(crate) fn deploy_preflight_needs_claim(
 mod signing;
 pub(crate) use enclava_cli::descriptor::TrustedDeploymentExpectation;
 #[cfg(test)]
-pub(crate) use signing::{ConfidentialAppForCcHash, confidential_app_for_cc_hash};
+pub(crate) use signing::{
+    ConfidentialAppForCcHash, apply_discovered_pod_groups, confidential_app_for_cc_hash,
+    fetch_policy_with_group_discovery,
+};
 pub(crate) use signing::{
     SignedDeployBlobParams, build_signed_deploy_blobs, ensure_manual_deploy_keyring,
     fetch_verified_platform_release, load_or_derive_bootstrap_private_key,
@@ -374,8 +411,8 @@ pub async fn create(args: CreateArgs) -> Result<(), Box<dyn std::error::Error>> 
         health_timeout: app_config.health.as_ref().map(|h| h.timeout),
         signer_identity_subject,
         signer_identity_issuer,
-        egress_allowlist: vec![],
-        egress_mode: None,
+        egress_allowlist: app_config.egress.allowlist_for_request(),
+        egress_mode: app_config.egress.mode_for_request(),
     };
 
     let spinner = ProgressBar::new_spinner();
@@ -431,15 +468,31 @@ pub struct DeployArgs {
     pub no_store_mnemonic: bool,
 }
 
+/// D3: whether the app's storage paths are the default in play -- the serde
+/// default and an explicit "/data" are the same contract.
+pub(crate) fn default_storage_path_in_play(app_config: &AppConfig) -> bool {
+    app_config.storage.paths == enclava_cli::app_config::default_storage_paths()
+}
+
+/// D3: the plain-path storage contract, said at the moment it matters: the
+/// default `/data` is only usable when the image ships the directory, because
+/// the restricted profile runs a read-only root filesystem. One warning
+/// line, value-based, purely informational -- no behaviour change, no new
+/// flag.
+pub(crate) fn warn_when_default_storage_path_in_play(app_config: &AppConfig) {
+    if default_storage_path_in_play(app_config) {
+        eprintln!(
+            "warning: default storage path /data -- the image must contain it \
+             (the restricted profile runs a read-only root filesystem)"
+        );
+    }
+}
+
 pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> {
     let deploy_started = Instant::now();
-    let app_config = match AppConfig::find_and_load() {
-        Ok(config) => config,
-        Err(_) => {
-            return Err("no enclava.toml found -- run `enclava init` or specify --app".into());
-        }
-    };
+    let app_config = load_deploy_app_config(AppConfig::find_and_load())?;
     let app_name = app_config.app.name.clone();
+    warn_when_default_storage_path_in_play(&app_config);
 
     let config_pairs = parse_config_inputs(&args.config_vars, &args.config_file_vars)?;
     let (api, paths, cli_config) = build_api_client()?;
@@ -520,6 +573,20 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
     // Phase 1: Deploy
     pb.set_message("Submitting deployment...");
     let resp = api.deploy(&app_name, &req).await?;
+    // The platform may still be settling the deploy operation past the
+    // client's settle-replay window (HTTP 202 accepted, no deployment id).
+    // The operation is durable: nothing can be tracked from here without
+    // the deployment id, so end the command cleanly instead of failing.
+    let Some(deployment_id) = resp.deployment_id.as_deref() else {
+        pb.finish_with_message("Deployment accepted, still settling");
+        println!();
+        println!("  App:    {app_name}");
+        println!("  Status: accepted (the platform is still settling the deployment)");
+        println!("  Next:   `enclava status --app {app_name}` reports live state. Do not");
+        println!("          re-run this deploy until it settles: the signed request is");
+        println!("          per-invocation, so a re-run starts a second deployment.");
+        return Ok(());
+    };
     pb.set_position(1);
     pb.set_message("Manifests applied");
 
@@ -529,15 +596,8 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
 
     let max_wait = Duration::from_secs(DEPLOY_HEALTH_TIMEOUT_SECONDS);
     let poll_interval = Duration::from_secs(3);
-    wait_for_deployment_apply_start(
-        &api,
-        &app_name,
-        &resp.deployment_id,
-        max_wait,
-        poll_interval,
-        &pb,
-    )
-    .await?;
+    wait_for_deployment_apply_start(&api, &app_name, deployment_id, max_wait, poll_interval, &pb)
+        .await?;
 
     // Phase 3: First ownership claim for password-mode apps.
     //
@@ -558,7 +618,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
         if wait_for_bootstrap_endpoint(
             &api,
             &app_name,
-            DeploymentWait::trusted(&resp.deployment_id, Some(&trusted_deployment)),
+            DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
             max_wait,
             poll_interval,
             &pb,
@@ -569,7 +629,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
                 &api,
                 &paths,
                 &app_name,
-                DeploymentWait::trusted(&resp.deployment_id, Some(&trusted_deployment)),
+                DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
                 &storage_password,
                 capture,
                 None,
@@ -589,7 +649,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
             wait_for_deploy_runtime(
                 &api,
                 &app_name,
-                DeploymentWait::trusted(&resp.deployment_id, Some(&trusted_deployment)),
+                DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
                 max_wait,
                 poll_interval,
                 &pb,
@@ -601,7 +661,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
                 ensure_password_storage_unlocked_for_config(
                     &api,
                     &app_name,
-                    DeploymentWait::trusted(&resp.deployment_id, Some(&trusted_deployment)),
+                    DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
                     &pb,
                     &storage_password,
                 )
@@ -621,7 +681,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
         wait_for_deploy_runtime(
             &api,
             &app_name,
-            DeploymentWait::trusted(&resp.deployment_id, Some(&trusted_deployment)),
+            DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
             max_wait,
             poll_interval,
             &pb,
@@ -632,7 +692,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
             ensure_password_storage_unlocked_for_config(
                 &api,
                 &app_name,
-                DeploymentWait::trusted(&resp.deployment_id, Some(&trusted_deployment)),
+                DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
                 &pb,
                 &storage_password,
             )
@@ -645,7 +705,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
         &api,
         &resp.app_domain,
         &app_name,
-        DeploymentWait::trusted(&resp.deployment_id, Some(&trusted_deployment)),
+        DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
         &config_pairs,
         &pb,
     )
@@ -659,7 +719,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
     wait_for_deployment_completion(
         &api,
         &app_name,
-        DeploymentWait::trusted(&resp.deployment_id, Some(&trusted_deployment)),
+        DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
         health_timeout,
         Duration::from_secs(2),
         &pb,
@@ -673,7 +733,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
     println!();
     println!("  App:    {app_name}");
     println!("  URL:    https://{}", resp.app_domain);
-    println!("  Deploy: {}", resp.deployment_id);
+    println!("  Deploy: {deployment_id}");
     println!("  Duration: {}", format_duration(deploy_started.elapsed()));
     if !config_pairs.is_empty() {
         println!("  Config: {} key(s) set", config_pairs.len());
@@ -769,15 +829,29 @@ fn should_retry_deploy_config(error: &TeeError) -> bool {
 
 /// Stable, provider-detail-free message for an authenticated terminal
 /// bootstrap failure: the recognized error code plus the optional validated
-/// retry deadline, in a form a PaaS verifier can safely match later.
+/// retry deadline, in a form a PaaS verifier can safely match later (the
+/// code stays immediately after the colon; the stage and the advice suffix
+/// follow it, so a prefix match on `terminal bootstrap failure for app X:
+/// <code>` is unchanged). A terminal failure whose init stage is the
+/// workload-mount bind stage gets one extra hint line naming the most
+/// common cause of that stage's failure -- NOT a diagnosis: the binder can
+/// fail with existing directories too, and the `RootfulSudo` profile runs
+/// a writable root filesystem.
 pub(crate) fn terminal_bootstrap_failure_message(
     app_name: &str,
     diagnostic: &TerminalBootstrapError,
 ) -> String {
-    format!(
+    let mut message = format!(
         "terminal bootstrap failure for app {app_name}: {}; run `enclava status --app {app_name}` for the latest state",
         diagnostic.stable_summary()
-    )
+    );
+    if diagnostic.last_init_stage() == Some(BIND_MOUNT_NAMESPACES_STAGE) {
+        message.push_str(
+            "\nhint: a common cause of a failure at this stage is a [storage] paths entry the image does not contain \
+             -- the restricted profile runs a read-only root filesystem, so the bind stage cannot create it",
+        );
+    }
+    message
 }
 
 /// Minimum spacing between terminal-diagnostic TEE probes inside long
@@ -1967,6 +2041,23 @@ fn template_deployment_failure_message(
         .error_message
         .as_deref()
         .unwrap_or("deployment failed");
+    // The durable apply job publishes the pre-claim cc_init_data render skew
+    // (#392, named by #377) as the bare `signed_artifact_mismatch` code —
+    // the public projection redacts any non-code string, so the hashes stay
+    // in the operator log. Name the skew family and the remedy here, the
+    // same way compose_api_error does for the sync 400 path.
+    if detail == "signed_artifact_mismatch" {
+        let pinned = enclava_engine::manifest::cc_init_data::CC_INIT_DATA_CONTRACT_VERSION;
+        return format!(
+            "deployment {deployment_id} failed: {detail} \
+             (the signed workload artifact does not match the platform's \
+             cc_init_data render; this CLI pins cc_init_data contract \
+             {pinned}. If this deploy failed after a CLI or platform \
+             upgrade, the usual cause is engine-contract skew: upgrade this \
+             CLI from a trusted source if the platform was upgraded, or wait \
+             for the platform rollout if you upgraded the CLI first)"
+        );
+    }
     format!("deployment {deployment_id} failed: {detail}")
 }
 
@@ -2037,6 +2128,48 @@ pub(crate) async fn reconcile_success_with_deployment_history(
     wait_deadline: Instant,
     history: &mut DeploymentHistoryProbe,
 ) -> Result<SuccessGate, Box<dyn std::error::Error>> {
+    reconcile_with_deployment_history(api, app_name, deployment_id, wait_deadline, history, false)
+        .await
+}
+
+/// A deployment CAP has accepted but whose workload roll has not finished:
+/// the previous pod may still be the one answering for the app.
+///
+/// `healthy`, `failed` and `rolled_back` are settled. `rolled_back`
+/// intentionally confirms, as in the non-rollout gate: CAP has finished
+/// with this deployment and the workload it restored is the one serving, so
+/// it will not roll (or relock) behind the user after the wait exits.
+pub(crate) fn deployment_rollout_in_flight(status: &str) -> bool {
+    matches!(status, "pending" | "applying" | "watching")
+}
+
+/// [`reconcile_success_with_deployment_history`] for readiness signals the
+/// *previous* workload can also produce (the stable SSH endpoint): the fresh
+/// observation must additionally show the deployment's roll settled.
+/// Without that, a redeploy reads the old pod's readiness as its own while
+/// CAP has not applied the new StatefulSet yet, exits 0, and the app then
+/// rolls (and, in password mode, relocks) behind the user's back. An
+/// in-flight status is [`SuccessGate::Inconclusive`]: the wait keeps running
+/// and observes the roll, its relock stop, or its deadline.
+pub(crate) async fn reconcile_rollout_with_deployment_history(
+    api: &ApiClient,
+    app_name: &str,
+    deployment_id: &str,
+    wait_deadline: Instant,
+    history: &mut DeploymentHistoryProbe,
+) -> Result<SuccessGate, Box<dyn std::error::Error>> {
+    reconcile_with_deployment_history(api, app_name, deployment_id, wait_deadline, history, true)
+        .await
+}
+
+async fn reconcile_with_deployment_history(
+    api: &ApiClient,
+    app_name: &str,
+    deployment_id: &str,
+    wait_deadline: Instant,
+    history: &mut DeploymentHistoryProbe,
+    require_settled_rollout: bool,
+) -> Result<SuccessGate, Box<dyn std::error::Error>> {
     if deployment_id == "pending" {
         return Ok(SuccessGate::Confirmed);
     }
@@ -2055,10 +2188,12 @@ pub(crate) async fn reconcile_success_with_deployment_history(
                         );
                         false
                     }
-                    Some(_) => {
+                    Some(deployment) => {
                         // Only the fresh request's non-failure is authority;
                         // a stale one may predate the failure.
-                        fresh_confirmed |= current;
+                        fresh_confirmed |= current
+                            && !(require_settled_rollout
+                                && deployment_rollout_in_flight(&deployment.status));
                         true
                     }
                     // A missing row is never authority (cap#220 review
@@ -2311,6 +2446,18 @@ async fn ensure_password_storage_unlocked_for_config(
     match state {
         "unlocked" => Ok(()),
         "locked" => {
+            // The password leaves this machine here, so the attested TEE
+            // must first be shown to run a deployment this org signed: the
+            // one this command just signed when the wait carries it, else
+            // the org-signed deployments the platform relays.
+            let deployments = match deployment.expectation {
+                Some(expectation) => vec![expectation.clone()],
+                None => {
+                    let org_id = resolve_current_user_org(api).await?.org_id;
+                    crate::commands::ownership::org_signed_deployments(org_id, app_name, &endpoint)?
+                }
+            };
+            crate::commands::ownership::require_org_signed_launch(&tee, &deployments)?;
             pb.set_message("Unlocking storage before config delivery...");
             let password = storage_password.unlock_password()?;
             tee.unlock(&password).await?;
@@ -2618,10 +2765,30 @@ pub struct StatusArgs {
 
 fn status_with_attested_tee_state(api_status: &str, tee_state: &str) -> String {
     match tee_state {
-        "locked" if api_status == "running" => "locked".to_string(),
+        // `partial` is the platform observation of a locked guest (its live
+        // probe cannot classify one) — the attested TEE state is the stronger
+        // evidence, and `locked` is the word that names the owner action.
+        "locked" if matches!(api_status, "running" | "partial") => "locked".to_string(),
         "unlocked" if api_status == "running" => api_status.to_string(),
         "unclaimed" if api_status == "failed" => "creating".to_string(),
         _ => api_status.to_string(),
+    }
+}
+
+/// The owner-actionable unlock command; shared by the human report and
+/// `--json` `next_actions` so the two can never drift.
+fn unlock_command(app_name: &str) -> String {
+    format!("enclava unlock --app {app_name}")
+}
+
+/// The `Evidence:` line for a platform observation. A locked app's probe is
+/// inconclusive by nature; qualify the token instead of printing a bare
+/// failure word next to an attested `TEE: locked`.
+fn evidence_line(status: &str, reason: &str) -> String {
+    if status == "locked" && reason == "tee_unavailable" {
+        "tee_unavailable (platform probe inconclusive; the TEE state above is attested)".to_string()
+    } else {
+        reason.to_string()
     }
 }
 
@@ -2662,6 +2829,11 @@ fn status_json_payload(
         Some(keys) => serde_json::json!(keys),
         None => serde_json::Value::Null,
     };
+    // Always present: agents act on this instead of parsing prose.
+    out["next_actions"] = match status.status.as_str() {
+        "locked" => serde_json::json!([unlock_command(&status.app_name)]),
+        _ => serde_json::json!([]),
+    };
     Ok(out)
 }
 
@@ -2671,6 +2843,40 @@ fn status_json_payload(
 /// is capped; empty after stripping is absent. The detail stays free-form —
 /// `last_init_stage` is the fixed-vocabulary channel.
 const TEE_ERROR_MAX_CHARS: usize = 512;
+
+/// Re-validate the API-reported failing init step at the CLI trust
+/// boundary (cap#428): exact match against the producer vocabulary the
+/// CLI already pins for the probe path. An unknown, lookalike, prefixed,
+/// or overlong step is dropped here — before the render and before
+/// `--json` — and can never reach operator plaintext.
+fn validated_failed_step(step: Option<&str>) -> Option<&'static str> {
+    step.and_then(|step| {
+        TERMINAL_BOOTSTRAP_FAILED_STEPS
+            .iter()
+            .find(|known| **known == step)
+            .copied()
+    })
+}
+
+/// The terminal init diagnostic's human render. `tee_error` keeps its
+/// bounded free-form channel and gains the step in parentheses (the
+/// cap#434 summary wording); a step with no `tee_error` renders its own
+/// fixed-label line — the hosted flow's status body carries no `tee_error`
+/// today, so a suffix-only render would stay silent exactly where the
+/// step arrives alone. No step: byte-identical to the previous render.
+fn init_diagnostic_line(tee_error: Option<&str>, failed_step: Option<&str>) -> Option<String> {
+    use colored::Colorize;
+    match (tee_error, failed_step) {
+        (Some(tee_error), Some(step)) => Some(format!(
+            "TEE error: {} (failed step: {step})",
+            tee_error.red()
+        )),
+        // The no-step arm: byte-identical to the previous render.
+        (Some(tee_error), None) => Some(format!("TEE error: {}", tee_error.red())),
+        (None, Some(step)) => Some(format!("Init step: failed {step}")),
+        (None, None) => None,
+    }
+}
 
 fn bounded_tee_error(raw: Option<&str>) -> Option<String> {
     let clean: String = raw?
@@ -2691,6 +2897,9 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
     // Re-apply the API bound so an older API, or the direct probe below,
     // cannot inject terminal escapes into the render or `--json` output.
     status.tee_error = bounded_tee_error(status.tee_error.as_deref());
+    // Same trust boundary for the failing init step: exact-match against
+    // the local vocabulary, dropped before the render or `--json`.
+    status.failed_step = validated_failed_step(status.failed_step.as_deref()).map(str::to_string);
     let app_metadata = api.get_app(&app_name).await.ok();
     let stable_ssh_endpoint = app_metadata
         .as_ref()
@@ -2756,7 +2965,11 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
 
     let status_colored = match status.status.as_str() {
         "running" | "ready" | "healthy" => status.status.green().to_string(),
-        "creating" | "deploying" | "applying" | "pending" => status.status.yellow().to_string(),
+        // `locked` is attention, not failure: the owner can fix it with one
+        // command.
+        "creating" | "deploying" | "applying" | "pending" | "locked" => {
+            status.status.yellow().to_string()
+        }
         "failed" | "stopped" => status.status.red().to_string(),
         _ => status.status.clone(),
     };
@@ -2790,9 +3003,18 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
     if let Some(unlock) = &status.unlock_status {
         println!("Unlock:   {unlock}");
     }
-    if let Some(tee_error) = &status.tee_error {
-        // Already passed through `bounded_tee_error` (controls stripped, capped).
-        println!("TEE error: {}", tee_error.red());
+    // Already passed through `bounded_tee_error` (controls stripped, capped)
+    // and the step through `validated_failed_step` (exact vocabulary match).
+    if let Some(line) =
+        init_diagnostic_line(status.tee_error.as_deref(), status.failed_step.as_deref())
+    {
+        println!("{line}");
+    }
+    if status.status == "locked" {
+        println!(
+            "Next:    {} (add --password-file PATH for unattended runs)",
+            unlock_command(&status.app_name)
+        );
     }
     if let Some(retry_after) = &tee_acme_retry_after {
         println!("TEE wait:  acme_rate_limited, retrying after {retry_after}");
@@ -2809,7 +3031,7 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
             println!("Observed: {observed_at}");
         }
         if let Some(reason) = &observation.reason {
-            println!("Evidence: {reason}");
+            println!("Evidence: {}", evidence_line(&status.status, reason));
         }
     }
     if let Some(missing) = &missing_config_keys
@@ -3033,7 +3255,13 @@ fn missing_required_config_keys(
 }
 
 fn stable_ssh_endpoint_state_from_app(app: &AppResponse) -> StableSshEndpointState {
-    if app.template_slug.as_deref() != Some("debian-ssh-ngrok") {
+    // Same slug allowlist and host shapes as `enclava template ssh-command`.
+    // A ngrok-only check reports a reserved FRP endpoint as not_stable_template.
+    if app
+        .template_slug
+        .as_deref()
+        .is_none_or(|slug| !is_supported_stable_ssh_template(slug))
+    {
         return StableSshEndpointState::NotStableTemplate;
     }
     let Some(endpoint) = app.template_expected.stable_ssh_endpoint.as_deref() else {
@@ -3042,7 +3270,7 @@ fn stable_ssh_endpoint_state_from_app(app: &AppResponse) -> StableSshEndpointSta
     if endpoint.trim().is_empty() {
         return StableSshEndpointState::Missing;
     }
-    match normalize_ngrok_tcp_url(endpoint) {
+    match normalize_stable_ssh_endpoint(endpoint) {
         Ok(normalized) if endpoint == normalized => StableSshEndpointState::Ready(normalized),
         _ => StableSshEndpointState::Invalid,
     }
@@ -3079,6 +3307,7 @@ pub async fn logs(args: LogsArgs) -> Result<(), Box<dyn std::error::Error>> {
             status: 403,
             code: Some(code),
             message,
+            ..
         }) if code == "missing_scope" && message.contains("apps:logs") => {
             return Err(format!(
                 "{message}\nRun `enclava login --approve-logs` and approve the new session to read workload logs."
@@ -3356,7 +3585,7 @@ pub(crate) async fn generate_log_key_for_app(
         });
     }
 
-    let keypair = generate_log_keypair();
+    let keypair = generate_log_keypair()?;
     write_private_log_key(&private_key_file, &keypair.private_key_base64url)?;
     let key =
         register_log_keypair(api, app_name, key_id, label, activate_for_app, &keypair).await?;
@@ -3804,7 +4033,7 @@ pub async fn signer(cmd: SignerCommand) -> Result<(), Box<dyn std::error::Error>
                 issuer: issuer.clone(),
                 email_confirmation_token: None,
             };
-            let _ = api.set_signer(&app_name, &req).await?;
+            let _ = set_signer_explaining(&api, &app_name, &req).await?;
             println!("Signer identity set for {app_name}.");
             println!("  Subject: {subject}");
             println!("  Issuer:  {issuer}");
@@ -3840,7 +4069,7 @@ pub async fn signer(cmd: SignerCommand) -> Result<(), Box<dyn std::error::Error>
                 issuer: issuer.clone(),
                 email_confirmation_token: Some(confirmation_token),
             };
-            let _ = api.set_signer(&app_name, &req).await?;
+            let _ = set_signer_explaining(&api, &app_name, &req).await?;
             println!("Signer identity rotated for {app_name}.");
             println!("  Subject: {subject}");
             println!("  Issuer:  {issuer}");
@@ -3865,8 +4094,19 @@ pub struct DestroyArgs {
 }
 
 pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let app_name = resolve_app_name(&args.app)?;
-    let (api, _paths, _cli_config) = build_api_client()?;
+    let requested = resolve_app_name(&args.app)?;
+    // Template deploy lowercases before it locks and saves. PaaS does the
+    // same in `validate_slug` before DELETE, so `Shell` deletes `shell` and
+    // returns success. An exact-match API 404s on `Shell` and leaves `shell`.
+    // Either way the resume file and the lock are under the slug. Send that
+    // slug, and confirm it, so a 404 or a success is about the same app whose
+    // file we clear. A name that is not a slug is sent unchanged and only its
+    // own key is touched.
+    let app_name = template_resume_instance_name(&requested);
+    let paths = CliPaths::resolve()?;
+    let cli_config = config::load_config(&paths)?;
+    let creds = config::load_credentials(&paths)?;
+    let api = ApiClient::from_config(&cli_config, &creds);
 
     if !args.force {
         super::interactive::require_prompt("pass --force to destroy without confirmation")?;
@@ -3893,6 +4133,14 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
         }
     }
 
+    let scope =
+        crate::commands::template::template_deploy_resume_scope(&api, &creds, &cli_config).await?;
+    // Same per-app lock as `template deploy`, held across deletion and resume
+    // cleanup. `app_name` is already the slug that deploy locks, and it is the
+    // name this delete sends.
+    let _deploy_lock =
+        enclava_cli::template_deploy_retry::lock_template_deploy(&paths, &scope, &app_name).await?;
+
     let spinner = ProgressBar::new_spinner();
     spinner.set_style(ProgressStyle::default_spinner().template("{spinner:.red} {msg}")?);
     spinner.set_message(format!("Destroying {app_name}..."));
@@ -3907,7 +4155,59 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
         spinner.finish_with_message(format!("Destroy of '{app_name}' did not complete."));
         eprintln!("Hint: {hint}");
     }
-    result?;
+    // A destroy can outlast a connection: when the response is lost in
+    // transit the server still finishes the teardown. Ask the server what
+    // happened instead of reporting a failure for an app that is gone.
+    let result = match result {
+        Err(ApiError::Http(error)) => {
+            spinner.set_message(format!(
+                "Lost the connection while destroying {app_name}; checking whether it finished..."
+            ));
+            let outcome = outcome_after_lost_destroy_response(
+                || async { api.get_app(&app_name).await.map(|_| ()) },
+                DESTROY_LOST_RESPONSE_WINDOW,
+                DESTROY_LOST_RESPONSE_INTERVAL,
+                DESTROY_LOST_RESPONSE_CHECK_TIMEOUT,
+            )
+            .await;
+            if outcome == LostDestroyOutcome::Gone {
+                Ok(())
+            } else {
+                spinner.finish_with_message(format!(
+                    "Destroy of '{app_name}' was sent, but its outcome is unknown."
+                ));
+                eprintln!("Hint: {}", lost_destroy_hint(&outcome, &app_name));
+                Err(ApiError::Http(error))
+            }
+        }
+        other => other,
+    };
+    let already_gone = matches!(&result, Err(ApiError::Api { status: 404, .. }));
+    if let Err(error) = result {
+        if !already_gone {
+            return Err(error.into());
+        }
+        // The app is already absent. The unreadable-resume refusal tells the
+        // user to destroy and deploy again; a dashboard destroy leaves the
+        // local file, so a 404 must still remove it.
+        return Err(forget_destroyed_app_template_deploy(&paths, &scope, &app_name)
+        .map(|()| {
+            format!(
+                "{error}. The stored template deploy request for `{app_name}` was removed, so deploying this name again will not replay or refuse on it."
+            )
+        })
+        .unwrap_or_else(|clear_error| {
+            format!("{error}; also failed to remove the stored template deploy request: {clear_error}")
+        })
+        .into());
+    }
+
+    forget_destroyed_app_template_deploy(&paths, &scope, &app_name)
+        .map_err(|err| {
+            format!(
+                "app '{app_name}' was destroyed, but the stored template deploy request could not be removed: {err}. Remove that file before deploying this name again."
+            )
+        })?;
 
     spinner.finish_with_message(format!("App '{app_name}' destroyed."));
 
@@ -3923,6 +4223,110 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
 #[cfg(test)]
 #[path = "app/tests/mod.rs"]
 pub(crate) mod tests;
+
+/// cap#428 follow-up phase 1: the `enclava status` step projection pins.
+/// A sibling module so cap#434's `tests/mod.rs` stays untouched apart from
+/// the mechanical `failed_step: None` field on existing literals.
+#[cfg(test)]
+mod status_step_tests;
+
+/// Slug template deploy locks and PaaS deletes.
+///
+/// Both fold the instance name to lowercase before they store or delete.
+/// Destroy must send, lock, and clear that same slug. Clearing it after a
+/// delete of the raw name is wrong: PaaS has already deleted the slug, and
+/// an exact-match API has not. A name that is not a slug was never a
+/// template-deploy key, so it is left unchanged.
+fn template_resume_instance_name(app_name: &str) -> String {
+    crate::commands::template::normalize_slug(app_name).unwrap_or_else(|_| app_name.to_string())
+}
+
+/// Drop the local template-deploy resume file after the named app is gone.
+///
+/// The file is keyed by the exact app name sent to the API and by the
+/// normalized API base. Leaving it makes the next deploy of that name replay
+/// a descriptor signed for the destroyed app, or refuse forever when the file
+/// cannot be read. `app destroy` is the recovery those refusals document, so
+/// it has to remove the file for the name it actually deleted. The caller
+/// holds the template-deploy lock for this name; clearing without that lock
+/// races a deploy that is about to save or stamp the file.
+fn forget_destroyed_app_template_deploy(
+    paths: &CliPaths,
+    scope: &str,
+    app_name: &str,
+) -> Result<(), String> {
+    enclava_cli::template_deploy_retry::clear_template_deploy_attempt(
+        paths,
+        scope,
+        &template_resume_instance_name(app_name),
+    )
+}
+
+/// What to tell the user when a lost destroy response could not be resolved.
+fn lost_destroy_hint(outcome: &LostDestroyOutcome, app_name: &str) -> String {
+    match outcome {
+        LostDestroyOutcome::StillPresent => format!(
+            "the connection dropped before the server answered, and '{app_name}' still existed after 5 minutes of checking. The teardown may still be running: check `enclava status --app {app_name}`, and run `enclava destroy --app {app_name}` again if the app is still there."
+        ),
+        _ => format!(
+            "the connection dropped before the server answered, and the CLI could not confirm whether '{app_name}' still exists. Check `enclava status --app {app_name}`; if the app is still there, run `enclava destroy --app {app_name}` again."
+        ),
+    }
+}
+
+/// How long destroy keeps asking whether the app is gone after the delete
+/// response was lost: a check every 5 seconds for 5 minutes in total, the time
+/// the hosted route allows a delete to run. Each check is cut off after 15
+/// seconds, and the 5 minutes include the time the checks themselves take.
+const DESTROY_LOST_RESPONSE_WINDOW: Duration = Duration::from_secs(300);
+const DESTROY_LOST_RESPONSE_INTERVAL: Duration = Duration::from_secs(5);
+const DESTROY_LOST_RESPONSE_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// What the server says about an app whose destroy response never arrived.
+#[derive(Debug, PartialEq, Eq)]
+enum LostDestroyOutcome {
+    /// The server answered "no such app" (404).
+    Gone,
+    /// The final check got an answer, and it still showed the app.
+    StillPresent,
+    /// The final check produced no answer, or the credential cannot read the app.
+    Unverified,
+}
+
+/// After a destroy whose response never arrived, ask the server whether the
+/// app is gone. Only a 404 counts as gone. A lookup the credential is not
+/// allowed to make (a delete-only key, an expired session) ends the checks at
+/// once, since repeating it cannot answer the question.
+async fn outcome_after_lost_destroy_response<F, Fut>(
+    mut lookup: F,
+    window: Duration,
+    interval: Duration,
+    check_timeout: Duration,
+) -> LostDestroyOutcome
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), ApiError>>,
+{
+    let deadline = tokio::time::Instant::now() + window;
+    let mut outcome;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(check_timeout.min(remaining), lookup()).await {
+            Ok(Ok(())) => outcome = LostDestroyOutcome::StillPresent,
+            Ok(Err(ApiError::Api { status: 404, .. })) => return LostDestroyOutcome::Gone,
+            Ok(Err(ApiError::NotAuthenticated))
+            | Ok(Err(ApiError::Api {
+                status: 401 | 403, ..
+            })) => return LostDestroyOutcome::Unverified,
+            // A failed or timed-out check says nothing about the app now.
+            Ok(Err(_)) | Err(_) => outcome = LostDestroyOutcome::Unverified,
+        }
+        if tokio::time::Instant::now() + interval >= deadline {
+            return outcome;
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
 
 /// Operator guidance for a failed destroy, keyed on the stable API code (or
 /// the in-band cause text hosted deferrals carry). Pure so the prose mapping
@@ -3943,6 +4347,16 @@ fn destroy_failure_hint(code: Option<&str>, message: &str, app_name: &str) -> Op
             "the confidential workload is locked and the app remains intact; unlock it with its storage password (`enclava unlock --app {app_name}`), then retry destroy. If the unlock cannot reach the workload at all (the TEE endpoint never came up, e.g. every attempt fails the TEE TLS handshake -- not a transient network error), retrying will not help: contact the operator, or as a last resort `destroy --abandon-teardown` (it leaves the previous owner seed in KBS, which blocks recreating this app name until an operator cleans it up)"
         ));
     }
+    // Teardown-live-pod disposition (#375): the authorization site's
+    // refusals carry the reason marker (apps.rs:2464-2475), the first
+    // site's and older servers' do not, so the suffix is empty there.
+    let live_pod_disposition = if message.contains("(app_restored)") {
+        " (the app was restored to its previous state)"
+    } else if message.contains("(app_kept_deleting)") {
+        " (the app remains in the deleting state; the destroy stays retryable)"
+    } else {
+        ""
+    };
     match code {
         Some("app_delete_teardown_unavailable") => Some(if message.contains("(app_restored)") {
             "the confidential workload teardown did not complete and the app was restored to its previous state -- retry destroy when the workload becomes reachable, or contact the operator if it keeps failing".to_string()
@@ -3951,6 +4365,34 @@ fn destroy_failure_hint(code: Option<&str>, message: &str, app_name: &str) -> Op
         } else {
             "the confidential workload teardown did not complete -- retry destroy when the workload becomes reachable, or contact the operator if it keeps failing".to_string()
         }),
+        // Teardown-live-pod refusals (#375): the first probe site (the pin
+        // observation) answers with `{"error": <code>}` only, but the
+        // authorization site's refusals carry a `reason` marker
+        // (app_restored / app_kept_deleting, apps.rs:2464-2475) that
+        // compose_api_error folds into `message` -- so the disposition
+        // suffix is appended when the server sent it and the prose stays
+        // neutral when it did not. All three refusals happen before any
+        // teardown act, at one of the two probe sites the delete route
+        // guards with `!abandon_teardown`, so the retry is always safe and
+        // the abandon override genuinely skips the refusing probe
+        // (verified: the pin probe at apps.rs:1914 and the authorization
+        // probe at :2377 are both behind that guard). The override names
+        // the app so a bare `destroy --abandon-teardown` cannot silently
+        // pick a different app from the local configuration.
+        Some("app_delete_teardown_live_pod_unavailable") => Some(format!(
+            "the live-pod probe could not read the cluster, so the destroy was refused before any teardown -- retry destroy once the cluster API answers, or contact the operator if it keeps failing (the cause class is on the cap-api log, not on the wire){live_pod_disposition}; as a last resort `enclava destroy --app {app_name} --abandon-teardown` skips this probe"
+        )),
+        Some("app_delete_teardown_live_pod_unnamed") => Some(format!(
+            "a pod holds the app's ordinal-0 name but its deployment identity cannot be proved, so the teardown refused to guess -- retry destroy once the publication settles, or contact the operator{live_pod_disposition}; as a last resort `enclava destroy --app {app_name} --abandon-teardown` skips this probe"
+        )),
+        // The uncovered refusal also fires when the pod changed AFTER the
+        // last publication (kbs.rs: publication proves the StatefulSet
+        // write, not that the rollout settled -- the retry records the new
+        // pin before the next one), so the guidance must not assume a
+        // pending publication: a retry is the fix in both shapes.
+        Some("app_delete_teardown_live_pod_uncovered") => Some(format!(
+            "the live pod's artifact is not in the published teardown unit, so the destroy was refused -- retry destroy (it re-observes the live pod and records the new pin before the next publication), or contact the operator{live_pod_disposition}; as a last resort `enclava destroy --app {app_name} --abandon-teardown` skips this probe"
+        )),
         // Lane etiquette (#83/#194): the 409 answers either carry the
         // server's lease hints in `message` (held by / retry after) or
         // come from an older server without them -- the prose stays
@@ -3962,5 +4404,96 @@ fn destroy_failure_hint(code: Option<&str>, message: &str, app_name: &str) -> Op
             "a previous destroy attempt is still settling its idempotency lease; retry destroy with the same command shortly".to_string(),
         ),
         _ => None,
+    }
+}
+
+/// `signer set` and `signer rotate` share the PATCH; a deferred-409 that
+/// survives the client's same-key retries means one of two server cases,
+/// told apart only by the in-band `cause` the deferral body carries (the
+/// same convention `destroy_failure_hint` matches on):
+/// `signer_rotation_publication_pending` (or a cause-less deferral from an
+/// older server) - the identity change is COMMITTED and only its KBS key
+/// publication is settling; `kbs_publication_not_configured` - the request
+/// was rejected by preflight and NOTHING was committed. Explain which on
+/// stderr before the error propagates (the command still exits non-zero),
+/// the same pattern as `destroy_failure_hint`: without it the raw API code
+/// is the only signal an operator gets.
+async fn set_signer_explaining(
+    api: &ApiClient,
+    app_name: &str,
+    req: &SetSignerRequest,
+) -> Result<serde_json::Value, ApiError> {
+    match api.set_signer(app_name, req).await {
+        Ok(value) => Ok(value),
+        Err(error) if is_deferred_idempotency_in_progress(&error) => {
+            eprintln!(
+                "Hint: {}",
+                signer_deferred_hint_for(deferred_cause_of(&error))
+            );
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The in-band `cause` a deferred signer 409 carries, if any (the composed
+/// message renders it as "(cause: <cause>)").
+fn deferred_cause_of(error: &ApiError) -> Option<&str> {
+    let ApiError::Api { message, .. } = error else {
+        return None;
+    };
+    message
+        .split("(cause: ")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+}
+
+fn signer_deferred_hint_for(cause: Option<&str>) -> String {
+    match cause {
+        // Preflight rejection: CAP released the idempotency lease as
+        // known-not-applied -- the original signer stands and no token was
+        // consumed. Saying "COMMITTED" here would be a lie.
+        Some("kbs_publication_not_configured") =>
+            "the signer identity change was NOT applied: KBS key publication is not configured for this app, so CAP rejected the request before committing; configure KBS publication, then re-run (the app still has its previous signer and no confirmation token was consumed)".to_string(),
+        // The publication checkpoint case (and a cause-less deferral from
+        // an older server): committed, only publication settling.
+        _ => signer_deferred_hint(),
+    }
+}
+
+/// Pure so the exact wording stays pinned by unit tests before other
+/// surfaces match on it.
+fn signer_deferred_hint() -> String {
+    "the signer rotation IS COMMITTED and the new signer is authoritative (in signed-policy mode it takes effect at the next deploy, which must be signed by it); the KBS policy publication is pending and completes on the next deploy or the next CAP restart (the startup KBS reconciliation clears the fence) - no action is needed for publication; running `signer rotate` again starts a NEW rotation (fresh confirmation token) and replaces the current signer, it does not only retry publication".to_string()
+}
+
+// ---- TEE chip pin (cap#379) ----
+
+#[derive(Subcommand)]
+pub enum TeeChipPinCommand {
+    /// Clear the app's pinned TEE chip so the next attested unlock-mode
+    /// transition re-pins it (owner authorization of a node/chip change).
+    Clear {
+        /// App name (defaults to enclava.toml app.name)
+        #[arg(long)]
+        app: Option<String>,
+    },
+}
+
+/// Thin wrapper over DELETE /apps/{name}/tee-chip-pin: the owner authorizes
+/// the NEXT attested transition to re-pin; the owner never sources a
+/// chip_id.
+pub async fn tee_chip_pin(cmd: TeeChipPinCommand) -> Result<(), Box<dyn std::error::Error>> {
+    let (api, _paths, _cli_config) = build_api_client()?;
+    match cmd {
+        TeeChipPinCommand::Clear { app } => {
+            let app_name = resolve_app_name(&app)?;
+            api.clear_tee_chip_pin(&app_name).await?;
+            println!(
+                "TEE chip pin cleared for {app_name}: the next attested unlock-mode \
+                 transition re-pins the reporting chip."
+            );
+            Ok(())
+        }
     }
 }
