@@ -304,3 +304,87 @@ async fn resolve_helper_threads_the_operation_id_onto_the_warn() {
         "the refusal is the database_error 5xx: {text}"
     );
 }
+
+/// cap#449's third lease-holding sibling: the rollback flow threads its
+/// caller's operation id onto the signing-refusal WARN, so a masked 5xx can
+/// be matched to the idempotency receipt. The internal rollback route is the
+/// caller that passes the lease's id (`rollback_paas_app`); this test drives
+/// the flow directly with one, exactly the way the helper-level tests pin
+/// the other two siblings. The stored binding points at workload_artifacts
+/// and the table is gone, so the exact load answers a database_error 5xx —
+/// the class the idempotency layer masks into a 409 receipt.
+#[tokio::test]
+async fn rollback_threads_the_operation_id_onto_the_warn() {
+    let (_cleanup, pool) =
+        crate::test_support::isolated_database_test_pool("cap_rollback_opid_warn").await;
+    let (app, source_id, _lease, mut payload) =
+        crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    let mut state = crate::test_support::lazy_state();
+    state.db = pool.clone();
+    payload.api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
+    payload.api_url = state.api_url.clone();
+    let (_accepted_payload, _authority) =
+        crate::deployment_jobs::tests::replace_job_with_valid_signed_binding(
+            &pool, source_id, payload, &mut state,
+        )
+        .await;
+    let mut tx = pool.begin().await.expect("begin healthy target");
+    for (statement, bind) in [
+        (
+            "UPDATE deployments SET status = 'healthy', completed_at = now() WHERE id = $1",
+            source_id,
+        ),
+        (
+            "UPDATE deployment_apply_jobs SET state = 'completed' WHERE deployment_id = $1",
+            source_id,
+        ),
+        ("UPDATE apps SET status = 'running' WHERE id = $1", app.id),
+    ] {
+        sqlx::query(statement)
+            .bind(bind)
+            .execute(&mut *tx)
+            .await
+            .expect("mark the fixture target healthy");
+    }
+    tx.commit().await.expect("commit healthy target");
+    sqlx::query("DROP TABLE workload_artifacts CASCADE")
+        .execute(&pool)
+        .await
+        .expect("sabotage the artifact table");
+
+    let (logs, _guard) = captured_warn_logs();
+    let result = super::rollback_with_operation_id(
+        crate::auth::middleware::AuthContext {
+            user_id: uuid::Uuid::new_v4(),
+            org_id: app.org_id,
+            org_name: "rollback-opid-warn".to_string(),
+            role: crate::models::Role::Owner,
+            api_key: None,
+            management_origin: crate::auth::middleware::ManagementOrigin::Public,
+        },
+        state,
+        app.name.clone(),
+        super::RollbackRequest {
+            deployment_id: Some(source_id),
+        },
+        Some("01978a2e-6f0c-7f1a-9b2d-3c8e4a5b6c7d"),
+    )
+    .await;
+    // The refusal is the database_error 5xx with the byte-identical mapping;
+    // only the WARN gains the operation id.
+    let (status, body) = match result {
+        Ok(_) => panic!("the sabotaged artifact load must refuse the rollback"),
+        Err(err) => err,
+    };
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body.0["error"], "database_error");
+    let text = captured_warn_text(&logs);
+    assert!(
+        text.contains("operation_id=\"01978a2e-6f0c-7f1a-9b2d-3c8e4a5b6c7d\""),
+        "the rollback flow threads the operation id onto the WARN: {text}"
+    );
+    assert!(
+        text.contains("code=\"database_error\""),
+        "the refusal is the database_error 5xx: {text}"
+    );
+}
