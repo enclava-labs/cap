@@ -1260,7 +1260,6 @@ mod tests {
     #[tokio::test]
     async fn unlock_refuses_a_users_me_org_that_disagrees_with_the_recorded_org() {
         use crate::commands::app::tests::{isolated_state_env, spawn_json_api_stub};
-        use enclava_cli::descriptor::DeployHighWater;
 
         let org_deployed_under = Uuid::new_v4();
         let org_reported_by_users_me = Uuid::new_v4();
@@ -1290,16 +1289,10 @@ mod tests {
         .await;
         let _env = isolated_state_env(&format!("http://{address}"), false);
         let paths = enclava_cli::config::CliPaths::resolve().unwrap();
-        crate::commands::deploy_binding::record_app_deploy_binding(
-            &paths,
-            &org_deployed_under,
-            "demo",
-            &DeployHighWater {
-                deploy_id: "11111111-1111-1111-1111-111111111111".to_string(),
-                created_at: chrono::Utc::now(),
-            },
-        )
-        .unwrap();
+        // The deploy-time org binding (an org-only record suffices: the
+        // /users/me agreement check needs exactly that).
+        crate::commands::deploy_binding::record_org_binding(&paths, &org_deployed_under, "demo")
+            .unwrap();
 
         let password_file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(password_file.path(), "hunter2\n").unwrap();
@@ -1510,6 +1503,57 @@ mod tests {
         assert!(
             line.contains(&deployment.deploy_id) && line.contains("org-signed deployment"),
             "the launch-bound line must name the chosen deployment: {line}"
+        );
+    }
+
+    /// cap#465: the org binds at acceptance, the high-water only once the
+    /// deployment took over — so a workload still serving while a roll is in
+    /// flight (a customer-config hold) stays unlockable.
+    #[test]
+    fn the_org_binding_arms_without_a_high_water_until_the_deploy_takes_over() {
+        use crate::commands::app::tests::isolated_state_env;
+        use enclava_cli::descriptor::DeployHighWater;
+
+        let _env = isolated_state_env("http://127.0.0.1:1", false);
+        let paths = enclava_cli::config::CliPaths::resolve().unwrap();
+        let org = Uuid::new_v4();
+        crate::commands::deploy_binding::record_org_binding(&paths, &org, "demo").unwrap();
+
+        // Acceptance arms the /users/me agreement but records no high-water:
+        // the still-serving previous workload is not yet superseded.
+        assert_eq!(
+            crate::commands::deploy_binding::enforce_org_binding(&paths, "demo", &org).unwrap(),
+            None
+        );
+
+        // The deploy took over: the high-water is recorded and gates.
+        let high_water = DeployHighWater {
+            deploy_id: "22222222-2222-2222-2222-222222222222".to_string(),
+            created_at: chrono::Utc::now(),
+        };
+        let recorded = high_water.clone();
+        crate::commands::deploy_binding::advance_deploy_high_water(
+            &paths,
+            &org,
+            "demo",
+            &high_water,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::commands::deploy_binding::enforce_org_binding(&paths, "demo", &org).unwrap(),
+            Some(high_water)
+        );
+
+        // An older deployment never lowers the recorded mark.
+        let older = DeployHighWater {
+            deploy_id: "11111111-1111-1111-1111-111111111111".to_string(),
+            created_at: chrono::Utc::now() - chrono::Duration::seconds(3600),
+        };
+        crate::commands::deploy_binding::advance_deploy_high_water(&paths, &org, "demo", &older)
+            .unwrap();
+        assert_eq!(
+            crate::commands::deploy_binding::enforce_org_binding(&paths, "demo", &org).unwrap(),
+            Some(recorded)
         );
     }
 

@@ -38,15 +38,45 @@ pub(crate) struct StoredAppDeployBinding {
     deploy_high_water: Option<DeployHighWater>,
 }
 
-/// Record (or advance) the app's deploy binding for `org_id`.
-///
-/// The high-water only ever moves forward: a record write that would lower
-/// it (an out-of-order or re-run older deploy) keeps the recorded mark. Two
-/// concurrent deploys of one app from one machine are already refused by the
-/// template-deploy resume machinery, so the read-compare-write needs no
-/// cross-process lock; the atomic rename keeps a crash from leaving a
-/// partial file.
-pub(crate) fn record_app_deploy_binding(
+/// Bind the app to `org_id` the moment the platform accepted the signed
+/// deploy request. An org-only record: it arms the `/users/me` agreement
+/// check immediately, but records no deployment high-water yet — while the
+/// deploy is still rolling, the app's still-serving workload must stay
+/// unlockable (a customer-config hold keeps the previous workload serving
+/// until the new one replaces it, and its unlock must not be refused as
+/// "superseded" before the replacement actually takes over). An existing
+/// record under this org is left exactly as it is.
+pub(crate) fn record_org_binding(
+    paths: &CliPaths,
+    org_id: &Uuid,
+    app_name: &str,
+) -> Result<(), String> {
+    let path = binding_path(paths, org_id, app_name)?;
+    if read_binding(&path)?.is_some() {
+        return Ok(());
+    }
+    write_binding(
+        &path,
+        StoredAppDeployBinding {
+            version: BINDING_VERSION,
+            org_id: org_id.to_string(),
+            app_name: app_name.to_string(),
+            deploy_high_water: None,
+        },
+    )
+}
+
+/// Advance the app's deploy high-water once the deployment this machine
+/// signed has actually taken over (the deploy command's success tail). The
+/// high-water only ever moves forward: a write that would lower it (an
+/// out-of-order or re-run older deploy, or a rollback) keeps the recorded
+/// mark. Two concurrent deploys of one app from one machine are already
+/// refused by the template-deploy resume machinery, so the read-compare-write
+/// needs no cross-process lock; the atomic rename keeps a crash from leaving
+/// a partial file. A deploy that fails or is abandoned mid-roll simply never
+/// reaches this call, which is exactly the guarantee the gate needs: only a
+/// deployment that took over can retire an older one.
+pub(crate) fn advance_deploy_high_water(
     paths: &CliPaths,
     org_id: &Uuid,
     app_name: &str,
@@ -62,12 +92,18 @@ pub(crate) fn record_app_deploy_binding(
         // Never move the high-water mark backwards.
         return Ok(());
     }
-    let stored = StoredAppDeployBinding {
-        version: BINDING_VERSION,
-        org_id: org_id.to_string(),
-        app_name: app_name.to_string(),
-        deploy_high_water: Some(deploy_high_water.clone()),
-    };
+    write_binding(
+        &path,
+        StoredAppDeployBinding {
+            version: BINDING_VERSION,
+            org_id: org_id.to_string(),
+            app_name: app_name.to_string(),
+            deploy_high_water: Some(deploy_high_water.clone()),
+        },
+    )
+}
+
+fn write_binding(path: &std::path::Path, stored: StoredAppDeployBinding) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("could not write the app deploy binding: {error}"))?;
@@ -83,7 +119,7 @@ pub(crate) fn record_app_deploy_binding(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
-    std::fs::rename(&tmp, &path)
+    std::fs::rename(&tmp, path)
         .map_err(|error| format!("could not write the app deploy binding: {error}"))?;
     Ok(())
 }

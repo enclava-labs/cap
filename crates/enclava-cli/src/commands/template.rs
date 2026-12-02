@@ -876,18 +876,18 @@ async fn deploy_with_timings(
             )
             .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
             // The platform accepted the signed request: bind the app to
-            // the org this machine deployed it under, and record the newest
-            // deployment the request established (cap#465 gaps 1/3). A
-            // replay's values come from the stored attempt; a legacy
-            // replay without them skips the write (gates stay off).
-            if let (Some(binding_org), Some(high_water)) =
-                (binding_org.as_ref(), binding_high_water.as_ref())
-            {
-                crate::commands::deploy_binding::record_app_deploy_binding(
+            // the org this machine deployed it under (cap#465 gap 1). A
+            // replay uses the stored attempt's org; a legacy replay without
+            // it skips the write (the gate stays off). The deployment
+            // high-water is advanced only at this command's success tail,
+            // once the new workload has taken over — a customer-config hold
+            // keeps the previous workload serving until then, and its unlock
+            // must not be refused as superseded mid-roll.
+            if let Some(binding_org) = binding_org.as_ref() {
+                crate::commands::deploy_binding::record_org_binding(
                     &ctx.paths,
                     binding_org,
                     &instance_name,
-                    high_water,
                 )?;
             }
             response
@@ -1242,6 +1242,20 @@ async fn deploy_with_timings(
         &trusted_deployment.deploy_id,
     )
     .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+    // The deployment this machine signed has taken over: record it as the
+    // app's high-water (cap#465 gap 3). Until this point the still-serving
+    // previous workload stays unlockable.
+    if let Some(binding_org) = binding_org.as_ref() {
+        let high_water = binding_high_water
+            .clone()
+            .unwrap_or_else(|| trusted_deployment.deploy_high_water());
+        crate::commands::deploy_binding::advance_deploy_high_water(
+            &ctx.paths,
+            binding_org,
+            &instance_name,
+            &high_water,
+        )?;
+    }
     Ok(())
 }
 

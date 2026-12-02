@@ -573,17 +573,13 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
     // Phase 1: Deploy
     pb.set_message("Submitting deployment...");
     let resp = api.deploy(&app_name, &req).await?;
-    // Record the deploy binding the moment the platform accepted the signed
-    // request (also on the 202 still-settling arm below): the org this
-    // machine deployed the app under, and the newest deployment it
-    // established (cap#465 gaps 1 and 3). The signed descriptor is ours and
-    // is the newest deployment this machine signed for the app.
-    crate::commands::deploy_binding::record_app_deploy_binding(
-        &paths,
-        &signed_blobs.org_id,
-        &app_name,
-        &trusted_deployment.deploy_high_water(),
-    )?;
+    // Bind the app to the org this machine deployed it under the moment the
+    // platform accepted the signed request (also on the 202 still-settling
+    // arm below), arming the `/users/me` agreement check (cap#465 gap 1).
+    // The deployment high-water is advanced only at this command's success
+    // tail, once the new deployment has taken over: a workload still serving
+    // while the roll is in flight must stay unlockable.
+    crate::commands::deploy_binding::record_org_binding(&paths, &signed_blobs.org_id, &app_name)?;
     // The platform may still be settling the deploy operation past the
     // client's settle-replay window (HTTP 202 accepted, no deployment id).
     // The operation is durable: nothing can be tracked from here without
@@ -750,6 +746,15 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
         println!("  Config: {} key(s) set", config_pairs.len());
     }
 
+    // The deployment this machine signed is deployed and healthy: record it
+    // as the app's high-water (cap#465 gap 3). Until this point the
+    // still-serving previous workload stays unlockable.
+    crate::commands::deploy_binding::advance_deploy_high_water(
+        &paths,
+        &signed_blobs.org_id,
+        &app_name,
+        &trusted_deployment.deploy_high_water(),
+    )?;
     Ok(())
 }
 
