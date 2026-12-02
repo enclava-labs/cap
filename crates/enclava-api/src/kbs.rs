@@ -12600,6 +12600,421 @@ resource_bindings := {
         crate::test_support::drop_isolated_database("cap_signed_hold_deferral", pool).await;
     }
 
+    /// paas#459 fixture: a RUNNING app whose prior generation is deployed and
+    /// serving (a healthy signed deployment with its completed apply job),
+    /// plus a pending changed-key redeploy job for a NEWER generation
+    /// (state `setup_pending`, hold NOT armed yet — the caller arms and
+    /// backdates it with the sweeper's own trigger UPDATE). Composes
+    /// `insert_test_app` / `insert_test_keyring_version` /
+    /// `insert_test_deployment` / `insert_test_artifact` / `insert_test_job`
+    /// (the running-app and prior-generation shape the hold-deferral tests
+    /// use) with the held-job INSERT from the expiry fixture below.
+    async fn insert_running_app_hold_expiry_fixture(
+        pool: &PgPool,
+        prior_hash_byte: &str,
+        held_hash_byte: &str,
+    ) -> HoldExpiryFixture {
+        let (org_id, app_id) = insert_test_app(pool, "running").await;
+        // The candidates query filters artifacts by current keyring
+        // membership (issue #130): authorize the fixture signer.
+        insert_test_keyring_version(pool, org_id, 1, &["bb".repeat(32).as_str()]).await;
+
+        // The serving prior generation: healthy, completed, signed.
+        let prior = Uuid::new_v4();
+        insert_test_deployment(
+            pool,
+            org_id,
+            app_id,
+            prior,
+            "healthy",
+            Utc::now() - chrono::Duration::hours(1),
+        )
+        .await;
+        let prior_artifact = insert_test_artifact(pool, app_id, prior, prior_hash_byte).await;
+        insert_test_job(
+            pool,
+            org_id,
+            app_id,
+            prior,
+            prior,
+            Some((prior, &prior_artifact)),
+        )
+        .await;
+
+        // The changed-key redeploy: a pending deployment whose apply job is
+        // the newer generation, setup_pending, hold not armed (the 0060
+        // CHECK allows hold=false only with both hold columns NULL; the
+        // trigger UPDATE below arms it).
+        let held = Uuid::new_v4();
+        let mut held_artifact = test_signed_policy_artifact(held_hash_byte, 16);
+        held_artifact.metadata.descriptor_core_hash =
+            unique_test_descriptor_hash(held_hash_byte, held);
+        held_artifact.metadata.app_id = app_id.to_string();
+        held_artifact.metadata.deploy_id = held.to_string();
+        let held_hash =
+            hex::decode(&held_artifact.metadata.descriptor_core_hash).expect("decode held hash");
+        let mut tx = pool.begin().await.expect("begin held redeploy fixture");
+        sqlx::query(
+            "INSERT INTO deployment_apply_jobs (
+                 deployment_id, app_id, org_id, source_deployment_id,
+                 payload_version, payload, payload_sha256,
+                 cleanup_app_on_setup_failure, signed_required,
+                 artifact_deployment_id, artifact_descriptor_core_hash,
+                 log_encryption, state
+             ) VALUES (
+                 $1, $2, $3, $1, 1,
+                 '{\"version\":1,\"log_encryption\":null}'::jsonb,
+                 $4, false, true, $1, $5, NULL, 'setup_pending'
+             )",
+        )
+        .bind(held)
+        .bind(app_id)
+        .bind(org_id)
+        .bind(vec![7u8; 32])
+        .bind(&held_hash)
+        .execute(&mut *tx)
+        .await
+        .expect("insert pending redeploy apply job");
+        insert_test_deployment_in_tx(&mut tx, org_id, app_id, held, "pending").await;
+        sqlx::query(
+            "INSERT INTO workload_artifacts (
+                 descriptor_core_hash, app_id, deploy_id, descriptor_payload,
+                 descriptor_signature, descriptor_signing_key_id,
+                 org_keyring_payload, org_keyring_signature,
+                 signed_policy_artifact
+             ) VALUES ($1, $2, $3, '{}'::jsonb, $4, 'test-key',
+                       '{}'::jsonb, $5, $6)",
+        )
+        .bind(&held_hash)
+        .bind(app_id)
+        .bind(held)
+        .bind(vec![1u8; 64])
+        .bind(vec![2u8; 64])
+        .bind(serde_json::to_value(&held_artifact).unwrap())
+        .execute(&mut *tx)
+        .await
+        .expect("insert held redeploy signed artifact");
+        tx.commit().await.expect("commit held redeploy fixture");
+        HoldExpiryFixture {
+            org_id,
+            app_id,
+            prior,
+            prior_artifact,
+            held,
+            held_artifact,
+        }
+    }
+
+    /// The sweeper's own trigger, verbatim from the deployment_jobs unit
+    /// test (`expired_customer_config_hold_fails_the_deployment`): arm the
+    /// hold and backdate it past the deadline, schedule the row out of the
+    /// claim window, and null the remaining selection guards.
+    async fn arm_expired_hold(pool: &PgPool, deployment_id: Uuid) {
+        sqlx::query(
+            "UPDATE deployment_apply_jobs
+                SET customer_config_hold = true,
+                    customer_config_hold_until = clock_timestamp() - interval '1 second',
+                    next_attempt_at = 'infinity'::timestamptz,
+                    customer_config_released_at = NULL,
+                    lock_token = NULL
+              WHERE deployment_id = $1",
+        )
+        .bind(deployment_id)
+        .execute(pool)
+        .await
+        .expect("arm and backdate the customer-config hold");
+    }
+
+    #[tokio::test]
+    async fn expired_unreleased_hold_never_rolls_the_running_workload() {
+        // paas#459: the deterministic hold-expiry property on the RUNNING
+        // shape. Sweeping an expired unreleased hold must terminalize the
+        // redeploy WITHOUT touching the serving workload: no apply entry,
+        // app status unchanged, the prior authorization stays selected, and
+        // a late release stays refused. The sweeper is pool-only (it never
+        // receives a cluster client), so the no-roll evidence is the
+        // apply-entry columns on the deployment row (migrations 0071/0072,
+        // the DEPLOY-16/17 e2e rows' evidence surface) staying NULL.
+        // Asserts on the global hold-deferral probe and the global candidate
+        // set, so run on a per-process database.
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap_hold_expiry_never_rolls").await;
+        let fixture = insert_running_app_hold_expiry_fixture(&pool, "1a", "1b").await;
+        arm_expired_hold(&pool, fixture.held).await;
+
+        let expired = crate::deployment_jobs::expire_customer_config_holds(&pool)
+            .await
+            .expect("sweep the expired hold");
+        assert_eq!(
+            expired, 1,
+            "exactly the fixture's hold is due in this database"
+        );
+
+        // (a) The apply job failed with the hold-expiry code.
+        let (job_state, error_code): (String, String) = sqlx::query_as(
+            "SELECT state, last_error_code FROM deployment_apply_jobs WHERE deployment_id = $1",
+        )
+        .bind(fixture.held)
+        .fetch_one(&pool)
+        .await
+        .expect("load the swept job");
+        assert_eq!(job_state, "failed");
+        assert_eq!(
+            error_code,
+            crate::deployment_jobs::CUSTOMER_CONFIG_HOLD_EXPIRED
+        );
+
+        // (b) The deployment failed with the setup-failed state and a
+        // completion stamp.
+        let (deploy_status, completed, setup_state, error_message): (String, bool, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT status::text, completed_at IS NOT NULL, spec_snapshot->>'setup_state', error_message FROM deployments WHERE id = $1",
+            )
+            .bind(fixture.held)
+            .fetch_one(&pool)
+            .await
+            .expect("load the swept deployment");
+        assert_eq!(deploy_status, "failed");
+        assert!(completed, "the failed redeploy must be stamped completed");
+        assert_eq!(
+            setup_state.as_deref(),
+            Some(crate::deployment_jobs::DEPLOYMENT_SETUP_FAILED)
+        );
+        assert_eq!(
+            error_message.as_deref(),
+            Some(crate::deployment_jobs::CUSTOMER_CONFIG_HOLD_EXPIRED)
+        );
+
+        // (c) The hold was never released.
+        let released: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT customer_config_released_at FROM deployment_apply_jobs WHERE deployment_id = $1")
+                .bind(fixture.held)
+                .fetch_one(&pool)
+                .await
+                .expect("load the release stamp");
+        assert!(released.is_none(), "the expired hold must stay unreleased");
+
+        // (d) NO roll: the apply phase was never entered (apply_started_at
+        // is the first-Kubernetes-write marker), no StatefulSet step was
+        // observed, and the serving workload is untouched.
+        let (apply_started, sts_apply_started, sts_uid, sts_created, apply_committed): (
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<String>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ) = sqlx::query_as(
+            "SELECT apply_started_at, sts_apply_started_at, sts_uid, sts_created_at, apply_committed_at FROM deployments WHERE id = $1",
+        )
+        .bind(fixture.held)
+        .fetch_one(&pool)
+        .await
+        .expect("load the apply-entry evidence");
+        assert!(
+            apply_started.is_none(),
+            "the sweeper must not enter the apply phase"
+        );
+        assert!(sts_apply_started.is_none());
+        assert!(sts_uid.is_none());
+        assert!(sts_created.is_none());
+        assert!(apply_committed.is_none());
+        let app_status: String = sqlx::query_scalar("SELECT status::text FROM apps WHERE id = $1")
+            .bind(fixture.app_id)
+            .fetch_one(&pool)
+            .await
+            .expect("load the app status");
+        assert_eq!(
+            app_status, "running",
+            "the app's current status is unchanged"
+        );
+        let prior_status: String =
+            sqlx::query_scalar("SELECT status::text FROM deployments WHERE id = $1")
+                .bind(fixture.prior)
+                .fetch_one(&pool)
+                .await
+                .expect("load the prior deployment status");
+        assert_eq!(
+            prior_status, "healthy",
+            "the serving prior generation stays healthy"
+        );
+
+        // (e) The previous authorization stays: the failed expired unreleased
+        // job is excluded from policy selection while no newer generation
+        // exists, so the prior generation's policy stays selected and the
+        // app stays under the hold deferral.
+        let hold_apps = unreleased_signed_customer_config_hold_apps(&pool)
+            .await
+            .expect("probe the hold deferral after the sweep");
+        assert!(
+            hold_apps.contains(&fixture.app_id.to_string()),
+            "the expired hold still defers while the workload it preserved keeps running"
+        );
+        let candidates = load_signed_policy_candidates(&pool, 8)
+            .await
+            .expect("select authorities after the sweep");
+        required(&candidates, &fixture.prior_artifact);
+        absent(&candidates, &fixture.held_artifact);
+        let running_authorities = load_required_app_artifacts(&pool, fixture.app_id)
+            .await
+            .expect("load the running workload's required authorities");
+        assert!(
+            running_authorities.iter().any(|artifact| {
+                artifact.metadata.descriptor_core_hash
+                    == fixture.prior_artifact.metadata.descriptor_core_hash
+            }),
+            "the prior generation stays the workload's legitimate identity"
+        );
+        assert!(
+            running_authorities.iter().all(|artifact| {
+                artifact.metadata.descriptor_core_hash
+                    != fixture.held_artifact.metadata.descriptor_core_hash
+            }),
+            "the expired redeploy's authority must never become legitimate"
+        );
+
+        // (f) A late release is refused.
+        let late = crate::deployment_jobs::release_customer_config_hold(
+            &pool,
+            fixture.org_id,
+            fixture.held,
+        )
+        .await
+        .expect("late release attempt");
+        assert!(matches!(
+            late,
+            crate::deployment_jobs::CustomerConfigHoldRelease::Unavailable(_)
+        ));
+
+        crate::test_support::drop_isolated_database("cap_hold_expiry_never_rolls", pool).await;
+    }
+
+    #[tokio::test]
+    async fn expired_hold_recovery_rolls_on_a_fresh_generation() {
+        // paas#459, recovery leg: after the expiry, a NEW deploy of the
+        // changed config (fresh generation, hold not armed) applies and the
+        // workload rolls THIS time; the new generation becomes the running
+        // workload and the expired hold's protection ends. The committed
+        // apply states are mirrored with the kbs fixture convention (the
+        // runner's lease API is private; driving the full runner is the
+        // dormant DEPLOY-17 e2e row's territory).
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap_hold_expiry_recovery").await;
+        let fixture = insert_running_app_hold_expiry_fixture(&pool, "2a", "2b").await;
+        arm_expired_hold(&pool, fixture.held).await;
+        let expired = crate::deployment_jobs::expire_customer_config_holds(&pool)
+            .await
+            .expect("sweep the expired hold before the recovery");
+        assert_eq!(expired, 1);
+
+        // The recovery deploy: a fresh generation, hold not armed. The
+        // committed handoff state is mirrored with the kbs fixture
+        // convention (a terminal deployment needs no job-first trigger, so
+        // the healthy replacement lands before its completed job — the
+        // hold-deferral test's replacement shape): the new generation's job
+        // completed and the apply WAS entered this time (the roll evidence
+        // the never-rolls test proves stays NULL on the expired one).
+        let recovery = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            fixture.org_id,
+            fixture.app_id,
+            recovery,
+            "healthy",
+            Utc::now(),
+        )
+        .await;
+        let recovery_artifact = insert_test_artifact(&pool, fixture.app_id, recovery, "2c").await;
+        insert_test_job(
+            &pool,
+            fixture.org_id,
+            fixture.app_id,
+            recovery,
+            recovery,
+            Some((recovery, &recovery_artifact)),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE deployments
+                SET apply_started_at = clock_timestamp() - interval '5 minutes'
+              WHERE id = $1",
+        )
+        .bind(recovery)
+        .execute(&pool)
+        .await
+        .expect("stamp the recovery apply entry");
+
+        // The fresh deploy is not held back: no hold, claimable now.
+        let (hold, claimable): (bool, bool) = sqlx::query_as(
+            "SELECT customer_config_hold, next_attempt_at <= clock_timestamp() FROM deployment_apply_jobs WHERE deployment_id = $1",
+        )
+        .bind(recovery)
+        .fetch_one(&pool)
+        .await
+        .expect("load the recovery job claim shape");
+        assert!(!hold, "the recovery deploy must not arm a hold");
+        assert!(
+            claimable,
+            "the recovery deploy must be claimable immediately"
+        );
+
+        let (recovery_state, apply_started): (String, bool) = sqlx::query_as(
+            "SELECT job.state, deployment.apply_started_at IS NOT NULL FROM deployment_apply_jobs job JOIN deployments deployment ON deployment.id = job.deployment_id WHERE job.deployment_id = $1",
+        )
+        .bind(recovery)
+        .fetch_one(&pool)
+        .await
+        .expect("load the recovery job state");
+        assert_eq!(recovery_state, "completed");
+        assert!(apply_started, "the recovery roll entered the apply phase");
+
+        // The new generation became the running workload.
+        let running_authorities = load_required_app_artifacts(&pool, fixture.app_id)
+            .await
+            .expect("load the recovered workload's required authorities");
+        assert!(
+            running_authorities.iter().any(|artifact| {
+                artifact.metadata.descriptor_core_hash
+                    == recovery_artifact.metadata.descriptor_core_hash
+            }),
+            "the recovery generation is the workload's legitimate identity"
+        );
+        assert!(
+            running_authorities.iter().all(|artifact| {
+                artifact.metadata.descriptor_core_hash
+                    != fixture.held_artifact.metadata.descriptor_core_hash
+            }),
+            "the expired redeploy's authority stays excluded"
+        );
+        let hold_apps = unreleased_signed_customer_config_hold_apps(&pool)
+            .await
+            .expect("probe the hold deferral after the recovery");
+        assert!(
+            hold_apps.is_empty(),
+            "a newer durable operation ends the expired hold's protection"
+        );
+        let app_status: String = sqlx::query_scalar("SELECT status::text FROM apps WHERE id = $1")
+            .bind(fixture.app_id)
+            .fetch_one(&pool)
+            .await
+            .expect("load the app status after recovery");
+        assert_eq!(app_status, "running");
+
+        crate::test_support::drop_isolated_database("cap_hold_expiry_recovery", pool).await;
+    }
+
+    struct HoldExpiryFixture {
+        org_id: Uuid,
+        app_id: Uuid,
+        /// The serving prior generation: a healthy deployment + its completed
+        /// signed apply job.
+        prior: Uuid,
+        prior_artifact: crate::signing_service::SignedPolicyArtifact,
+        /// The pending changed-key redeploy: setup_pending, hold armed and
+        /// backdated by the caller.
+        held: Uuid,
+        held_artifact: crate::signing_service::SignedPolicyArtifact,
+    }
+
     #[tokio::test]
     async fn unrelated_unsigned_hold_does_not_defer_an_empty_policy() {
         // Asserts on the global hold-deferral probe, so run on a per-process
