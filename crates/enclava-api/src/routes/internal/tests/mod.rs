@@ -3889,6 +3889,158 @@ async fn app_delete_partial_failure_defers_and_same_key_reexecutes() {
 }
 
 #[tokio::test]
+async fn app_delete_deferral_forwards_the_publication_refusal_code() {
+    // piece i-b: the direct delete path answers a 5xx refusal with a
+    // machine-readable `code` beside the sentence (piece i); the hosted
+    // deferral used to drop it, so a hosted (PaaS) caller only ever saw the
+    // uniform in-progress shape and lost the code half of the refusal. The
+    // copy is keyed on the PRESENCE of a string `code` in the original
+    // body, so this test injects the body directly through the wrapper —
+    // it does not depend on the classifier producing it, and it passes
+    // with or without piece i's producer.
+    let (state, auth, app_name, _) = app_delete_fixture().await;
+    let key = format!("publication-code-{}", Uuid::new_v4());
+    let headers = idempotency_headers(&key);
+    let path = format!("/internal/paas/orgs/{}/apps/{app_name}", auth.org_id);
+    let body = serde_json::json!({});
+    let lease = expect_idempotency_execution(
+        begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+            .await
+            .unwrap(),
+    );
+    let operation_id = lease.operation_id();
+    let refusal = serde_json::json!({
+        "error": "live workload publication could not be verified; retry deletion. abandon_teardown skips this check and selects teardown authority without a classified live spec",
+        "code": "workload_publication_unclassified",
+    });
+    let failure = complete_app_delete_result(
+        lease,
+        Err((StatusCode::SERVICE_UNAVAILABLE, Json(refusal))),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failure.0, StatusCode::CONFLICT);
+    assert_eq!(
+        failure.1.0["code"], "workload_publication_unclassified",
+        "the refusal code rides the deferral: {:?}", failure.1.0
+    );
+    assert_eq!(
+        failure.1.0["error"], "idempotency_request_in_progress",
+        "the deferral shape stays intact: {:?}", failure.1.0
+    );
+    // The receipt stays incomplete: same-key retryability is unchanged —
+    // a retry re-runs admission rather than replaying the refusal.
+    let receipt: (bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT completed_at IS NULL, response_status IS NULL,
+                    response_body IS NULL, known_not_applied
+               FROM cap_internal_idempotency WHERE idempotency_key = $1",
+    )
+    .bind(&key)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(receipt, (true, true, true, false));
+    let busy = begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+        .await
+        .err()
+        .expect("live lease must defer");
+    assert_eq!(busy.0, StatusCode::CONFLICT);
+    assert_eq!(
+        busy.1.0["error"], "idempotency_request_in_progress",
+        "a same-key retry re-runs admission: {:?}", busy.1.0
+    );
+    expire_idempotency_lease(&state.db, &key).await;
+    let retry = expect_idempotency_execution(
+        begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+            .await
+            .unwrap(),
+    );
+    assert!(retry.reclaimed());
+    assert_eq!(retry.operation_id(), operation_id);
+    let response = (
+        StatusCode::NO_CONTENT,
+        serde_json::json!({"status": "deleted"}),
+    );
+    complete_app_delete_result(retry, Ok(response.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        expect_idempotency_replay(
+            begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+                .await
+                .unwrap(),
+        ),
+        response
+    );
+}
+
+#[tokio::test]
+async fn app_delete_deferral_without_code_stays_byte_identical() {
+    // piece i-b's negative proof: a refusal body WITHOUT a string `code`
+    // must defer exactly as before the copy existed. Pin the whole body —
+    // key set and values — for a code-less 5xx that DOES carry a `reason`
+    // (so both the pre-existing `reason` copy and the new `code` copy are
+    // exercised: the former still applies, the latter must not add a key).
+    let (state, auth, app_name, _) = app_delete_fixture().await;
+    let key = format!("code-less-deferral-{}", Uuid::new_v4());
+    let headers = idempotency_headers(&key);
+    let path = format!("/internal/paas/orgs/{}/apps/{app_name}", auth.org_id);
+    let body = serde_json::json!({});
+    let lease = expect_idempotency_execution(
+        begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+            .await
+            .unwrap(),
+    );
+    let refusal = serde_json::json!({
+        "error": "app_delete_namespace_unavailable",
+        "reason": "namespace unavailable",
+    });
+    let failure = complete_app_delete_result(
+        lease,
+        Err((StatusCode::BAD_GATEWAY, Json(refusal))),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failure.0, StatusCode::CONFLICT);
+    // Pin the key set: the uniform in-progress contract plus the copied
+    // `reason` — and NOTHING else. Before piece i-b this was the exact
+    // body; it must stay the exact body when the refusal carries no code.
+    let mut keys: Vec<String> = failure
+        .1 .0
+        .as_object()
+        .expect("object body")
+        .keys()
+        .map(|k| k.to_string())
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "disposition".to_string(),
+            "error".to_string(),
+            "idempotency_disposition".to_string(),
+            "reason".to_string(),
+            "retry_after".to_string(),
+            "retryable".to_string(),
+        ],
+        "the code-less deferral body must stay byte-identical: {:?}",
+        failure.1 .0
+    );
+    assert_eq!(failure.1 .0["error"], "idempotency_request_in_progress");
+    assert_eq!(failure.1 .0["retryable"], true);
+    assert_eq!(failure.1 .0["disposition"], "retry_same_key");
+    assert_eq!(failure.1 .0["idempotency_disposition"], "deferred");
+    assert_eq!(failure.1 .0["reason"], "namespace unavailable");
+    let retry_after = failure.1 .0["retry_after"].as_i64().expect("retry hint");
+    assert!((1..=IDEMPOTENCY_RETRY_HINT_MAX_SECONDS).contains(&retry_after));
+    assert!(
+        failure.1 .0.get("code").is_none(),
+        "no `code` key may appear when the refusal carried none: {:?}",
+        failure.1 .0
+    );
+}
+
+#[tokio::test]
 async fn app_delete_authority_changed_conflict_defers_and_same_key_reexecutes() {
     // cap#438 part 3, the forward behavior: the destroy pre-flight's
     // authority-changed 409 is known-not-applied. The body is NOT cached
