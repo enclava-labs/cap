@@ -234,8 +234,15 @@ pub struct DeployResourcesSpec {
 
 #[derive(Debug, Deserialize)]
 pub struct DeployResponse {
-    pub deployment_id: String,
+    /// The CAP deployment the platform observed for this deploy. Absent in
+    /// the HTTP 202 accepted body the hosted platform answers while the
+    /// deploy operation is still settling: that body carries `operation_id`
+    /// instead, and the identical request replays the settled outcome once
+    /// it lands (see `ApiClient::deploy`).
+    pub deployment_id: Option<String>,
     pub status: String,
+    /// Empty in the accepted body, which reports `app_name` instead.
+    #[serde(default)]
     pub app_domain: String,
 }
 
@@ -609,6 +616,14 @@ pub struct AppStatus {
     pub last_deployed: Option<String>,
     #[serde(default)]
     pub tee_error: Option<String>,
+    /// The init's failing step (cap#428), exact-match revalidated against
+    /// the CLI's local vocabulary before render or `--json`. Older API
+    /// instances do not send the key: it deserializes to `None`. Unlike the
+    /// API wire (key omitted when absent), the `--json` payload carries the
+    /// key always, `null` when absent — the documented convention of
+    /// `status_json_payload`, which serializes the whole status object.
+    #[serde(default)]
+    pub failed_step: Option<String>,
     #[serde(default)]
     pub observation: Option<AppStatusObservation>,
     /// Durable lifecycle diagnosis for the active deployment (#90).
@@ -1255,6 +1270,35 @@ pub struct UnlockEndpointResponse {
     pub tee_resolve_ip: Option<IpAddr>,
     pub unlock_endpoint: String,
     pub claim_endpoint: String,
+    /// The org's current owner-signed keyring. Untrusted until verified
+    /// against the locally pinned org owner key.
+    #[serde(default)]
+    pub org_keyring: Option<SignedOrgKeyring>,
+    /// Signed deployments the app's TEE may be running. Untrusted until
+    /// verified under that keyring (`descriptor::verify_signed_deployments`).
+    #[serde(default)]
+    pub signed_deployments: Vec<SignedDeployment>,
+    /// The platform could not load the two fields above: empty for a
+    /// platform fault, not because the organization signed nothing.
+    #[serde(default)]
+    pub signed_evidence_unavailable: bool,
+}
+
+/// The org's current keyring as its owner signed it, relayed by the platform
+/// API.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SignedOrgKeyring {
+    pub keyring_payload: serde_json::Value,
+    /// Org owner's Ed25519 signature over the canonical keyring bytes, hex.
+    pub signature: String,
+}
+
+/// One deployment as its deployer signed it, relayed by the platform API.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SignedDeployment {
+    pub descriptor_payload: serde_json::Value,
+    /// Ed25519 signature over the canonical descriptor bytes, hex.
+    pub descriptor_signature: String,
 }
 
 // --- Errors ---

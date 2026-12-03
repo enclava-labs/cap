@@ -228,7 +228,7 @@ exhaustive reference: the source of truth is the startup code in
 | `SIGSTORE_TUF_ROOT_PATH` | unset | Path to the pinned Sigstore trusted root. Release images ship it at `/etc/enclava/sigstore/trusted_root.json`; an empty value fails closed. |
 | `TENANT_HAPROXY_NAMESPACE` | `tenant-envoy` | Namespace of the tenant edge HAProxy that CAP reconciles. |
 | `TENANT_HAPROXY_CONFIGMAP` | `haproxy-tenant` | ConfigMap holding the tenant edge HAProxy configuration. |
-| `TENANT_HAPROXY_DAEMONSET` | `haproxy-tenant` | DaemonSet restarted when the tenant edge configuration changes. |
+| `TENANT_HAPROXY_DAEMONSET` | `haproxy-tenant` | DaemonSet whose top-level `config.enclava.dev/haproxy-sha256` annotation CAP merge-patches after each tenant-edge config publication. The pod template is static: config changes reach the running HAProxy as in-place reloads driven by the in-pod watcher sidecar (see the haproxy-tenant substrate role in enclava-infra). **Upgrade order is forced:** the enclava-infra haproxy-tenant substrate change (init + watcher sidecar + RBAC) must be applied BEFORE this CAP image rolls - the in-pod watcher is what writes the per-pod `…-sha256-applied` stamps this CAP's rollout wait polls. The reverse order makes every route write time out. The RBAC keeps `update` alongside `patch` for the rollback window - an image-only rollback to a pre-patch CAP leaves the old binary PUTting (update) the DaemonSet, and without the verb its route writes would fail; it may be dropped once operators no longer support rollback to a pre-patch image. |
 | `TENANT_TEE_CA_CERT_PEM` or `TENANT_TEE_CA_CERT_PATH` | unset | Additional root certificates for the API's tenant TEE client. |
 | `TLS_CERTIFICATE_TRUST_ANCHORS_PEM` | unset | Fallback TLS trust anchors rendered into `cc_init_data` when the signed release installs none. Absent, the guest uses the public WebPKI roots. |
 | `CLUSTER_POD_CIDR`, `CLUSTER_SERVICE_CIDR` | unset | Comma-separated CIDRs added to the outbound-request blocklist, so tenant-chosen registry hosts cannot resolve into the cluster. |
@@ -767,6 +767,25 @@ workers with the existing `Recreate` deployment strategy: the old-worker
 claim fence does not make mixed-binary policy writers safe. Public
 login, config delivery, release, replacement HTTPS, and persistence must
 pass on the explicitly selected environment before rollout acceptance.
+
+## Rollout Compatibility: signed unlock evidence
+
+`GET /apps/{name}/unlock/endpoint` (and its PaaS-internal variant) relays
+`org_keyring`, `signed_deployments` and `signed_evidence_unavailable`. A CLI
+that binds the TEE to an org-signed deployment refuses to send an ownership
+secret without them, so sequence the rollout:
+
+1. Update and test enclava-paas for the response shape (it forwards the
+   body unchanged; its OpenAPI file and CLI API test carry the fields).
+2. Deploy this API.
+3. Release the CLI.
+
+A newer CLI against an older API fails closed: `enclava unlock`, `claim`,
+`recover`, `change-password` and `auto-unlock disable` send nothing. On a
+machine with the org owner key pinned they stop with "the platform relayed
+no organization keyring"; on a machine without the pin they stop earlier,
+with the instruction to pin it. An older CLI against a newer API ignores
+the fields.
 
 ## Rollout Compatibility: initdata uid/gid claims
 

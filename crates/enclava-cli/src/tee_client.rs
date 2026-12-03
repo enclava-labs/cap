@@ -11,7 +11,9 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::rng;
+use rand::rngs::SysRng;
+use rand::{Rng, TryRng};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::WebPkiSupportedAlgorithms;
@@ -166,9 +168,10 @@ pub struct TeeStatusResponse {
 
 /// Stable, recognized terminal bootstrap failure codes the attestation proxy
 /// may report under `/status`'s optional `bootstrap_error` field.
-pub const TERMINAL_BOOTSTRAP_ERROR_CODES: [&str; 3] = [
+pub const TERMINAL_BOOTSTRAP_ERROR_CODES: [&str; 4] = [
     "acme_rate_limited",
     "acme_certificate_issuance_failed",
+    "tls_broker_transport_failed",
     "enclava_init_failed",
 ];
 
@@ -249,6 +252,12 @@ pub struct TerminalBootstrapError {
     retry_after: Option<DateTime<Utc>>,
     stage: Option<&'static str>,
     step: Option<&'static str>,
+    /// Bounded retry statistics for `tls_broker_transport_failed`
+    /// (cap#471): parsed from the `transport_attempts`/
+    /// `transport_elapsed_ms` siblings when present and in range;
+    /// `None` otherwise (older producers never send them).
+    transport_attempts: Option<u32>,
+    transport_elapsed_ms: Option<u64>,
 }
 
 impl TerminalBootstrapError {
@@ -280,6 +289,22 @@ impl TerminalBootstrapError {
     /// rather than echoed from the response body.
     pub fn stable_summary(&self) -> String {
         let mut summary = self.code.to_string();
+        // cap#471: the transport-retry exhaustion names how many attempts
+        // were made and over how long, when the producer sent the counts.
+        // The code stays immediately after the colon either way, so the
+        // PaaS prefix match on `terminal bootstrap failure for app X:
+        // <code>` is unchanged.
+        if self.code == "tls_broker_transport_failed"
+            && self.transport_attempts.is_some()
+            && self.transport_elapsed_ms.is_some()
+        {
+            let attempts = self.transport_attempts.unwrap_or(0);
+            let elapsed_ms = self.transport_elapsed_ms.unwrap_or(0);
+            let elapsed_secs = elapsed_ms.div_ceil(1000);
+            summary.push_str(&format!(
+                " (certificate broker unreachable - retried {attempts} times over {elapsed_secs} s)"
+            ));
+        }
         if let Some(deadline) = self.retry_after {
             summary.push_str(&format!(
                 " (retry_after {})",
@@ -355,6 +380,20 @@ pub fn parse_terminal_bootstrap_error(body: &serde_json::Value) -> Option<Termin
                 .find(|known| **known == stage)
                 .copied()
         });
+
+    // cap#471 sibling fields: bounded integers, absent on older producers.
+    // Anything out of range or the wrong type degrades to `None` (the
+    // summary renders without the counts), never fails the parse.
+    let bounded_u32 = |value: &serde_json::Value| {
+        value
+            .as_u64()
+            .and_then(|raw| u32::try_from(raw).ok())
+            .filter(|bounded| *bounded <= 10_000)
+    };
+    let bounded_u64 =
+        |value: &serde_json::Value| value.as_u64().filter(|bounded| *bounded <= 3_600_000);
+    let transport_attempts = field.get("transport_attempts").and_then(&bounded_u32);
+    let transport_elapsed_ms = field.get("transport_elapsed_ms").and_then(&bounded_u64);
     // The failing step (cap#428): a sibling read AFTER recognition, so an
     // unknown, malformed, or missing step can never turn a recognized
     // diagnostic into None — the fast terminal path is preserved.
@@ -372,6 +411,8 @@ pub fn parse_terminal_bootstrap_error(body: &serde_json::Value) -> Option<Termin
         retry_after,
         stage,
         step,
+        transport_attempts,
+        transport_elapsed_ms,
     })
 }
 
@@ -546,13 +587,18 @@ impl TeeClient {
         self.verified_launch_identity
     }
 
-    /// Unit-test-only (lib tests): pin a synthetic verified launch identity
-    /// onto a client, standing in for a completed `attest_receipt_key()`
-    /// verification. Compiled only under `cfg(test)`, so no production build
-    /// -- debug or release -- can construct synthetic trust; only
-    /// `attest_receipt_key()` produces a trustworthy identity outside tests.
-    #[cfg(test)]
-    pub(crate) fn with_verified_launch_identity_for_tests(
+    /// Bin-test-only (the `enclava` binary's command-layer tests): pin a
+    /// synthetic verified launch identity onto a client, standing in for a
+    /// completed `attest_receipt_key()` verification. The lib's own unit
+    /// tests use it too. Compiled only under `cfg(debug_assertions)`, so no
+    /// release build -- the shipped binaries -- can construct synthetic
+    /// trust (the same line the `cfg(test)` gate drew, widened only as far
+    /// as the bin's test target needs: debug builds already gate every
+    /// debug-only trust bypass in `main.rs`); outside tests only
+    /// `attest_receipt_key()` produces a trustworthy identity.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn with_verified_launch_identity_for_tests(
         mut self,
         host_data: [u8; 32],
         firmware_measurement: [u8; 48],
@@ -913,7 +959,9 @@ impl TeeClient {
         )?;
 
         let mut nonce = [0u8; 32];
-        OsRng.fill_bytes(&mut nonce);
+        SysRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|err| TeeError::Attestation(format!("nonce entropy unavailable: {err}")))?;
         let nonce_b64 = URL_SAFE_NO_PAD.encode(nonce);
         let leaf_spki_hex = hex::encode(leaf_spki_sha256);
         let mut attestation_url = reqwest::Url::parse(&self.url("/attestation"))
@@ -1463,7 +1511,7 @@ fn amd_kds_vcek_sleep_duration(attempt: usize, retry_after: Option<Duration>) ->
     if let Some(delay) = retry_after {
         return delay.min(AMD_KDS_VCEK_RETRY_AFTER_CAP);
     }
-    let jitter = (OsRng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+    let jitter = (rng().next_u64() >> 11) as f64 / (1u64 << 53) as f64;
     amd_kds_vcek_retry_delay(attempt).mul_f64(0.5 + jitter)
 }
 
@@ -2096,7 +2144,7 @@ fn verify_transition_quote_revocation(
     quote: &crate::api_types::TransitionSnpQuote,
     crl_der: &[u8],
     now_unix_seconds: u64,
-) -> Result<(), TeeError> {
+) -> Result<enclava_verifier::RevocationEvidence, TeeError> {
     let decode = |field: &str| {
         B64_STANDARD
             .decode(field)

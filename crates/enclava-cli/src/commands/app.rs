@@ -28,6 +28,7 @@ use enclava_cli::keyring::{
 };
 use enclava_cli::keys;
 use enclava_cli::platform_release::{PlatformRelease, PlatformReleaseEnvelope, verify_envelope};
+use enclava_cli::tee_client::TERMINAL_BOOTSTRAP_FAILED_STEPS;
 use enclava_cli::tee_client::{
     BIND_MOUNT_NAMESPACES_STAGE, TeeBootstrapStatus, TeeClient, TeeError, TerminalBootstrapError,
     parse_terminal_bootstrap_error,
@@ -572,6 +573,35 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
     // Phase 1: Deploy
     pb.set_message("Submitting deployment...");
     let resp = api.deploy(&app_name, &req).await?;
+    // Bind the app to the org this machine deployed it under the moment the
+    // platform accepted the signed request (also on the 202 still-settling
+    // arm below), arming the `/users/me` agreement check (cap#465 gap 1).
+    // The deployment high-water is advanced only at this command's success
+    // tail, once the new deployment has taken over: a workload still serving
+    // while the roll is in flight must stay unlockable. The platform has
+    // accepted the deploy, so a local write failure is a warning: failing
+    // here would skip the wait, config delivery and hold release below.
+    if let Some(warning) = crate::commands::deploy_binding::record_org_binding_after_acceptance(
+        &paths,
+        &signed_blobs.org_id,
+        &app_name,
+    ) {
+        pb.suspend(|| eprintln!("{warning}"));
+    }
+    // The platform may still be settling the deploy operation past the
+    // client's settle-replay window (HTTP 202 accepted, no deployment id).
+    // The operation is durable: nothing can be tracked from here without
+    // the deployment id, so end the command cleanly instead of failing.
+    let Some(deployment_id) = resp.deployment_id.as_deref() else {
+        pb.finish_with_message("Deployment accepted, still settling");
+        println!();
+        println!("  App:    {app_name}");
+        println!("  Status: accepted (the platform is still settling the deployment)");
+        println!("  Next:   `enclava status --app {app_name}` reports live state. Do not");
+        println!("          re-run this deploy until it settles: the signed request is");
+        println!("          per-invocation, so a re-run starts a second deployment.");
+        return Ok(());
+    };
     pb.set_position(1);
     pb.set_message("Manifests applied");
 
@@ -581,15 +611,8 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
 
     let max_wait = Duration::from_secs(DEPLOY_HEALTH_TIMEOUT_SECONDS);
     let poll_interval = Duration::from_secs(3);
-    wait_for_deployment_apply_start(
-        &api,
-        &app_name,
-        &resp.deployment_id,
-        max_wait,
-        poll_interval,
-        &pb,
-    )
-    .await?;
+    wait_for_deployment_apply_start(&api, &app_name, deployment_id, max_wait, poll_interval, &pb)
+        .await?;
 
     // Phase 3: First ownership claim for password-mode apps.
     //
@@ -610,7 +633,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
         if wait_for_bootstrap_endpoint(
             &api,
             &app_name,
-            DeploymentWait::trusted(&resp.deployment_id, Some(&trusted_deployment)),
+            DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
             max_wait,
             poll_interval,
             &pb,
@@ -621,7 +644,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
                 &api,
                 &paths,
                 &app_name,
-                DeploymentWait::trusted(&resp.deployment_id, Some(&trusted_deployment)),
+                DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
                 &storage_password,
                 capture,
                 None,
@@ -641,7 +664,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
             wait_for_deploy_runtime(
                 &api,
                 &app_name,
-                DeploymentWait::trusted(&resp.deployment_id, Some(&trusted_deployment)),
+                DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
                 max_wait,
                 poll_interval,
                 &pb,
@@ -653,7 +676,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
                 ensure_password_storage_unlocked_for_config(
                     &api,
                     &app_name,
-                    DeploymentWait::trusted(&resp.deployment_id, Some(&trusted_deployment)),
+                    DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
                     &pb,
                     &storage_password,
                 )
@@ -673,7 +696,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
         wait_for_deploy_runtime(
             &api,
             &app_name,
-            DeploymentWait::trusted(&resp.deployment_id, Some(&trusted_deployment)),
+            DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
             max_wait,
             poll_interval,
             &pb,
@@ -684,7 +707,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
             ensure_password_storage_unlocked_for_config(
                 &api,
                 &app_name,
-                DeploymentWait::trusted(&resp.deployment_id, Some(&trusted_deployment)),
+                DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
                 &pb,
                 &storage_password,
             )
@@ -697,7 +720,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
         &api,
         &resp.app_domain,
         &app_name,
-        DeploymentWait::trusted(&resp.deployment_id, Some(&trusted_deployment)),
+        DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
         &config_pairs,
         &pb,
     )
@@ -711,7 +734,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
     wait_for_deployment_completion(
         &api,
         &app_name,
-        DeploymentWait::trusted(&resp.deployment_id, Some(&trusted_deployment)),
+        DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
         health_timeout,
         Duration::from_secs(2),
         &pb,
@@ -725,12 +748,24 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
     println!();
     println!("  App:    {app_name}");
     println!("  URL:    https://{}", resp.app_domain);
-    println!("  Deploy: {}", resp.deployment_id);
+    println!("  Deploy: {deployment_id}");
     println!("  Duration: {}", format_duration(deploy_started.elapsed()));
     if !config_pairs.is_empty() {
         println!("  Config: {} key(s) set", config_pairs.len());
     }
 
+    // The deployment this machine signed is deployed and healthy: record it
+    // as the app's high-water (cap#465 gap 3). Until this point the
+    // still-serving previous workload stays unlockable. The deploy succeeded,
+    // so a local write failure is a warning, not a failed command.
+    if let Some(warning) = crate::commands::deploy_binding::advance_deploy_high_water_after_takeover(
+        &paths,
+        &signed_blobs.org_id,
+        &app_name,
+        &trusted_deployment.deploy_high_water(),
+    ) {
+        eprintln!("{warning}");
+    }
     Ok(())
 }
 
@@ -2438,6 +2473,37 @@ async fn ensure_password_storage_unlocked_for_config(
     match state {
         "unlocked" => Ok(()),
         "locked" => {
+            // The password leaves this machine here, so the attested TEE
+            // must first be shown to run a deployment this org signed: the
+            // one this command just signed when the wait carries it, else
+            // the org-signed deployments the platform relays.
+            let (deployments, high_water) = match deployment.expectation {
+                Some(expectation) => (vec![expectation.clone()], None),
+                None => {
+                    let org_id = resolve_current_user_org(api).await?.org_id;
+                    // The org `/users/me` reports must agree with the org
+                    // this machine deployed the app under (cap#465 gap 1):
+                    // this command's password is an unlock secret too.
+                    let state_paths = CliPaths::resolve()?;
+                    let high_water = crate::commands::deploy_binding::enforce_org_binding(
+                        &state_paths,
+                        app_name,
+                        &org_id,
+                    )
+                    .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
+                    (
+                        crate::commands::ownership::org_signed_deployments(
+                            org_id, app_name, &endpoint,
+                        )?,
+                        high_water,
+                    )
+                }
+            };
+            crate::commands::ownership::require_org_signed_launch(
+                &tee,
+                &deployments,
+                high_water.as_ref(),
+            )?;
             pb.set_message("Unlocking storage before config delivery...");
             let password = storage_password.unlock_password()?;
             tee.unlock(&password).await?;
@@ -2745,10 +2811,30 @@ pub struct StatusArgs {
 
 fn status_with_attested_tee_state(api_status: &str, tee_state: &str) -> String {
     match tee_state {
-        "locked" if api_status == "running" => "locked".to_string(),
+        // `partial` is the platform observation of a locked guest (its live
+        // probe cannot classify one) — the attested TEE state is the stronger
+        // evidence, and `locked` is the word that names the owner action.
+        "locked" if matches!(api_status, "running" | "partial") => "locked".to_string(),
         "unlocked" if api_status == "running" => api_status.to_string(),
         "unclaimed" if api_status == "failed" => "creating".to_string(),
         _ => api_status.to_string(),
+    }
+}
+
+/// The owner-actionable unlock command; shared by the human report and
+/// `--json` `next_actions` so the two can never drift.
+fn unlock_command(app_name: &str) -> String {
+    format!("enclava unlock --app {app_name}")
+}
+
+/// The `Evidence:` line for a platform observation. A locked app's probe is
+/// inconclusive by nature; qualify the token instead of printing a bare
+/// failure word next to an attested `TEE: locked`.
+fn evidence_line(status: &str, reason: &str) -> String {
+    if status == "locked" && reason == "tee_unavailable" {
+        "tee_unavailable (platform probe inconclusive; the TEE state above is attested)".to_string()
+    } else {
+        reason.to_string()
     }
 }
 
@@ -2789,6 +2875,11 @@ fn status_json_payload(
         Some(keys) => serde_json::json!(keys),
         None => serde_json::Value::Null,
     };
+    // Always present: agents act on this instead of parsing prose.
+    out["next_actions"] = match status.status.as_str() {
+        "locked" => serde_json::json!([unlock_command(&status.app_name)]),
+        _ => serde_json::json!([]),
+    };
     Ok(out)
 }
 
@@ -2798,6 +2889,40 @@ fn status_json_payload(
 /// is capped; empty after stripping is absent. The detail stays free-form —
 /// `last_init_stage` is the fixed-vocabulary channel.
 const TEE_ERROR_MAX_CHARS: usize = 512;
+
+/// Re-validate the API-reported failing init step at the CLI trust
+/// boundary (cap#428): exact match against the producer vocabulary the
+/// CLI already pins for the probe path. An unknown, lookalike, prefixed,
+/// or overlong step is dropped here — before the render and before
+/// `--json` — and can never reach operator plaintext.
+fn validated_failed_step(step: Option<&str>) -> Option<&'static str> {
+    step.and_then(|step| {
+        TERMINAL_BOOTSTRAP_FAILED_STEPS
+            .iter()
+            .find(|known| **known == step)
+            .copied()
+    })
+}
+
+/// The terminal init diagnostic's human render. `tee_error` keeps its
+/// bounded free-form channel and gains the step in parentheses (the
+/// cap#434 summary wording); a step with no `tee_error` renders its own
+/// fixed-label line — the hosted flow's status body carries no `tee_error`
+/// today, so a suffix-only render would stay silent exactly where the
+/// step arrives alone. No step: byte-identical to the previous render.
+fn init_diagnostic_line(tee_error: Option<&str>, failed_step: Option<&str>) -> Option<String> {
+    use colored::Colorize;
+    match (tee_error, failed_step) {
+        (Some(tee_error), Some(step)) => Some(format!(
+            "TEE error: {} (failed step: {step})",
+            tee_error.red()
+        )),
+        // The no-step arm: byte-identical to the previous render.
+        (Some(tee_error), None) => Some(format!("TEE error: {}", tee_error.red())),
+        (None, Some(step)) => Some(format!("Init step: failed {step}")),
+        (None, None) => None,
+    }
+}
 
 fn bounded_tee_error(raw: Option<&str>) -> Option<String> {
     let clean: String = raw?
@@ -2818,6 +2943,9 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
     // Re-apply the API bound so an older API, or the direct probe below,
     // cannot inject terminal escapes into the render or `--json` output.
     status.tee_error = bounded_tee_error(status.tee_error.as_deref());
+    // Same trust boundary for the failing init step: exact-match against
+    // the local vocabulary, dropped before the render or `--json`.
+    status.failed_step = validated_failed_step(status.failed_step.as_deref()).map(str::to_string);
     let app_metadata = api.get_app(&app_name).await.ok();
     let stable_ssh_endpoint = app_metadata
         .as_ref()
@@ -2883,7 +3011,11 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
 
     let status_colored = match status.status.as_str() {
         "running" | "ready" | "healthy" => status.status.green().to_string(),
-        "creating" | "deploying" | "applying" | "pending" => status.status.yellow().to_string(),
+        // `locked` is attention, not failure: the owner can fix it with one
+        // command.
+        "creating" | "deploying" | "applying" | "pending" | "locked" => {
+            status.status.yellow().to_string()
+        }
         "failed" | "stopped" => status.status.red().to_string(),
         _ => status.status.clone(),
     };
@@ -2917,9 +3049,18 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
     if let Some(unlock) = &status.unlock_status {
         println!("Unlock:   {unlock}");
     }
-    if let Some(tee_error) = &status.tee_error {
-        // Already passed through `bounded_tee_error` (controls stripped, capped).
-        println!("TEE error: {}", tee_error.red());
+    // Already passed through `bounded_tee_error` (controls stripped, capped)
+    // and the step through `validated_failed_step` (exact vocabulary match).
+    if let Some(line) =
+        init_diagnostic_line(status.tee_error.as_deref(), status.failed_step.as_deref())
+    {
+        println!("{line}");
+    }
+    if status.status == "locked" {
+        println!(
+            "Next:    {} (add --password-file PATH for unattended runs)",
+            unlock_command(&status.app_name)
+        );
     }
     if let Some(retry_after) = &tee_acme_retry_after {
         println!("TEE wait:  acme_rate_limited, retrying after {retry_after}");
@@ -2936,7 +3077,7 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
             println!("Observed: {observed_at}");
         }
         if let Some(reason) = &observation.reason {
-            println!("Evidence: {reason}");
+            println!("Evidence: {}", evidence_line(&status.status, reason));
         }
     }
     if let Some(missing) = &missing_config_keys
@@ -3490,7 +3631,7 @@ pub(crate) async fn generate_log_key_for_app(
         });
     }
 
-    let keypair = generate_log_keypair();
+    let keypair = generate_log_keypair()?;
     write_private_log_key(&private_key_file, &keypair.private_key_base64url)?;
     let key =
         register_log_keypair(api, app_name, key_id, label, activate_for_app, &keypair).await?;
@@ -3831,7 +3972,10 @@ pub struct RollbackArgs {
 
 pub async fn rollback(args: RollbackArgs) -> Result<(), Box<dyn std::error::Error>> {
     let app_name = resolve_app_name(&args.app)?;
-    let (api, _paths, _cli_config) = build_api_client()?;
+    let (api, paths, _cli_config) = build_api_client()?;
+    // The org whose local deploy record this rollback updates (cap#465),
+    // resolved before anything changes on the platform.
+    let org_id = resolve_current_user_org(&api).await?.org_id;
 
     let deployment_id = if let Some(id) = args.to.clone() {
         id
@@ -3885,6 +4029,26 @@ pub async fn rollback(args: RollbackArgs) -> Result<(), Box<dyn std::error::Erro
 
     spinner.finish_with_message(format!("Rolled back to deployment {}", resp.rolled_back_to));
     println!("New deployment: {}", resp.deployment_id);
+
+    // A signed rollback runs the target's original signed descriptor, which
+    // is older than the newest deployment this machine recorded for the app,
+    // so the unlock high-water (cap#465 gap 3) would refuse the workload the
+    // user just rolled back to. The user asked for exactly this, from this
+    // machine: drop the mark and keep the org binding. The next deploy that
+    // takes over records a new mark. The rollback has already happened, so a
+    // local write failure is a warning, not a failed command.
+    match crate::commands::deploy_binding::clear_deploy_high_water(&paths, &org_id, &app_name) {
+        Ok(true) => println!(
+            "Cleared this machine's newest-deployment mark for {app_name} so the rolled-back \
+             workload can be unlocked; the next deploy from this machine records it again."
+        ),
+        Ok(false) => {}
+        Err(error) => eprintln!(
+            "warning: could not clear this machine's newest-deployment mark for {app_name} \
+             ({error}); `enclava unlock` from this machine will refuse the rolled-back \
+             workload as older than the recorded deployment until the next deploy"
+        ),
+    }
 
     Ok(())
 }
@@ -4129,6 +4293,12 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
 #[path = "app/tests/mod.rs"]
 pub(crate) mod tests;
 
+/// cap#428 follow-up phase 1: the `enclava status` step projection pins.
+/// A sibling module so cap#434's `tests/mod.rs` stays untouched apart from
+/// the mechanical `failed_step: None` field on existing literals.
+#[cfg(test)]
+mod status_step_tests;
+
 /// Slug template deploy locks and PaaS deletes.
 ///
 /// Both fold the instance name to lowercase before they store or delete.
@@ -4364,4 +4534,35 @@ fn signer_deferred_hint_for(cause: Option<&str>) -> String {
 /// surfaces match on it.
 fn signer_deferred_hint() -> String {
     "the signer rotation IS COMMITTED and the new signer is authoritative (in signed-policy mode it takes effect at the next deploy, which must be signed by it); the KBS policy publication is pending and completes on the next deploy or the next CAP restart (the startup KBS reconciliation clears the fence) - no action is needed for publication; running `signer rotate` again starts a NEW rotation (fresh confirmation token) and replaces the current signer, it does not only retry publication".to_string()
+}
+
+// ---- TEE chip pin (cap#379) ----
+
+#[derive(Subcommand)]
+pub enum TeeChipPinCommand {
+    /// Clear the app's pinned TEE chip so the next attested unlock-mode
+    /// transition re-pins it (owner authorization of a node/chip change).
+    Clear {
+        /// App name (defaults to enclava.toml app.name)
+        #[arg(long)]
+        app: Option<String>,
+    },
+}
+
+/// Thin wrapper over DELETE /apps/{name}/tee-chip-pin: the owner authorizes
+/// the NEXT attested transition to re-pin; the owner never sources a
+/// chip_id.
+pub async fn tee_chip_pin(cmd: TeeChipPinCommand) -> Result<(), Box<dyn std::error::Error>> {
+    let (api, _paths, _cli_config) = build_api_client()?;
+    match cmd {
+        TeeChipPinCommand::Clear { app } => {
+            let app_name = resolve_app_name(&app)?;
+            api.clear_tee_chip_pin(&app_name).await?;
+            println!(
+                "TEE chip pin cleared for {app_name}: the next attested unlock-mode \
+                 transition re-pins the reporting chip."
+            );
+            Ok(())
+        }
+    }
 }

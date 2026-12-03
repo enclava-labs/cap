@@ -2448,6 +2448,16 @@ struct FakeCluster {
     /// secret after this replica passed its pre-write check.
     raise_rollout_authority_on_secret_get: Option<(i64, i64)>,
     rollout_authority_pool: Option<PgPool>,
+    /// One-shot: the first cluster-scoped Namespace GET raises fleet
+    /// rollout authority before answering. Models a narrowing rollout
+    /// publishing a newer epoch after this replica's pre-probe authority
+    /// check and before the mutation guard accepts the absent-namespace
+    /// skip (#310).
+    raise_rollout_authority_on_namespace_get: Option<(i64, i64)>,
+    /// Secret POSTs observed by the fake, including ones rejected before
+    /// the object is stored (a missing namespace 404s the create). The
+    /// absent-namespace skip must leave this at zero (#310).
+    secret_create_attempts: u32,
     /// When set, cluster-scoped Namespace GET/PATCH echo this mutation
     /// generation so deploy-path tests can pass `apply_namespace`.
     echo_namespace_generation: Option<i64>,
@@ -2633,6 +2643,46 @@ fn reconcile_engine(cluster: Arc<Mutex<FakeCluster>>) -> ApplyEngine {
                         .await
                         .expect("raise rollout authority from the fake");
                     }
+                }
+                // #310: the absence probe is a cluster-scoped Namespace GET.
+                // Raising authority here is the only way a test can publish a
+                // newer epoch after the sweep's pre-probe check and before
+                // the mutation guard re-reads it.
+                let namespace_get = method.as_str() == "GET"
+                    && path
+                        .trim_start_matches('/')
+                        .starts_with("api/v1/namespaces/")
+                    && path
+                        .trim_start_matches("/api/v1/namespaces/")
+                        .trim_end_matches('/')
+                        .find('/')
+                        .is_none();
+                if namespace_get {
+                    let raise = {
+                        let mut state = cluster.lock().unwrap();
+                        state
+                            .raise_rollout_authority_on_namespace_get
+                            .take()
+                            .zip(state.rollout_authority_pool.clone())
+                    };
+                    if let Some(((scope_epoch, credential_epoch), pool)) = raise {
+                        sqlx::query(
+                            "UPDATE tenant_pull_secret_rollout_authority \
+                                 SET max_scope_epoch = GREATEST(max_scope_epoch, $1), \
+                                     max_credential_epoch = GREATEST(max_credential_epoch, $2)",
+                        )
+                        .bind(scope_epoch)
+                        .bind(credential_epoch)
+                        .execute(&pool)
+                        .await
+                        .expect("raise rollout authority from the namespace probe");
+                    }
+                }
+                // Count creates rejected by the missing-namespace short-circuit
+                // too: that arm returns before the POST handler records a
+                // field manager.
+                if method.as_str() == "POST" && path.contains("/secrets") {
+                    cluster.lock().unwrap().secret_create_attempts += 1;
                 }
                 let mut state = cluster.lock().unwrap();
                 let (status, value) =
@@ -3821,6 +3871,202 @@ async fn exhausted_shared_budget_does_not_buy_a_second_window() {
         started.elapsed() < std::time::Duration::from_secs(1),
         "both steps must fall through immediately: the shared budget is one window, not one per step"
     );
+}
+
+/// Process-wide env mutation with restore, including on panic. The sweep
+/// reads pull-secret scope from the environment; a leaked value would
+/// change later tests in the same process.
+struct RestoreProcessEnv {
+    previous: Vec<(&'static str, Option<String>)>,
+}
+
+impl RestoreProcessEnv {
+    fn set(pairs: &[(&'static str, &str)]) -> Self {
+        let previous = pairs
+            .iter()
+            .map(|(key, value)| {
+                let previous = std::env::var(key).ok();
+                unsafe { std::env::set_var(key, value) };
+                (*key, previous)
+            })
+            .collect();
+        Self { previous }
+    }
+}
+
+impl Drop for RestoreProcessEnv {
+    fn drop(&mut self) {
+        for (key, previous) in &self.previous {
+            unsafe {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+async fn insert_deleting_in_scope_app(pool: &PgPool, namespace: &str, image_ref: &str) {
+    let org_id = uuid::Uuid::new_v4();
+    let app_id = uuid::Uuid::new_v4();
+    let suffix = app_id.simple().to_string();
+    sqlx::query("INSERT INTO organizations (id, name, cust_slug) VALUES ($1, $2, $3)")
+        .bind(org_id)
+        .bind(format!("absent-ns-{org_id}"))
+        .bind(&suffix[..8])
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO apps (
+             id, org_id, name, namespace, instance_id, tenant_id,
+             service_account, bootstrap_owner_pubkey_hash,
+             tenant_instance_identity_hash, unlock_mode, domain, tee_domain,
+             status, egress_allowlist, egress_mode, created_at, updated_at
+         ) VALUES (
+             $1, $2, $3, $4, $5, $6, $7, $8, $9, 'password',
+             $10, $11, 'deleting', '[]'::jsonb, 'restricted',
+             clock_timestamp(), clock_timestamp()
+         )",
+    )
+    .bind(app_id)
+    .bind(org_id)
+    .bind(format!("absent-ns-{}", &suffix[..12]))
+    .bind(namespace)
+    .bind(&suffix[..8])
+    .bind(format!("absent-ns-{suffix}"))
+    .bind("cap-absent-ns-sa")
+    .bind("11".repeat(32))
+    .bind("22".repeat(32))
+    .bind(format!("{namespace}.example.test"))
+    .bind(format!("{namespace}.tee.example.test"))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO app_containers (id, app_id, name, image_ref, is_primary)
+         VALUES ($1, $2, 'web', $3, true)",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(app_id)
+    .bind(image_ref)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// #310: the helper tests call `namespace_absent` directly, so deleting the
+/// sweep's skip — or moving it back above the mutation guard — stays green
+/// while an in-scope row whose namespace is already gone wedges admission
+/// (#305). This drives `cleanup_stale_tenant_image_pull_secrets` (the
+/// function that would call `ensure_configured_pull_secret_for_in_scope_accounts`)
+/// against a fake cluster:
+///
+/// - a current replica skips the absent namespace only after the guard
+///   accepts, stays converged, and never POSTs the configured secret;
+/// - an epoch published by the probe itself is caught by the guard's
+///   re-read, so the skip is not accepted and the sweep stays unconverged.
+#[tokio::test]
+async fn sweep_skips_absent_in_scope_namespace_only_after_guard_acceptance() {
+    let _env = RestoreProcessEnv::set(&[
+        ("GHCR_USERNAME", "cap-bot"),
+        ("GHCR_TOKEN", "ghp_platform"),
+        (
+            "TENANT_IMAGE_PULL_ALLOWED_REPOSITORIES",
+            "ghcr.io/enclava-ai/templates/*",
+        ),
+        ("TENANT_IMAGE_PULL_SCOPE_GENERATION", "0"),
+        ("TENANT_IMAGE_PULL_CREDENTIAL_GENERATION", "0"),
+    ]);
+    let image_ref = format!(
+        "ghcr.io/enclava-ai/templates/demo@sha256:{}",
+        "a".repeat(64)
+    );
+    let config = tenant_image_pull_secret_config_from_env().expect("scoped pull-secret config");
+    let image = ImageRef::parse(&image_ref).unwrap();
+    assert!(
+        app_keeps_tenant_image_pull_secret(&config, Some(&vec![image])),
+        "the fixture row must be in scope, or deleting the skip still converges"
+    );
+
+    let isolated_name = "cap310_absent_ns";
+    let (_cleanup, pool) = crate::test_support::isolated_database_test_pool(isolated_name).await;
+    let namespace = "cap310-absent-ns";
+    insert_deleting_in_scope_app(&pool, namespace, &image_ref).await;
+
+    let cluster = Arc::new(Mutex::new(FakeCluster {
+        namespace_missing: true,
+        ..Default::default()
+    }));
+    let engine = reconcile_engine(cluster.clone());
+    let converged = cleanup_stale_tenant_image_pull_secrets(&pool, engine.client())
+        .await
+        .expect("absent-namespace sweep must not error");
+    assert!(
+        converged,
+        "an in-scope row whose namespace is absent must leave the sweep converged"
+    );
+    assert_eq!(
+        cluster.lock().unwrap().secret_create_attempts,
+        0,
+        "the skip must not enter ensure_configured_pull_secret_for_in_scope_accounts"
+    );
+    let fence: i64 = sqlx::query_scalar(
+        "SELECT scope_epoch FROM tenant_pull_secret_scope_fences WHERE namespace = $1",
+    )
+    .bind(namespace)
+    .fetch_one(&pool)
+    .await
+    .expect("the sweep must reach the per-namespace fence before skipping");
+    assert_eq!(
+        fence, 0,
+        "the current replica records its own epoch, then skips"
+    );
+    let leases: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM external_resource_mutation_leases \
+         WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
+    )
+    .bind(namespace)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        leases, 0,
+        "the skip must happen before the missing-lease publish"
+    );
+
+    // Epoch published by the probe, after the pre-probe authority check.
+    // Acceptance is the guard's re-read: a skip placed above the guard would
+    // report this namespace converged.
+    sqlx::query(
+        "UPDATE tenant_pull_secret_rollout_authority \
+         SET max_scope_epoch = 0, max_credential_epoch = 0",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let cluster = Arc::new(Mutex::new(FakeCluster {
+        namespace_missing: true,
+        raise_rollout_authority_on_namespace_get: Some((9, 9)),
+        rollout_authority_pool: Some(pool.clone()),
+        ..Default::default()
+    }));
+    let engine = reconcile_engine(cluster.clone());
+    let converged = cleanup_stale_tenant_image_pull_secrets(&pool, engine.client())
+        .await
+        .expect("guard-deferred absent-namespace sweep must not error");
+    assert!(
+        !converged,
+        "an epoch raised before guard acceptance must defer; the skip is not a bypass"
+    );
+    assert_eq!(
+        cluster.lock().unwrap().secret_create_attempts,
+        0,
+        "a deferred guard must not fall through into secret creation"
+    );
+
+    crate::test_support::drop_isolated_database(isolated_name, pool).await;
 }
 
 /// Self-check blocking finding on #243 ("a delete conflict is treated as
@@ -10299,6 +10545,382 @@ async fn deleting_publication_recovery_bumps_policy_generation_with_the_stamp() 
         .execute(&pool)
         .await
         .expect("delete generation-bump fixture");
+}
+
+/// A routing, counting fake for the deleting-recovery pass tests: every GET
+/// is counted, and the response proves the deployment of the namespace being
+/// probed, matched off the request path like a real kube read. `fail` answers
+/// every probe with a server error instead, so a failing probe still consumes
+/// budget.
+#[allow(clippy::type_complexity)]
+fn counting_publication_recovery_client(
+    routes: Vec<(String, Uuid)>,
+    fail: bool,
+) -> (kube::Client, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::http::{Request, Response};
+    use http_body_util::BodyExt;
+    use kube::client::Body;
+    use std::sync::atomic::Ordering;
+    use tower::service_fn;
+
+    let gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let routes = std::sync::Arc::new(routes);
+    let counter = std::sync::Arc::clone(&gets);
+    let client = kube::Client::new(
+        service_fn(move |request: Request<Body>| {
+            let routes = std::sync::Arc::clone(&routes);
+            let counter = std::sync::Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let path = request.uri().path().to_string();
+                let _ = request.into_body().collect().await;
+                let deployment_id = routes
+                    .iter()
+                    .find(|(namespace, _)| path.contains(&format!("/namespaces/{namespace}/")))
+                    .map(|(_, deployment_id)| *deployment_id);
+                if fail || deployment_id.is_none() {
+                    let status = serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "status": "Failure",
+                        "reason": "ServerTimeout",
+                        "message": "timed out",
+                        "code": 500,
+                    });
+                    return Ok::<_, std::io::Error>(
+                        Response::builder()
+                            .status(500)
+                            .body(Body::from(serde_json::to_vec(&status).unwrap()))
+                            .unwrap(),
+                    );
+                }
+                let sts = serde_json::json!({
+                    "apiVersion": "apps/v1",
+                    "kind": "StatefulSet",
+                    "metadata": {
+                        "name": "queued-app",
+                        "namespace": "cap-queued-app",
+                        "annotations": {
+                            "enclava.dev/cap-provider-mutation-generation": "4",
+                            "enclava.dev/manifest-hash": "written"
+                        }
+                    },
+                    "spec": {
+                        "replicas": 1,
+                        "template": {
+                            "metadata": {
+                                "labels": {
+                                    (enclava_engine::manifest::DEPLOYMENT_ID_LABEL):
+                                        deployment_id.unwrap().to_string()
+                                }
+                            }
+                        }
+                    }
+                });
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::from(serde_json::to_vec(&sts).unwrap()))
+                    .unwrap())
+            }
+        }),
+        "default",
+    );
+    (client, gets)
+}
+
+/// Seed one deleting app with a single unstamped crash-window deployment.
+/// `age_hours` spaces `deployments.created_at` so the pass order is
+/// unambiguous: a bigger age is an older deployment.
+async fn seed_deleting_crash_window(
+    pool: &sqlx::PgPool,
+    age_hours: i64,
+) -> (crate::models::App, Uuid) {
+    let (app, deployment_id, _, _) = crate::deployment_jobs::tests::insert_job_fixture(pool).await;
+    sqlx::query(
+        "UPDATE apps
+            SET status = 'deleting',
+                workload_teardown_required = true,
+                workload_teardown_completed_at = NULL
+          WHERE id = $1",
+    )
+    .bind(app.id)
+    .execute(pool)
+    .await
+    .expect("mark deleting teardown");
+    sqlx::query(
+        "UPDATE deployments
+            SET status = 'failed',
+                apply_committed_at = clock_timestamp(),
+                manifest_hash = 'written',
+                namespace_fence_generations = ARRAY[4]::bigint[],
+                workload_spec_published_at = NULL,
+                created_at = clock_timestamp() - ($2::bigint * interval '1 hour')
+          WHERE id = $1",
+    )
+    .bind(deployment_id)
+    .bind(age_hours)
+    .execute(pool)
+    .await
+    .expect("open the crash window");
+    (app, deployment_id)
+}
+
+#[tokio::test]
+async fn deleting_publication_recovery_probes_a_newest_first_budget_per_pass() {
+    use std::sync::atomic::Ordering;
+
+    let pool = crate::test_support::database_test_pool().await;
+    // K + 1 deleting apps: index 0 is the newest crash window (age 0),
+    // index K the oldest. The budget admits only the K newest.
+    let mut apps = Vec::new();
+    for age_hours in 0..=DELETING_PUBLICATION_PROBE_BUDGET {
+        apps.push(seed_deleting_crash_window(&pool, age_hours).await);
+    }
+    let budget = DELETING_PUBLICATION_PROBE_BUDGET as usize;
+    let routes = apps
+        .iter()
+        .map(|(app, deployment_id)| (app.namespace.clone(), *deployment_id))
+        .collect();
+    let (client, gets) = counting_publication_recovery_client(routes, false);
+    let before: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation");
+
+    let stamped = recover_deleting_workload_publications(&pool, &client)
+        .await
+        .expect("bounded first pass");
+    assert!(stamped, "the first pass must stamp the budget's apps");
+    assert_eq!(
+        gets.load(Ordering::SeqCst),
+        budget,
+        "the pass must stop at the per-pass probe budget"
+    );
+    for (index, (_, deployment_id)) in apps.iter().enumerate() {
+        let published: bool = sqlx::query_scalar(
+            "SELECT workload_spec_published_at IS NOT NULL FROM deployments WHERE id = $1",
+        )
+        .bind(deployment_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read budget stamp");
+        if index < budget {
+            assert!(
+                published,
+                "pass 1 must stamp the {index}-th newest deployment"
+            );
+        } else {
+            assert!(
+                !published,
+                "the oldest app is beyond the budget and must wait for pass 2"
+            );
+        }
+    }
+    let after: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation after pass 1");
+    assert_eq!(
+        after,
+        before + 1,
+        "the bounded pass bumps the policy generation exactly once"
+    );
+
+    // Pass 2: the oldest app is the only candidate left and heals.
+    let stamped_again = recover_deleting_workload_publications(&pool, &client)
+        .await
+        .expect("second pass");
+    assert!(
+        stamped_again,
+        "pass 2 must heal the app left out by the budget"
+    );
+    assert_eq!(
+        gets.load(Ordering::SeqCst),
+        budget + 1,
+        "pass 2 probes only the remaining candidate"
+    );
+    let (_, oldest_id) = apps[budget];
+    let oldest_published: bool = sqlx::query_scalar(
+        "SELECT workload_spec_published_at IS NOT NULL FROM deployments WHERE id = $1",
+    )
+    .bind(oldest_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read oldest stamp");
+    assert!(oldest_published, "pass 2 must stamp the oldest app");
+    let after_second: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation after pass 2");
+    assert_eq!(
+        after_second,
+        before + 2,
+        "pass 2 bumps the policy generation exactly once"
+    );
+
+    for (app, _) in &apps {
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(app.org_id)
+            .execute(&pool)
+            .await
+            .expect("delete budget fixture organization");
+    }
+}
+
+#[tokio::test]
+async fn deleting_publication_recovery_budget_counts_failing_probes() {
+    use std::sync::atomic::Ordering;
+
+    let pool = crate::test_support::database_test_pool().await;
+    let mut apps = Vec::new();
+    for age_hours in 0..=DELETING_PUBLICATION_PROBE_BUDGET {
+        apps.push(seed_deleting_crash_window(&pool, age_hours).await);
+    }
+    let budget = DELETING_PUBLICATION_PROBE_BUDGET as usize;
+    let routes = apps
+        .iter()
+        .map(|(app, deployment_id)| (app.namespace.clone(), *deployment_id))
+        .collect();
+    // Every probe fails: a failed GET still consumes budget, and none of
+    // the failures may fail the global pass (BestEffort).
+    let (client, gets) = counting_publication_recovery_client(routes, true);
+    let before: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation");
+
+    let stamped = recover_deleting_workload_publications(&pool, &client)
+        .await
+        .expect("bounded failing pass");
+    assert!(!stamped, "failed probes must not stamp anything");
+    assert_eq!(
+        gets.load(Ordering::SeqCst),
+        budget,
+        "failed probes must consume the per-pass budget"
+    );
+    for (_, deployment_id) in &apps {
+        let published: bool = sqlx::query_scalar(
+            "SELECT workload_spec_published_at IS NOT NULL FROM deployments WHERE id = $1",
+        )
+        .bind(deployment_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read failed-probe stamp");
+        assert!(!published, "no stamp may land from a failed probe");
+    }
+    let after: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation after failed probes");
+    assert_eq!(
+        after, before,
+        "failed probes must not bump the policy generation"
+    );
+
+    for (app, _) in &apps {
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(app.org_id)
+            .execute(&pool)
+            .await
+            .expect("delete failed-probe fixture organization");
+    }
+}
+
+#[tokio::test]
+async fn stamp_recovered_publications_keeps_a_foreign_stamp_and_reports_only_its_own() {
+    let pool = crate::test_support::database_test_pool().await;
+    let (app, unstamped_id, _, _) = crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    let (foreign_app, foreign_id, _, _) =
+        crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    // Simulate the probe→commit window: a foreign writer (delete admission,
+    // the deployment pipeline) stamped one of the ids the pass planned,
+    // out-of-band, at a distinguishably earlier timestamp.
+    sqlx::query(
+        "UPDATE deployments
+            SET workload_spec_published_at = clock_timestamp() - interval '1 hour'
+          WHERE id = $1",
+    )
+    .bind(foreign_id)
+    .execute(&pool)
+    .await
+    .expect("stamp the foreign id out-of-band");
+    let foreign_stamp: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT workload_spec_published_at FROM deployments WHERE id = $1")
+            .bind(foreign_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the foreign stamp");
+    let before: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation");
+
+    // The reconciler's commit shape: one transaction, stamp, bump only when
+    // the pass itself stamped.
+    let mut tx = pool.begin().await.expect("begin stamp transaction");
+    let stamped = stamp_recovered_publications(&mut tx, &[unstamped_id, foreign_id])
+        .await
+        .expect("stamp the planned ids");
+    assert_eq!(
+        stamped, 1,
+        "the gate must report only the row this pass stamped"
+    );
+    assert!(stamped > 0, "the helper reports a stamp landed");
+    if stamped > 0 {
+        crate::kbs::enqueue_signed_policy_reconciliation(&mut tx)
+            .await
+            .expect("enqueue reconciliation as the reconciler does");
+    }
+    tx.commit().await.expect("commit the stamp transaction");
+
+    let kept: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT workload_spec_published_at FROM deployments WHERE id = $1")
+            .bind(foreign_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the kept foreign stamp");
+    assert_eq!(
+        kept, foreign_stamp,
+        "the pre-stamped id must keep its original stamp"
+    );
+    let own_stamp: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT workload_spec_published_at FROM deployments WHERE id = $1")
+            .bind(unstamped_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read this pass's stamp");
+    assert!(own_stamp.is_some(), "the unstamped id must be stamped");
+    let after: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation after the stamp");
+    assert_eq!(
+        after,
+        before + 1,
+        "exactly one generation bump for the pass's own stamp"
+    );
+
+    for org_id in [app.org_id, foreign_app.org_id] {
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .execute(&pool)
+            .await
+            .expect("delete stamp-gate fixture organization");
+    }
 }
 
 #[tokio::test]

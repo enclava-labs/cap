@@ -1172,6 +1172,7 @@ fn terminal_bootstrap_error_codes_are_the_stable_contract() {
         [
             "acme_rate_limited",
             "acme_certificate_issuance_failed",
+            "tls_broker_transport_failed",
             "enclava_init_failed"
         ]
     );

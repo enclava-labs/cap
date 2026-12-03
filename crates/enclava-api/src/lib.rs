@@ -706,6 +706,10 @@ fn unlock_routes(
         .route(
             "/apps/{name}/unlock/mode",
             axum::routing::put(routes::unlock::update_unlock_mode),
+        )
+        .route(
+            "/apps/{name}/tee-chip-pin",
+            axum::routing::delete(routes::unlock::clear_tee_chip_pin),
         );
 
     if enable_rate_limits {
@@ -1109,6 +1113,7 @@ mod runtime_gate_tests {
             ("/apps/{name}/unlock/status", &[("GET", ALLOW)]),
             ("/apps/{name}/unlock/endpoint", &[("GET", ALLOW)]),
             ("/apps/{name}/unlock/mode", &[("PUT", MUTATION)]),
+            ("/apps/{name}/tee-chip-pin", &[("DELETE", MUTATION)]),
             // workload
             ("/api/v1/workload/artifacts", &[("GET", ALLOW)]),
             (
@@ -1870,7 +1875,7 @@ pub(crate) mod test_support {
     use ed25519_dalek::SigningKey;
     use enclava_common::image::ImageRef;
     use enclava_engine::types::AttestationConfig;
-    use rand::rngs::OsRng;
+    use rand::rng;
     use sqlx::postgres::PgPoolOptions;
     use std::sync::Arc;
     use uuid::Uuid;
@@ -1951,7 +1956,7 @@ pub(crate) mod test_support {
             management_mode: crate::state::CapManagementMode::Standalone,
             deployment_dispatch_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             startup_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            signing_key: Arc::new(SigningKey::generate(&mut OsRng)),
+            signing_key: Arc::new(SigningKey::generate(&mut rng())),
             hmac_key: Arc::new([7u8; 32]),
             api_url: "https://api.example.test".to_string(),
             dashboard_url: Some("https://app.example.test".to_string()),

@@ -381,6 +381,9 @@ fn run(argv: Vec<OsString>) -> Result<(), String> {
     // Without encrypted logging there is no permitted output reader:
     // ReadStreamRequest is denied by the agent policy. Inheriting those pipes
     // eventually blocks a chatty payload (and its recovery path) on write.
+    // This exec replaces us, so we cannot flush after the workload exits.
+    // enclava-init owns that flush: it syncs on SIGTERM and again after this
+    // pid (unchanged by exec) leaves the guest.
     let err = plain_workload_command(&program, &args).exec();
     Err(format!(
         "failed to exec {}: {err}",
@@ -722,9 +725,15 @@ fn run_with_encrypted_logs(
         sequence_sidecar,
     );
 
-    let status = child
-        .wait()
-        .map_err(|err| format!("failed to wait for encrypted log child: {err}"))?;
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(err) => {
+            // The child may already have written. Flush before surfacing the
+            // wait error so those pages are not left for VM teardown.
+            flush_guest_page_cache();
+            return Err(format!("failed to wait for encrypted log child: {err}"));
+        }
+    };
     CHILD_PID.store(0, Ordering::Release);
     for result in [stdout_thread.join(), stderr_thread.join()] {
         match result {
@@ -733,7 +742,43 @@ fn run_with_encrypted_logs(
             Err(_) => eprintln!("enclava-wait-exec encrypted log forwarding panicked"),
         }
     }
-    Ok(status.code().unwrap_or(1))
+    // The child has stopped writing. Flush before we exit: enclava-init
+    // may already have synced, and this child's shutdown writes would
+    // otherwise sit in the guest page cache until the VM is destroyed.
+    Ok(exit_code_after_guest_flush(status, flush_guest_page_cache))
+}
+
+/// Flush the shared Kata guest page cache. Process exit does not write it
+/// back, and VM teardown discards it — the same failure as a pod delete
+/// with no guest `sync`.
+fn flush_guest_page_cache() {
+    // SAFETY: sync(2) takes no arguments. It writes every dirty page on
+    // this kernel, including the workload's persistent-home cache.
+    unsafe { nix::libc::sync() };
+    // Dev/test-only observable (same trust class as the other env
+    // overrides: honored exclusively in non-prod-strict builds): append a
+    // line AFTER sync(2) returns so integration tests can prove the
+    // production exit path actually flushed. Best-effort; never affects
+    // the flush itself.
+    if let Some(marker) = flush_proof_path()
+        && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&marker)
+    {
+        let _ = writeln!(file, "synced");
+    }
+}
+
+/// Path of the dev-build flush proof marker (`ENCLAVA_FLUSH_PROOF_FILE`).
+/// Prod-strict binds operational behavior to compiled behavior only, so
+/// the override resolves to `None` there (`env_override`).
+fn flush_proof_path() -> Option<PathBuf> {
+    env_override("ENCLAVA_FLUSH_PROOF_FILE").map(PathBuf::from)
+}
+
+/// The flush runs before the exit code is returned so a caller cannot
+/// observe child completion without having synced.
+fn exit_code_after_guest_flush(status: std::process::ExitStatus, flush: impl FnOnce()) -> i32 {
+    flush();
+    status.code().unwrap_or(1)
 }
 
 fn install_signal_forwarding() -> Result<(), String> {
@@ -1736,6 +1781,18 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_child_exit_flushes_the_guest_page_cache_before_returning() {
+        let status = std::process::Command::new("true").status().unwrap();
+        let mut flushed = false;
+        let code = exit_code_after_guest_flush(status, || flushed = true);
+        assert_eq!(code, 0);
+        assert!(
+            flushed,
+            "child exit must flush the guest page cache before the wrapper returns"
+        );
+    }
+
+    #[test]
     fn rejects_path_like_sentinel_names() {
         for name in ["", ".", "..", "../web", "web/sidecar"] {
             assert!(validate_sentinel_name(name).is_err(), "{name:?}");
@@ -1966,7 +2023,8 @@ mod tests {
         // logging: with no handoff on the state volume the resolver returns
         // disabled, proving the raw-env path is not consulted.
         let _guard = ENV_LOCK.lock().unwrap();
-        let keypair = enclava_common::log_encryption::generate_log_keypair();
+        let keypair =
+            enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
         unsafe {
             env::set_var("ENCLAVA_LOG_ENCRYPTION_KEY_ID", "attacker-key");
             env::set_var(
@@ -2032,7 +2090,8 @@ mod tests {
     #[cfg(feature = "prod-strict")]
     fn handoff_parses_claim_and_env_deployment_label() {
         let _guard = ENV_LOCK.lock().unwrap();
-        let keypair = enclava_common::log_encryption::generate_log_keypair();
+        let keypair =
+            enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
         let path = unique_handoff_path("claim");
         let claim = serde_json::json!({
             "algorithm": enclava_common::log_encryption::LOG_ENCRYPTION_ALGORITHM.to_string(),
@@ -2081,7 +2140,8 @@ mod tests {
     #[cfg(feature = "prod-strict")]
     fn handoff_with_unsupported_algorithm_fails() {
         let _guard = ENV_LOCK.lock().unwrap();
-        let keypair = enclava_common::log_encryption::generate_log_keypair();
+        let keypair =
+            enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
         let path = unique_handoff_path("badalg");
         let claim = serde_json::json!({
             "algorithm": "x25519-xsalsa20-poly1305".to_string(),
@@ -2109,7 +2169,8 @@ mod tests {
     #[cfg(feature = "prod-strict")]
     fn handoff_without_deployment_env_label_fails() {
         let _guard = ENV_LOCK.lock().unwrap();
-        let keypair = enclava_common::log_encryption::generate_log_keypair();
+        let keypair =
+            enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
         let path = unique_handoff_path("nolabel");
         let claim = serde_json::json!({
             "algorithm": enclava_common::log_encryption::LOG_ENCRYPTION_ALGORITHM.to_string(),
@@ -2184,7 +2245,8 @@ mod tests {
     #[test]
     #[cfg(not(feature = "prod-strict"))]
     fn encrypted_log_config_requires_and_reads_routing_context() {
-        let keypair = enclava_common::log_encryption::generate_log_keypair();
+        let keypair =
+            enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
         unsafe {
             env::set_var("ENCLAVA_LOG_ENCRYPTION_KEY_ID", "logs-prod");
             env::set_var(
@@ -2248,8 +2310,12 @@ mod tests {
                 public_key_base64url: pair.public_key_base64url.clone(),
                 public_key_sha256: pair.public_key_sha256.clone(),
             };
-        let a = recipient_of(&enclava_common::log_encryption::generate_log_keypair());
-        let b = recipient_of(&enclava_common::log_encryption::generate_log_keypair());
+        let a = recipient_of(
+            &enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy"),
+        );
+        let b = recipient_of(
+            &enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy"),
+        );
         let name_a = spool_file_name("web", &a);
         let name_b = spool_file_name("web", &b);
         assert_ne!(name_a, name_b);
@@ -2371,7 +2437,8 @@ mod tests {
         let path = dir.path().join("spool.jsonl");
         let spool = Arc::new(Mutex::new(open_log_spool(&path).unwrap()));
 
-        let keypair = enclava_common::log_encryption::generate_log_keypair();
+        let keypair =
+            enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
         let recipient = validate_public_key(
             "logs-prod",
             &keypair.public_key_base64url,
@@ -2536,7 +2603,8 @@ mod tests {
         let path = dir.path().join("spool.jsonl");
         let spool = Arc::new(Mutex::new(open_log_spool(&path).unwrap()));
 
-        let keypair = enclava_common::log_encryption::generate_log_keypair();
+        let keypair =
+            enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
         let recipient = validate_public_key(
             "logs-prod",
             &keypair.public_key_base64url,
