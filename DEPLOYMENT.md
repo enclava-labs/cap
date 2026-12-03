@@ -845,6 +845,21 @@ that a seed may exist, even if the app row is no longer `running`. An unreachabl
 TEE fails closed; skipping erasure requires explicit `--abandon-teardown` and
 leaves the existing same-name recreation guard in force.
 
+### Workload namespace already deleted
+
+For a teardown-required app whose workload namespace is already gone, the destroy
+is refused and retrying never converges: the workload is not coming back, so its
+teardown endpoint cannot be reached. The vanished-namespace admission (PR #477)
+has landed: the live-pod probe admits a vanished namespace (its 404 reads as
+the absent-pod case), so the refusal surfaces at the teardown POST itself
+(`app_delete_teardown_unavailable`: the transport failure after admission), not
+at the probe's unreadable-cluster code. The supported recovery is `enclava
+destroy --app NAME --abandon-teardown`: it records a KBS owner-seed waiver on
+the app's owner binding, stamps the teardown completed, and enqueues a
+signed-policy revocation when one is active — while the same-name recreation
+guard stays in force until an operator erases the possibly-surviving owner seed
+and clears the recorded waiver.
+
 `AMD_KDS_BASE_URL` includes `/vcek/v1`; its default is
 `https://kdsintf.amd.com/vcek/v1`. An internal HTTP collateral relay is supported
 without relaxing AMD certificate-chain, HWID/TCB, or debug-policy checks.

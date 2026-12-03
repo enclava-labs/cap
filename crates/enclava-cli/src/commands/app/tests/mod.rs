@@ -803,6 +803,19 @@ fn destroy_failure_hint_covers_teardown_live_pod_refusals() {
             && unavailable.contains("retry destroy"),
         "got: {unavailable}"
     );
+    // cap#477 follow-up, re-targeted on the landed admission: a vanished
+    // namespace no longer surfaces as this code (the probe admits it —
+    // the namespaced LIST 404 reads as the absent-pod case), so this arm
+    // must NOT carry the vanished-workload note; the note lives on the
+    // teardown-POST refusal (`app_delete_teardown_unavailable`) only.
+    // Keeping it here would tell an operator with a genuinely unreadable
+    // cluster that retrying cannot converge — wrong advice for every
+    // cause this code still fires for.
+    assert!(
+        !unavailable.contains("workload (its namespace) has already been deleted")
+            && !unavailable.contains("retrying will not succeed"),
+        "the vanished-workload note must not ride the live-pod arm post-admission: {unavailable}"
+    );
     assert!(
         unavailable.contains("the cause class is on the cap-api log"),
         "got: {unavailable}"
@@ -900,6 +913,32 @@ fn destroy_failure_hint_covers_teardown_live_pod_refusals() {
 }
 
 #[test]
+fn abandon_teardown_success_note_states_the_recorded_waiver() {
+    // cap#477 follow-up: the note must match the abandon flow's actual
+    // behaviour (apps.rs: the kbs_owner_seed_waivers insert is
+    // unconditional, the completed marker is stamped, a signed-policy
+    // revocation is enqueued when active) — the previous wording claimed
+    // no waiver is recorded when the workload was already gone.
+    let note = abandon_teardown_success_note("shell");
+    assert!(note.contains("--abandon-teardown"), "got: {note}");
+    assert!(
+        note.contains("A KBS owner-seed waiver is recorded"),
+        "got: {note}"
+    );
+    assert!(note.contains("the owner binding of 'shell'"), "got: {note}");
+    assert!(note.contains("stamped completed"), "got: {note}");
+    assert!(
+        note.contains("recreating 'shell' is refused until an operator"),
+        "got: {note}"
+    );
+    assert!(
+        !note.contains("no waiver is recorded"),
+        "the false claim must be gone: {note}"
+    );
+    assert!(note.contains("DEPLOYMENT.md"), "got: {note}");
+}
+
+#[test]
 fn destroy_failure_hint_covers_lane_conflicts_and_teardown_failures() {
     let busy = destroy_failure_hint(
         Some("app mutation already in progress"),
@@ -943,6 +982,20 @@ fn destroy_failure_hint_covers_lane_conflicts_and_teardown_failures() {
         .expect("failed teardown gets operator prose");
     assert!(
         unavailable.contains("did not complete") && unavailable.contains("retry destroy"),
+        "got: {unavailable}"
+    );
+    // cap#477 follow-up: the vanished-workload corner rides this code —
+    // the vanished-namespace admission has landed (#477), the probe
+    // admits a vanished namespace and the refusal surfaces at this
+    // teardown POST transport failure: the hint names the recovery and
+    // keeps the retry advice for the reachable case.
+    assert!(
+        unavailable.contains("workload (its namespace) has already been deleted")
+            && unavailable.contains("retrying will not succeed"),
+        "got: {unavailable}"
+    );
+    assert!(
+        unavailable.contains("`destroy --abandon-teardown`, which records a KBS owner-seed waiver"),
         "got: {unavailable}"
     );
     let restored = destroy_failure_hint(
