@@ -5741,3 +5741,138 @@ async fn rollback_clears_the_deploy_high_water_and_keeps_the_org_binding() {
         requests.lock().unwrap()
     );
 }
+
+// --- cap#467 follow-up: the fresh-request-key guidance for a stuck first delete ---
+
+mod destroy_authority_receipt {
+    use super::*;
+
+    #[test]
+    fn first_receipt_prints_no_extra_line_and_replay_prints_the_fresh_key_line() {
+        // First receipt: no guidance -- the error alone, exactly as today.
+        assert!(destroy_authority_replay_guidance(false, "shell").is_none());
+        // Replayed same receipt: the one guidance line the owner's option B
+        // rules, naming the app and the only remedy that works.
+        let line = destroy_authority_replay_guidance(true, "shell").unwrap();
+        assert!(
+            line.contains("retried destroy of `shell`"),
+            "the line names the app: {line}"
+        );
+        assert!(
+            line.contains("retry with a fresh request key"),
+            "the line names the remedy: {line}"
+        );
+        assert!(
+            line.contains("new attempt under the app's new authority"),
+            "the line carries the ruling's wording: {line}"
+        );
+    }
+
+    #[test]
+    fn receipt_marker_is_per_scope_and_app_and_clears_with_the_incarnation() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+        paths.ensure_dirs().unwrap();
+        let scope = "https://api.example.test";
+        let app = "shell";
+
+        assert!(!destroy_authority_receipt_previously_seen(
+            &paths, scope, app
+        ));
+        record_destroy_authority_receipt(&paths, scope, app);
+        assert!(destroy_authority_receipt_previously_seen(
+            &paths, scope, app
+        ));
+
+        // The marker is keyed to the same scope+name pair as the deploy
+        // resume file: another app or another API scope never reads it.
+        assert!(!destroy_authority_receipt_previously_seen(
+            &paths, scope, "other"
+        ));
+        assert!(!destroy_authority_receipt_previously_seen(
+            &paths,
+            "https://other.example.test",
+            app
+        ));
+
+        // A completed destroy clears it, so a newly created app with the
+        // same name starts from a first-receipt state, not a replay.
+        clear_destroy_authority_receipt(&paths, scope, app);
+        assert!(!destroy_authority_receipt_previously_seen(
+            &paths, scope, app
+        ));
+
+        // The recorded body is the receipt sentence, for debugging the
+        // state, not a secret.
+        record_destroy_authority_receipt(&paths, scope, app);
+        let body =
+            std::fs::read_to_string(destroy_authority_receipt_path(&paths, scope, app)).unwrap();
+        assert!(body.contains(APP_DELETE_AUTHORITY_CHANGED_RECEIPT));
+        assert!(body.contains("\"app\":\"shell\""));
+    }
+}
+
+#[tokio::test]
+async fn a_destroy_that_finds_the_app_already_gone_clears_the_authority_receipt_marker() {
+    // cap#467 follow-up, devin's stale-marker finding: the 404 arm of
+    // `destroy` must clear the receipt marker exactly like a completed
+    // destroy, or a recreated app with the same name inherits a replay
+    // label for its own first receipt.
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let api_address = spawn_json_api_stub(requests.clone(), |path| {
+        // Any request other than the delete resolves as an empty 404; the
+        // destroy only needs the DELETE to answer 404.
+        let _ = path;
+        (404, serde_json::json!({}))
+    })
+    .await;
+    let env = isolated_state_env(&format!("http://{api_address}"), false);
+    // Pin the org in the saved state so the resume scope resolves locally
+    // (no /me round-trip on the stub).
+    enclava_cli::config::save_config(
+        &env.paths(),
+        &enclava_cli::config::CliConfig {
+            api_url: format!("http://{api_address}"),
+            org: Some("acme".to_string()),
+            org_id: Some("org-1".to_string()),
+        },
+    )
+    .unwrap();
+    let scope = crate::commands::template::template_deploy_resume_scope(
+        &ApiClient::new(
+            &format!("http://{api_address}"),
+            Some("test-token".to_string()),
+        ),
+        &enclava_cli::config::load_credentials(&env.paths()).unwrap(),
+        &enclava_cli::config::load_config(&env.paths()).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // A previous destroy of this app returned the authority-changed receipt.
+    let app_name = "shell";
+    record_destroy_authority_receipt(&env.paths(), &scope, app_name);
+    assert!(destroy_authority_receipt_previously_seen(
+        &env.paths(),
+        &scope,
+        app_name
+    ));
+
+    let error = destroy(DestroyArgs {
+        app: Some(app_name.to_string()),
+        force: true,
+        abandon_teardown: false,
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("API error (404)"),
+        "expected the 404 to surface, got: {error}"
+    );
+    // The marker is gone: a recreated `shell` starts from a first receipt.
+    assert!(!destroy_authority_receipt_previously_seen(
+        &env.paths(),
+        &scope,
+        app_name
+    ));
+}

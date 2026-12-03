@@ -4239,6 +4239,26 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
         spinner.finish_with_message(format!("Destroy of '{app_name}' did not complete."));
         eprintln!("Hint: {hint}");
     }
+    // cap#467 follow-up, option B: the receipt the server fix cannot revive
+    // is the PRE-fix terminalized one, and a same-key replay of it returns
+    // this same receipt forever. The first receipt only records the marker;
+    // the same receipt coming back on a later destroy is that replay, and
+    // the one remedy that works is a fresh request. The forward path (a
+    // post-fix same-key replay re-executes and revives) never lands here,
+    // so its message is unchanged.
+    if matches!(
+        &result,
+        Err(ApiError::Api { code, .. })
+            if code.as_deref() == Some(APP_DELETE_AUTHORITY_CHANGED_RECEIPT)
+    ) {
+        match destroy_authority_replay_guidance(
+            destroy_authority_receipt_previously_seen(&paths, &scope, &app_name),
+            &app_name,
+        ) {
+            Some(line) => eprintln!("Hint: {line}"),
+            None => record_destroy_authority_receipt(&paths, &scope, &app_name),
+        }
+    }
     // A destroy can outlast a connection: when the response is lost in
     // transit the server still finishes the teardown. Ask the server what
     // happened instead of reporting a failure for an app that is gone.
@@ -4274,6 +4294,10 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
         // The app is already absent. The unreadable-resume refusal tells the
         // user to destroy and deploy again; a dashboard destroy leaves the
         // local file, so a 404 must still remove it.
+        // cap#467 follow-up: the marker clears here too -- a recreated app
+        // with this name must start from a first-receipt state, not a
+        // replay (and the resume-removal failure below must not skip it).
+        clear_destroy_authority_receipt(&paths, &scope, &app_name);
         return Err(forget_destroyed_app_template_deploy(&paths, &scope, &app_name)
         .map(|()| {
             format!(
@@ -4286,6 +4310,11 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
         .into());
     }
 
+    // The app (this incarnation) is gone, so a later authority-changed
+    // receipt for the name belongs to a newly created app: it starts from a
+    // first-receipt state, not a replay. Cleared before the resume-file
+    // cleanup so that cleanup's own failure cannot leave a stale marker.
+    clear_destroy_authority_receipt(&paths, &scope, &app_name);
     forget_destroyed_app_template_deploy(&paths, &scope, &app_name)
         .map_err(|err| {
             format!(
@@ -4305,6 +4334,64 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
 #[cfg(test)]
 #[path = "app/tests/mod.rs"]
 pub(crate) mod tests;
+
+/// The one line cap#467's owner ruling (option B) asks for: printed only
+/// when the same authority-changed receipt has already come back for a
+/// previous destroy of this app (the pre-fix terminalized receipt a
+/// same-key replay cannot revive). The first receipt returns `None`, so
+/// its message is exactly today's.
+fn destroy_authority_replay_guidance(previously_seen: bool, app_name: &str) -> Option<String> {
+    previously_seen.then(|| {
+        format!(
+            "the same authority-changed receipt came back on this retried destroy of `{app_name}`; a same-key replay cannot revive it -- retry with a fresh request key (a new attempt under the app's new authority)"
+        )
+    })
+}
+
+/// cap#467 follow-up (option B): local marker recording that a destroy of
+/// this app (scope + name, the same key the template-deploy resume file
+/// uses) already returned the authority-changed receipt. Advisory only: a
+/// failed write or a missing marker degrades to no guidance line, never to
+/// a failed destroy.
+fn destroy_authority_receipt_path(paths: &CliPaths, scope: &str, app_name: &str) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update((scope.len() as u64).to_be_bytes());
+    hasher.update(scope.as_bytes());
+    hasher.update((app_name.len() as u64).to_be_bytes());
+    hasher.update(app_name.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    paths
+        .sessions_dir
+        .join(format!("destroy-authority-changed-{}.json", &digest[..32]))
+}
+
+fn destroy_authority_receipt_previously_seen(
+    paths: &CliPaths,
+    scope: &str,
+    app_name: &str,
+) -> bool {
+    destroy_authority_receipt_path(paths, scope, app_name).exists()
+}
+
+fn record_destroy_authority_receipt(paths: &CliPaths, scope: &str, app_name: &str) {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0);
+    let _ = std::fs::write(
+        destroy_authority_receipt_path(paths, scope, app_name),
+        serde_json::json!({
+            "app": app_name,
+            "receipt": APP_DELETE_AUTHORITY_CHANGED_RECEIPT,
+            "at": at,
+        })
+        .to_string(),
+    );
+}
+
+fn clear_destroy_authority_receipt(paths: &CliPaths, scope: &str, app_name: &str) {
+    let _ = std::fs::remove_file(destroy_authority_receipt_path(paths, scope, app_name));
+}
 
 /// cap#428 follow-up phase 1: the `enclava status` step projection pins.
 /// A sibling module so cap#434's `tests/mod.rs` stays untouched apart from
@@ -4413,6 +4500,16 @@ where
 /// Operator guidance for a failed destroy, keyed on the stable API code (or
 /// the in-band cause text hosted deferrals carry). Pure so the prose mapping
 /// stays pinned by unit tests before other surfaces match on it.
+/// cap#467 follow-up (owner's option B, 2026-12-01): the destroy
+/// pre-flight's authority-changed receipt sentence, carried verbatim as the
+/// CLI's error code (compose_api_error falls back to the body's `error`
+/// string when no code field exists, and the hosted relay's sanitizer
+/// admits this exact sentence). Mirrors cap's
+/// `APP_DELETE_AUTHORITY_CHANGED_MESSAGE` without importing it: the CLI
+/// matches server sentences as strings elsewhere too
+/// ("app mutation already in progress").
+const APP_DELETE_AUTHORITY_CHANGED_RECEIPT: &str = "app resource authority changed; retry deletion";
+
 fn destroy_failure_hint(code: Option<&str>, message: &str, app_name: &str) -> Option<String> {
     // Teardown failures either restore the app to its pre-delete state (the
     // delete is atomic) or leave it marked deleting when restoring would
