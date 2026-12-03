@@ -3392,8 +3392,34 @@ pub async fn logs(args: LogsArgs) -> Result<(), Box<dyn std::error::Error>> {
         );
         let mut reader = tokio::io::BufReader::new(reader);
         let mut line = String::new();
+        let mut last_stream_end_reason: Option<String> = None;
         while read_bounded_log_line(&mut reader, &mut line).await? != 0 {
-            print_decrypted_log_frame(&private_key, &line)?;
+            match decrypted_log_line(&private_key, &line)? {
+                DecryptedLogLine::Frame(output) => {
+                    if let Some(output) = output {
+                        println!("{output}");
+                    }
+                }
+                // cap#483: the relay's terminal stream-end line. Print the
+                // one human line and keep reading: the server closes right
+                // after ITS terminal line, so the honest wire ends at EOF
+                // either way — but a terminal line arriving mid-stream can
+                // only be an injected one (the spool is workload-writable,
+                // log_relay.rs), and the frames after it must still render.
+                // The exit code follows the LAST terminal line seen: the
+                // hosted relay appends its own line after everything else,
+                // so on the honest wire the last one is the server's. A
+                // died stream (upstream_error / reconnect_exhausted) exits
+                // non-zero with the reason on stderr so scripts can tell
+                // it from an ended one.
+                DecryptedLogLine::StreamEnd(end) => {
+                    println!("{}", log_stream_end_human_line(&end));
+                    last_stream_end_reason = Some(end.reason);
+                }
+            }
+        }
+        if let Some(reason) = last_stream_end_reason {
+            return stream_end_exit(&reason);
         }
     } else {
         // A hostile API must not turn a buffered log read into unbounded memory use.
@@ -3403,8 +3429,27 @@ pub async fn logs(args: LogsArgs) -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
         let body = String::from_utf8_lossy(&bytes);
+        // The terminal line renders and the render continues past it (the
+        // body is already fully read); the LAST terminal line's reason
+        // decides the exit code after the render (the hosted relay
+        // appends its own line after everything else, so the last one is
+        // the server's), with the reason on stderr.
+        let mut last_stream_end_reason: Option<String> = None;
         for line in body.lines() {
-            print_decrypted_log_frame(&private_key, line)?;
+            match decrypted_log_line(&private_key, line)? {
+                DecryptedLogLine::Frame(output) => {
+                    if let Some(output) = output {
+                        println!("{output}");
+                    }
+                }
+                DecryptedLogLine::StreamEnd(end) => {
+                    println!("{}", log_stream_end_human_line(&end));
+                    last_stream_end_reason = Some(end.reason);
+                }
+            }
+        }
+        if let Some(reason) = last_stream_end_reason {
+            return stream_end_exit(&reason);
         }
     }
 
@@ -3452,14 +3497,98 @@ fn load_log_private_key(path: Option<&PathBuf>) -> Result<String, Box<dyn std::e
     }
 }
 
-fn print_decrypted_log_frame(
+/// The relay's terminal stream-end line (enclava-paas server/src/logs.rs
+/// `log_stream_end_line`), appended on every abnormal end. The envelope
+/// `version` slot discriminates it from a frame — `enclava-log-stream-end-v1`
+/// vs the frame's `enclava-log-frame-v1` — "so a client can discriminate the
+/// two by the envelope alone" (the server comment). `reason` stays an opaque
+/// string, not an enum: enclava-paas#343 adds a sixth value.
+#[derive(Debug, serde::Deserialize)]
+struct LogStreamEndLine {
+    #[allow(dead_code)]
+    version: String,
+    reason: String,
+    message: String,
+    dropped_bytes: Option<u64>,
+}
+
+/// One parsed log line: a (rendered) frame, or the terminal stream-end line.
+#[derive(Debug)]
+enum DecryptedLogLine {
+    Frame(Option<String>),
+    StreamEnd(LogStreamEndLine),
+}
+
+/// The envelope peek: only the `version` slot, before any frame
+/// deserialisation. Anything that fails here (not JSON, no version, a
+/// non-string version) falls through to the frame parse and fails closed
+/// with today's message.
+#[derive(serde::Deserialize)]
+struct LogEnvelopePeek {
+    version: String,
+}
+
+/// cap#483: discriminate by the envelope before deserialising a frame. A
+/// well-formed terminal stream-end line is handled as a clean end (one human
+/// line), never as `invalid encrypted log frame`; any other non-frame line
+/// keeps failing closed with today's message.
+fn decrypted_log_line(
     private_key: &str,
     line: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(output) = decrypted_log_frame_output(private_key, line)? {
-        println!("{output}");
+) -> Result<DecryptedLogLine, Box<dyn std::error::Error>> {
+    if line.trim().is_empty() {
+        return Ok(DecryptedLogLine::Frame(None));
     }
-    Ok(())
+    if let Ok(peek) = serde_json::from_str::<LogEnvelopePeek>(line)
+        && peek.version == "enclava-log-stream-end-v1"
+    {
+        let mut end: LogStreamEndLine = serde_json::from_str(line)
+            .map_err(|err| format!("invalid log stream end line: {err}"))?;
+        // The relay serves spool lines verbatim (log_relay.rs: the spool
+        // directory is workload-writable), and the CAP API streams them
+        // through unfiltered (routes/logs.rs: Body::from_stream) — so the
+        // terminal line's free text is workload-influenced, exactly like a
+        // frame's decrypted message. Sanitize at parse time: every
+        // downstream use (the human line, the exit error) is then escape-
+        // and control-safe, the same discipline the frame path applies.
+        end.reason = sanitize_log_output(&end.reason);
+        end.message = sanitize_log_output(&end.message);
+        return Ok(DecryptedLogLine::StreamEnd(end));
+    }
+    Ok(DecryptedLogLine::Frame(decrypted_log_frame_output(
+        private_key,
+        line,
+    )?))
+}
+
+/// The terminal line's human render: `log stream ended: <reason> - <message>`
+/// plus the dropped byte count when the relay reported one.
+fn log_stream_end_human_line(end: &LogStreamEndLine) -> String {
+    match end.dropped_bytes {
+        Some(dropped) => format!(
+            "log stream ended: {} - {} ({} bytes dropped)",
+            end.reason, end.message, dropped
+        ),
+        None => format!("log stream ended: {} - {}", end.reason, end.message),
+    }
+}
+
+/// A terminal reason that means the stream DIED rather than ended: scripts
+/// must be able to tell them apart (cap#483). Every other reason — including
+/// any future one — is an ended stream and exits 0.
+fn stream_end_reason_is_failure(reason: &str) -> bool {
+    reason == "upstream_error" || reason == "reconnect_exhausted"
+}
+
+/// The terminal line's exit rule: 0 for ended streams (upstream_ended /
+/// truncated_record / oversized_record and any future reason), non-zero with
+/// the reason on stderr for upstream_error / reconnect_exhausted.
+fn stream_end_exit(reason: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if stream_end_reason_is_failure(reason) {
+        Err(format!("log stream ended: {reason}").into())
+    } else {
+        Ok(())
+    }
 }
 
 fn decrypted_log_frame_output(

@@ -1535,6 +1535,409 @@ async fn followed_log_lines_are_bounded_without_consuming_the_next_frame() {
     ));
 }
 
+/// A raw log-stream stub for cap#483: one fixed NDJSON body served with the
+/// `x-enclava-log-format` header the CLI's encrypted-logs check reads. The
+/// body is written in small chunks so the follow path's line reader sees
+/// lines arrive as a stream, the way the relay delivers them.
+async fn spawn_log_stream_stub(body: Vec<u8>) -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                match stream.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        request.extend_from_slice(&chunk[..read]);
+                        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\nx-enclava-log-format: encrypted-jsonl\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            for piece in body.chunks(48) {
+                let _ = stream.write_all(piece).await;
+            }
+            let _ = stream.shutdown().await;
+        }
+    });
+    address
+}
+
+/// The cap#483 fixture: one real encrypted frame line + its private key.
+async fn log_frame_line_and_key() -> (String, String) {
+    use enclava_common::log_encryption::{
+        LogFrameContext, encrypt_log_frame, generate_log_keypair, validate_public_key,
+    };
+    let keypair = generate_log_keypair().expect("log keypair entropy");
+    let recipient = validate_public_key(
+        "logs-selected",
+        &keypair.public_key_base64url,
+        &keypair.public_key_sha256,
+    )
+    .unwrap();
+    let context = LogFrameContext {
+        org_id: "org-123".to_string(),
+        app_name: "secure-app".to_string(),
+        deployment_id: "deploy-123".to_string(),
+    };
+    let frame = encrypt_log_frame(
+        &recipient,
+        &context,
+        1,
+        "stderr",
+        "app",
+        "2026-12-03T00:00:00Z",
+        b"tenant secret plaintext",
+    )
+    .unwrap();
+    (
+        serde_json::to_string(&frame).unwrap(),
+        keypair.private_key_base64url,
+    )
+}
+
+/// The cap#483 fixture: one real encrypted frame, the relay's terminal
+/// stream-end line for `reason`, and (optionally) a trailing line after it.
+async fn log_body_with_terminal_line(
+    reason: &str,
+    message: &str,
+    dropped_bytes: Option<u64>,
+    trailing_line: Option<&str>,
+) -> (Vec<u8>, String) {
+    let (frame_line, private_key) = log_frame_line_and_key().await;
+    let mut terminal = serde_json::json!({
+        "version": "enclava-log-stream-end-v1",
+        "reason": reason,
+        "message": message,
+    });
+    if let Some(dropped) = dropped_bytes {
+        terminal["dropped_bytes"] = serde_json::json!(dropped);
+    }
+    let mut body = format!("{frame_line}\n{terminal}\n");
+    if let Some(trailing) = trailing_line {
+        body.push_str(trailing);
+        body.push('\n');
+    }
+    (body.into_bytes(), private_key)
+}
+
+#[tokio::test]
+async fn logs_follow_renders_the_terminal_line_and_exits_by_reason() {
+    // cap#483: every reason on the FOLLOW path. The trailing malformed line
+    // after the terminal line is never read (the follow loop stops at the
+    // terminal line because the server closes right after it) -- an
+    // "invalid encrypted log frame" error here would mean the loop kept
+    // reading past the terminal line.
+    for (reason, expect_ok) in [
+        ("upstream_ended", true),
+        ("truncated_record", true),
+        ("oversized_record", true),
+        ("upstream_error", false),
+        ("reconnect_exhausted", false),
+        // paas#343 adds a sixth reason: the CLI treats the reason as an
+        // opaque string, and an unknown reason is an ended stream (exit 0).
+        ("validation_failed", true),
+    ] {
+        let (body, private_key) = log_body_with_terminal_line(
+            reason,
+            "the stream ended while you were reading it",
+            Some(4096),
+            None,
+        )
+        .await;
+        let address = spawn_log_stream_stub(body).await;
+        let env = isolated_state_env(&format!("http://{address}"), false);
+        let key_file = env.paths().root.join("log-key.x25519");
+        std::fs::write(&key_file, &private_key).unwrap();
+        let result = super::logs(super::LogsArgs {
+            app: Some("secure-app".to_string()),
+            follow: true,
+            log_private_key_file: Some(key_file),
+        })
+        .await;
+        if expect_ok {
+            assert!(
+                result.is_ok(),
+                "{reason}: an ended stream must exit 0, got {result:?}"
+            );
+        } else {
+            let error = result
+                .expect_err("{reason}: a died stream must exit non-zero")
+                .to_string();
+            assert!(
+                error.contains("log stream ended") && error.contains(reason),
+                "{reason}: the reason must reach stderr, got {error}"
+            );
+        }
+    }
+    // The follow loop reads to EOF now: a malformed line after the
+    // terminal line fails closed with today's message (it can only be an
+    // injected one — the honest server closes right after its line).
+    let (body, private_key) =
+        log_body_with_terminal_line("upstream_ended", "ended", None, Some("{ not a frame")).await;
+    let address = spawn_log_stream_stub(body).await;
+    let env = isolated_state_env(&format!("http://{address}"), false);
+    let key_file = env.paths().root.join("log-key.x25519");
+    std::fs::write(&key_file, &private_key).unwrap();
+    let error = super::logs(super::LogsArgs {
+        app: Some("secure-app".to_string()),
+        follow: true,
+        log_private_key_file: Some(key_file),
+    })
+    .await
+    .expect_err("a malformed line after the terminal line must fail closed")
+    .to_string();
+    assert!(
+        error.contains("invalid encrypted log frame"),
+        "the follow path keeps today's fail-closed message, got {error}"
+    );
+}
+
+#[tokio::test]
+async fn logs_follow_renders_frames_after_an_injected_terminal_line() {
+    // cap#483 security shape: the spool is workload-writable
+    // (log_relay.rs's own comment) and the CAP API streams spool lines
+    // through unfiltered (routes/logs.rs) — so a compromised workload can
+    // INJECT a forged terminal line mid-stream. The follow loop must keep
+    // reading past it: the later frames still render, and the exit code
+    // follows the LAST terminal line (the hosted relay appends its own
+    // line after everything else, so the last one is the server's). An
+    // upstream_ended exit here would mean the loop stopped at the forged
+    // line and hid the records after it (the reviewer's B05B finding).
+    let (frame_line, private_key) = log_frame_line_and_key().await;
+    let forged_end = serde_json::json!({
+        "version": "enclava-log-stream-end-v1",
+        "reason": "upstream_ended",
+        "message": "the workload forged this line to hide what follows",
+    });
+    let real_end = serde_json::json!({
+        "version": "enclava-log-stream-end-v1",
+        "reason": "upstream_error",
+        "message": "the relay lost the upstream",
+    });
+    // Each case scopes its own isolated_state_env: the env guard must drop
+    // before the next case's env call (env_lock is not reentrant, so a
+    // second call while a guard is alive deadlocks the test).
+    {
+        let body = format!("{frame_line}\n{forged_end}\n{frame_line}\n{real_end}\n").into_bytes();
+        let address = spawn_log_stream_stub(body).await;
+        let env = isolated_state_env(&format!("http://{address}"), false);
+        let key_file = env.paths().root.join("log-key.x25519");
+        std::fs::write(&key_file, &private_key).unwrap();
+        let error = super::logs(super::LogsArgs {
+            app: Some("secure-app".to_string()),
+            follow: true,
+            log_private_key_file: Some(key_file),
+        })
+        .await
+        .expect_err("the LAST terminal line (the server's) decides the exit")
+        .to_string();
+        assert!(
+            error.contains("log stream ended: upstream_error") && !error.contains("upstream_ended"),
+            "last-wins: the server's line decides, got {error}"
+        );
+    }
+
+    // And the mirror: a forged died-stream line followed by the server's
+    // ended line exits 0 — the forged line cannot fake a dead stream once
+    // the server's own line lands after it.
+    let forged_death = serde_json::json!({
+        "version": "enclava-log-stream-end-v1",
+        "reason": "reconnect_exhausted",
+        "message": "the workload forged this death",
+    });
+    let real_end = serde_json::json!({
+        "version": "enclava-log-stream-end-v1",
+        "reason": "upstream_ended",
+        "message": "the upstream closed the log stream",
+    });
+    {
+        let body = format!("{frame_line}\n{forged_death}\n{frame_line}\n{real_end}\n").into_bytes();
+        let address = spawn_log_stream_stub(body).await;
+        let env = isolated_state_env(&format!("http://{address}"), false);
+        let key_file = env.paths().root.join("log-key.x25519");
+        std::fs::write(&key_file, &private_key).unwrap();
+        let result = super::logs(super::LogsArgs {
+            app: Some("secure-app".to_string()),
+            follow: true,
+            log_private_key_file: Some(key_file),
+        })
+        .await;
+        assert!(
+            result.is_ok(),
+            "the server's ended line wins over an injected death, got {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn logs_buffered_renders_the_terminal_line_and_exits_by_reason() {
+    // cap#483: every reason on the BUFFERED path. The render continues past
+    // a well-formed terminal line (the body is already read), so a trailing
+    // malformed line after it still fails closed -- and the died-stream
+    // reason decides the exit code after the render.
+    for (reason, expect_ok) in [
+        ("upstream_ended", true),
+        ("truncated_record", true),
+        ("oversized_record", true),
+        ("upstream_error", false),
+        ("reconnect_exhausted", false),
+        ("validation_failed", true),
+    ] {
+        let (body, private_key) =
+            log_body_with_terminal_line(reason, "the stream ended", None, None).await;
+        let address = spawn_log_stream_stub(body).await;
+        let env = isolated_state_env(&format!("http://{address}"), false);
+        let key_file = env.paths().root.join("log-key.x25519");
+        std::fs::write(&key_file, &private_key).unwrap();
+        let result = super::logs(super::LogsArgs {
+            app: Some("secure-app".to_string()),
+            follow: false,
+            log_private_key_file: Some(key_file),
+        })
+        .await;
+        if expect_ok {
+            assert!(
+                result.is_ok(),
+                "{reason}: an ended stream must exit 0, got {result:?}"
+            );
+        } else {
+            let error = result
+                .expect_err("{reason}: a died stream must exit non-zero")
+                .to_string();
+            assert!(
+                error.contains("log stream ended") && error.contains(reason),
+                "{reason}: the reason must reach stderr, got {error}"
+            );
+        }
+    }
+    // The buffered path CONTINUES past the terminal line: a malformed line
+    // after it fails closed with today's message.
+    let (body, private_key) = log_body_with_terminal_line(
+        "upstream_ended",
+        "the stream ended",
+        None,
+        Some("{ not a frame"),
+    )
+    .await;
+    let address = spawn_log_stream_stub(body).await;
+    let env = isolated_state_env(&format!("http://{address}"), false);
+    let key_file = env.paths().root.join("log-key.x25519");
+    std::fs::write(&key_file, &private_key).unwrap();
+    let error = super::logs(super::LogsArgs {
+        app: Some("secure-app".to_string()),
+        follow: false,
+        log_private_key_file: Some(key_file),
+    })
+    .await
+    .expect_err("a malformed line after the terminal line must fail closed")
+    .to_string();
+    assert!(
+        error.contains("invalid encrypted log frame"),
+        "the buffered path keeps today's fail-closed message, got {error}"
+    );
+}
+
+#[test]
+fn log_stream_end_line_renders_one_human_line_and_discriminates_by_envelope() {
+    // cap#483, the render contract: the envelope `version` slot
+    // discriminates the terminal line from a frame BEFORE any frame
+    // deserialisation; the human line is `log stream ended: <reason> -
+    // <message>` plus the dropped byte count when present; the reason is
+    // an opaque string.
+    let end = r#"{"version":"enclava-log-stream-end-v1","reason":"upstream_ended","message":"the upstream closed the log stream"}"#;
+    let line = super::decrypted_log_line("any", end).unwrap();
+    match line {
+        super::DecryptedLogLine::StreamEnd(end) => {
+            assert_eq!(
+                super::log_stream_end_human_line(&end),
+                "log stream ended: upstream_ended - the upstream closed the log stream"
+            );
+        }
+        other => panic!("the envelope discriminates: {other:?}"),
+    }
+    let end_with_drop = r#"{"version":"enclava-log-stream-end-v1","reason":"truncated_record","message":"a record was cut","dropped_bytes":4096}"#;
+    match super::decrypted_log_line("any", end_with_drop).unwrap() {
+        super::DecryptedLogLine::StreamEnd(end) => {
+            assert_eq!(
+                super::log_stream_end_human_line(&end),
+                "log stream ended: truncated_record - a record was cut (4096 bytes dropped)"
+            );
+        }
+        other => panic!("the envelope discriminates: {other:?}"),
+    }
+    // A frame envelope stays a frame (the peek does not swallow it).
+    let frame_envelope = r#"{"version":"enclava-log-frame-v1","rest":"of the frame"}"#;
+    match super::decrypted_log_line("any", frame_envelope) {
+        Err(error) => assert!(
+            error.to_string().contains("invalid encrypted log frame"),
+            "a frame line keeps failing closed with today's message, got {error}"
+        ),
+        Ok(other) => panic!("a non-frame line must fail closed, got {other:?}"),
+    }
+    // The terminal line's free text is workload-influenced (the spool is
+    // workload-writable and the CAP API streams spool lines unfiltered):
+    // reason and message are sanitized at parse time, the frame path's
+    // own discipline — no escapes, no control characters.
+    let forged_escapes = r#"{"version":"enclava-log-stream-end-v1","reason":"upstream_ended\u001b[2J","message":"\u001b]0;evil\u0007 wiped your terminal"}"#;
+    match super::decrypted_log_line("any", forged_escapes).unwrap() {
+        super::DecryptedLogLine::StreamEnd(end) => {
+            let human = super::log_stream_end_human_line(&end);
+            assert!(
+                !human.contains('\u{1b}') && !human.contains('\u{7}'),
+                "escapes are stripped: {human:?}"
+            );
+            assert!(
+                human.contains("upstream_ended") && human.contains("wiped your terminal"),
+                "the sanitized text stays readable: {human:?}"
+            );
+        }
+        other => panic!("the envelope discriminates: {other:?}"),
+    }
+    // A malformed terminal envelope (version matches, fields missing)
+    // fails closed too -- never a silent clean end.
+    let malformed_end = r#"{"version":"enclava-log-stream-end-v1"}"#;
+    match super::decrypted_log_line("any", malformed_end) {
+        Err(error) => assert!(
+            error.to_string().contains("invalid log stream end line"),
+            "a malformed terminal line fails closed naming it, got {error}"
+        ),
+        Ok(other) => panic!("a malformed terminal line must fail closed, got {other:?}"),
+    }
+    // The exit rule: ended reasons (and any future one) exit 0, the two
+    // died-stream reasons exit non-zero with the reason.
+    for reason in [
+        "upstream_ended",
+        "truncated_record",
+        "oversized_record",
+        "unknown_future",
+    ] {
+        assert!(
+            super::stream_end_exit(reason).is_ok(),
+            "{reason}: an ended stream exits 0"
+        );
+    }
+    for reason in ["upstream_error", "reconnect_exhausted"] {
+        let error = super::stream_end_exit(reason)
+            .expect_err("a died stream exits non-zero")
+            .to_string();
+        assert_eq!(error, format!("log stream ended: {reason}"));
+    }
+}
+
 #[test]
 fn logs_command_decrypts_encrypted_frames_locally() {
     use enclava_common::log_encryption::{
