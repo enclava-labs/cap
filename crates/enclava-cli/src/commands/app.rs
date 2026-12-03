@@ -3564,12 +3564,21 @@ fn decrypted_log_line(
 /// The terminal line's human render: `log stream ended: <reason> - <message>`
 /// plus the dropped byte count when the relay reported one.
 fn log_stream_end_human_line(end: &LogStreamEndLine) -> String {
+    // cap#498 QA F1: `sanitize_log_output` deliberately keeps newlines (a
+    // frame's decrypted message may contain them), so a forged terminal
+    // line can carry an embedded newline in its free-text fields. The
+    // terminal line is the CLI's own diagnostic and must render as exactly
+    // ONE output line on both the follow and the buffered path — both
+    // render through this one function — so the two rendered fields are
+    // newline-replaced here. The exit code stays keyed on the sanitized
+    // `reason` alone, unchanged.
+    let reason = end.reason.replace('\n', " ");
+    let message = end.message.replace('\n', " ");
     match end.dropped_bytes {
-        Some(dropped) => format!(
-            "log stream ended: {} - {} ({} bytes dropped)",
-            end.reason, end.message, dropped
-        ),
-        None => format!("log stream ended: {} - {}", end.reason, end.message),
+        Some(dropped) => {
+            format!("log stream ended: {reason} - {message} ({dropped} bytes dropped)")
+        }
+        None => format!("log stream ended: {reason} - {message}"),
     }
 }
 
