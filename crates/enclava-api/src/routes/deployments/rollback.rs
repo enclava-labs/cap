@@ -122,6 +122,20 @@ pub async fn rollback(
     Path(app_name): Path<String>,
     Json(body): Json<RollbackRequest>,
 ) -> Result<(StatusCode, Json<RollbackResponse>), (StatusCode, Json<serde_json::Value>)> {
+    rollback_with_operation_id(auth, state, app_name, body, None).await
+}
+
+/// The rollback flow with an explicit operation id: the public route passes
+/// `None` (no idempotency lease is in scope), the internal rollback route
+/// passes its lease's operation id so the signing-refusal WARN can name the
+/// receipt a masked 5xx becomes (the third lease-holding sibling, #449).
+pub(crate) async fn rollback_with_operation_id(
+    auth: AuthContext,
+    state: AppState,
+    app_name: String,
+    body: RollbackRequest,
+    operation_id: Option<&str>,
+) -> Result<(StatusCode, Json<RollbackResponse>), (StatusCode, Json<serde_json::Value>)> {
     scopes::require_app_write(&auth)?;
     crate::routes::apps::ensure_management_write_allowed(&state, &auth).await?;
 
@@ -244,13 +258,13 @@ pub async fn rollback(
                 descriptor_core_hash,
             )
             .await
-            .map_err(|e| signing_error_response(e, None))?
+            .map_err(|e| signing_error_response(e, operation_id))?
             .ok_or_else(|| {
                 signing_error_response(
                     crate::signing_service::SigningServiceError::Mismatch(
                         "stored artifact binding".into(),
                     ),
-                    None,
+                    operation_id,
                 )
             })?,
         ),
@@ -260,7 +274,7 @@ pub async fn rollback(
                 crate::signing_service::SigningServiceError::Mismatch(
                     "stored artifact binding".into(),
                 ),
-                None,
+                operation_id,
             ));
         }
     };
@@ -273,7 +287,7 @@ pub async fn rollback(
             crate::signing_service::SigningServiceError::Mismatch(
                 "stored descriptor identity".into(),
             ),
-            None,
+            operation_id,
         ));
     }
 
@@ -491,17 +505,17 @@ pub async fn rollback(
                     &state,
                     &target_resources.memory_limit,
                 )
-                .map_err(|e| signing_error_response(e, None))?,
+                .map_err(|e| signing_error_response(e, operation_id))?,
             )
             .await
-            .map_err(|e| signing_error_response(e, None))?;
+            .map_err(|e| signing_error_response(e, operation_id))?;
         let signed_profile =
             super::signed_descriptor_profile(&artifacts.descriptor).ok_or_else(|| {
                 signing_error_response(
                     crate::signing_service::SigningServiceError::Mismatch(
                         "workload_security_profile".to_string(),
                     ),
-                    None,
+                    operation_id,
                 )
             })?;
         if signed_profile != target_profile {
@@ -509,7 +523,7 @@ pub async fn rollback(
                 crate::signing_service::SigningServiceError::Mismatch(
                     "workload_security_profile".to_string(),
                 ),
-                None,
+                operation_id,
             ));
         }
         // #424 admission: a group-bearing signed target is refused before
@@ -701,7 +715,7 @@ pub async fn rollback(
                         crate::signing_service::SigningServiceError::Mismatch(
                             "agent_policy_sha256".to_string(),
                         ),
-                        None,
+                        operation_id,
                     )
                 })?
                 .try_into()
@@ -710,7 +724,7 @@ pub async fn rollback(
                         crate::signing_service::SigningServiceError::Mismatch(
                             "agent_policy_sha256".to_string(),
                         ),
-                        None,
+                        operation_id,
                     )
                 })?;
         app_spec.generated_agent_policy = Some(enclava_engine::types::GeneratedAgentPolicy {
@@ -727,7 +741,7 @@ pub async fn rollback(
         // without it; a legacy match pins the app to the legacy byte layout.
         artifacts
             .validate_and_pin_cc_init_data_render(&mut app_spec)
-            .map_err(|e| signing_error_response(e, None))?;
+            .map_err(|e| signing_error_response(e, operation_id))?;
     }
     crate::deployment_jobs::insert_ready_job(
         &mut tx,
