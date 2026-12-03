@@ -42,7 +42,12 @@ rules:
 - apiGroups: ["apps"]
   resources: ["daemonsets"]
   resourceNames: ["haproxy-tenant"]
-  verbs: ["get", "update"]
+  # `update` is kept for the rollback window: an image-only rollback to a
+  # pre-patch CAP leaves the old binary PUTting (update) the DaemonSet, and
+  # dropping the verb would break its route writes. It may be removed once
+  # operators no longer support rollback to a pre-patch image (see
+  # DEPLOYMENT.md's TENANT_HAPROXY_DAEMONSET note).
+  verbs: ["get", "update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

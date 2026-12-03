@@ -2083,7 +2083,15 @@ pub(crate) async fn delete_app_before(
                 return Err((
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(serde_json::json!({
-                        "error": "live workload publication could not be verified; retry deletion. abandon_teardown skips this check and selects teardown authority without a classified live spec"
+                        // The sibling code is the machine-readable half of
+                        // this refusal: the PaaS sanitizer forwards
+                        // code-shaped tokens and collapses the free-text
+                        // sentence, so the CLI (and pieces ii/iii of the
+                        // silent-destroy fix) can key on the code. Valued
+                        // from the refusal's own DeployError variant, never
+                        // retyped.
+                        "error": "live workload publication could not be verified; retry deletion. abandon_teardown skips this check and selects teardown authority without a classified live spec",
+                        "code": crate::deploy::DeployError::PublicationUnclassified.public_code(),
                     })),
                 ));
             }

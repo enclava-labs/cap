@@ -7513,6 +7513,15 @@ pub(crate) struct PublicationRecoveryDeployment {
     /// generation that did it. The deployment-id label is their proof.
     pub provenance_incomplete: bool,
     pub published: bool,
+    /// Whether the deployment's apply reached the StatefulSet step at all
+    /// (`apply_committed_at`, `sts_apply_started_at`, or `observing_since`
+    /// is set). A NEGATIVE witness only: a row that never entered cannot
+    /// have written the live object, so it cannot compete with a recorded
+    /// writer. It never selects a deployment — an entered row is not proof
+    /// of a write (the apply may have failed after entering), so the
+    /// positive direction stays unused and the fail-closed answers do not
+    /// relax.
+    pub entered_statefulset: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -7568,6 +7577,39 @@ fn hashes_disagree(live: &LiveWorkloadPublication, row: &PublicationRecoveryDepl
     }
 }
 
+/// cap destroy-classifier (piece i of the silent-destroy fix): whether the
+/// label row is admissible as the live object's RECORDED writer even when
+/// other signals would stay ambiguous. The triple guard, all three required:
+///
+/// (i) the label row is published — its spec is the recorded writer, so
+///     its own outcome is AlreadyRecorded, never a stamp of new authority;
+/// (ii) the label's manifest hash does not disagree with the live object —
+///     a missing hash on either side counts as not-disagreeing, exactly as
+///     `hashes_disagree` reads today (a label with no recorded hash cannot
+///     be excluded by one, and the live object may legitimately lack the
+///     annotation);
+/// (iii) every OTHER unpublished row of the app never entered the
+///     StatefulSet step — one helper over the full deployments slice, not
+///     just the rows claiming the live generation: a row that never
+///     entered cannot have written, so no unpublished row can compete with
+///     the label, and a row that DID enter keeps the ambiguous answer.
+///
+/// The override fires only where the decision would otherwise answer
+/// Ambiguous; every NotWritten / Stamp / AlreadyRecorded answer and every
+/// hash disagreement is untouched.
+fn label_override_applies(
+    live: &LiveWorkloadPublication,
+    label: &PublicationRecoveryDeployment,
+    deployments: &[PublicationRecoveryDeployment],
+) -> bool {
+    label.published
+        && !hashes_disagree(live, label)
+        && deployments
+            .iter()
+            .filter(|row| row.id != label.id && !row.published)
+            .all(|row| !row.entered_statefulset)
+}
+
 /// Decide which deployment, if any, the live StatefulSet proves was written.
 ///
 /// `apply_committed_at` and `manifest_hash` are stored before
@@ -7590,6 +7632,15 @@ pub(crate) fn decide_workload_publication_recovery(
                 .filter(|row| row.fence_generations.contains(&generation));
             let first = matches.next();
             if matches.next().is_some() {
+                // Two rows claim the live generation. The label row is
+                // still admissible as the recorded writer when the triple
+                // guard holds: the claiming rows are unpublished and never
+                // entered, so neither can be the live object's writer.
+                if let Some(label) = label_owner
+                    && label_override_applies(live, label, deployments)
+                {
+                    return PublicationRecoveryDecision::AlreadyRecorded;
+                }
                 return PublicationRecoveryDecision::Ambiguous;
             }
             first
@@ -7600,12 +7651,26 @@ pub(crate) fn decide_workload_publication_recovery(
     if let Some(label) = label_owner {
         if let Some(generation) = generation_owner {
             if generation.id != label.id {
+                // Label and generation name different deployments. The
+                // named generation's row is unpublished and never entered
+                // (the triple guard), so it cannot be the writer the live
+                // object's label already names: the label's own outcome
+                // stands.
+                if label_override_applies(live, label, deployments) {
+                    return PublicationRecoveryDecision::AlreadyRecorded;
+                }
                 return PublicationRecoveryDecision::Ambiguous;
             }
         } else if let Some(generation) = live.mutation_generation {
             let fenced = label.fence_generations.contains(&generation);
             let historical = label.provenance_incomplete || label.fence_generations.is_empty();
             if !fenced && !historical {
+                // The live generation is not the label's and the label has
+                // fence provenance. The row that claims it cannot have
+                // written (the triple guard), so the label stands.
+                if label_override_applies(live, label, deployments) {
+                    return PublicationRecoveryDecision::AlreadyRecorded;
+                }
                 return PublicationRecoveryDecision::Ambiguous;
             }
         }
@@ -7664,6 +7729,7 @@ impl PublicationRecoveryRow {
             fence_generations: self.namespace_fence_generations.clone().unwrap_or_default(),
             provenance_incomplete: self.namespace_fence_provenance_incomplete,
             published: self.published,
+            entered_statefulset: self.entered_statefulset,
         }
     }
 }

@@ -5516,11 +5516,14 @@ pub async fn rollback_paas_app(
     };
     let result: Result<IdempotencyResponse, InternalRouteError> = async {
         let parsed = parse_internal_body(body)?;
-        let (status, Json(response)) = crate::routes::deployments::rollback(
+        // The lease's operation id flows onto the signing-refusal WARN so a
+        // masked 5xx can be matched to its receipt (cap#449's third sibling).
+        let (status, Json(response)) = crate::routes::deployments::rollback_with_operation_id(
             auth,
-            State(state.clone()),
-            Path(app_name),
-            Json(parsed),
+            state.clone(),
+            app_name,
+            parsed,
+            Some(&idempotency.operation_id().to_string()),
         )
         .await?;
         Ok((status, to_value(response)?))
