@@ -159,6 +159,7 @@ fn test_deployment_context() -> DeploymentContextResponse {
         current_platform_release_id: None,
         platform_release_envelope: None,
         log_spool_state_bind_supported: false,
+        cc_init_data_contract_version: None,
         pod_supplemental_groups_supported: false,
     }
 }
@@ -229,6 +230,7 @@ fn deployment_context_platform_release_is_verified_and_selected() {
         current_platform_release_id: Some(expected_release_id.clone()),
         platform_release_envelope: Some(envelope),
         log_spool_state_bind_supported: false,
+        cc_init_data_contract_version: None,
         pod_supplemental_groups_supported: false,
     };
 
@@ -256,6 +258,7 @@ fn deployment_context_platform_release_tampering_fails_closed() {
         current_platform_release_id: Some(envelope.payload.platform_release_version.clone()),
         platform_release_envelope: Some(envelope),
         log_spool_state_bind_supported: false,
+        cc_init_data_contract_version: None,
         pod_supplemental_groups_supported: false,
     };
 
@@ -269,6 +272,58 @@ fn deployment_context_platform_release_tampering_fails_closed() {
     assert!(
         err.contains("invalid platform_release_envelope"),
         "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn cc_hash_refuses_published_engine_contract_skew_with_a_named_remedy() {
+    let mut context = test_deployment_context();
+    context.cc_init_data_contract_version = Some(cc_init_data::CC_INIT_DATA_CONTRACT_VERSION + 1);
+    let err = confidential_app_for_cc_hash(
+        &test_app_response(),
+        &test_app_config(),
+        ConfidentialAppForCcHash {
+            pod_supplemental_groups: None,
+            image: enclava_common::image::ImageRef::parse(
+                "ghcr.io/acme/demo@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            )
+            .unwrap(),
+            deployment_id: uuid::Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap(),
+            release: &test_release(),
+            workload_artifact_binding: WorkloadArtifactBinding {
+                descriptor_core_hash: [1; 32],
+                descriptor_signing_pubkey: [2; 32],
+                org_keyring_fingerprint: [3; 32],
+                omit_log_encryption_claim: false,
+                legacy_collapsed_trustee_key: false,
+                omit_luks2_header_seal_claim: false,
+                omit_log_spool_bind_claim: false,
+            },
+            generated_agent_policy: GeneratedAgentPolicy {
+                policy_text: "package agent_policy\n".to_string(),
+                policy_sha256: Sha256::digest(b"package agent_policy\n").into(),
+                genpolicy_version_pin: "test-genpolicy".to_string(),
+            },
+            deployment_context: context,
+            unlock_mode: "password",
+            tenant_id: "org".to_string(),
+            tenant_instance_identity_hash: [4; 32],
+            bootstrap_owner_pubkey_hash: "33".repeat(32),
+            workload_security_profile: WorkloadSecurityProfile::Restricted,
+            log_encryption: None,
+        },
+    )
+    .expect_err("a published contract ahead of this CLI must refuse before hashing");
+    let err = err.to_string();
+    assert!(err.contains("engine-contract skew"), "{err}");
+    assert!(err.contains("this CLI is older than the platform"), "{err}");
+    assert!(
+        err.contains("upgrade this CLI from a trusted source"),
+        "{err}"
+    );
+    assert!(
+        err.contains(&cc_init_data::CC_INIT_DATA_CONTRACT_VERSION.to_string()),
+        "{err}"
     );
 }
 
@@ -300,7 +355,12 @@ fn signed_cc_hash_app_uses_local_artifact_urls_like_live_apply() {
                     policy_sha256: Sha256::digest(b"package agent_policy\n").into(),
                     genpolicy_version_pin: "test-genpolicy".to_string(),
                 },
-                deployment_context: test_deployment_context(),
+                deployment_context: {
+                    let mut context = test_deployment_context();
+                    context.cc_init_data_contract_version =
+                        Some(cc_init_data::CC_INIT_DATA_CONTRACT_VERSION);
+                    context
+                },
                 unlock_mode: "password",
                 tenant_id: "org".to_string(),
                 tenant_instance_identity_hash: [4; 32],
@@ -347,6 +407,7 @@ fn signed_cc_hash_app_uses_api_deployment_context_without_env_exports() {
         current_platform_release_id: None,
         platform_release_envelope: None,
         log_spool_state_bind_supported: false,
+        cc_init_data_contract_version: None,
         pod_supplemental_groups_supported: false,
     };
 
@@ -528,6 +589,7 @@ fn status_projects_ready_frp_stable_ssh_endpoint() {
         domain: "demo.example".to_string(),
         last_deployed: None,
         tee_error: None,
+        failed_step: None,
         observation: None,
         deployment: None,
     };
@@ -726,6 +788,118 @@ fn lost_destroy_hint_only_claims_the_app_exists_when_the_server_said_so() {
 }
 
 #[test]
+fn destroy_failure_hint_covers_teardown_live_pod_refusals() {
+    // One block per #375 arm: each 502 answers with the bare code (no
+    // reason, no message), so the hint is the only operator prose the
+    // CLI offers for these refusals.
+    let unavailable = destroy_failure_hint(
+        Some("app_delete_teardown_live_pod_unavailable"),
+        "",
+        "shell",
+    )
+    .expect("the unavailable live-pod refusal gets operator prose");
+    assert!(
+        unavailable.contains("refused before any teardown")
+            && unavailable.contains("retry destroy"),
+        "got: {unavailable}"
+    );
+    assert!(
+        unavailable.contains("the cause class is on the cap-api log"),
+        "got: {unavailable}"
+    );
+    assert!(
+        unavailable.contains("contact the operator"),
+        "got: {unavailable}"
+    );
+    assert!(
+        unavailable.contains("--abandon-teardown"),
+        "got: {unavailable}"
+    );
+
+    let unnamed = destroy_failure_hint(Some("app_delete_teardown_live_pod_unnamed"), "", "shell")
+        .expect("the unnamed live-pod refusal gets operator prose");
+    assert!(
+        unnamed.contains("refused to guess") && unnamed.contains("publication"),
+        "got: {unnamed}"
+    );
+    assert!(unnamed.contains("retry destroy"), "got: {unnamed}");
+    assert!(unnamed.contains("contact the operator"), "got: {unnamed}");
+    assert!(unnamed.contains("--abandon-teardown"), "got: {unnamed}");
+
+    let uncovered =
+        destroy_failure_hint(Some("app_delete_teardown_live_pod_uncovered"), "", "shell")
+            .expect("the uncovered live-pod refusal gets operator prose");
+    assert!(
+        uncovered.contains("teardown unit") && uncovered.contains("publication"),
+        "got: {uncovered}"
+    );
+    assert!(uncovered.contains("retry destroy"), "got: {uncovered}");
+    assert!(
+        uncovered.contains("contact the operator"),
+        "got: {uncovered}"
+    );
+    assert!(uncovered.contains("--abandon-teardown"), "got: {uncovered}");
+
+    // The code set is closed: an unknown teardown_live_pod code still
+    // falls through to None instead of half-matching an arm.
+    let unknown = destroy_failure_hint(Some("app_delete_teardown_live_pod_collider"), "", "shell");
+    assert_eq!(unknown, None, "got: {unknown:?}");
+
+    // The override names the app (a bare destroy would resolve the app
+    // from local configuration and could pick a different one).
+    assert!(
+        unnamed.contains("enclava destroy --app shell --abandon-teardown"),
+        "got: {unnamed}"
+    );
+
+    // The authorization site's refusals carry the disposition marker, and
+    // the first site's (plus older servers) do not: the suffix appears
+    // only when the server sent it, on every code.
+    let restored = destroy_failure_hint(
+        Some("app_delete_teardown_live_pod_unavailable"),
+        "app_delete_teardown_live_pod_unavailable (app_restored)",
+        "shell",
+    )
+    .expect("restored disposition gets the suffix");
+    assert!(
+        restored.contains("restored to its previous state"),
+        "got: {restored}"
+    );
+    let kept = destroy_failure_hint(
+        Some("app_delete_teardown_live_pod_unnamed"),
+        "app_delete_teardown_live_pod_unnamed (app_kept_deleting)",
+        "shell",
+    )
+    .expect("kept-deleting disposition gets the suffix");
+    assert!(
+        kept.contains("remains in the deleting state"),
+        "got: {kept}"
+    );
+    // Uncovered guidance must not assume a pending publication: a retry
+    // is the fix in both the pending and the changed-pod shapes.
+    assert!(
+        uncovered.contains("records the new pin"),
+        "got: {uncovered}"
+    );
+
+    // Uncovered is produced only by the authorization probe, whose caller
+    // always appends the disposition (kbs.rs:2079 is its sole source; the
+    // pin probe never yields it) -- so the realistic fixture carries the
+    // marker, and the suffix must appear on the uncovered arm too.
+    let uncovered_restored = destroy_failure_hint(
+        Some("app_delete_teardown_live_pod_uncovered"),
+        "app_delete_teardown_live_pod_uncovered (app_restored)",
+        "shell",
+    )
+    .expect("the realistic uncovered refusal gets operator prose");
+    assert!(
+        uncovered_restored.contains("records the new pin")
+            && uncovered_restored.contains("restored to its previous state"),
+        "got: {uncovered_restored}"
+    );
+}
+
+#[test]
 fn destroy_failure_hint_covers_lane_conflicts_and_teardown_failures() {
     let busy = destroy_failure_hint(
         Some("app mutation already in progress"),
@@ -797,6 +971,80 @@ fn destroy_failure_hint_covers_lane_conflicts_and_teardown_failures() {
 }
 
 #[test]
+fn signer_deferred_hint_pins_the_committed_rotation_wording() {
+    // A deferred 409 that survives the client's bounded same-key retries
+    // means the identity change is already COMMITTED and only the KBS policy
+    // publication is pending. The hint must carry the load-bearing facts:
+    // committed-and-authoritative (in signed-policy mode the new signer
+    // takes effect at the next deploy, which must be signed by it),
+    // publication completes WITHOUT user action (next deploy / next CAP
+    // restart), and a re-run is a NEW rotation, not a publication retry — it
+    // replaces the current signer (rework of the original wording: a re-run
+    // was presented as the remedy).
+    let hint = signer_deferred_hint_for(Some("signer_rotation_publication_pending"));
+    assert!(hint.contains("IS COMMITTED"), "got: {hint}");
+    assert!(hint.contains("new signer is authoritative"), "got: {hint}");
+    assert!(hint.contains("must be signed by it"), "got: {hint}");
+    assert!(!hint.contains("is live"), "got: {hint}");
+    assert!(hint.contains("KBS policy publication"), "got: {hint}");
+    assert!(hint.contains("pending"), "got: {hint}");
+    assert!(hint.contains("next deploy"), "got: {hint}");
+    assert!(hint.contains("next CAP restart"), "got: {hint}");
+    assert!(hint.contains("no action is needed"), "got: {hint}");
+    assert!(hint.contains("NEW rotation"), "got: {hint}");
+    assert!(hint.contains("fresh confirmation token"), "got: {hint}");
+    assert!(hint.contains("replaces the current signer"), "got: {hint}");
+    assert!(
+        hint.contains("does not only retry publication"),
+        "got: {hint}"
+    );
+    assert!(!hint.contains("safe to re-run"), "got: {hint}");
+    assert!(!hint.contains("still settling"), "got: {hint}");
+
+    // A cause-less deferral (an older server that does not stamp the
+    // cause) keeps the committed wording: the publication checkpoint case
+    // is the deferral this contract was designed around.
+    let causeless = signer_deferred_hint_for(None);
+    assert_eq!(causeless, signer_deferred_hint());
+
+    // The preflight rejection carries the same deferred 409 but releases
+    // the lease as known-not-applied: NOTHING was committed, and the
+    // committed wording would be a lie (review follow-up on PR #437).
+    let rejected = signer_deferred_hint_for(Some("kbs_publication_not_configured"));
+    assert!(rejected.contains("NOT applied"), "got: {rejected}");
+    assert!(rejected.contains("not configured"), "got: {rejected}");
+    assert!(rejected.contains("previous signer"), "got: {rejected}");
+    assert!(
+        rejected.contains("no confirmation token was consumed"),
+        "got: {rejected}"
+    );
+    assert!(!rejected.contains("COMMITTED"), "got: {rejected}");
+}
+
+#[test]
+fn deferred_cause_of_reads_the_in_band_cause_from_the_composed_message() {
+    let with_cause = ApiError::Api {
+        status: 409,
+        code: Some("idempotency_request_in_progress".to_string()),
+        message: "idempotency_request_in_progress (cause: kbs_publication_not_configured) (retry after ~5s)".to_string(),
+        idempotency_disposition: Some("deferred".to_string()),
+    };
+    assert_eq!(
+        deferred_cause_of(&with_cause),
+        Some("kbs_publication_not_configured")
+    );
+
+    let without_cause = ApiError::Api {
+        status: 409,
+        code: Some("idempotency_request_in_progress".to_string()),
+        message: "idempotency_request_in_progress (retry after ~5s)".to_string(),
+        idempotency_disposition: Some("deferred".to_string()),
+    };
+    assert_eq!(deferred_cause_of(&without_cause), None);
+    assert_eq!(deferred_cause_of(&ApiError::NotAuthenticated), None);
+}
+
+#[test]
 fn destroy_removes_the_template_deploy_resume_file_for_that_name() {
     let dir = tempfile::tempdir().unwrap();
     let paths = CliPaths::from_root(dir.path().to_path_buf()).unwrap();
@@ -843,6 +1091,9 @@ fn destroy_removes_the_template_deploy_resume_file_for_that_name() {
         "deploy-1",
         &request,
         &enclava_cli::template_deploy_retry::NewTemplateDeployAttempt {
+            org_id: None,
+            deploy_high_water: None,
+            custom_domain: None,
             unlock_mode: "password".to_string(),
             paas_managed_config_keys: Vec::new(),
             customer_config_keys: Vec::new(),
@@ -859,6 +1110,9 @@ fn destroy_removes_the_template_deploy_resume_file_for_that_name() {
         "deploy-1",
         &request,
         &enclava_cli::template_deploy_retry::NewTemplateDeployAttempt {
+            org_id: None,
+            deploy_high_water: None,
+            custom_domain: None,
             unlock_mode: "password".to_string(),
             paas_managed_config_keys: Vec::new(),
             customer_config_keys: Vec::new(),
@@ -893,6 +1147,9 @@ fn destroy_removes_the_template_deploy_resume_file_for_that_name() {
         "deploy-1",
         &request,
         &enclava_cli::template_deploy_retry::NewTemplateDeployAttempt {
+            org_id: None,
+            deploy_high_water: None,
+            custom_domain: None,
             unlock_mode: "password".to_string(),
             paas_managed_config_keys: Vec::new(),
             customer_config_keys: Vec::new(),
@@ -965,6 +1222,52 @@ fn deployment_failure_message_includes_api_error_code_detail() {
     assert_eq!(
         template_deployment_failure_message(&deployment, "deploy-123"),
         "deployment deploy-123 failed: signed_policy_budget_exceeded"
+    );
+}
+
+#[test]
+fn deployment_failure_message_names_the_engine_contract_for_render_mismatch() {
+    // #377/#392: the durable apply job catches a signed-vs-rendered
+    // cc_init_data hash skew pre-claim and publishes the bare
+    // `signed_artifact_mismatch` code (the projection redacts anything
+    // else); the failure text must carry the skew family and the remedy.
+    let deployment = DeploymentEntry {
+        id: "deploy-123".to_string(),
+        status: "failed".to_string(),
+        image_digest: None,
+        reconciled_status: None,
+        error_message: Some("signed_artifact_mismatch".to_string()),
+        template_slug: None,
+        template_version: None,
+        template_expected: Default::default(),
+        created_at: "2026-07-03T15:48:25Z".to_string(),
+        completed_at: None,
+    };
+
+    let message = template_deployment_failure_message(&deployment, "deploy-123");
+    assert!(
+        message.starts_with("deployment deploy-123 failed: signed_artifact_mismatch"),
+        "{message}"
+    );
+    assert!(message.contains("cc_init_data contract"), "{message}");
+    assert!(
+        message.contains("upgrade this CLI from a trusted source"),
+        "{message}"
+    );
+    assert!(
+        message.contains("wait for the platform rollout"),
+        "{message}"
+    );
+
+    // Unknown strings still render unchanged — the remedy is keyed on the
+    // exact code, never on free-form text.
+    let other = DeploymentEntry {
+        error_message: Some("kbs_policy_error".to_string()),
+        ..deployment
+    };
+    assert_eq!(
+        template_deployment_failure_message(&other, "deploy-123"),
+        "deployment deploy-123 failed: kbs_policy_error"
     );
 }
 
@@ -1185,7 +1488,7 @@ fn logs_command_decrypts_encrypted_frames_locally() {
         LogFrameContext, encrypt_log_frame, generate_log_keypair, validate_public_key,
     };
 
-    let keypair = generate_log_keypair();
+    let keypair = generate_log_keypair().expect("log keypair entropy");
     let recipient = validate_public_key(
         "logs-selected",
         &keypair.public_key_base64url,
@@ -1322,7 +1625,7 @@ async fn generated_log_key_retry_reuses_matching_registered_key() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    let keypair = generate_log_keypair();
+    let keypair = generate_log_keypair().expect("log keypair entropy");
     let response_public_key = keypair.public_key_base64url.clone();
     let response_public_key_sha256 = keypair.public_key_sha256.clone();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1465,7 +1768,7 @@ async fn generated_log_key_retry_rejects_loose_private_key_permissions() {
     let paths = CliPaths::from_root(temp.path().join("cli")).unwrap();
     paths.ensure_dirs().unwrap();
     let private_key_file = temp.path().join("shell-logs.x25519");
-    let keypair = generate_log_keypair();
+    let keypair = generate_log_keypair().expect("log keypair entropy");
     super::write_private_log_key(&private_key_file, &keypair.private_key_base64url).unwrap();
     std::fs::set_permissions(&private_key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
     let api = ApiClient::new("http://127.0.0.1:1", Some("test-token".to_string()));
@@ -1490,9 +1793,16 @@ async fn generated_log_key_retry_rejects_loose_private_key_permissions() {
 }
 
 #[test]
-fn attested_locked_state_overrides_only_running_status() {
+fn attested_locked_state_overrides_running_and_partial_status() {
     assert_eq!(
         status_with_attested_tee_state("running", "locked"),
+        "locked"
+    );
+    // The platform observation of a locked guest is `partial` (its live probe
+    // cannot classify one) — the attested TEE state must still surface as
+    // `locked`, the owner-actionable word.
+    assert_eq!(
+        status_with_attested_tee_state("partial", "locked"),
         "locked"
     );
     assert_eq!(
@@ -1500,6 +1810,68 @@ fn attested_locked_state_overrides_only_running_status() {
         "creating"
     );
     assert_eq!(status_with_attested_tee_state("failed", "locked"), "failed");
+    // A locked TEE mid-deploy is expected, not a parked app.
+    assert_eq!(
+        status_with_attested_tee_state("deploying", "locked"),
+        "deploying"
+    );
+    // Freshness is a separate axis from lock state.
+    assert_eq!(
+        status_with_attested_tee_state("partial", "unlocked"),
+        "partial"
+    );
+}
+
+#[test]
+fn evidence_line_qualifies_only_the_locked_probe_gap() {
+    // A locked guest cannot answer the platform's live probe; the TEE state
+    // in the report came from the CLI's own attested read.
+    assert_eq!(
+        evidence_line("locked", "tee_unavailable"),
+        "tee_unavailable (platform probe inconclusive; the TEE state above is attested)"
+    );
+    // Every other observation reason prints verbatim.
+    assert_eq!(
+        evidence_line("locked", "pod_evidence_incomplete"),
+        "pod_evidence_incomplete"
+    );
+    assert_eq!(
+        evidence_line("partial", "tee_unavailable"),
+        "tee_unavailable"
+    );
+}
+
+#[test]
+fn status_json_names_the_unlock_action_for_locked() {
+    let state = StableSshEndpointState::NotStableTemplate;
+    let mut status = enclava_cli::api_types::AppStatus {
+        app_name: "demo".to_string(),
+        status: "locked".to_string(),
+        pod_phase: None,
+        tee_status: Some("locked".to_string()),
+        unlock_status: Some("locked".to_string()),
+        domain: "demo.example".to_string(),
+        last_deployed: None,
+        tee_error: None,
+        failed_step: None,
+        observation: None,
+        deployment: None,
+    };
+    let payload = status_json_payload(&status, &state, None, None).expect("serializes");
+    assert_eq!(payload["status"], "locked");
+    assert_eq!(
+        payload["next_actions"],
+        serde_json::json!(["enclava unlock --app demo"]),
+        "a locked app names the fix"
+    );
+
+    status.status = "running".to_string();
+    let payload = status_json_payload(&status, &state, None, None).expect("serializes");
+    assert_eq!(
+        payload["next_actions"],
+        serde_json::json!([]),
+        "the key is always present; nothing needs the owner"
+    );
 }
 
 #[test]
@@ -1511,6 +1883,48 @@ fn deploy_health_timeout_covers_generated_readiness_delay() {
         deploy_health_timeout >= generated_readiness_delay_with_jitter,
         "deploy health timeout must cover the 180s generated readiness delay plus rollout jitter"
     );
+}
+
+#[test]
+fn parse_config_inputs_refuses_reserved_keys_before_any_io() {
+    // cap#410 C4: the deploy --set path refuses reserved keys with the
+    // name in the message; an ordinary key still passes.
+    let err = parse_config_inputs(&["LD_PRELOAD=/tmp/evil.so".to_string()], &[]).unwrap_err();
+    assert!(err.to_string().contains("LD_PRELOAD"), "{err}");
+    assert!(err.to_string().contains("reserved"), "{err}");
+    assert!(!err.to_string().contains("/tmp/evil.so"), "{err}");
+    let ok = parse_config_inputs(&["FEATURE_FLAG=enabled".to_string()], &[]).unwrap();
+    assert_eq!(
+        ok,
+        vec![("FEATURE_FLAG".to_string(), "enabled".to_string())]
+    );
+}
+
+#[test]
+fn parse_config_inputs_reports_reserved_keys_over_earlier_io_failures() {
+    // Review 4729741722: a reserved key later in the list must be
+    // reported even when an earlier --set-file entry's path is missing.
+    let err = parse_config_inputs(
+        &[],
+        &[
+            "FEATURE_FLAG=/nonexistent/earlier".to_string(),
+            "CAP_IMAGE=/also/missing".to_string(),
+        ],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("CAP_IMAGE"), "{err}");
+    assert!(err.to_string().contains("reserved"), "{err}");
+}
+
+#[test]
+fn parse_config_inputs_refuses_reserved_keys_from_files_before_reading() {
+    // The --set-file key is validated before the file is opened: the
+    // sentinel path never exists, so reading it would fail with an IO
+    // error if the refusal did not come first.
+    let err =
+        parse_config_inputs(&[], &["ENCLAVA_SECRET=/nonexistent/path".to_string()]).unwrap_err();
+    assert!(err.to_string().contains("ENCLAVA_SECRET"), "{err}");
+    assert!(err.to_string().contains("reserved"), "{err}");
 }
 
 #[test]
@@ -1734,6 +2148,18 @@ pub(crate) async fn spawn_json_api_stub(
     respond: impl Fn(&str) -> (u16, serde_json::Value) + Send + Sync + 'static,
 ) -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_json_api(listener, requests, respond).await
+}
+
+/// Like [`spawn_json_api_stub`], but serves on a caller-bound listener so a
+/// test can pin the API origin to a profile-trusted port (the bundled dev
+/// release profile only trusts 127.0.0.1/localhost :3000 and :4000, so a
+/// random port would fail `release_profiles::bundled().for_api`).
+pub(crate) async fn serve_json_api(
+    listener: tokio::net::TcpListener,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    respond: impl Fn(&str) -> (u16, serde_json::Value) + Send + Sync + 'static,
+) -> std::net::SocketAddr {
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2163,6 +2589,7 @@ mod terminal_diagnostics {
             expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
                 [0x11; 48],
             ),
+            created_at: chrono::Utc::now(),
         }
     }
 
@@ -4145,6 +4572,7 @@ fn status_json_payload_carries_diagnostics_with_stable_shape() {
         domain: "demo.example".to_string(),
         last_deployed: None,
         tee_error: None,
+        failed_step: None,
         observation: None,
         deployment: None,
     };
@@ -4239,7 +4667,7 @@ fn bounded_tee_error_strips_controls_and_caps_length() {
 
 /// Isolated state with dev-JSON attestation enabled and any ambient
 /// TLS-bypass env scrubbed while the shared env lock is held.
-fn pinned_tee_env(api_url: &str) -> IsolatedStateEnv {
+pub(crate) fn pinned_tee_env(api_url: &str) -> IsolatedStateEnv {
     let env = isolated_state_env(api_url, false);
     enable_dev_json_attestation();
     unsafe {
@@ -4405,7 +4833,10 @@ async fn deploy_config_push_writes_nothing_when_attestation_fails() {
 }
 
 #[tokio::test]
-async fn deploy_unlock_attests_before_status_read_and_password_unlock() {
+async fn deploy_unlock_withholds_the_password_from_a_tee_it_cannot_bind_to_the_deployment() {
+    // Development JSON evidence proves the TLS channel but carries no SNP
+    // report, so there is no launch identity to bind to the signed
+    // deployment: the status read may happen, the password must not leave.
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let tee_events = events.clone();
     let unlocked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4437,6 +4868,23 @@ async fn deploy_unlock_attests_before_status_read_and_password_unlock() {
         },
     )
     .await;
+    // The platform relays the org's owner-signed keyring and no deployment.
+    let org_id = Uuid::new_v4();
+    let owner = enclava_cli::keys::UserSigningKey::generate(Uuid::new_v4());
+    let keyring = enclava_cli::keyring::sign_keyring(
+        &owner,
+        enclava_cli::keyring::single_member_keyring(
+            org_id,
+            1,
+            &owner,
+            enclava_cli::keyring::Role::Owner,
+            chrono::Utc::now(),
+        ),
+    );
+    let relayed_keyring = serde_json::json!({
+        "keyring_payload": keyring.keyring,
+        "signature": hex::encode(keyring.signature.to_bytes()),
+    });
     let api_address = spawn_json_api_stub(events.clone(), move |path| {
         if path == "/apps/shell/unlock/endpoint" {
             (
@@ -4446,6 +4894,24 @@ async fn deploy_unlock_attests_before_status_read_and_password_unlock() {
                     "tee_resolve_ip": "127.0.0.1",
                     "unlock_endpoint": format!("https://localhost:{}/unlock", tee_address.port()),
                     "claim_endpoint": format!("https://localhost:{}/bootstrap/claim", tee_address.port()),
+                    "org_keyring": relayed_keyring,
+                    "signed_deployments": [],
+                }),
+            )
+        } else if path == "/users/me" {
+            (
+                200,
+                serde_json::json!({
+                    "user_id": owner.user_id,
+                    "display_name": "owner",
+                    "active_org": {
+                        "id": org_id,
+                        "name": "acme",
+                        "display_name": null,
+                        "role": "owner",
+                        "is_personal": false,
+                    },
+                    "orgs": [],
                 }),
             )
         } else {
@@ -4459,26 +4925,69 @@ async fn deploy_unlock_attests_before_status_read_and_password_unlock() {
     std::fs::write(&password_file, "hunter2\n").unwrap();
     let storage_password = StoragePasswordInput::from_file_option(Some(&password_file)).unwrap();
     let api = ApiClient::new(&format!("http://{api_address}"), Some("test".to_string()));
-    ensure_password_storage_unlocked_for_config(
-        &api,
-        "shell",
-        DeploymentWait::new("deploy-1"),
-        &ProgressBar::hidden(),
-        &storage_password,
-    )
-    .await
-    .expect("unlock over the attested channel");
+    let expectation = TrustedDeploymentExpectation {
+        deploy_id: "deploy-1".to_string(),
+        expected_cc_init_data_hash: [0x22; 32],
+        expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
+            [0x11; 48],
+        ),
+        created_at: chrono::Utc::now(),
+    };
+    for (deployment, pin_owner, refusal) in [
+        // Signed by this command: nothing further is fetched.
+        (
+            DeploymentWait::trusted("deploy-1", Some(&expectation)),
+            false,
+            "TEE launch identity does not match any deployment signed by your organization",
+        ),
+        // Resumed wait on a machine that never pinned the org owner key.
+        (
+            DeploymentWait::new("deploy-1"),
+            false,
+            "org owner key is not trusted on this machine",
+        ),
+        // Resumed wait with the owner pinned: the relayed keyring verifies,
+        // and the platform offers no deployment signed under it.
+        (
+            DeploymentWait::new("deploy-1"),
+            true,
+            "no deployment for shell signed by a current deployer of your organization (0 offered)",
+        ),
+    ] {
+        if pin_owner {
+            enclava_cli::keyring::store_trusted_owner(&org_id, &owner.public).unwrap();
+        }
+        events.lock().unwrap().clear();
+        let error = ensure_password_storage_unlocked_for_config(
+            &api,
+            "shell",
+            deployment,
+            &ProgressBar::hidden(),
+            &storage_password,
+        )
+        .await
+        .expect_err("an unbound TEE must not be unlocked")
+        .to_string();
+        assert!(error.contains(refusal), "unexpected refusal: {error}");
+        assert!(
+            error.to_lowercase().contains("nothing was sent to the tee"),
+            "unexpected refusal: {error}"
+        );
 
-    let recorded = events.lock().unwrap().clone();
-    let attest = event_position(&recorded, "tee:attest");
-    let status = event_position(&recorded, "tee:status");
-    let unlock = event_position(&recorded, "tee:unlock");
-    assert!(
-        event_position(&recorded, "GET /apps/shell/unlock/endpoint") < attest
-            && attest < status
-            && status < unlock,
-        "attestation must precede the status read and the password unlock: {recorded:?}"
-    );
+        let recorded = events.lock().unwrap().clone();
+        let attest = event_position(&recorded, "tee:attest");
+        let status = event_position(&recorded, "tee:status");
+        assert!(
+            event_position(&recorded, "GET /apps/shell/unlock/endpoint") < attest
+                && attest < status,
+            "attestation must precede the status read: {recorded:?}"
+        );
+        assert!(
+            !recorded.iter().any(|event| event == "tee:unlock"),
+            "the password must not reach a TEE without a bound launch identity: {recorded:?}"
+        );
+    }
+    assert!(!unlocked.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -4632,7 +5141,7 @@ fn log_key_json_entries_share_one_stable_shape_across_scopes() {
 // discovery in the CLI signing flow.
 // ---------------------------------------------------------------------------
 
-fn pod_groups_descriptor_fixture() -> enclava_cli::descriptor::DeploymentDescriptor {
+pub(crate) fn pod_groups_descriptor_fixture() -> enclava_cli::descriptor::DeploymentDescriptor {
     serde_json::from_value(serde_json::json!({
         "schema_version": "v1",
         "org_id": "11111111-1111-1111-1111-111111111111",
@@ -5041,4 +5550,141 @@ fn default_storage_path_warning_fires_only_for_the_default() {
     )
     .unwrap();
     assert!(!default_storage_path_in_play(&empty_paths));
+}
+#[test]
+fn terminal_failure_message_with_a_step_keeps_the_pinned_prefix_and_shape() {
+    // The message prefix a verifier matches stays byte-identical; the step
+    // rides the stable summary after the stage, and the bind-stage hint is
+    // unchanged.
+    let diagnostic = enclava_cli::tee_client::parse_terminal_bootstrap_error(&serde_json::json!({
+        "bootstrap_error": {
+            "error": "enclava_init_failed",
+            "terminal": true,
+            "retry_after": null,
+            "last_init_stage": "binding workload mount namespaces",
+            "failed_step": "bind_target_create_failed",
+        }
+    }))
+    .unwrap();
+    let message = terminal_bootstrap_failure_message("demo", &diagnostic);
+    assert!(
+        message.starts_with("terminal bootstrap failure for app demo: enclava_init_failed"),
+        "the verifier-matched prefix is unchanged: {message}"
+    );
+    assert_eq!(
+        message,
+        "terminal bootstrap failure for app demo: enclava_init_failed \
+             (init stage: binding workload mount namespaces) \
+             (failed step: bind_target_create_failed); \
+             run `enclava status --app demo` for the latest state\n\
+             hint: a common cause of a failure at this stage is a [storage] paths entry \
+             the image does not contain -- the restricted profile runs a read-only root \
+             filesystem, so the bind stage cannot create it"
+    );
+}
+
+/// cap#465: a signed rollback runs the target's original (older) signed
+/// descriptor, which the unlock high-water would refuse. `enclava rollback`
+/// therefore drops this machine's newest-deployment mark once the platform
+/// accepted the rollback -- and only then -- while the org binding stays.
+#[tokio::test]
+async fn rollback_clears_the_deploy_high_water_and_keeps_the_org_binding() {
+    use crate::commands::deploy_binding::{
+        advance_deploy_high_water, enforce_org_binding, record_org_binding,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let org_id = Uuid::new_v4();
+    let other_org = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let target = Uuid::new_v4().to_string();
+    let accept = std::sync::Arc::new(AtomicBool::new(false));
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (stub_accept, stub_target) = (accept.clone(), target.clone());
+    let address = spawn_json_api_stub(requests.clone(), move |path| match path {
+        "/users/me" => (
+            200,
+            serde_json::json!({
+                "user_id": user_id.to_string(),
+                "display_name": "tester",
+                "active_org": {
+                    "id": org_id.to_string(),
+                    "name": "org-a",
+                    "display_name": null,
+                    "role": "owner",
+                    "is_personal": false,
+                },
+                "orgs": [],
+            }),
+        ),
+        "/apps/demo/rollback" if stub_accept.load(Ordering::SeqCst) => (
+            200,
+            serde_json::json!({
+                "deployment_id": Uuid::new_v4().to_string(),
+                "rolled_back_to": stub_target,
+                "status": "pending",
+            }),
+        ),
+        "/apps/demo/rollback" => (
+            409,
+            serde_json::json!({"error": "rollback target is not healthy"}),
+        ),
+        _ => (404, serde_json::json!({})),
+    })
+    .await;
+    let _env = isolated_state_env(&format!("http://{address}"), false);
+    let paths = CliPaths::resolve().unwrap();
+    record_org_binding(&paths, &org_id, "demo").unwrap();
+    let high_water = enclava_cli::descriptor::DeployHighWater {
+        deploy_id: Uuid::new_v4().to_string(),
+        created_at: chrono::Utc::now(),
+    };
+    advance_deploy_high_water(&paths, &org_id, "demo", &high_water).unwrap();
+
+    // A rollback the platform refused changed nothing, so the mark stays.
+    rollback(RollbackArgs {
+        app: Some("demo".to_string()),
+        to: Some(target.clone()),
+    })
+    .await
+    .expect_err("the platform refused this rollback");
+    assert_eq!(
+        enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+        Some(high_water),
+        "a refused rollback must not clear the mark"
+    );
+
+    // An accepted rollback drops the mark: the rolled-back (older) workload
+    // can be unlocked from this machine again.
+    accept.store(true, Ordering::SeqCst);
+    rollback(RollbackArgs {
+        app: Some("demo".to_string()),
+        to: Some(target.clone()),
+    })
+    .await
+    .expect("the platform accepted this rollback");
+    assert_eq!(
+        enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+        None,
+        "an accepted rollback must clear the mark"
+    );
+    // The org binding is kept: another org reported by /users/me is still
+    // refused for this app.
+    let refusal = enforce_org_binding(&paths, "demo", &other_org)
+        .expect_err("the org binding must survive the rollback");
+    assert!(
+        refusal.contains(&org_id.to_string()) && refusal.contains(&other_org.to_string()),
+        "the refusal names both orgs: {refusal}"
+    );
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request.starts_with(&format!(
+                "POST /apps/demo/rollback {{\"deployment_id\":\"{target}\"}}"
+            ))),
+        "the rollback went to the requested target: {:?}",
+        requests.lock().unwrap()
+    );
 }

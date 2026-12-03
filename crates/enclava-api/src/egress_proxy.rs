@@ -866,9 +866,28 @@ struct Admission {
 
 impl Admission {
     fn generate() -> Self {
-        use rand::RngCore;
+        use rand::Rng;
+        use rand::rng;
         let mut bytes = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        // Rationale for `rand::rng()` (ThreadRng) rather than SysRng here,
+        // recorded per the #454 review so the next rand migration finds it.
+        // The admission secret is generated once at startup, held only in
+        // memory, and never written anywhere - and the listener it
+        // authenticates is bound to loopback ONLY, so no off-host peer can
+        // ever reach it. A co-resident process in the same network
+        // namespace COULD connect to the loopback listener, so the secret
+        // is not strictly process-internal: the real boundary is the
+        // namespace, and an attacker there is already inside the
+        // host/pod boundary the proxy defends. Given that boundary, the
+        // RNG is not the security control at this site: ThreadRng is
+        // ChaCha12-backed, seeded from the OS entropy source, satisfies
+        // the CryptoRng bound, and panics on seeding failure rather than
+        // silently degrading; the API server does not fork, so the
+        // documented no-reseed-on-fork caveat does not apply. A future
+        // process model that forks, or a shared-namespace deployment where
+        // co-resident processes are less trusted, should switch this site
+        // to SysRng (and revisit the listener's reach).
+        rng().fill_bytes(&mut bytes);
         Self {
             secret_hex: hex::encode(bytes),
             tenants: Arc::new(TenantBudget::default()),

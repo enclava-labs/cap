@@ -1162,6 +1162,7 @@ fn test_kbs_policy_config() -> crate::kbs::KbsPolicyConfig {
         required: true,
         signed_policy_retention: 6,
         signed_policy_max_bytes: 900 * 1024,
+        policy_probe: None,
     }
 }
 
@@ -3673,6 +3674,7 @@ async fn delete_admission_does_not_autocommit_a_recovered_publication_stamp() {
         required: false,
         signed_policy_retention: 6,
         signed_policy_max_bytes: 1,
+        policy_probe: None,
     });
 
     let app_name: String = sqlx::query_scalar("SELECT name FROM apps WHERE id = $1")

@@ -99,6 +99,28 @@ fn generic_deployment_response_reports_current_app_status_separately() {
 }
 
 #[test]
+fn generic_deployment_response_carries_failed_step() {
+    // The D2b wire: this response is the only CAP body the PaaS worker
+    // stores, so the projected init step rides here for the hosted
+    // snapshot. `from_deployment` has no live observation (None); the
+    // status route assigns the observed step beside `last_init_stage`.
+    // Key omitted when None - never `null`, never a fallback string.
+    let app = idempotency_app();
+    let mut response =
+        GenericDeploymentResponse::from_deployment(idempotency_deployment(&app), &app);
+    assert_eq!(response.failed_step, None);
+    let absent = serde_json::to_value(&response).expect("serializes");
+    assert!(
+        absent.get("failed_step").is_none(),
+        "key must be omitted when None: {absent}"
+    );
+
+    response.failed_step = Some("bind_target_create_failed");
+    let present = serde_json::to_value(&response).expect("serializes");
+    assert_eq!(present["failed_step"], "bind_target_create_failed");
+}
+
+#[test]
 fn generic_config_token_response_exposes_whole_second_signed_lifetime_contract() {
     let issued_at = chrono::DateTime::parse_from_rfc3339("2026-07-18T12:30:00Z")
         .unwrap()
@@ -798,6 +820,7 @@ async fn internal_generic_deployment_rejects_member_before_database_access() {
         crate::test_support::lazy_state(),
         request,
         true,
+        None,
     )
     .await
     .expect_err("a roll hold must not bypass deployment authorization");
@@ -859,7 +882,7 @@ async fn external_id_replay_rejects_an_unreleased_terminal_hold() {
     let mut state = crate::test_support::lazy_state();
     state.db = pool.clone();
     let (status, Json(open)) =
-        create_generic_deployment_inner(auth.clone(), state.clone(), request, true)
+        create_generic_deployment_inner(auth.clone(), state.clone(), request, true, None)
             .await
             .expect("replay the open hold");
     assert_eq!(status, StatusCode::OK);
@@ -884,7 +907,7 @@ async fn external_id_replay_rejects_an_unreleased_terminal_hold() {
     let mut retry = idempotency_request(&app.name);
     retry.external_id = Some(deployment_id.to_string());
     retry.customer_config_roll_hold_seconds = Some(600);
-    let error = create_generic_deployment_inner(auth, state, retry, true)
+    let error = create_generic_deployment_inner(auth, state, retry, true, None)
         .await
         .expect_err("terminal hold must not replay as an unheld deployment");
     assert_eq!(error.0, StatusCode::GONE);

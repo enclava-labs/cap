@@ -13,6 +13,7 @@ debug-panic-probe = []
 
 [dependencies]
 enclava-verifier = { path = "../enclava-verifier" }
+sha2 = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
