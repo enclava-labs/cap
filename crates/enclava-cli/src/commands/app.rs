@@ -4279,6 +4279,10 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
         // The app is already absent. The unreadable-resume refusal tells the
         // user to destroy and deploy again; a dashboard destroy leaves the
         // local file, so a 404 must still remove it.
+        // cap#467 follow-up: the marker clears here too -- a recreated app
+        // with this name must start from a first-receipt state, not a
+        // replay (and the resume-removal failure below must not skip it).
+        clear_destroy_authority_receipt(&paths, &scope, &app_name);
         return Err(forget_destroyed_app_template_deploy(&paths, &scope, &app_name)
         .map(|()| {
             format!(
@@ -4291,16 +4295,17 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
         .into());
     }
 
+    // The app (this incarnation) is gone, so a later authority-changed
+    // receipt for the name belongs to a newly created app: it starts from a
+    // first-receipt state, not a replay. Cleared before the resume-file
+    // cleanup so that cleanup's own failure cannot leave a stale marker.
+    clear_destroy_authority_receipt(&paths, &scope, &app_name);
     forget_destroyed_app_template_deploy(&paths, &scope, &app_name)
         .map_err(|err| {
             format!(
                 "app '{app_name}' was destroyed, but the stored template deploy request could not be removed: {err}. Remove that file before deploying this name again."
             )
         })?;
-    // The app (this incarnation) is gone, so a later authority-changed
-    // receipt for the name belongs to a newly created app: it starts from a
-    // first-receipt state, not a replay.
-    clear_destroy_authority_receipt(&paths, &scope, &app_name);
 
     spinner.finish_with_message(format!("App '{app_name}' destroyed."));
 

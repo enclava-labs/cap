@@ -5758,3 +5758,68 @@ mod destroy_authority_receipt {
         assert!(body.contains("\"app\":\"shell\""));
     }
 }
+
+#[tokio::test]
+async fn a_destroy_that_finds_the_app_already_gone_clears_the_authority_receipt_marker() {
+    // cap#467 follow-up, devin's stale-marker finding: the 404 arm of
+    // `destroy` must clear the receipt marker exactly like a completed
+    // destroy, or a recreated app with the same name inherits a replay
+    // label for its own first receipt.
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let api_address = spawn_json_api_stub(requests.clone(), |path| {
+        // Any request other than the delete resolves as an empty 404; the
+        // destroy only needs the DELETE to answer 404.
+        let _ = path;
+        (404, serde_json::json!({}))
+    })
+    .await;
+    let env = isolated_state_env(&format!("http://{api_address}"), false);
+    // Pin the org in the saved state so the resume scope resolves locally
+    // (no /me round-trip on the stub).
+    enclava_cli::config::save_config(
+        &env.paths(),
+        &enclava_cli::config::CliConfig {
+            api_url: format!("http://{api_address}"),
+            org: Some("acme".to_string()),
+            org_id: Some("org-1".to_string()),
+        },
+    )
+    .unwrap();
+    let scope = crate::commands::template::template_deploy_resume_scope(
+        &ApiClient::new(
+            &format!("http://{api_address}"),
+            Some("test-token".to_string()),
+        ),
+        &enclava_cli::config::load_credentials(&env.paths()).unwrap(),
+        &enclava_cli::config::load_config(&env.paths()).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // A previous destroy of this app returned the authority-changed receipt.
+    let app_name = "shell";
+    record_destroy_authority_receipt(&env.paths(), &scope, app_name);
+    assert!(destroy_authority_receipt_previously_seen(
+        &env.paths(),
+        &scope,
+        app_name
+    ));
+
+    let error = destroy(DestroyArgs {
+        app: Some(app_name.to_string()),
+        force: true,
+        abandon_teardown: false,
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("API error (404)"),
+        "expected the 404 to surface, got: {error}"
+    );
+    // The marker is gone: a recreated `shell` starts from a first receipt.
+    assert!(!destroy_authority_receipt_previously_seen(
+        &env.paths(),
+        &scope,
+        app_name
+    ));
+}
