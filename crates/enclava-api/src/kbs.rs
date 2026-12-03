@@ -1081,7 +1081,7 @@ async fn load_signed_policy_candidates(
     db: &PgPool,
     retention: i64,
 ) -> Result<Vec<SignedPolicyArtifactCandidate>, KbsPolicyError> {
-    load_signed_policy_candidates_for(db, retention, None).await
+    load_signed_policy_candidates_for(db, retention, None, false).await
 }
 
 /// Artifacts of one app's still-required workload authority (the same
@@ -1091,7 +1091,30 @@ pub(crate) async fn load_required_app_artifacts(
     db: &PgPool,
     app_id: Uuid,
 ) -> Result<Vec<crate::signing_service::SignedPolicyArtifact>, KbsPolicyError> {
-    Ok(load_signed_policy_candidates_for(db, 0, Some(app_id))
+    Ok(
+        load_signed_policy_candidates_for(db, 0, Some(app_id), false)
+            .await?
+            .into_iter()
+            .filter(|candidate| candidate.required)
+            .map(|candidate| candidate.artifact)
+            .collect(),
+    )
+}
+
+/// cap#474: the same required-artifact set as
+/// [`load_required_app_artifacts`] with ONE clause difference — the
+/// deleting app's teardown arm admits its possibly-serving generation even
+/// when a signer rotation withdrew the artifact, so the decommission
+/// channel can still bind the running TEE's identity and a rotated app
+/// stays destroyable. Every other arm and every other consumer of the
+/// selector (the published policy, unlock transitions, config tokens,
+/// tenant-side verification) keeps the current rules: a withdrawn signer
+/// is never re-admitted anywhere else.
+pub(crate) async fn load_required_app_artifacts_for_teardown(
+    db: &PgPool,
+    app_id: Uuid,
+) -> Result<Vec<crate::signing_service::SignedPolicyArtifact>, KbsPolicyError> {
+    Ok(load_signed_policy_candidates_for(db, 0, Some(app_id), true)
         .await?
         .into_iter()
         .filter(|candidate| candidate.required)
@@ -1103,6 +1126,7 @@ async fn load_signed_policy_candidates_for(
     db: &PgPool,
     retention: i64,
     app_id: Option<Uuid>,
+    teardown_admission: bool,
 ) -> Result<Vec<SignedPolicyArtifactCandidate>, KbsPolicyError> {
     let rows: Vec<SignedPolicyArtifactRow> = sqlx::query_as(
         r#"
@@ -1289,6 +1313,12 @@ async fn load_signed_policy_candidates_for(
                             FROM withdrawn_signer_artifacts AS withdrawn
                            WHERE withdrawn.descriptor_core_hash
                               = current_artifact.descriptor_core_hash
+                          -- cap#474: teardown admission binds the serving
+                          -- generation's identity even after a rotation
+                          -- withdrew the artifact; every other consumer
+                          -- keeps the published-policy rules (a withdrawn
+                          -- signer is never re-admitted anywhere else).
+                          AND NOT $3::bool
                       )
                 )
             UNION ALL
@@ -1379,6 +1409,13 @@ async fn load_signed_policy_candidates_for(
                    FROM withdrawn_signer_artifacts AS withdrawn
                   WHERE withdrawn.descriptor_core_hash
                       = artifact.descriptor_core_hash
+                  -- cap#474: the same teardown admission as the deleting
+                  -- branch's own gate — scoped to the deleting app so a
+                  -- running app's withdrawn artifact stays refused even in
+                  -- teardown mode. The admitted row set for a deleting app
+                  -- is already bounded to its own current artifact by the
+                  -- join condition above.
+                  AND NOT ($3::bool AND current.app_status = 'deleting')
              )
             -- Membership is compared case-insensitively on purpose: the
             -- keyring payload is stored verbatim from the request and
@@ -1480,6 +1517,15 @@ async fn load_signed_policy_candidates_for(
                     FROM withdrawn_signer_artifacts AS withdrawn
                    WHERE withdrawn.descriptor_core_hash
                        = artifact.descriptor_core_hash
+                  -- cap#474: the same teardown admission as the deleting
+                  -- branch, scoped to the arm's own teardown-pending
+                  -- keying so a non-deleting app's withdrawn legacy
+                  -- artifact stays refused even in teardown mode.
+                  AND NOT (
+                      $3::bool
+                      AND legacy.workload_teardown_required
+                      AND legacy.workload_teardown_completed_at IS NULL
+                  )
               )
               -- Repeated or case-equivalent member keys must not duplicate an
               -- artifact and exhaust the serialized policy budget.
@@ -1516,6 +1562,7 @@ async fn load_signed_policy_candidates_for(
     )
     .bind(retention)
     .bind(app_id)
+    .bind(teardown_admission)
     .fetch_all(db)
     .await?;
 
@@ -2006,9 +2053,20 @@ pub(crate) async fn observe_owned_ordinal_pod(
                 }
             }
         }
-        Ok(Err(error)) => Err(TeardownLivePodError::KubernetesUnavailable {
-            cause: kube_probe_cause(&error),
-        }),
+        Ok(Err(error)) => match &error {
+            // A vanished tenant namespace answers the namespaced LIST with
+            // 404 ("namespaces <ns> not found") — the named GET cap#435
+            // replaced mapped that 404 to None -> Absent, so a destroy
+            // retry after the namespace is already gone was admitted.
+            // get_opt already swallows a set-level 404 as None, and a
+            // field-selected list never 404s on an existing namespace, so
+            // an Api 404 reaching this arm is exactly the namespace-gone
+            // case. Every other error (403 included) still fails closed.
+            kube::Error::Api(api_error) if api_error.code == 404 => Ok(OwnedPodIdentity::Absent),
+            _ => Err(TeardownLivePodError::KubernetesUnavailable {
+                cause: kube_probe_cause(&error),
+            }),
+        },
         Err(_) => Err(TeardownLivePodError::KubernetesUnavailable {
             cause: KubeProbeCause::Timeout,
         }),
@@ -9998,6 +10056,279 @@ resource_bindings := {
         .await;
     }
 
+    /// cap#474: a signer rotation without a redeploy withdraws a deleting
+    /// app's only artifact. The current loader (the published policy's own
+    /// rules, shared with unlock transitions, config tokens and tenant
+    /// verification) then returns NOTHING — the live 502
+    /// `app_delete_teardown_attestation` — while the teardown-only variant
+    /// admits exactly the possibly-serving generation, and the publication
+    /// candidate set still excludes the withdrawn artifact (D3.1) and the
+    /// current loader still returns nothing (D3.6).
+    #[tokio::test]
+    async fn teardown_admission_readmits_a_rotated_deleting_apps_serving_generation() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap474_teardown_admission").await;
+        let signer = "bb";
+        let (org_id, app_id) = insert_teardown_pending_app(&pool).await;
+        insert_test_keyring_version(&pool, org_id, 1, &[signer.repeat(32).as_str()]).await;
+        let artifact = insert_job_teardown_authority(&pool, org_id, app_id, signer).await;
+        withdraw_fixture_artifact(&pool, &artifact, app_id).await;
+
+        // RED (the live 502, in-process): the current admission set is empty.
+        let current = load_required_app_artifacts(&pool, app_id)
+            .await
+            .expect("current admission set");
+        assert!(
+            current.is_empty(),
+            "the current rules must keep the withdrawn artifact refused: {current:?}"
+        );
+
+        // GREEN: the teardown variant admits exactly the serving generation.
+        let teardown = load_required_app_artifacts_for_teardown(&pool, app_id)
+            .await
+            .expect("teardown admission set");
+        assert_eq!(teardown.len(), 1, "{teardown:?}");
+        assert_eq!(
+            teardown[0].metadata.descriptor_core_hash,
+            artifact.metadata.descriptor_core_hash
+        );
+
+        // D3.1: the publication candidate set still excludes it.
+        let publication = load_signed_policy_candidates(&pool, 1)
+            .await
+            .expect("publication candidates");
+        assert!(
+            publication
+                .iter()
+                .all(|candidate| candidate.artifact.metadata.descriptor_core_hash
+                    != artifact.metadata.descriptor_core_hash),
+            "a withdrawn signer is never re-admitted into the published policy"
+        );
+    }
+
+    /// cap#474 negative arm: without the deleting + teardown stamps the
+    /// variant is unreachable — a running app's withdrawn artifact stays
+    /// refused for BOTH loaders.
+    #[tokio::test]
+    async fn teardown_admission_refuses_a_withdrawn_artifact_without_the_teardown_stamp() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap474_teardown_admission_no_stamp")
+                .await;
+        let signer = "bb";
+        let (org_id, app_id) = insert_test_app(&pool, "running").await;
+        insert_test_keyring_version(&pool, org_id, 1, &[signer.repeat(32).as_str()]).await;
+        let artifact = insert_job_teardown_authority(&pool, org_id, app_id, signer).await;
+        withdraw_fixture_artifact(&pool, &artifact, app_id).await;
+
+        let current = load_required_app_artifacts(&pool, app_id)
+            .await
+            .expect("current admission set");
+        assert!(current.is_empty(), "{current:?}");
+        let teardown = load_required_app_artifacts_for_teardown(&pool, app_id)
+            .await
+            .expect("teardown admission set");
+        assert!(
+            teardown.is_empty(),
+            "the teardown arm requires the deleting + teardown stamps: {teardown:?}"
+        );
+    }
+
+    /// cap#474: every sub-condition of the deleting arm (newest-completed
+    /// above, plus newest-published and the live pin here) admits a
+    /// withdrawn artifact for teardown only.
+    #[tokio::test]
+    async fn teardown_admission_covers_the_published_and_pinned_sub_conditions() {
+        let (_db_cleanup, pool) = crate::test_support::isolated_database_test_pool(
+            "cap474_teardown_admission_subconditions",
+        )
+        .await;
+        let signer = "bb";
+        let now = Utc::now();
+
+        // Newest-published: a published-but-unconfirmed generation with no
+        // completed job at all.
+        let (published_org, published_app) = insert_teardown_pending_app(&pool).await;
+        insert_test_keyring_version(&pool, published_org, 1, &[signer.repeat(32).as_str()]).await;
+        let published_deploy = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            published_org,
+            published_app,
+            published_deploy,
+            "failed",
+            now,
+        )
+        .await;
+        set_test_setup_state(&pool, published_deploy, "accepted").await;
+        mark_test_workload_published(&pool, published_deploy).await;
+        let published_artifact =
+            insert_test_artifact_signed_by(&pool, published_app, published_deploy, "cc", signer)
+                .await;
+        insert_failed_apply_job(
+            &pool,
+            published_org,
+            published_app,
+            published_deploy,
+            &published_artifact,
+            3,
+        )
+        .await;
+        withdraw_fixture_artifact(&pool, &published_artifact, published_app).await;
+
+        // Pin: the pinned generation is NOT the app's newest publication,
+        // so only the live pin — not the newest-published sub-condition —
+        // can admit it (the pin predicate is what the run proves).
+        let (pinned_org, pinned_app) = insert_teardown_pending_app(&pool).await;
+        insert_test_keyring_version(&pool, pinned_org, 1, &[signer.repeat(32).as_str()]).await;
+        let pinned_deploy = Uuid::new_v4();
+        insert_test_deployment(&pool, pinned_org, pinned_app, pinned_deploy, "failed", now).await;
+        set_test_setup_state(&pool, pinned_deploy, "accepted").await;
+        mark_test_workload_published(&pool, pinned_deploy).await;
+        let pinned_artifact =
+            insert_test_artifact_signed_by(&pool, pinned_app, pinned_deploy, "dd", signer).await;
+        insert_failed_apply_job(
+            &pool,
+            pinned_org,
+            pinned_app,
+            pinned_deploy,
+            &pinned_artifact,
+            4,
+        )
+        .await;
+        let unpinned_deploy = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            pinned_org,
+            pinned_app,
+            unpinned_deploy,
+            "failed",
+            now + chrono::Duration::seconds(1),
+        )
+        .await;
+        set_test_setup_state(&pool, unpinned_deploy, "accepted").await;
+        mark_test_workload_published(&pool, unpinned_deploy).await;
+        let unpinned_artifact =
+            insert_test_artifact_signed_by(&pool, pinned_app, unpinned_deploy, "ee", signer).await;
+        insert_failed_apply_job(
+            &pool,
+            pinned_org,
+            pinned_app,
+            unpinned_deploy,
+            &unpinned_artifact,
+            5,
+        )
+        .await;
+        withdraw_fixture_artifact(&pool, &pinned_artifact, pinned_app).await;
+        withdraw_fixture_artifact(&pool, &unpinned_artifact, pinned_app).await;
+        // With the pin cleared, only the newest-published sub-condition
+        // admits — the pinned (older) generation stays out; committing the
+        // pin adds exactly that generation, proving the pin predicate.
+        replace_teardown_live_pin(&pool, pinned_app, None)
+            .await
+            .expect("clear the teardown live pin");
+        let unpinned_set = load_required_app_artifacts_for_teardown(&pool, pinned_app)
+            .await
+            .expect("teardown admission set without the pin");
+        let unpinned_hashes: Vec<_> = unpinned_set
+            .iter()
+            .map(|a| a.metadata.descriptor_core_hash.clone())
+            .collect();
+        assert_eq!(
+            unpinned_hashes,
+            vec![unpinned_artifact.metadata.descriptor_core_hash.clone()],
+            "only the newest publication may admit without the pin"
+        );
+        replace_teardown_live_pin(&pool, pinned_app, Some(pinned_deploy))
+            .await
+            .expect("commit the teardown live pin");
+
+        let current = load_required_app_artifacts(&pool, published_app)
+            .await
+            .expect("current admission set");
+        assert!(current.is_empty(), "current rules refuse: {current:?}");
+        let teardown = load_required_app_artifacts_for_teardown(&pool, published_app)
+            .await
+            .expect("teardown admission set");
+        assert_eq!(teardown.len(), 1, "{teardown:?}");
+        assert_eq!(
+            teardown[0].metadata.descriptor_core_hash,
+            published_artifact.metadata.descriptor_core_hash
+        );
+
+        let current = load_required_app_artifacts(&pool, pinned_app)
+            .await
+            .expect("current admission set");
+        assert!(current.is_empty(), "current rules refuse: {current:?}");
+        let teardown = load_required_app_artifacts_for_teardown(&pool, pinned_app)
+            .await
+            .expect("teardown admission set");
+        let mut teardown_hashes: Vec<_> = teardown
+            .iter()
+            .map(|a| a.metadata.descriptor_core_hash.clone())
+            .collect();
+        teardown_hashes.sort();
+        let mut expected_hashes = vec![
+            pinned_artifact.metadata.descriptor_core_hash.clone(),
+            unpinned_artifact.metadata.descriptor_core_hash,
+        ];
+        expected_hashes.sort();
+        assert_eq!(
+            teardown_hashes, expected_hashes,
+            "the pin admits the pinned generation on top of the newest publication"
+        );
+    }
+
+    /// cap#474 (review round): the legacy arm — a healthy pre-job workload
+    /// of a teardown-pending deleting app — admits its withdrawn artifact
+    /// for teardown only; a running app's withdrawn legacy artifact stays
+    /// refused for BOTH loaders.
+    #[tokio::test]
+    async fn teardown_admission_covers_the_legacy_authority_arm() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap474_teardown_admission_legacy")
+                .await;
+        let signer = "bb";
+
+        // Teardown-pending deleting app with legacy (pre-job) authority.
+        let (org_id, app_id) = insert_teardown_pending_app(&pool).await;
+        insert_test_keyring_version(&pool, org_id, 1, &[signer.repeat(32).as_str()]).await;
+        let artifact = insert_legacy_teardown_authority(&pool, org_id, app_id, signer).await;
+        withdraw_fixture_artifact(&pool, &artifact, app_id).await;
+
+        let current = load_required_app_artifacts(&pool, app_id)
+            .await
+            .expect("current admission set");
+        assert!(current.is_empty(), "current rules refuse: {current:?}");
+        let teardown = load_required_app_artifacts_for_teardown(&pool, app_id)
+            .await
+            .expect("teardown admission set");
+        assert_eq!(teardown.len(), 1, "{teardown:?}");
+        assert_eq!(
+            teardown[0].metadata.descriptor_core_hash,
+            artifact.metadata.descriptor_core_hash
+        );
+
+        // A running app's withdrawn legacy artifact stays refused for both.
+        let (running_org, running_app) = insert_test_app(&pool, "running").await;
+        insert_test_keyring_version(&pool, running_org, 1, &[signer.repeat(32).as_str()]).await;
+        let running_artifact =
+            insert_legacy_teardown_authority(&pool, running_org, running_app, signer).await;
+        withdraw_fixture_artifact(&pool, &running_artifact, running_app).await;
+        assert!(
+            load_required_app_artifacts(&pool, running_app)
+                .await
+                .expect("current admission set")
+                .is_empty()
+        );
+        assert!(
+            load_required_app_artifacts_for_teardown(&pool, running_app)
+                .await
+                .expect("teardown admission set")
+                .is_empty(),
+            "the legacy arm's teardown admission is scoped to the teardown-pending keying"
+        );
+    }
+
     /// Legacy (pre-job) teardown authority: same selector/projection parity
     /// on the legacy arm, plus an unreleased customer-config hold, which the
     /// selector excludes before ranking and the projection must too.
@@ -11175,6 +11506,7 @@ resource_bindings := {
     enum ProbePods {
         Items(Vec<k8s_openapi::api::core::v1::Pod>),
         Forbidden,
+        NotFound,
         Hang,
     }
 
@@ -11247,6 +11579,7 @@ resource_bindings := {
                                 ProbePods::Forbidden => {
                                     response(403, status_json(403, "Forbidden"))
                                 }
+                                ProbePods::NotFound => response(404, status_json(404, "NotFound")),
                                 ProbePods::Hang => std::future::pending().await,
                             }
                         } else if path.contains("/statefulsets/") {
@@ -11375,6 +11708,141 @@ resource_bindings := {
                 })
             ),
             "the 5 s bound ends a hanging apiserver with the timeout cause"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_namespaced_list_404_is_the_absent_equivalence() {
+        // cap#435 follow-up, defect A: a vanished tenant namespace answers
+        // the namespaced pods LIST with 404. The pre-#435 named GET mapped
+        // that to None -> Absent and the destroy retry was admitted; the
+        // LIST's error arm must not regress it into the 502
+        // app_delete_teardown_live_pod_unavailable (which would strand the
+        // delete on abandon_teardown). Regression pin: Absent, NOT
+        // KubernetesUnavailable.
+        let fake = ProbeFake {
+            pods: ProbePods::NotFound,
+            statefulset: Some(probe_statefulset("app-live")),
+            queries: Default::default(),
+        };
+        assert!(
+            matches!(probe_decision(&fake).await, Ok(OwnedPodIdentity::Absent)),
+            "a 404 from the namespaced LIST is the namespace-gone Absent case"
+        );
+    }
+
+    #[tokio::test]
+    async fn teardown_live_pin_survives_a_vanished_namespace_retry() {
+        // cap#435 follow-up, defect A (the #235 selector-stability pin at
+        // the decision level): a deleting retry that already stores a pin
+        // re-enters with the namespace gone. The LIST's 404 must resolve
+        // Clear — admitting the delete — while the stored pin row is left
+        // exactly as stored: not deleted, not rewritten (Clear never
+        // writes), because a deleting retry already contributes that row
+        // to the admission selector and replacing it would change required
+        // authority with no generation bump. The fixture carries a
+        // completed live generation, a pinned intermediate publication and
+        // a newest publication, so the pin decision takes the kube-read
+        // path (app_has_intermediate_publications is true) and the probe
+        // actually runs — asserted on the recorded request.
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap435_vanished_ns_retry").await;
+        let signer = "bb";
+        let (org_id, app_id) = insert_teardown_pending_app(&pool).await;
+        insert_test_keyring_version(&pool, org_id, 1, &[signer.repeat(32).as_str()]).await;
+        let now = Utc::now();
+
+        // The completed live generation.
+        let live = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, live, "healthy", now).await;
+        let live_artifact = insert_test_artifact_signed_by(&pool, app_id, live, "11", signer).await;
+        insert_test_job(
+            &pool,
+            org_id,
+            app_id,
+            live,
+            live,
+            Some((live, &live_artifact)),
+        )
+        .await;
+
+        // The pinned intermediate publication: the generation the retry's
+        // stored pin names.
+        let pinned_deploy = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, pinned_deploy, "failed", now).await;
+        set_test_setup_state(&pool, pinned_deploy, "accepted").await;
+        mark_test_workload_published(&pool, pinned_deploy).await;
+        let pinned_artifact =
+            insert_test_artifact_signed_by(&pool, app_id, pinned_deploy, "ff", signer).await;
+        insert_failed_apply_job(&pool, org_id, app_id, pinned_deploy, &pinned_artifact, 6).await;
+
+        // The newest publication, so the pinned one is a true intermediate.
+        let newest_deploy = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            org_id,
+            app_id,
+            newest_deploy,
+            "failed",
+            now + chrono::Duration::seconds(1),
+        )
+        .await;
+        set_test_setup_state(&pool, newest_deploy, "accepted").await;
+        mark_test_workload_published(&pool, newest_deploy).await;
+        let newest_artifact =
+            insert_test_artifact_signed_by(&pool, app_id, newest_deploy, "33", signer).await;
+        insert_failed_apply_job(&pool, org_id, app_id, newest_deploy, &newest_artifact, 7).await;
+
+        assert!(
+            app_has_intermediate_publications(&pool, app_id)
+                .await
+                .expect("probe the intermediate-publication flag"),
+            "the fixture must take the kube-read path so the probe runs"
+        );
+        replace_teardown_live_pin(&pool, app_id, Some(pinned_deploy))
+            .await
+            .expect("store the retry's pin");
+
+        let fake = ProbeFake {
+            pods: ProbePods::NotFound,
+            statefulset: None,
+            queries: Default::default(),
+        };
+        let decision = observe_teardown_live_deployment_pin(
+            &pool,
+            &fake.client(),
+            app_id,
+            "tenant-ns",
+            "app-live",
+        )
+        .await
+        .expect("the vanished-namespace retry resolves, not refuses");
+        assert_eq!(
+            decision,
+            TeardownPinDecision::Clear,
+            "the 404->Absent decision admits the retry"
+        );
+        {
+            let requests = fake.queries.lock().await;
+            assert!(
+                requests
+                    .iter()
+                    .any(|request| request.starts_with("GET /api/v1/namespaces/tenant-ns/pods?")),
+                "the probe actually read Kubernetes: {requests:?}"
+            );
+        }
+
+        let stored: (Uuid, Option<Uuid>) = sqlx::query_as(
+            "SELECT app_id, deployment_id FROM teardown_live_deployment_pins WHERE app_id = $1",
+        )
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the stored pin row still exists");
+        assert_eq!(
+            stored,
+            (app_id, Some(pinned_deploy)),
+            "Clear never deletes or rewrites the stored pin: {stored:?}"
         );
     }
 
@@ -12598,6 +13066,419 @@ resource_bindings := {
         );
 
         crate::test_support::drop_isolated_database("cap_signed_hold_deferral", pool).await;
+    }
+
+    /// paas#459 fixture: a RUNNING app whose prior generation is deployed and
+    /// serving (a healthy signed deployment with its completed apply job),
+    /// plus a pending changed-key redeploy job for a NEWER generation
+    /// (state `setup_pending`, hold NOT armed yet — the caller arms and
+    /// backdates it with the sweeper's own trigger UPDATE). Composes
+    /// `insert_test_app` / `insert_test_keyring_version` /
+    /// `insert_test_deployment` / `insert_test_artifact` / `insert_test_job`
+    /// (the running-app and prior-generation shape the hold-deferral tests
+    /// use) with the held-job INSERT from the expiry fixture below.
+    async fn insert_running_app_hold_expiry_fixture(
+        pool: &PgPool,
+        prior_hash_byte: &str,
+        held_hash_byte: &str,
+    ) -> HoldExpiryFixture {
+        let (org_id, app_id) = insert_test_app(pool, "running").await;
+        // The candidates query filters artifacts by current keyring
+        // membership (issue #130): authorize the fixture signer.
+        insert_test_keyring_version(pool, org_id, 1, &["bb".repeat(32).as_str()]).await;
+
+        // The serving prior generation: healthy, completed, signed.
+        let prior = Uuid::new_v4();
+        insert_test_deployment(
+            pool,
+            org_id,
+            app_id,
+            prior,
+            "healthy",
+            Utc::now() - chrono::Duration::hours(1),
+        )
+        .await;
+        let prior_artifact = insert_test_artifact(pool, app_id, prior, prior_hash_byte).await;
+        insert_test_job(
+            pool,
+            org_id,
+            app_id,
+            prior,
+            prior,
+            Some((prior, &prior_artifact)),
+        )
+        .await;
+
+        // The changed-key redeploy: a pending deployment whose apply job is
+        // the newer generation, setup_pending, hold not armed (the 0060
+        // CHECK allows hold=false only with both hold columns NULL; the
+        // trigger UPDATE below arms it).
+        let held = Uuid::new_v4();
+        let mut held_artifact = test_signed_policy_artifact(held_hash_byte, 16);
+        held_artifact.metadata.descriptor_core_hash =
+            unique_test_descriptor_hash(held_hash_byte, held);
+        held_artifact.metadata.app_id = app_id.to_string();
+        held_artifact.metadata.deploy_id = held.to_string();
+        let held_hash =
+            hex::decode(&held_artifact.metadata.descriptor_core_hash).expect("decode held hash");
+        let mut tx = pool.begin().await.expect("begin held redeploy fixture");
+        sqlx::query(
+            "INSERT INTO deployment_apply_jobs (
+                 deployment_id, app_id, org_id, source_deployment_id,
+                 payload_version, payload, payload_sha256,
+                 cleanup_app_on_setup_failure, signed_required,
+                 artifact_deployment_id, artifact_descriptor_core_hash,
+                 log_encryption, state
+             ) VALUES (
+                 $1, $2, $3, $1, 1,
+                 '{\"version\":1,\"log_encryption\":null}'::jsonb,
+                 $4, false, true, $1, $5, NULL, 'setup_pending'
+             )",
+        )
+        .bind(held)
+        .bind(app_id)
+        .bind(org_id)
+        .bind(vec![7u8; 32])
+        .bind(&held_hash)
+        .execute(&mut *tx)
+        .await
+        .expect("insert pending redeploy apply job");
+        insert_test_deployment_in_tx(&mut tx, org_id, app_id, held, "pending").await;
+        sqlx::query(
+            "INSERT INTO workload_artifacts (
+                 descriptor_core_hash, app_id, deploy_id, descriptor_payload,
+                 descriptor_signature, descriptor_signing_key_id,
+                 org_keyring_payload, org_keyring_signature,
+                 signed_policy_artifact
+             ) VALUES ($1, $2, $3, '{}'::jsonb, $4, 'test-key',
+                       '{}'::jsonb, $5, $6)",
+        )
+        .bind(&held_hash)
+        .bind(app_id)
+        .bind(held)
+        .bind(vec![1u8; 64])
+        .bind(vec![2u8; 64])
+        .bind(serde_json::to_value(&held_artifact).unwrap())
+        .execute(&mut *tx)
+        .await
+        .expect("insert held redeploy signed artifact");
+        tx.commit().await.expect("commit held redeploy fixture");
+        HoldExpiryFixture {
+            org_id,
+            app_id,
+            prior,
+            prior_artifact,
+            held,
+            held_artifact,
+        }
+    }
+
+    /// The sweeper's own trigger, verbatim from the deployment_jobs unit
+    /// test (`expired_customer_config_hold_fails_the_deployment`): arm the
+    /// hold and backdate it past the deadline, schedule the row out of the
+    /// claim window, and null the remaining selection guards.
+    async fn arm_expired_hold(pool: &PgPool, deployment_id: Uuid) {
+        sqlx::query(
+            "UPDATE deployment_apply_jobs
+                SET customer_config_hold = true,
+                    customer_config_hold_until = clock_timestamp() - interval '1 second',
+                    next_attempt_at = 'infinity'::timestamptz,
+                    customer_config_released_at = NULL,
+                    lock_token = NULL
+              WHERE deployment_id = $1",
+        )
+        .bind(deployment_id)
+        .execute(pool)
+        .await
+        .expect("arm and backdate the customer-config hold");
+    }
+
+    #[tokio::test]
+    async fn expired_unreleased_hold_never_rolls_the_running_workload() {
+        // paas#459: the deterministic hold-expiry property on the RUNNING
+        // shape. Sweeping an expired unreleased hold must terminalize the
+        // redeploy WITHOUT touching the serving workload: no apply entry,
+        // app status unchanged, the prior authorization stays selected, and
+        // a late release stays refused. The sweeper is pool-only (it never
+        // receives a cluster client), so the no-roll evidence is the
+        // apply-entry columns on the deployment row (migrations 0071/0072,
+        // the DEPLOY-16/17 e2e rows' evidence surface) staying NULL.
+        // Asserts on the global hold-deferral probe and the global candidate
+        // set, so run on a per-process database.
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap_hold_expiry_never_rolls").await;
+        let fixture = insert_running_app_hold_expiry_fixture(&pool, "1a", "1b").await;
+        arm_expired_hold(&pool, fixture.held).await;
+
+        let expired = crate::deployment_jobs::expire_customer_config_holds(&pool)
+            .await
+            .expect("sweep the expired hold");
+        assert_eq!(
+            expired, 1,
+            "exactly the fixture's hold is due in this database"
+        );
+
+        // (a) The apply job failed with the hold-expiry code.
+        let (job_state, error_code): (String, String) = sqlx::query_as(
+            "SELECT state, last_error_code FROM deployment_apply_jobs WHERE deployment_id = $1",
+        )
+        .bind(fixture.held)
+        .fetch_one(&pool)
+        .await
+        .expect("load the swept job");
+        assert_eq!(job_state, "failed");
+        assert_eq!(
+            error_code,
+            crate::deployment_jobs::CUSTOMER_CONFIG_HOLD_EXPIRED
+        );
+
+        // (b) The deployment failed with the setup-failed state and a
+        // completion stamp.
+        let (deploy_status, completed, setup_state, error_message): (String, bool, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT status::text, completed_at IS NOT NULL, spec_snapshot->>'setup_state', error_message FROM deployments WHERE id = $1",
+            )
+            .bind(fixture.held)
+            .fetch_one(&pool)
+            .await
+            .expect("load the swept deployment");
+        assert_eq!(deploy_status, "failed");
+        assert!(completed, "the failed redeploy must be stamped completed");
+        assert_eq!(
+            setup_state.as_deref(),
+            Some(crate::deployment_jobs::DEPLOYMENT_SETUP_FAILED)
+        );
+        assert_eq!(
+            error_message.as_deref(),
+            Some(crate::deployment_jobs::CUSTOMER_CONFIG_HOLD_EXPIRED)
+        );
+
+        // (c) The hold was never released.
+        let released: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT customer_config_released_at FROM deployment_apply_jobs WHERE deployment_id = $1")
+                .bind(fixture.held)
+                .fetch_one(&pool)
+                .await
+                .expect("load the release stamp");
+        assert!(released.is_none(), "the expired hold must stay unreleased");
+
+        // (d) NO roll: the apply phase was never entered — NONE of the
+        // deployment row's apply-entry evidence is stamped (apply_started_at
+        // is the first-Kubernetes-write marker; sts_apply_started_at marks
+        // the StatefulSet step; sts_uid/sts_created_at the proven lineage;
+        // apply_committed_at the workload write) — and the serving workload
+        // is untouched.
+        let apply_entry_recorded: bool = sqlx::query_scalar(
+            "SELECT apply_started_at IS NOT NULL
+                OR sts_apply_started_at IS NOT NULL
+                OR sts_uid IS NOT NULL
+                OR sts_created_at IS NOT NULL
+                OR apply_committed_at IS NOT NULL
+               FROM deployments WHERE id = $1",
+        )
+        .bind(fixture.held)
+        .fetch_one(&pool)
+        .await
+        .expect("load the apply-entry evidence");
+        assert!(
+            !apply_entry_recorded,
+            "the sweeper must not enter the apply phase: apply-entry evidence was recorded"
+        );
+        let app_status: String = sqlx::query_scalar("SELECT status::text FROM apps WHERE id = $1")
+            .bind(fixture.app_id)
+            .fetch_one(&pool)
+            .await
+            .expect("load the app status");
+        assert_eq!(
+            app_status, "running",
+            "the app's current status is unchanged"
+        );
+        let prior_status: String =
+            sqlx::query_scalar("SELECT status::text FROM deployments WHERE id = $1")
+                .bind(fixture.prior)
+                .fetch_one(&pool)
+                .await
+                .expect("load the prior deployment status");
+        assert_eq!(
+            prior_status, "healthy",
+            "the serving prior generation stays healthy"
+        );
+
+        // (e) The previous authorization stays: the failed expired unreleased
+        // job is excluded from policy selection while no newer generation
+        // exists, so the prior generation's policy stays selected and the
+        // app stays under the hold deferral.
+        let hold_apps = unreleased_signed_customer_config_hold_apps(&pool)
+            .await
+            .expect("probe the hold deferral after the sweep");
+        assert!(
+            hold_apps.contains(&fixture.app_id.to_string()),
+            "the expired hold still defers while the workload it preserved keeps running"
+        );
+        let candidates = load_signed_policy_candidates(&pool, 8)
+            .await
+            .expect("select authorities after the sweep");
+        required(&candidates, &fixture.prior_artifact);
+        absent(&candidates, &fixture.held_artifact);
+        let running_authorities = load_required_app_artifacts(&pool, fixture.app_id)
+            .await
+            .expect("load the running workload's required authorities");
+        assert!(
+            running_authorities.iter().any(|artifact| {
+                artifact.metadata.descriptor_core_hash
+                    == fixture.prior_artifact.metadata.descriptor_core_hash
+            }),
+            "the prior generation stays the workload's legitimate identity"
+        );
+        assert!(
+            running_authorities.iter().all(|artifact| {
+                artifact.metadata.descriptor_core_hash
+                    != fixture.held_artifact.metadata.descriptor_core_hash
+            }),
+            "the expired redeploy's authority must never become legitimate"
+        );
+
+        // (f) A late release is refused.
+        let late = crate::deployment_jobs::release_customer_config_hold(
+            &pool,
+            fixture.org_id,
+            fixture.held,
+        )
+        .await
+        .expect("late release attempt");
+        assert!(matches!(
+            late,
+            crate::deployment_jobs::CustomerConfigHoldRelease::Unavailable(_)
+        ));
+
+        crate::test_support::drop_isolated_database("cap_hold_expiry_never_rolls", pool).await;
+    }
+
+    #[tokio::test]
+    async fn expired_hold_recovery_rolls_on_a_fresh_generation() {
+        // paas#459, recovery leg: after the expiry, a NEW deploy of the
+        // changed config (fresh generation, hold not armed) applies and the
+        // workload rolls THIS time; the new generation becomes the running
+        // workload and the expired hold's protection ends. The committed
+        // apply states are mirrored with the kbs fixture convention (the
+        // runner's lease API is private; driving the full runner is the
+        // dormant DEPLOY-17 e2e row's territory).
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap_hold_expiry_recovery").await;
+        let fixture = insert_running_app_hold_expiry_fixture(&pool, "2a", "2b").await;
+        arm_expired_hold(&pool, fixture.held).await;
+        let expired = crate::deployment_jobs::expire_customer_config_holds(&pool)
+            .await
+            .expect("sweep the expired hold before the recovery");
+        assert_eq!(expired, 1);
+
+        // The recovery deploy: a fresh generation, hold not armed. The
+        // committed handoff state is mirrored with the kbs fixture
+        // convention (a terminal deployment needs no job-first trigger, so
+        // the healthy replacement lands before its completed job — the
+        // hold-deferral test's replacement shape): the new generation's job
+        // completed and the apply WAS entered this time (the roll evidence
+        // the never-rolls test proves stays NULL on the expired one).
+        let recovery = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            fixture.org_id,
+            fixture.app_id,
+            recovery,
+            "healthy",
+            Utc::now(),
+        )
+        .await;
+        let recovery_artifact = insert_test_artifact(&pool, fixture.app_id, recovery, "2c").await;
+        insert_test_job(
+            &pool,
+            fixture.org_id,
+            fixture.app_id,
+            recovery,
+            recovery,
+            Some((recovery, &recovery_artifact)),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE deployments
+                SET apply_started_at = clock_timestamp() - interval '5 minutes'
+              WHERE id = $1",
+        )
+        .bind(recovery)
+        .execute(&pool)
+        .await
+        .expect("stamp the recovery apply entry");
+
+        // The fresh deploy is not held back: no hold, claimable now.
+        let (hold, claimable): (bool, bool) = sqlx::query_as(
+            "SELECT customer_config_hold, next_attempt_at <= clock_timestamp() FROM deployment_apply_jobs WHERE deployment_id = $1",
+        )
+        .bind(recovery)
+        .fetch_one(&pool)
+        .await
+        .expect("load the recovery job claim shape");
+        assert!(!hold, "the recovery deploy must not arm a hold");
+        assert!(
+            claimable,
+            "the recovery deploy must be claimable immediately"
+        );
+
+        let (recovery_state, apply_started): (String, bool) = sqlx::query_as(
+            "SELECT job.state, deployment.apply_started_at IS NOT NULL FROM deployment_apply_jobs job JOIN deployments deployment ON deployment.id = job.deployment_id WHERE job.deployment_id = $1",
+        )
+        .bind(recovery)
+        .fetch_one(&pool)
+        .await
+        .expect("load the recovery job state");
+        assert_eq!(recovery_state, "completed");
+        assert!(apply_started, "the recovery roll entered the apply phase");
+
+        // The new generation became the running workload.
+        let running_authorities = load_required_app_artifacts(&pool, fixture.app_id)
+            .await
+            .expect("load the recovered workload's required authorities");
+        assert!(
+            running_authorities.iter().any(|artifact| {
+                artifact.metadata.descriptor_core_hash
+                    == recovery_artifact.metadata.descriptor_core_hash
+            }),
+            "the recovery generation is the workload's legitimate identity"
+        );
+        assert!(
+            running_authorities.iter().all(|artifact| {
+                artifact.metadata.descriptor_core_hash
+                    != fixture.held_artifact.metadata.descriptor_core_hash
+            }),
+            "the expired redeploy's authority stays excluded"
+        );
+        let hold_apps = unreleased_signed_customer_config_hold_apps(&pool)
+            .await
+            .expect("probe the hold deferral after the recovery");
+        assert!(
+            hold_apps.is_empty(),
+            "a newer durable operation ends the expired hold's protection"
+        );
+        let app_status: String = sqlx::query_scalar("SELECT status::text FROM apps WHERE id = $1")
+            .bind(fixture.app_id)
+            .fetch_one(&pool)
+            .await
+            .expect("load the app status after recovery");
+        assert_eq!(app_status, "running");
+
+        crate::test_support::drop_isolated_database("cap_hold_expiry_recovery", pool).await;
+    }
+
+    struct HoldExpiryFixture {
+        org_id: Uuid,
+        app_id: Uuid,
+        /// The serving prior generation: a healthy deployment + its completed
+        /// signed apply job.
+        prior: Uuid,
+        prior_artifact: crate::signing_service::SignedPolicyArtifact,
+        /// The pending changed-key redeploy: setup_pending, hold armed and
+        /// backdated by the caller.
+        held: Uuid,
+        held_artifact: crate::signing_service::SignedPolicyArtifact,
     }
 
     #[tokio::test]

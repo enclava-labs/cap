@@ -1,6 +1,7 @@
 pub mod app;
 pub mod auth;
 pub mod config;
+pub mod deploy_binding;
 pub mod describe;
 pub mod descriptor;
 pub mod domains;

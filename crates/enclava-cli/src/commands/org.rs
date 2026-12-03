@@ -76,6 +76,15 @@ pub enum KeyringCommand {
         /// version this machine has seen stays the floor.
         #[arg(long)]
         replace: bool,
+        /// Record a minimum keyring version for this org alongside the owner
+        /// pin: a platform that relays an older owner-signed keyring is then
+        /// refused from the first contact (a freshly trusted machine has seen
+        /// no version yet, so the cached-version rollback check cannot see
+        /// anything until the first store). Confirm the number together with
+        /// the pubkey, out of band. `0` clears the floor; omitting the flag
+        /// leaves any recorded floor untouched.
+        #[arg(long)]
+        min_version: Option<u64>,
     },
     /// Fetch, verify against trusted owner pubkey, and cache the latest keyring.
     Fetch {
@@ -434,6 +443,7 @@ async fn run_keyring(cmd: KeyringCommand) -> Result<(), Box<dyn std::error::Erro
             owner_pubkey,
             yes,
             replace,
+            min_version,
         } => {
             let org = Uuid::parse_str(&org_id)?;
             let pk = parse_pubkey(&owner_pubkey)?;
@@ -480,6 +490,18 @@ async fn run_keyring(cmd: KeyringCommand) -> Result<(), Box<dyn std::error::Erro
                 return Err("trust declined".into());
             }
             pin_trusted_owner(&org, pinned.as_ref(), &pk)?;
+            if let Some(min_version) = min_version {
+                if min_version > 0 {
+                    enclava_cli::keyring::store_keyring_floor(&org, min_version)?;
+                    println!(
+                        "Keyring trust floor recorded: keyring versions below v{min_version} \
+                         will be refused for org {org}"
+                    );
+                } else {
+                    enclava_cli::keyring::remove_keyring_floor(&org)?;
+                    println!("Keyring trust floor cleared for org {org}");
+                }
+            }
             println!("Owner pubkey cached at ~/.enclava/state/{org}/owner_pubkey");
             if pinned.is_some() {
                 // The cached keyring is still the one the old owner signed.

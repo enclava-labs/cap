@@ -589,6 +589,7 @@ fn status_projects_ready_frp_stable_ssh_endpoint() {
         domain: "demo.example".to_string(),
         last_deployed: None,
         tee_error: None,
+        failed_step: None,
         observation: None,
         deployment: None,
     };
@@ -1141,6 +1142,8 @@ fn destroy_removes_the_template_deploy_resume_file_for_that_name() {
         "deploy-1",
         &request,
         &enclava_cli::template_deploy_retry::NewTemplateDeployAttempt {
+            org_id: None,
+            deploy_high_water: None,
             custom_domain: None,
             unlock_mode: "password".to_string(),
             paas_managed_config_keys: Vec::new(),
@@ -1158,6 +1161,8 @@ fn destroy_removes_the_template_deploy_resume_file_for_that_name() {
         "deploy-1",
         &request,
         &enclava_cli::template_deploy_retry::NewTemplateDeployAttempt {
+            org_id: None,
+            deploy_high_water: None,
             custom_domain: None,
             unlock_mode: "password".to_string(),
             paas_managed_config_keys: Vec::new(),
@@ -1193,6 +1198,8 @@ fn destroy_removes_the_template_deploy_resume_file_for_that_name() {
         "deploy-1",
         &request,
         &enclava_cli::template_deploy_retry::NewTemplateDeployAttempt {
+            org_id: None,
+            deploy_high_water: None,
             custom_domain: None,
             unlock_mode: "password".to_string(),
             paas_managed_config_keys: Vec::new(),
@@ -1897,6 +1904,7 @@ fn status_json_names_the_unlock_action_for_locked() {
         domain: "demo.example".to_string(),
         last_deployed: None,
         tee_error: None,
+        failed_step: None,
         observation: None,
         deployment: None,
     };
@@ -2191,6 +2199,18 @@ pub(crate) async fn spawn_json_api_stub(
     respond: impl Fn(&str) -> (u16, serde_json::Value) + Send + Sync + 'static,
 ) -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_json_api(listener, requests, respond).await
+}
+
+/// Like [`spawn_json_api_stub`], but serves on a caller-bound listener so a
+/// test can pin the API origin to a profile-trusted port (the bundled dev
+/// release profile only trusts 127.0.0.1/localhost :3000 and :4000, so a
+/// random port would fail `release_profiles::bundled().for_api`).
+pub(crate) async fn serve_json_api(
+    listener: tokio::net::TcpListener,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    respond: impl Fn(&str) -> (u16, serde_json::Value) + Send + Sync + 'static,
+) -> std::net::SocketAddr {
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2620,6 +2640,7 @@ mod terminal_diagnostics {
             expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
                 [0x11; 48],
             ),
+            created_at: chrono::Utc::now(),
         }
     }
 
@@ -4602,6 +4623,7 @@ fn status_json_payload_carries_diagnostics_with_stable_shape() {
         domain: "demo.example".to_string(),
         last_deployed: None,
         tee_error: None,
+        failed_step: None,
         observation: None,
         deployment: None,
     };
@@ -4960,6 +4982,7 @@ async fn deploy_unlock_withholds_the_password_from_a_tee_it_cannot_bind_to_the_d
         expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
             [0x11; 48],
         ),
+        created_at: chrono::Utc::now(),
     };
     for (deployment, pin_owner, refusal) in [
         // Signed by this command: nothing further is fetched.
@@ -5608,5 +5631,111 @@ fn terminal_failure_message_with_a_step_keeps_the_pinned_prefix_and_shape() {
              hint: a common cause of a failure at this stage is a [storage] paths entry \
              the image does not contain -- the restricted profile runs a read-only root \
              filesystem, so the bind stage cannot create it"
+    );
+}
+
+/// cap#465: a signed rollback runs the target's original (older) signed
+/// descriptor, which the unlock high-water would refuse. `enclava rollback`
+/// therefore drops this machine's newest-deployment mark once the platform
+/// accepted the rollback -- and only then -- while the org binding stays.
+#[tokio::test]
+async fn rollback_clears_the_deploy_high_water_and_keeps_the_org_binding() {
+    use crate::commands::deploy_binding::{
+        advance_deploy_high_water, enforce_org_binding, record_org_binding,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let org_id = Uuid::new_v4();
+    let other_org = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let target = Uuid::new_v4().to_string();
+    let accept = std::sync::Arc::new(AtomicBool::new(false));
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (stub_accept, stub_target) = (accept.clone(), target.clone());
+    let address = spawn_json_api_stub(requests.clone(), move |path| match path {
+        "/users/me" => (
+            200,
+            serde_json::json!({
+                "user_id": user_id.to_string(),
+                "display_name": "tester",
+                "active_org": {
+                    "id": org_id.to_string(),
+                    "name": "org-a",
+                    "display_name": null,
+                    "role": "owner",
+                    "is_personal": false,
+                },
+                "orgs": [],
+            }),
+        ),
+        "/apps/demo/rollback" if stub_accept.load(Ordering::SeqCst) => (
+            200,
+            serde_json::json!({
+                "deployment_id": Uuid::new_v4().to_string(),
+                "rolled_back_to": stub_target,
+                "status": "pending",
+            }),
+        ),
+        "/apps/demo/rollback" => (
+            409,
+            serde_json::json!({"error": "rollback target is not healthy"}),
+        ),
+        _ => (404, serde_json::json!({})),
+    })
+    .await;
+    let _env = isolated_state_env(&format!("http://{address}"), false);
+    let paths = CliPaths::resolve().unwrap();
+    record_org_binding(&paths, &org_id, "demo").unwrap();
+    let high_water = enclava_cli::descriptor::DeployHighWater {
+        deploy_id: Uuid::new_v4().to_string(),
+        created_at: chrono::Utc::now(),
+    };
+    advance_deploy_high_water(&paths, &org_id, "demo", &high_water).unwrap();
+
+    // A rollback the platform refused changed nothing, so the mark stays.
+    rollback(RollbackArgs {
+        app: Some("demo".to_string()),
+        to: Some(target.clone()),
+    })
+    .await
+    .expect_err("the platform refused this rollback");
+    assert_eq!(
+        enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+        Some(high_water),
+        "a refused rollback must not clear the mark"
+    );
+
+    // An accepted rollback drops the mark: the rolled-back (older) workload
+    // can be unlocked from this machine again.
+    accept.store(true, Ordering::SeqCst);
+    rollback(RollbackArgs {
+        app: Some("demo".to_string()),
+        to: Some(target.clone()),
+    })
+    .await
+    .expect("the platform accepted this rollback");
+    assert_eq!(
+        enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+        None,
+        "an accepted rollback must clear the mark"
+    );
+    // The org binding is kept: another org reported by /users/me is still
+    // refused for this app.
+    let refusal = enforce_org_binding(&paths, "demo", &other_org)
+        .expect_err("the org binding must survive the rollback");
+    assert!(
+        refusal.contains(&org_id.to_string()) && refusal.contains(&other_org.to_string()),
+        "the refusal names both orgs: {refusal}"
+    );
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request.starts_with(&format!(
+                "POST /apps/demo/rollback {{\"deployment_id\":\"{target}\"}}"
+            ))),
+        "the rollback went to the requested target: {:?}",
+        requests.lock().unwrap()
     );
 }
