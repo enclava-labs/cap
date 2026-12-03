@@ -263,16 +263,24 @@ pub(crate) struct LaunchBinding<'a> {
 /// past the high-water refusal: the flag names EXACTLY the TEE's
 /// deployment — the selection only ever returns org-signed deployments
 /// that bind the TEE, so both checks still ran — and that deployment is
-/// older than the recorded mark, the only refusal the flag can override.
-/// Shared by the selection (the accept) and the wrapper (the mark clear)
-/// so the two cannot drift.
+/// older than the recorded mark BY MORE THAN the clock tolerance, the
+/// refusal's exact cutoff: the override is for an older deployment only
+/// one the tolerance does not already admit. A within-tolerance
+/// deployment is accepted without any override, so nothing was
+/// overridden and the mark must stay. Shared by the selection (the
+/// accept) and the wrapper (the mark clear) so the two cannot drift.
 fn accept_override_fires(
     accept_deployment: Option<&str>,
     chosen: &TrustedDeploymentExpectation,
     high_water: Option<&enclava_cli::descriptor::DeployHighWater>,
 ) -> bool {
     accept_deployment == Some(chosen.deploy_id.as_str())
-        && high_water.is_some_and(|mark| chosen.created_at < mark.created_at)
+        && high_water.is_some_and(|mark| {
+            // The refusal's strict cutoff, not "older at all": sharing it
+            // keeps the clear on the refusal arm (devin on PR #497,
+            // tom-h's ruling 2026-12-03).
+            chosen.created_at + DEPLOY_HIGH_WATER_CLOCK_TOLERANCE < mark.created_at
+        })
 }
 
 /// The wrong-id note for the refusal: `--accept-deployment` was given but
@@ -1826,6 +1834,148 @@ mod tests {
         assert!(
             record_path.exists(),
             "the org binding record survives the mark clear"
+        );
+    }
+
+    /// cap#488 (devin on PR #497, tom-h's ruling): the override is for an
+    /// older deployment ONLY one the clock tolerance does not already
+    /// admit. A within-tolerance deployment with a MATCHING flag is
+    /// accepted — but nothing was overridden, so the mark stays; later
+    /// unlocks keep the age check.
+    #[test]
+    fn accept_deployment_within_tolerance_keeps_the_mark() {
+        use crate::commands::deploy_binding::{
+            advance_deploy_high_water, enforce_org_binding, record_org_binding,
+        };
+        use enclava_cli::tee_client::TeeClient;
+
+        let tee = TeeClient::from_config_url("https://tee.example.test/config")
+            .with_verified_launch_identity_for_tests([0x22; 32], [0x11; 48]);
+        let at =
+            |seconds: i64| chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0).unwrap();
+        // Two minutes older than the mark: inside the five-minute
+        // tolerance, so the deployment is admitted with or without any
+        // flag.
+        let older = TrustedDeploymentExpectation {
+            deploy_id: "11111111-1111-1111-1111-111111111111".to_string(),
+            expected_cc_init_data_hash: [0x22; 32],
+            expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
+                [0x11; 48],
+            ),
+            created_at: at(2000 - 120),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let paths = enclava_cli::config::CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+        let org_id = Uuid::new_v4();
+        record_org_binding(&paths, &org_id, "demo").unwrap();
+        let high_water = enclava_cli::descriptor::DeployHighWater {
+            deploy_id: "22222222-2222-2222-2222-222222222222".to_string(),
+            created_at: at(2000),
+        };
+        advance_deploy_high_water(&paths, &org_id, "demo", &high_water).unwrap();
+
+        let binding = LaunchBinding {
+            paths: &paths,
+            org_id: &org_id,
+            app_name: "demo",
+            accept_deployment: Some(&older.deploy_id),
+        };
+        let chosen = require_org_signed_launch(
+            &tee,
+            std::slice::from_ref(&older),
+            Some(&high_water),
+            Some(&binding),
+        )
+        .expect("a within-tolerance deployment is accepted with no refusal to override");
+        assert_eq!(chosen.deploy_id, older.deploy_id);
+        // Nothing was overridden, so the mark is STILL PRESENT: later
+        // unlocks keep the age check that refuses much older deployments.
+        assert_eq!(
+            enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+            Some(high_water),
+            "a within-tolerance acceptance with a matching flag keeps the mark"
+        );
+    }
+
+    /// The exact cutoff: a gap equal to the tolerance is WITHIN (the
+    /// refusal is strictly older-than-tolerance), and one millisecond more
+    /// crosses into the refusal — where a matching flag overrides and the
+    /// mark clears.
+    #[test]
+    fn accept_deployment_boundary_is_the_tolerance_edge() {
+        use crate::commands::deploy_binding::{
+            advance_deploy_high_water, enforce_org_binding, record_org_binding,
+        };
+        use enclava_cli::tee_client::TeeClient;
+
+        let tee = TeeClient::from_config_url("https://tee.example.test/config")
+            .with_verified_launch_identity_for_tests([0x22; 32], [0x11; 48]);
+        let at = |seconds: i64, nanos: u32| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, nanos).unwrap()
+        };
+        let expectation = |created_at| TrustedDeploymentExpectation {
+            deploy_id: "11111111-1111-1111-1111-111111111111".to_string(),
+            expected_cc_init_data_hash: [0x22; 32],
+            expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
+                [0x11; 48],
+            ),
+            created_at,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let paths = enclava_cli::config::CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+        let org_id = Uuid::new_v4();
+        record_org_binding(&paths, &org_id, "demo").unwrap();
+        let mark = enclava_cli::descriptor::DeployHighWater {
+            deploy_id: "22222222-2222-2222-2222-222222222222".to_string(),
+            created_at: at(2000, 0),
+        };
+
+        // Gap == the tolerance exactly (five minutes): not strictly older
+        // than the tolerance, so no refusal fired, nothing was overridden,
+        // and the mark stays.
+        let at_the_edge = expectation(at(2000 - 300, 0));
+        advance_deploy_high_water(&paths, &org_id, "demo", &mark).unwrap();
+        let binding = LaunchBinding {
+            paths: &paths,
+            org_id: &org_id,
+            app_name: "demo",
+            accept_deployment: Some(&at_the_edge.deploy_id),
+        };
+        require_org_signed_launch(
+            &tee,
+            std::slice::from_ref(&at_the_edge),
+            Some(&mark),
+            Some(&binding),
+        )
+        .expect("a gap exactly at the tolerance is still within it");
+        assert_eq!(
+            enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+            Some(mark.clone()),
+            "the tolerance edge keeps the mark"
+        );
+
+        // One millisecond beyond the tolerance: the refusal would fire
+        // without the flag, so the matching flag IS overriding it — the
+        // mark clears.
+        let just_beyond = expectation(at(1699, 999_000_000));
+        advance_deploy_high_water(&paths, &org_id, "demo", &mark).unwrap();
+        let binding = LaunchBinding {
+            paths: &paths,
+            org_id: &org_id,
+            app_name: "demo",
+            accept_deployment: Some(&just_beyond.deploy_id),
+        };
+        require_org_signed_launch(
+            &tee,
+            std::slice::from_ref(&just_beyond),
+            Some(&mark),
+            Some(&binding),
+        )
+        .expect("one millisecond beyond the tolerance with a matching flag overrides");
+        assert_eq!(
+            enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+            None,
+            "one millisecond beyond the tolerance clears the mark through the override"
         );
     }
 
