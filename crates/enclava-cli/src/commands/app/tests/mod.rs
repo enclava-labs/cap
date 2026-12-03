@@ -5688,3 +5688,73 @@ async fn rollback_clears_the_deploy_high_water_and_keeps_the_org_binding() {
         requests.lock().unwrap()
     );
 }
+
+// --- cap#467 follow-up: the fresh-request-key guidance for a stuck first delete ---
+
+mod destroy_authority_receipt {
+    use super::*;
+
+    #[test]
+    fn first_receipt_prints_no_extra_line_and_replay_prints_the_fresh_key_line() {
+        // First receipt: no guidance -- the error alone, exactly as today.
+        assert!(destroy_authority_replay_guidance(false, "shell").is_none());
+        // Replayed same receipt: the one guidance line the owner's option B
+        // rules, naming the app and the only remedy that works.
+        let line = destroy_authority_replay_guidance(true, "shell").unwrap();
+        assert!(
+            line.contains("retried destroy of `shell`"),
+            "the line names the app: {line}"
+        );
+        assert!(
+            line.contains("retry with a fresh request key"),
+            "the line names the remedy: {line}"
+        );
+        assert!(
+            line.contains("new attempt under the app's new authority"),
+            "the line carries the ruling's wording: {line}"
+        );
+    }
+
+    #[test]
+    fn receipt_marker_is_per_scope_and_app_and_clears_with_the_incarnation() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+        paths.ensure_dirs().unwrap();
+        let scope = "https://api.example.test";
+        let app = "shell";
+
+        assert!(!destroy_authority_receipt_previously_seen(
+            &paths, scope, app
+        ));
+        record_destroy_authority_receipt(&paths, scope, app);
+        assert!(destroy_authority_receipt_previously_seen(
+            &paths, scope, app
+        ));
+
+        // The marker is keyed to the same scope+name pair as the deploy
+        // resume file: another app or another API scope never reads it.
+        assert!(!destroy_authority_receipt_previously_seen(
+            &paths, scope, "other"
+        ));
+        assert!(!destroy_authority_receipt_previously_seen(
+            &paths,
+            "https://other.example.test",
+            app
+        ));
+
+        // A completed destroy clears it, so a newly created app with the
+        // same name starts from a first-receipt state, not a replay.
+        clear_destroy_authority_receipt(&paths, scope, app);
+        assert!(!destroy_authority_receipt_previously_seen(
+            &paths, scope, app
+        ));
+
+        // The recorded body is the receipt sentence, for debugging the
+        // state, not a secret.
+        record_destroy_authority_receipt(&paths, scope, app);
+        let body =
+            std::fs::read_to_string(destroy_authority_receipt_path(&paths, scope, app)).unwrap();
+        assert!(body.contains(APP_DELETE_AUTHORITY_CHANGED_RECEIPT));
+        assert!(body.contains("\"app\":\"shell\""));
+    }
+}
