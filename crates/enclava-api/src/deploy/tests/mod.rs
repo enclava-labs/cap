@@ -10219,6 +10219,7 @@ fn publication_row(
     fence: &[i64],
     published: bool,
     provenance_incomplete: bool,
+    entered_statefulset: bool,
 ) -> PublicationRecoveryDeployment {
     PublicationRecoveryDeployment {
         id,
@@ -10226,6 +10227,7 @@ fn publication_row(
         fence_generations: fence.to_vec(),
         provenance_incomplete,
         published,
+        entered_statefulset,
     }
 }
 
@@ -10239,8 +10241,8 @@ fn publication_recovery_stamps_the_live_deployment_id_not_an_entered_apply() {
         manifest_hash: Some("hash-a".to_string()),
     };
     let rows = vec![
-        publication_row(entered_only, &[8], false, false),
-        publication_row(written, &[7], false, false),
+        publication_row(entered_only, &[8], false, false, true),
+        publication_row(written, &[7], false, false, false),
     ];
     assert_eq!(
         decide_workload_publication_recovery(&live, &rows),
@@ -10260,8 +10262,8 @@ fn publication_recovery_does_not_treat_a_planned_hash_as_a_write() {
         manifest_hash: Some("hash-a".to_string()),
     };
     let rows = vec![
-        publication_row(previous, &[4], true, false),
-        publication_row(planned, &[], false, false),
+        publication_row(previous, &[4], true, false, false),
+        publication_row(planned, &[], false, false, false),
     ];
     assert_eq!(
         decide_workload_publication_recovery(&live, &rows),
@@ -10280,7 +10282,7 @@ fn publication_recovery_accepts_a_fenced_generation_when_the_label_was_stripped(
     assert_eq!(
         decide_workload_publication_recovery(
             &live,
-            &[publication_row(written, &[9], false, false)]
+            &[publication_row(written, &[9], false, false, false)]
         ),
         PublicationRecoveryDecision::Stamp(written)
     );
@@ -10294,7 +10296,7 @@ fn publication_recovery_refuses_a_stripped_label_when_the_manifest_hash_disagree
         mutation_generation: Some(9),
         manifest_hash: Some("live-hash".to_string()),
     };
-    let mut row = publication_row(written, &[9], false, false);
+    let mut row = publication_row(written, &[9], false, false, false);
     row.manifest_hash = Some("row-hash".to_string());
     assert_eq!(
         decide_workload_publication_recovery(&live, &[row]),
@@ -10310,7 +10312,7 @@ fn publication_recovery_covers_a_historical_label_without_fence_provenance() {
         mutation_generation: Some(3),
         manifest_hash: None,
     };
-    let mut row = publication_row(historical, &[], false, true);
+    let mut row = publication_row(historical, &[], false, true, false);
     row.manifest_hash = None;
     assert_eq!(
         decide_workload_publication_recovery(&live, &[row]),
@@ -10328,12 +10330,255 @@ fn publication_recovery_refuses_disagreeing_label_and_generation() {
         manifest_hash: Some("hash-a".to_string()),
     };
     let rows = vec![
-        publication_row(labeled, &[4], false, false),
-        publication_row(fenced, &[5], false, false),
+        publication_row(labeled, &[4], false, false, false),
+        publication_row(fenced, &[5], false, false, true),
     ];
     assert_eq!(
         decide_workload_publication_recovery(&live, &rows),
         PublicationRecoveryDecision::Ambiguous
+    );
+}
+
+/// The eleven-shape table for the destroy-classifier override (cap piece i
+/// of the silent-destroy fix): where the label-owner path and the
+/// double-generation-match early return would answer Ambiguous, the label
+/// row's own outcome (AlreadyRecorded) stands when the triple guard holds —
+/// the label is published, its hash does not disagree with the live object,
+/// and every OTHER unpublished row never entered the StatefulSet step (a row
+/// that never entered cannot have written). A competing row that DID enter
+/// keeps the ambiguous answer; every other shape is unchanged.
+#[test]
+fn publication_recovery_eleven_shape_table() {
+    use PublicationRecoveryDecision::*;
+    let label = Uuid::new_v4();
+    let competitor = Uuid::new_v4();
+    let foreign = Uuid::new_v4();
+    let generation_row = Uuid::new_v4();
+    let live = |deployment_id: Option<Uuid>, generation: Option<i64>, hash: Option<&str>| {
+        LiveWorkloadPublication {
+            deployment_id,
+            mutation_generation: generation,
+            manifest_hash: hash.map(str::to_string),
+        }
+    };
+
+    // Shape 1 (unchanged): the happy label path — label published, the live
+    // generation is the label's fence, the hash agrees.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(7), Some("hash-a")),
+            &[publication_row(label, &[7], true, false, false)],
+        ),
+        AlreadyRecorded
+    );
+
+    // Shape 2: two rows claim the live generation (the double-generation
+    // match early return) — the label is published, its hash agrees, and
+    // every other unpublished row never entered: the label's outcome stands.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(7), Some("hash-a")),
+            &[
+                publication_row(label, &[7], true, false, false),
+                publication_row(competitor, &[7], false, false, false),
+                publication_row(generation_row, &[7], false, false, false),
+            ],
+        ),
+        AlreadyRecorded
+    );
+    // Shape 2-prime: a competing claimant ENTERED the StatefulSet step —
+    // it may be the writer, so the answer stays ambiguous.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(7), Some("hash-a")),
+            &[
+                publication_row(label, &[7], true, false, false),
+                publication_row(competitor, &[7], false, false, true),
+            ],
+        ),
+        Ambiguous
+    );
+
+    // Shape 3 (unchanged): the happy label path with an unpublished label —
+    // the stamp is the recovery's own job, no override involved.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(7), Some("hash-a")),
+            &[publication_row(label, &[7], false, false, false)],
+        ),
+        Stamp(label)
+    );
+
+    // Shape 4: label and generation name different deployments — the named
+    // generation's row is unpublished and never entered, so it cannot be
+    // the writer the live object's label already names.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(5), Some("hash-a")),
+            &[
+                publication_row(label, &[4], true, false, false),
+                publication_row(competitor, &[5], false, false, false),
+            ],
+        ),
+        AlreadyRecorded
+    );
+    // Shape 4-prime: the competing generation row ENTERED — ambiguous.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(5), Some("hash-a")),
+            &[
+                publication_row(label, &[4], true, false, false),
+                publication_row(competitor, &[5], false, false, true),
+            ],
+        ),
+        Ambiguous
+    );
+
+    // Shape 4-unpublished (clause (i) is load-bearing): the same mismatch
+    // shape with an UNPUBLISHED label stays ambiguous — an unpublished row
+    // is not the recorded writer, and the override must never turn it into
+    // one.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(5), Some("hash-a")),
+            &[
+                publication_row(label, &[4], false, false, false),
+                publication_row(competitor, &[5], false, false, false),
+            ],
+        ),
+        Ambiguous
+    );
+
+    // Shape 4-hash-disagree (clause (ii) is load-bearing at the override
+    // sites): the same mismatch shape with a hash DISAGREEMENT — the label
+    // is published and the competitor never entered, but the live object's
+    // hash is not the label's, so the label is not the recorded writer of
+    // what is live.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(5), Some("live-hash")),
+            &[
+                publication_row(label, &[4], true, false, false),
+                publication_row(competitor, &[5], false, false, false),
+            ],
+        ),
+        Ambiguous
+    );
+
+    // Shape 5: the label's manifest hash DISAGREES with the live object —
+    // clause (ii) fails, the answer stays ambiguous whatever entered.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(7), Some("live-hash")),
+            &[
+                publication_row(label, &[7], true, false, false),
+                publication_row(competitor, &[], false, false, false),
+            ],
+        ),
+        Ambiguous
+    );
+
+    // Shape 6: the live generation is not the label's fence and the label
+    // has fence provenance (the unfenced-generation site) — no other row
+    // claims it, and every unpublished row never entered: the label stands.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(9), Some("hash-a")),
+            &[
+                publication_row(label, &[7], true, false, false),
+                publication_row(competitor, &[], false, false, false),
+            ],
+        ),
+        AlreadyRecorded
+    );
+    // Shape 6-prime: an unpublished row that ENTERED exists — ambiguous.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(9), Some("hash-a")),
+            &[
+                publication_row(label, &[7], true, false, false),
+                publication_row(competitor, &[], false, false, true),
+            ],
+        ),
+        Ambiguous
+    );
+
+    // Shape 7: a FOREIGN label (the live object names a deployment that is
+    // not this app's) plus a generation owner — ambiguous, and no override
+    // applies: there is no label row to admit.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(foreign), Some(7), Some("hash-a")),
+            &[publication_row(generation_row, &[7], true, false, false)],
+        ),
+        Ambiguous
+    );
+
+    // Shape 8: no label at all, no generation owner — NotWritten.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(None, None, Some("hash-a")),
+            &[publication_row(label, &[7], true, false, false)],
+        ),
+        NotWritten
+    );
+
+    // Shape 9: a foreign label with no generation owner — NotWritten.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(foreign), None, Some("hash-a")),
+            &[publication_row(label, &[7], true, false, false)],
+        ),
+        NotWritten
+    );
+
+    // Shape 10 (unchanged): the label was stripped, the generation names
+    // this app's row, the hash agrees — the stamp is the recovery's job.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(None, Some(9), Some("hash-a")),
+            &[publication_row(generation_row, &[9], false, false, false)],
+        ),
+        Stamp(generation_row)
+    );
+
+    // Shape 11: the label was stripped and the generation row's hash
+    // disagrees — ambiguous (no label to admit).
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(None, Some(9), Some("live-hash")),
+            &[publication_row(generation_row, &[9], false, false, false)],
+        ),
+        Ambiguous
+    );
+}
+
+/// The diagnosed fixture itself (diagnosis qitem-cap446-drift-destroy-wedge
+/// -20261203, the dev residue qa446b): the label row is published, the live
+/// object carries generation 2, and the competitor — a redeploy whose CLI
+/// call dropped mid-flight — completed out of band WITHOUT the pod ever
+/// running its spec (unpublished, never entered the StatefulSet step).
+/// Before the override this answered Ambiguous and the destroy 503-wedged
+/// forever; now the label's own outcome stands and the admission proceeds.
+#[test]
+fn publication_recovery_admits_the_diagnosed_destroy_wedge_fixture() {
+    let label =
+        Uuid::parse_str("f1779e4f-0000-4000-8000-000000000000").expect("diagnosed label id");
+    let competitor =
+        Uuid::parse_str("ae6376ce-0000-4000-8000-000000000000").expect("diagnosed competitor id");
+    let mut label_row = publication_row(label, &[1], true, false, false);
+    label_row.manifest_hash = Some("written".to_string());
+    let mut competitor_row = publication_row(competitor, &[2], false, false, false);
+    competitor_row.manifest_hash = None;
+    let live = LiveWorkloadPublication {
+        deployment_id: Some(label),
+        mutation_generation: Some(2),
+        manifest_hash: Some("written".to_string()),
+    };
+    assert_eq!(
+        decide_workload_publication_recovery(&live, &[label_row, competitor_row]),
+        PublicationRecoveryDecision::AlreadyRecorded,
+        "the diagnosed shape must admit the label as the recorded writer"
     );
 }
 

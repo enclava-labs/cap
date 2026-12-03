@@ -291,6 +291,16 @@ fn accept_mismatch_note(
     }
 }
 
+/// cap#486: `created_at` is `Utc::now()` on whichever machine signed the
+/// deploy (`commands/app/signing.rs`), so a newer deployment signed on a
+/// slow-clock machine can read as older than the recorded high-water. A
+/// deployment older than the mark only by up to this window is accepted;
+/// the refusal fires only when the running deployment is older by MORE
+/// than the window. Accepting a within-window deployment never moves the
+/// mark: this function writes nothing, and `advance_deploy_high_water`
+/// is forward-only (deploy_binding.rs).
+const DEPLOY_HIGH_WATER_CLOCK_TOLERANCE: chrono::Duration = chrono::Duration::minutes(5);
+
 pub(crate) fn org_signed_launch<'a>(
     identity: Option<&VerifiedSnpLaunchIdentity>,
     deployments: &'a [TrustedDeploymentExpectation],
@@ -315,7 +325,7 @@ pub(crate) fn org_signed_launch<'a>(
         );
     };
     if let Some(high_water) = high_water
-        && chosen.created_at < high_water.created_at
+        && chosen.created_at + DEPLOY_HIGH_WATER_CLOCK_TOLERANCE < high_water.created_at
     {
         // cap#488: the explicit human override. The signature and binding
         // checks already ran (the selection only returns org-signed,
@@ -326,16 +336,18 @@ pub(crate) fn org_signed_launch<'a>(
         }
         return Err(format!(
             "the TEE runs deployment {} (signed {}), older than deployment {} (signed {}) \
-             this machine recorded for this app at deploy time; nothing was sent to the TEE. \
-             The record lives at {}. If the older deployment is intended (for example a \
-             rollback performed from another machine or the console), re-run this command \
-             with --accept-deployment {} to accept it and clear this machine's \
-             newest-deployment mark; otherwise re-deploy the app from this machine to \
-             advance the record.{}",
+             this machine recorded for this app at deploy time by more than the \
+             {}-minute clock tolerance (created_at is the signing machine's clock); \
+             nothing was sent to the TEE. The record lives at {}. If the older \
+             deployment is intended (for example a rollback performed from another \
+             machine or the console), re-run this command with --accept-deployment {} \
+             to accept it and clear this machine's newest-deployment mark; otherwise \
+             re-deploy the app from this machine to advance the record.{}",
             chosen.deploy_id,
             chosen.created_at.to_rfc3339(),
             high_water.deploy_id,
             high_water.created_at.to_rfc3339(),
+            DEPLOY_HIGH_WATER_CLOCK_TOLERANCE.num_minutes(),
             // cap#488: the REAL record path when the caller knows it (every
             // command-path caller does); the documented default location
             // only as a last resort for callers with no local record at
@@ -1873,6 +1885,68 @@ mod tests {
             enforce_org_binding(&paths, "demo", &org_id).unwrap(),
             Some(high_water),
             "a wrong id clears nothing"
+        );
+    }
+
+    /// cap#486: `created_at` is the signing machine's clock, so a newer
+    /// deployment signed on a slow-clock machine can read as older than
+    /// the recorded mark. The compare tolerates the documented window:
+    /// within it the deployment is accepted (and nothing is written, so
+    /// the mark cannot move); beyond it the refusal fires and names the
+    /// window.
+    #[test]
+    fn org_signed_launch_tolerates_clock_skew_within_the_documented_window() {
+        use enclava_cli::descriptor::DeployHighWater;
+        use enclava_cli::tee_client::TeeClient;
+
+        let tee = TeeClient::from_config_url("https://tee.example.test/config")
+            .with_verified_launch_identity_for_tests([0x22; 32], [0x11; 48]);
+        let identity = tee.verified_launch_identity();
+        let at =
+            |seconds: i64| chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0).unwrap();
+        let binding = |deploy_id: &str, created_at| TrustedDeploymentExpectation {
+            deploy_id: deploy_id.to_string(),
+            expected_cc_init_data_hash: [0x22; 32],
+            expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
+                [0x11; 48],
+            ),
+            created_at,
+        };
+        // The mark this machine recorded at deploy time.
+        let high_water = DeployHighWater {
+            deploy_id: "22222222-2222-2222-2222-222222222222".to_string(),
+            created_at: at(2000),
+        };
+
+        // Two minutes older than the mark: inside the tolerance, the TEE's
+        // deployment is accepted (a slow-clock signer made a newer deploy
+        // read as slightly older). The selection writes nothing, so the
+        // recorded mark is unchanged by this acceptance.
+        let within_window = binding("11111111-1111-1111-1111-111111111111", at(2000 - 120));
+        let chosen = org_signed_launch(
+            identity.as_ref(),
+            std::slice::from_ref(&within_window),
+            Some(&high_water),
+        )
+        .expect("a deployment within the clock tolerance must be accepted");
+        assert_eq!(chosen.deploy_id, within_window.deploy_id);
+
+        // Ten minutes older than the mark: beyond the tolerance, the
+        // refusal fires and states the window.
+        let beyond_window = binding("33333333-3333-3333-3333-333333333333", at(2000 - 600));
+        let refusal = org_signed_launch(
+            identity.as_ref(),
+            std::slice::from_ref(&beyond_window),
+            Some(&high_water),
+        )
+        .expect_err("a deployment older than the clock tolerance must be refused");
+        assert!(
+            refusal.contains("5-minute clock tolerance"),
+            "the refusal must state the window: {refusal}"
+        );
+        assert!(
+            refusal.contains(&beyond_window.deploy_id) && refusal.contains(&high_water.deploy_id),
+            "the refusal must still name both deployments: {refusal}"
         );
     }
 

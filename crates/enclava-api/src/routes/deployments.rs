@@ -2384,6 +2384,7 @@ pub async fn deployment_history(
 
 mod rollback;
 pub use rollback::rollback;
+pub(crate) use rollback::rollback_with_operation_id;
 
 #[cfg(test)]
 mod tests {
