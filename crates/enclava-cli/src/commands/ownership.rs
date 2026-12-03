@@ -1923,10 +1923,15 @@ mod tests {
         // read as slightly older). The selection writes nothing, so the
         // recorded mark is unchanged by this acceptance.
         let within_window = binding("11111111-1111-1111-1111-111111111111", at(2000 - 120));
+        // No local record and no --accept-deployment here (the cap#486
+        // tolerance arms do not use either), so both cap#488 additions
+        // stay at their None defaults.
         let chosen = org_signed_launch(
             identity.as_ref(),
             std::slice::from_ref(&within_window),
             Some(&high_water),
+            None,
+            None,
         )
         .expect("a deployment within the clock tolerance must be accepted");
         assert_eq!(chosen.deploy_id, within_window.deploy_id);
@@ -1938,6 +1943,8 @@ mod tests {
             identity.as_ref(),
             std::slice::from_ref(&beyond_window),
             Some(&high_water),
+            None,
+            None,
         )
         .expect_err("a deployment older than the clock tolerance must be refused");
         assert!(
