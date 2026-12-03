@@ -466,6 +466,9 @@ pub struct DeployArgs {
     /// Unsupported for password-mode first deploys (which auto-claim): rejected before the deployment is submitted.
     #[arg(long, conflicts_with = "store_mnemonic")]
     pub no_store_mnemonic: bool,
+    /// Accept the TEE's deployment even when it is older than the newest deployment this machine recorded for the app (for example after a rollback performed from another machine or the console). The deployment must still be org-signed and bind the TEE, and the id must name exactly the TEE's deployment; accepting clears this machine's newest-deployment mark for the app.
+    #[arg(long, value_name = "DEPLOY_ID")]
+    pub accept_deployment: Option<String>,
 }
 
 /// D3: whether the app's storage paths are the default in play -- the serde
@@ -679,6 +682,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
                     DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
                     &pb,
                     &storage_password,
+                    args.accept_deployment.as_deref(),
                 )
                 .await?;
             }
@@ -710,6 +714,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
                 DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
                 &pb,
                 &storage_password,
+                args.accept_deployment.as_deref(),
             )
             .await?;
         }
@@ -2462,6 +2467,7 @@ async fn ensure_password_storage_unlocked_for_config(
     deployment: DeploymentWait<'_>,
     pb: &ProgressBar,
     storage_password: &StoragePasswordInput,
+    accept_deployment: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let endpoint = api.get_unlock_endpoint(app_name).await?;
     let tee =
@@ -2477,8 +2483,8 @@ async fn ensure_password_storage_unlocked_for_config(
             // must first be shown to run a deployment this org signed: the
             // one this command just signed when the wait carries it, else
             // the org-signed deployments the platform relays.
-            let (deployments, high_water) = match deployment.expectation {
-                Some(expectation) => (vec![expectation.clone()], None),
+            let (deployments, high_water, binding_state) = match deployment.expectation {
+                Some(expectation) => (vec![expectation.clone()], None, None),
                 None => {
                     let org_id = resolve_current_user_org(api).await?.org_id;
                     // The org `/users/me` reports must agree with the org
@@ -2496,13 +2502,27 @@ async fn ensure_password_storage_unlocked_for_config(
                             org_id, app_name, &endpoint,
                         )?,
                         high_water,
+                        Some((state_paths, org_id)),
                     )
                 }
             };
+            // cap#488: `--accept-deployment` reaches the refusal here too —
+            // an older TEE deployment can meet this command between deploys.
+            // The wait-carried arm has no local gate (its high-water is
+            // None), so no refusal can fire there and no binding is built.
+            let launch_binding = binding_state.as_ref().map(|(state_paths, org_id)| {
+                crate::commands::ownership::LaunchBinding {
+                    paths: state_paths,
+                    org_id,
+                    app_name,
+                    accept_deployment,
+                }
+            });
             crate::commands::ownership::require_org_signed_launch(
                 &tee,
                 &deployments,
                 high_water.as_ref(),
+                launch_binding.as_ref(),
             )?;
             pb.set_message("Unlocking storage before config delivery...");
             let password = storage_password.unlock_password()?;

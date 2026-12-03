@@ -29,6 +29,9 @@ pub struct ClaimArgs {
     /// Unsupported for claims: rejected before the claim is sent (the mnemonic is never printed; use `enclava key backup` for deliberate export).
     #[arg(long, conflicts_with = "store_mnemonic")]
     pub no_store_mnemonic: bool,
+    /// Accept the TEE's deployment even when it is older than the newest deployment this machine recorded for the app (for example after a rollback performed from another machine or the console). The deployment must still be org-signed and bind the TEE, and the id must name exactly the TEE's deployment; accepting clears this machine's newest-deployment mark for the app.
+    #[arg(long, value_name = "DEPLOY_ID")]
+    pub accept_deployment: Option<String>,
 }
 
 #[derive(Args)]
@@ -39,6 +42,9 @@ pub struct UnlockArgs {
     /// Read the unlock password from a file (non-interactive; trailing newline trimmed).
     #[arg(long)]
     pub password_file: Option<PathBuf>,
+    /// Accept the TEE's deployment even when it is older than the newest deployment this machine recorded for the app (for example after a rollback performed from another machine or the console). The deployment must still be org-signed and bind the TEE, and the id must name exactly the TEE's deployment; accepting clears this machine's newest-deployment mark for the app.
+    #[arg(long, value_name = "DEPLOY_ID")]
+    pub accept_deployment: Option<String>,
 }
 
 #[derive(Args)]
@@ -52,6 +58,9 @@ pub struct RecoverArgs {
     /// Read the new unlock password from a file (non-interactive; trailing newline trimmed).
     #[arg(long)]
     pub new_password_file: Option<PathBuf>,
+    /// Accept the TEE's deployment even when it is older than the newest deployment this machine recorded for the app (for example after a rollback performed from another machine or the console). The deployment must still be org-signed and bind the TEE, and the id must name exactly the TEE's deployment; accepting clears this machine's newest-deployment mark for the app.
+    #[arg(long, value_name = "DEPLOY_ID")]
+    pub accept_deployment: Option<String>,
 }
 
 #[derive(Args)]
@@ -65,6 +74,9 @@ pub struct ChangePasswordArgs {
     /// Read the new password from a file (non-interactive; trailing newline trimmed).
     #[arg(long)]
     pub new_password_file: Option<PathBuf>,
+    /// Accept the TEE's deployment even when it is older than the newest deployment this machine recorded for the app (for example after a rollback performed from another machine or the console). The deployment must still be org-signed and bind the TEE, and the id must name exactly the TEE's deployment; accepting clears this machine's newest-deployment mark for the app.
+    #[arg(long, value_name = "DEPLOY_ID")]
+    pub accept_deployment: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -92,6 +104,9 @@ pub enum AutoUnlockCommand {
         /// Read the unlock password from a file (non-interactive; trailing newline trimmed).
         #[arg(long)]
         password_file: Option<PathBuf>,
+        /// Accept the TEE's deployment even when it is older than the newest deployment this machine recorded for the app (for example after a rollback performed from another machine or the console). The deployment must still be org-signed and bind the TEE, and the id must name exactly the TEE's deployment; accepting clears this machine's newest-deployment mark for the app.
+        #[arg(long, value_name = "DEPLOY_ID")]
+        accept_deployment: Option<String>,
     },
 }
 
@@ -231,10 +246,57 @@ pub(crate) fn org_signed_deployments(
 /// The error is the operator-facing refusal: the launch mismatch text
 /// (nothing binds), or the high-water refusal naming both the recorded mark
 /// and the TEE's actual deployment.
+/// cap#488: the local binding state the launch selection needs. The
+/// high-water refusal prints the REAL record path (via the deploy-binding
+/// path helper) instead of the old placeholder, and an accepted
+/// `--accept-deployment` clears the mark through the existing
+/// `clear_deploy_high_water` — so the selection needs the CLI paths, the
+/// org, and the app name beside the override itself.
+pub(crate) struct LaunchBinding<'a> {
+    pub(crate) paths: &'a enclava_cli::config::CliPaths,
+    pub(crate) org_id: &'a Uuid,
+    pub(crate) app_name: &'a str,
+    pub(crate) accept_deployment: Option<&'a str>,
+}
+
+/// True when the explicit `--accept-deployment` override accepts `chosen`
+/// past the high-water refusal: the flag names EXACTLY the TEE's
+/// deployment — the selection only ever returns org-signed deployments
+/// that bind the TEE, so both checks still ran — and that deployment is
+/// older than the recorded mark, the only refusal the flag can override.
+/// Shared by the selection (the accept) and the wrapper (the mark clear)
+/// so the two cannot drift.
+fn accept_override_fires(
+    accept_deployment: Option<&str>,
+    chosen: &TrustedDeploymentExpectation,
+    high_water: Option<&enclava_cli::descriptor::DeployHighWater>,
+) -> bool {
+    accept_deployment == Some(chosen.deploy_id.as_str())
+        && high_water.is_some_and(|mark| chosen.created_at < mark.created_at)
+}
+
+/// The wrong-id note for the refusal: `--accept-deployment` was given but
+/// does not name the TEE's deployment, so nothing was accepted.
+fn accept_mismatch_note(
+    accept_deployment: Option<&str>,
+    chosen: &TrustedDeploymentExpectation,
+) -> String {
+    match accept_deployment {
+        Some(given) if given != chosen.deploy_id => format!(
+            " The given --accept-deployment {given} did not match the TEE's deployment \
+             {}, so the older deployment was not accepted.",
+            chosen.deploy_id
+        ),
+        _ => String::new(),
+    }
+}
+
 pub(crate) fn org_signed_launch<'a>(
     identity: Option<&VerifiedSnpLaunchIdentity>,
     deployments: &'a [TrustedDeploymentExpectation],
     high_water: Option<&enclava_cli::descriptor::DeployHighWater>,
+    record_path: Option<&std::path::Path>,
+    accept_deployment: Option<&str>,
 ) -> Result<&'a TrustedDeploymentExpectation, String> {
     let binding = deployments.iter().filter(|deployment| {
         enclava_cli::tee_client::launch_identity_binds_deployment(
@@ -255,16 +317,34 @@ pub(crate) fn org_signed_launch<'a>(
     if let Some(high_water) = high_water
         && chosen.created_at < high_water.created_at
     {
+        // cap#488: the explicit human override. The signature and binding
+        // checks already ran (the selection only returns org-signed,
+        // TEE-bound deployments); the flag accepts exactly the TEE's
+        // deployment past this refusal. The caller clears the mark.
+        if accept_override_fires(accept_deployment, chosen, Some(high_water)) {
+            return Ok(chosen);
+        }
         return Err(format!(
             "the TEE runs deployment {} (signed {}), older than deployment {} (signed {}) \
              this machine recorded for this app at deploy time; nothing was sent to the TEE. \
-             Re-deploy the app from this machine to advance the record, or refresh the local \
-             record at ~/.enclava/state/<org-id>/apps/ only after confirming out of band that \
-             the older deployment is intended",
+             The record lives at {}. If the older deployment is intended (for example a \
+             rollback performed from another machine or the console), re-run this command \
+             with --accept-deployment {} to accept it and clear this machine's \
+             newest-deployment mark; otherwise re-deploy the app from this machine to \
+             advance the record.{}",
             chosen.deploy_id,
             chosen.created_at.to_rfc3339(),
             high_water.deploy_id,
             high_water.created_at.to_rfc3339(),
+            // cap#488: the REAL record path when the caller knows it (every
+            // command-path caller does); the documented default location
+            // only as a last resort for callers with no local record at
+            // all, which cannot reach this refusal.
+            record_path
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "~/.enclava/state/<org-id>/apps/<app>.json".to_string()),
+            chosen.deploy_id,
+            accept_mismatch_note(accept_deployment, chosen),
         ));
     }
     Ok(chosen)
@@ -287,16 +367,73 @@ pub(crate) fn require_org_signed_launch<'a>(
     tee: &TeeClient,
     deployments: &'a [TrustedDeploymentExpectation],
     high_water: Option<&enclava_cli::descriptor::DeployHighWater>,
+    binding: Option<&LaunchBinding<'_>>,
 ) -> Result<&'a TrustedDeploymentExpectation, Box<dyn std::error::Error>> {
+    // `None` only from the path whose wait carries this command's own
+    // signed deployment (its high-water gate is None by construction), so
+    // no refusal can fire there and neither the record path nor the
+    // override is ever consulted; every command-path caller with a local
+    // record passes Some.
+    let (record_path, accept_deployment, binding) = match binding {
+        Some(binding) => {
+            // The REAL record path (the deploy-binding helper that also
+            // governs where the record is written and cleared), not the
+            // placeholder the old refusal carried (cap#488).
+            let path = crate::commands::deploy_binding::binding_path(
+                binding.paths,
+                binding.org_id,
+                binding.app_name,
+            )
+            .map_err(|reason| {
+                format!(
+                    "TEE launch binding refused: could not resolve the local deploy record path \
+                     for {}: {reason}. Nothing was sent to the TEE.",
+                    binding.app_name
+                )
+            })?;
+            (Some(path), binding.accept_deployment, Some(binding))
+        }
+        None => (None, None, None),
+    };
     let chosen = org_signed_launch(
         tee.verified_launch_identity().as_ref(),
         deployments,
         high_water,
+        record_path.as_deref(),
+        accept_deployment,
     )
     .map_err(|reason| {
         format!("TEE launch binding refused: {reason}. Nothing was sent to the TEE.")
     })?;
     println!("{}", launch_bound_line(&chosen.deploy_id));
+    if let (Some(binding), true) = (
+        binding,
+        accept_override_fires(accept_deployment, chosen, high_water),
+    ) {
+        // cap#488, tom-h's correction: after an accepted older deployment
+        // the mark is CLEARED through the existing clear_deploy_high_water
+        // — the same effect a rollback from this machine has — NOT
+        // "advanced" to the older value: advance_deploy_high_water never
+        // moves backwards, so advancing would make the flag a no-op the
+        // user must repeat on every unlock.
+        match crate::commands::deploy_binding::clear_deploy_high_water(
+            binding.paths,
+            binding.org_id,
+            binding.app_name,
+        ) {
+            Ok(_) => println!(
+                "Cleared this machine's newest-deployment mark for {} (accepted deployment \
+                 {}); the next deploy from this machine records it again.",
+                binding.app_name, chosen.deploy_id
+            ),
+            Err(error) => eprintln!(
+                "warning: could not clear this machine's newest-deployment mark for {} ({}); \
+                 the next unlock from this machine will refuse the accepted deployment until \
+                 the mark is cleared",
+                binding.app_name, error
+            ),
+        }
+    }
     Ok(chosen)
 }
 
@@ -413,7 +550,17 @@ pub async fn claim(args: ClaimArgs) -> Result<(), Box<dyn std::error::Error>> {
     let tee =
         TeeClient::new_for_ownership_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
-    require_org_signed_launch(&tee, &deployments, high_water.as_ref())?;
+    require_org_signed_launch(
+        &tee,
+        &deployments,
+        high_water.as_ref(),
+        Some(&LaunchBinding {
+            paths: &paths,
+            org_id: &org_id,
+            app_name: &app_name,
+            accept_deployment: args.accept_deployment.as_deref(),
+        }),
+    )?;
 
     println!("Claiming ownership of {app_name}...");
 
@@ -658,6 +805,7 @@ pub(crate) async fn attest_org_bound_tee(
     api: &ApiClient,
     org_id: Uuid,
     app_name: &str,
+    accept_deployment: Option<&str>,
 ) -> Result<TeeClient, Box<dyn std::error::Error>> {
     let paths = enclava_cli::config::CliPaths::resolve()?;
     let high_water =
@@ -668,7 +816,17 @@ pub(crate) async fn attest_org_bound_tee(
     let tee =
         TeeClient::new_for_ownership_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
-    require_org_signed_launch(&tee, &deployments, high_water.as_ref())?;
+    require_org_signed_launch(
+        &tee,
+        &deployments,
+        high_water.as_ref(),
+        Some(&LaunchBinding {
+            paths: &paths,
+            org_id: &org_id,
+            app_name,
+            accept_deployment,
+        }),
+    )?;
     Ok(tee)
 }
 
@@ -676,7 +834,8 @@ pub async fn unlock(args: UnlockArgs) -> Result<(), Box<dyn std::error::Error>> 
     let app_name = resolve_app_name(&args.app)?;
     let (api, _paths) = build_api_client()?;
     let org_id = super::app::resolve_current_user_org(&api).await?.org_id;
-    let tee = attest_org_bound_tee(&api, org_id, &app_name).await?;
+    let tee =
+        attest_org_bound_tee(&api, org_id, &app_name, args.accept_deployment.as_deref()).await?;
 
     let password = secret_from_file_or_prompt(
         args.password_file.as_deref(),
@@ -744,7 +903,17 @@ pub async fn recover(args: RecoverArgs) -> Result<(), Box<dyn std::error::Error>
     let tee =
         TeeClient::new_for_ownership_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
-    require_org_signed_launch(&tee, &deployments, high_water.as_ref())?;
+    require_org_signed_launch(
+        &tee,
+        &deployments,
+        high_water.as_ref(),
+        Some(&LaunchBinding {
+            paths: &paths,
+            org_id: &org_id,
+            app_name: &app_name,
+            accept_deployment: args.accept_deployment.as_deref(),
+        }),
+    )?;
 
     let is_tty = super::interactive::stdin_interactive();
 
@@ -932,7 +1101,17 @@ pub async fn change_password(args: ChangePasswordArgs) -> Result<(), Box<dyn std
     let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
     let tee = TeeClient::new_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
-    require_org_signed_launch(&tee, &deployments, high_water.as_ref())?;
+    require_org_signed_launch(
+        &tee,
+        &deployments,
+        high_water.as_ref(),
+        Some(&LaunchBinding {
+            paths: &paths,
+            org_id: &org_id,
+            app_name: &app_name,
+            accept_deployment: args.accept_deployment.as_deref(),
+        }),
+    )?;
 
     let current = secret_from_file_or_prompt(
         args.current_password_file.as_deref(),
@@ -968,6 +1147,7 @@ pub async fn auto_unlock(cmd: AutoUnlockCommand) -> Result<(), Box<dyn std::erro
             app,
             image,
             password_file,
+            accept_deployment,
         } => {
             let app_name = resolve_app_name(&app)?;
             let (api, paths) = build_api_client()?;
@@ -1011,7 +1191,17 @@ pub async fn auto_unlock(cmd: AutoUnlockCommand) -> Result<(), Box<dyn std::erro
             let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
             let tee = TeeClient::new_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
             let (mut transition_attestation, tee) = tee.attest_receipt_key().await?;
-            require_org_signed_launch(&tee, &deployments, high_water.as_ref())?;
+            require_org_signed_launch(
+                &tee,
+                &deployments,
+                high_water.as_ref(),
+                Some(&LaunchBinding {
+                    paths: &paths,
+                    org_id: &org_id,
+                    app_name: &app_name,
+                    accept_deployment: accept_deployment.as_deref(),
+                }),
+            )?;
             // CRL collateral is transition-specific: fetch it here, not in
             // the shared attestation path, so ordinary TEE operations keep
             // working through a KDS outage.
@@ -1231,7 +1421,7 @@ mod tests {
             firmware_measurement,
         };
         assert_eq!(
-            org_signed_launch(Some(&launched), &deployments, None)
+            org_signed_launch(Some(&launched), &deployments, None, None, None)
                 .ok()
                 .map(|d| d.deploy_id.as_str()),
             Some(descriptor.deploy_id.to_string().as_str())
@@ -1240,8 +1430,8 @@ mod tests {
             host_data: [0xee; 32],
             ..launched
         };
-        assert!(org_signed_launch(Some(&elsewhere), &deployments, None).is_err());
-        assert!(org_signed_launch(None, &deployments, None).is_err());
+        assert!(org_signed_launch(Some(&elsewhere), &deployments, None, None, None).is_err());
+        assert!(org_signed_launch(None, &deployments, None, None, None).is_err());
 
         // The same descriptor signed by a key the keyring does not list is
         // refused before the TEE is contacted.
@@ -1299,6 +1489,7 @@ mod tests {
         let error = unlock(UnlockArgs {
             app: Some("demo".to_string()),
             password_file: Some(password_file.path().to_path_buf()),
+            accept_deployment: None,
         })
         .await
         .expect_err("a disagreeing /users/me org must be refused");
@@ -1399,6 +1590,7 @@ mod tests {
         let error = unlock(UnlockArgs {
             app: Some("demo".to_string()),
             password_file: Some(password_file.path().to_path_buf()),
+            accept_deployment: None,
         })
         .await
         .expect_err("a keyring below the trust floor must be refused");
@@ -1447,7 +1639,7 @@ mod tests {
         let deployments = vec![old.clone(), new.clone()];
 
         // Newest-first: the newer deployment wins regardless of wire order.
-        let chosen = org_signed_launch(identity.as_ref(), &deployments, None)
+        let chosen = org_signed_launch(identity.as_ref(), &deployments, None, None, None)
             .expect("both deployments bind the TEE");
         assert_eq!(
             chosen.deploy_id, new.deploy_id,
@@ -1465,6 +1657,8 @@ mod tests {
             identity.as_ref(),
             std::slice::from_ref(&old),
             Some(&high_water),
+            None,
+            None,
         )
         .expect_err("an older deployment than the recorded high-water must be refused");
         assert!(
@@ -1474,8 +1668,212 @@ mod tests {
 
         // The newest deployment at the high-water is accepted (a TEE rolled
         // forward is exactly what the record expects).
-        org_signed_launch(identity.as_ref(), &deployments, Some(&high_water))
-            .expect("the newest deployment matches the recorded high-water");
+        org_signed_launch(
+            identity.as_ref(),
+            &deployments,
+            Some(&high_water),
+            None,
+            None,
+        )
+        .expect("the newest deployment matches the recorded high-water");
+    }
+
+    /// cap#488: the high-water refusal prints the REAL record path (the
+    /// same path helper that governs where the record is written and
+    /// cleared), not the old placeholder, and replaces the nonexistent
+    /// `refresh` guidance with the --accept-deployment escape hatch.
+    #[test]
+    fn the_high_water_refusal_prints_the_real_record_path_and_the_override_guidance() {
+        use enclava_cli::tee_client::TeeClient;
+
+        let tee = TeeClient::from_config_url("https://tee.example.test/config")
+            .with_verified_launch_identity_for_tests([0x22; 32], [0x11; 48]);
+        let identity = tee.verified_launch_identity();
+        let at =
+            |seconds: i64| chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0).unwrap();
+        let binding = |deploy_id: &str, created_at| TrustedDeploymentExpectation {
+            deploy_id: deploy_id.to_string(),
+            expected_cc_init_data_hash: [0x22; 32],
+            expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
+                [0x11; 48],
+            ),
+            created_at,
+        };
+        let old = binding("11111111-1111-1111-1111-111111111111", at(1000));
+        let high_water = enclava_cli::descriptor::DeployHighWater {
+            deploy_id: "22222222-2222-2222-2222-222222222222".to_string(),
+            created_at: at(2000),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let paths = enclava_cli::config::CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+        let org_id = Uuid::new_v4();
+        let record_path =
+            crate::commands::deploy_binding::binding_path(&paths, &org_id, "demo").unwrap();
+
+        let refusal = org_signed_launch(
+            identity.as_ref(),
+            std::slice::from_ref(&old),
+            Some(&high_water),
+            Some(record_path.as_path()),
+            None,
+        )
+        .expect_err("an older deployment than the recorded high-water must be refused");
+        let printed = record_path.display().to_string();
+        assert!(
+            refusal.contains(&printed),
+            "the refusal must print the REAL record path {printed}: {refusal}"
+        );
+        assert!(
+            !refusal.contains("<org-id>") && !refusal.contains("refresh"),
+            "the placeholder path and the nonexistent refresh guidance are gone: {refusal}"
+        );
+        assert!(
+            refusal.contains("--accept-deployment 11111111-1111-1111-1111-111111111111"),
+            "the refusal names the flag with the TEE's deployment id: {refusal}"
+        );
+        // A wrong-id note belongs to the refusal, never the accept path.
+        let mismatch = org_signed_launch(
+            identity.as_ref(),
+            std::slice::from_ref(&old),
+            Some(&high_water),
+            Some(record_path.as_path()),
+            Some("99999999-9999-9999-9999-999999999999"),
+        )
+        .expect_err("a wrong id must not accept the older deployment");
+        assert!(
+            mismatch.contains("did not match the TEE's deployment"),
+            "the refusal notes the wrong id: {mismatch}"
+        );
+        assert!(
+            mismatch.contains("99999999-9999-9999-9999-999999999999"),
+            "the note names the given id: {mismatch}"
+        );
+    }
+
+    /// cap#488: `--accept-deployment` naming exactly the TEE's (org-signed,
+    /// TEE-bound) deployment accepts it past the high-water refusal — and
+    /// CLEARS the mark through the existing clear path (tom-h's
+    /// correction), the same effect a rollback from this machine has, so
+    /// the next unlock does not repeat the refusal. The org binding
+    /// survives: only the mark is dropped.
+    #[test]
+    fn accept_deployment_accepts_the_older_deployment_and_clears_the_mark() {
+        use crate::commands::deploy_binding::{
+            advance_deploy_high_water, enforce_org_binding, record_org_binding,
+        };
+        use enclava_cli::tee_client::TeeClient;
+
+        let tee = TeeClient::from_config_url("https://tee.example.test/config")
+            .with_verified_launch_identity_for_tests([0x22; 32], [0x11; 48]);
+        let at =
+            |seconds: i64| chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0).unwrap();
+        let older = TrustedDeploymentExpectation {
+            deploy_id: "11111111-1111-1111-1111-111111111111".to_string(),
+            expected_cc_init_data_hash: [0x22; 32],
+            expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
+                [0x11; 48],
+            ),
+            created_at: at(1000),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let paths = enclava_cli::config::CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+        let org_id = Uuid::new_v4();
+        record_org_binding(&paths, &org_id, "demo").unwrap();
+        let high_water = enclava_cli::descriptor::DeployHighWater {
+            deploy_id: "22222222-2222-2222-2222-222222222222".to_string(),
+            created_at: at(2000),
+        };
+        advance_deploy_high_water(&paths, &org_id, "demo", &high_water).unwrap();
+
+        let binding = LaunchBinding {
+            paths: &paths,
+            org_id: &org_id,
+            app_name: "demo",
+            accept_deployment: Some(&older.deploy_id),
+        };
+        let chosen = require_org_signed_launch(
+            &tee,
+            std::slice::from_ref(&older),
+            Some(&high_water),
+            Some(&binding),
+        )
+        .expect("the explicit override accepts the TEE's org-signed older deployment");
+        assert_eq!(chosen.deploy_id, older.deploy_id);
+        // The mark is CLEARED, not advanced: enforce reports NO high-water
+        // (an advance to the older value would be a no-op — the mark never
+        // moves backwards — that the user must repeat on every unlock).
+        assert_eq!(
+            enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+            None,
+            "after acceptance the app has no recorded high-water"
+        );
+        // The org binding survives (the /users/me agreement check stays
+        // armed): the record file still exists.
+        let record_path =
+            crate::commands::deploy_binding::binding_path(&paths, &org_id, "demo").unwrap();
+        assert!(
+            record_path.exists(),
+            "the org binding record survives the mark clear"
+        );
+    }
+
+    /// cap#488: the override names EXACTLY the TEE's deployment. Any other
+    /// id is refused with a note naming the given id, and nothing is
+    /// cleared or sent.
+    #[test]
+    fn accept_deployment_with_a_wrong_id_is_refused_and_clears_nothing() {
+        use crate::commands::deploy_binding::{
+            advance_deploy_high_water, enforce_org_binding, record_org_binding,
+        };
+        use enclava_cli::tee_client::TeeClient;
+
+        let tee = TeeClient::from_config_url("https://tee.example.test/config")
+            .with_verified_launch_identity_for_tests([0x22; 32], [0x11; 48]);
+        let at =
+            |seconds: i64| chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0).unwrap();
+        let older = TrustedDeploymentExpectation {
+            deploy_id: "11111111-1111-1111-1111-111111111111".to_string(),
+            expected_cc_init_data_hash: [0x22; 32],
+            expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
+                [0x11; 48],
+            ),
+            created_at: at(1000),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let paths = enclava_cli::config::CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+        let org_id = Uuid::new_v4();
+        record_org_binding(&paths, &org_id, "demo").unwrap();
+        let high_water = enclava_cli::descriptor::DeployHighWater {
+            deploy_id: "22222222-2222-2222-2222-222222222222".to_string(),
+            created_at: at(2000),
+        };
+        advance_deploy_high_water(&paths, &org_id, "demo", &high_water).unwrap();
+
+        let binding = LaunchBinding {
+            paths: &paths,
+            org_id: &org_id,
+            app_name: "demo",
+            accept_deployment: Some("99999999-9999-9999-9999-999999999999"),
+        };
+        let error = require_org_signed_launch(
+            &tee,
+            std::slice::from_ref(&older),
+            Some(&high_water),
+            Some(&binding),
+        )
+        .expect_err("a wrong id must not accept the older deployment")
+        .to_string();
+        assert!(
+            error.contains("did not match the TEE's deployment")
+                && error.contains("99999999-9999-9999-9999-999999999999"),
+            "the refusal names the given id: {error}"
+        );
+        // Refused means nothing moved: the mark is still there.
+        assert_eq!(
+            enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+            Some(high_water),
+            "a wrong id clears nothing"
+        );
     }
 
     /// cap#465 gap 4: a bin-side test constructor pins a verified launch
@@ -1494,7 +1892,7 @@ mod tests {
             ),
             created_at: chrono::Utc::now(),
         };
-        let chosen = require_org_signed_launch(&tee, std::slice::from_ref(&deployment), None)
+        let chosen = require_org_signed_launch(&tee, std::slice::from_ref(&deployment), None, None)
             .expect("the constructed identity binds the deployment");
         assert_eq!(chosen.deploy_id, deployment.deploy_id);
         // The launch-bound output line the unlock/claim paths print names the
@@ -2067,6 +2465,7 @@ mod tests {
             app: Some("shell".to_string()),
             image: "img".to_string(),
             password_file: None,
+            accept_deployment: None,
         })
         .await
         .expect_err("the hosted placeholder must abort the command")
