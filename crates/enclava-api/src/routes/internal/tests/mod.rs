@@ -3913,20 +3913,20 @@ async fn app_delete_deferral_forwards_the_publication_refusal_code() {
         "error": "live workload publication could not be verified; retry deletion. abandon_teardown skips this check and selects teardown authority without a classified live spec",
         "code": "workload_publication_unclassified",
     });
-    let failure = complete_app_delete_result(
-        lease,
-        Err((StatusCode::SERVICE_UNAVAILABLE, Json(refusal))),
-    )
-    .await
-    .unwrap_err();
+    let failure =
+        complete_app_delete_result(lease, Err((StatusCode::SERVICE_UNAVAILABLE, Json(refusal))))
+            .await
+            .unwrap_err();
     assert_eq!(failure.0, StatusCode::CONFLICT);
     assert_eq!(
         failure.1.0["code"], "workload_publication_unclassified",
-        "the refusal code rides the deferral: {:?}", failure.1.0
+        "the refusal code rides the deferral: {:?}",
+        failure.1.0
     );
     assert_eq!(
         failure.1.0["error"], "idempotency_request_in_progress",
-        "the deferral shape stays intact: {:?}", failure.1.0
+        "the deferral shape stays intact: {:?}",
+        failure.1.0
     );
     // The receipt stays incomplete: same-key retryability is unchanged —
     // a retry re-runs admission rather than replaying the refusal.
@@ -3947,7 +3947,8 @@ async fn app_delete_deferral_forwards_the_publication_refusal_code() {
     assert_eq!(busy.0, StatusCode::CONFLICT);
     assert_eq!(
         busy.1.0["error"], "idempotency_request_in_progress",
-        "a same-key retry re-runs admission: {:?}", busy.1.0
+        "a same-key retry re-runs admission: {:?}",
+        busy.1.0
     );
     expire_idempotency_lease(&state.db, &key).await;
     let retry = expect_idempotency_execution(
@@ -3995,18 +3996,16 @@ async fn app_delete_deferral_without_code_stays_byte_identical() {
         "error": "app_delete_namespace_unavailable",
         "reason": "namespace unavailable",
     });
-    let failure = complete_app_delete_result(
-        lease,
-        Err((StatusCode::BAD_GATEWAY, Json(refusal))),
-    )
-    .await
-    .unwrap_err();
+    let failure = complete_app_delete_result(lease, Err((StatusCode::BAD_GATEWAY, Json(refusal))))
+        .await
+        .unwrap_err();
     assert_eq!(failure.0, StatusCode::CONFLICT);
     // Pin the key set: the uniform in-progress contract plus the copied
     // `reason` — and NOTHING else. Before piece i-b this was the exact
     // body; it must stay the exact body when the refusal carries no code.
     let mut keys: Vec<String> = failure
-        .1 .0
+        .1
+        .0
         .as_object()
         .expect("object body")
         .keys()
@@ -4024,19 +4023,19 @@ async fn app_delete_deferral_without_code_stays_byte_identical() {
             "retryable".to_string(),
         ],
         "the code-less deferral body must stay byte-identical: {:?}",
-        failure.1 .0
+        failure.1.0
     );
-    assert_eq!(failure.1 .0["error"], "idempotency_request_in_progress");
-    assert_eq!(failure.1 .0["retryable"], true);
-    assert_eq!(failure.1 .0["disposition"], "retry_same_key");
-    assert_eq!(failure.1 .0["idempotency_disposition"], "deferred");
-    assert_eq!(failure.1 .0["reason"], "namespace unavailable");
-    let retry_after = failure.1 .0["retry_after"].as_i64().expect("retry hint");
+    assert_eq!(failure.1.0["error"], "idempotency_request_in_progress");
+    assert_eq!(failure.1.0["retryable"], true);
+    assert_eq!(failure.1.0["disposition"], "retry_same_key");
+    assert_eq!(failure.1.0["idempotency_disposition"], "deferred");
+    assert_eq!(failure.1.0["reason"], "namespace unavailable");
+    let retry_after = failure.1.0["retry_after"].as_i64().expect("retry hint");
     assert!((1..=IDEMPOTENCY_RETRY_HINT_MAX_SECONDS).contains(&retry_after));
     assert!(
-        failure.1 .0.get("code").is_none(),
+        failure.1.0.get("code").is_none(),
         "no `code` key may appear when the refusal carried none: {:?}",
-        failure.1 .0
+        failure.1.0
     );
 }
 
