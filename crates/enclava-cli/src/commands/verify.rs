@@ -454,13 +454,9 @@ fn trust_hint(mut error: &(dyn std::error::Error + 'static)) -> Option<&'static 
                 _ => None,
             };
         }
-        match error
+        error = error
             .downcast_ref::<std::io::Error>()
-            .and_then(std::io::Error::get_ref)
-        {
-            Some(inner) => error = inner,
-            None => return None,
-        }
+            .and_then(std::io::Error::get_ref)?;
     }
 }
 
