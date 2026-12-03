@@ -4431,13 +4431,16 @@ fn destroy_failure_hint(code: Option<&str>, message: &str, app_name: &str) -> Op
     }
     // cap#477 follow-up: the vanished-workload corner. A teardown-required
     // app whose namespace is already gone can never reach its teardown
-    // endpoint — at main the refusal surfaces at the live-pod probe (the
-    // namespace 404 reads as an unreadable cluster,
-    // app_delete_teardown_live_pod_unavailable); once cap#477's
-    // vanished-namespace admission lands it moves to the teardown POST
-    // (app_delete_teardown_unavailable). In both shapes retrying never
-    // converges: the workload is not coming back. The supported recovery
-    // is the abandon override, which records a KBS owner-seed waiver.
+    // endpoint. cap#477's vanished-namespace admission has landed: the
+    // live-pod probe admits a vanished namespace (its namespaced LIST 404
+    // reads as the absent-pod case, kbs.rs observe_owned_ordinal_pod), so
+    // this refusal no longer surfaces as the probe's unreadable-cluster
+    // code (app_delete_teardown_live_pod_unavailable) — it surfaces at the
+    // teardown POST itself (app_delete_teardown_unavailable, the transport
+    // failure after admission), and the note lives on that arm only.
+    // Retry never converges: the workload is not coming back. The
+    // supported recovery is the abandon override, which records a KBS
+    // owner-seed waiver.
     let vanished_workload_note = "If the app's workload (its namespace) has already been deleted, the teardown endpoint cannot be reached and retrying will not succeed; the supported recovery is `destroy --abandon-teardown`, which records a KBS owner-seed waiver (see DEPLOYMENT.md).";
     // Teardown-live-pod disposition (#375): the authorization site's
     // refusals carry the reason marker (apps.rs:2464-2475), the first
@@ -4475,7 +4478,7 @@ fn destroy_failure_hint(code: Option<&str>, message: &str, app_name: &str) -> Op
         // the app so a bare `destroy --abandon-teardown` cannot silently
         // pick a different app from the local configuration.
         Some("app_delete_teardown_live_pod_unavailable") => Some(format!(
-            "the live-pod probe could not read the cluster, so the destroy was refused before any teardown -- retry destroy once the cluster API answers, or contact the operator if it keeps failing (the cause class is on the cap-api log, not on the wire){live_pod_disposition}; as a last resort `enclava destroy --app {app_name} --abandon-teardown` skips this probe. {vanished_workload_note}"
+            "the live-pod probe could not read the cluster, so the destroy was refused before any teardown -- retry destroy once the cluster API answers, or contact the operator if it keeps failing (the cause class is on the cap-api log, not on the wire){live_pod_disposition}; as a last resort `enclava destroy --app {app_name} --abandon-teardown` skips this probe"
         )),
         Some("app_delete_teardown_live_pod_unnamed") => Some(format!(
             "a pod holds the app's ordinal-0 name but its deployment identity cannot be proved, so the teardown refused to guess -- retry destroy once the publication settles, or contact the operator{live_pod_disposition}; as a last resort `enclava destroy --app {app_name} --abandon-teardown` skips this probe"
