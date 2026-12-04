@@ -1686,7 +1686,7 @@ fn statefulset_rollout_settled_matches_the_rollout_completion_criterion() {
 
 #[tokio::test]
 async fn supersession_serializes_customer_config_delivery() {
-    let pool = crate::test_support::database_test_pool().await;
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     let (app, deployment_id, _, _) = crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
     sqlx::query(
         "UPDATE deployment_apply_jobs
@@ -2191,7 +2191,7 @@ async fn terminal_failed_deployment_cannot_admit_restart_of_live_unready_pod() {
     // but the pod it left behind is still mid first-boot. The verdict
     // consults live cluster state only, so it must refuse regardless of
     // the recorded status.
-    let pool = crate::test_support::database_test_pool().await;
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     let (app, deployment_id, _, _) = crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
     sqlx::query("UPDATE deployments SET status = 'failed'::deploy_status_enum WHERE id = $1")
         .bind(deployment_id)
@@ -3969,6 +3969,11 @@ async fn insert_deleting_in_scope_app(pool: &PgPool, namespace: &str, image_ref:
 ///   re-read, so the skip is not accepted and the sweep stays unconverged.
 #[tokio::test]
 async fn sweep_skips_absent_in_scope_namespace_only_after_guard_acceptance() {
+    // cap#391: the lib suite runs on parallel threads, so the mutation below
+    // must hold the env write guard (taken first, so it is released last):
+    // the pull-secret readers it races are instrumented with env_read_guard,
+    // and another write-guarded test must not snapshot these scratch values.
+    let _env_write = crate::test_support::env_write_guard();
     let _env = RestoreProcessEnv::set(&[
         ("GHCR_USERNAME", "cap-bot"),
         ("GHCR_TOKEN", "ghp_platform"),
@@ -5915,35 +5920,12 @@ async fn sweep_keeps_active_lease_generation_secret_until_lease_release() {
 async fn sweep_keeps_quarantined_lease_equal_generation_secret() {
     use std::sync::{Arc, Mutex};
 
-    let pool = crate::test_support::database_test_pool().await;
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     let namespace = format!("quar{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let owner = uuid::Uuid::new_v4();
     let operation_id = uuid::Uuid::new_v4();
-    struct DeleteQuarantineLease {
-        namespace: String,
-    }
-    impl Drop for DeleteQuarantineLease {
-        fn drop(&mut self) {
-            let url = std::env::var("DATABASE_URL")
-                .unwrap_or_else(|_| "postgresql://test:test@localhost:5432/test".to_string());
-            let _ = std::process::Command::new("psql")
-                .env("PGPASSWORD", "test")
-                .arg(&url)
-                .arg("-v")
-                .arg("ON_ERROR_STOP=1")
-                .arg("-c")
-                .arg(format!(
-                    "DELETE FROM external_resource_mutation_leases \
-                         WHERE resource_scope = 'kubernetes_namespace' \
-                           AND resource_key = '{}'",
-                    self.namespace
-                ))
-                .output();
-        }
-    }
-    let _cleanup = DeleteQuarantineLease {
-        namespace: namespace.clone(),
-    };
+    // cap#391: the quarantine lease lives in this test's private database,
+    // which the cleanup guard drops — no post-hoc psql cleanup needed.
     sqlx::query(
         "INSERT INTO external_resource_mutation_leases(\
                 resource_scope, resource_key, generation, owner_token, \
@@ -8213,8 +8195,8 @@ async fn armed_transport_recovery_persists_before_step_error() {
     // previously the `?` exited apply_all before any persistence gate,
     // leaving the UID memory-only (failure cleanup could not prove
     // provenance).
-    let _reset = ResetStaleRolloutAuthority;
-    let pool = crate::test_support::database_test_pool().await;
+    let _env_write = crate::test_support::env_write_guard();
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     sqlx::query(
             "UPDATE tenant_pull_secret_rollout_authority SET max_scope_epoch = 0, max_credential_epoch = 0",
         )
@@ -8350,7 +8332,7 @@ async fn scoped_deploy_create_timeout_keeps_other_writers_secret() {
 
 #[tokio::test]
 async fn publish_missing_namespace_lease_does_not_clobber_a_claim() {
-    let pool = crate::test_support::database_test_pool().await;
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     let fresh = format!("pub{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let held = format!("hld{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let owner = uuid::Uuid::new_v4();
@@ -9064,7 +9046,8 @@ async fn sweep_recreate_attributes_and_verifies_field_manager_ownership() {
 
 #[tokio::test]
 async fn empty_fleet_publishes_rollout_authority_before_inventory() {
-    let pool = crate::test_support::database_test_pool().await;
+    let _env_write = crate::test_support::env_write_guard();
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     sqlx::query(
             "UPDATE tenant_pull_secret_rollout_authority SET max_scope_epoch = 0, max_credential_epoch = 0",
         )
@@ -9106,7 +9089,8 @@ async fn empty_fleet_publishes_rollout_authority_before_inventory() {
 /// compare against) both collapse into this check.
 #[tokio::test]
 async fn rollout_authority_defers_stale_replicas_and_never_rewinds() {
-    let pool = crate::test_support::database_test_pool().await;
+    let _env_write = crate::test_support::env_write_guard();
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     let (scope, credential) = raise_tenant_pull_secret_rollout_authority(&pool, 0, 0)
         .await
         .unwrap();
@@ -9194,35 +9178,6 @@ fn stale_rollout_manifests(namespace: &str) -> enclava_engine::manifest::Generat
     }
 }
 
-fn reset_stale_rollout_authority_blocking() {
-    unsafe {
-        std::env::remove_var("TENANT_IMAGE_PULL_SCOPE_GENERATION");
-        std::env::remove_var("TENANT_IMAGE_PULL_CREDENTIAL_GENERATION");
-    }
-    let url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgresql://test:test@localhost:5432/test".to_string());
-    let _ = std::process::Command::new("psql")
-        .env("PGPASSWORD", "test")
-        .arg(&url)
-        .arg("-v")
-        .arg("ON_ERROR_STOP=1")
-        .arg("-c")
-        .arg(
-            "UPDATE tenant_pull_secret_rollout_authority \
-                 SET max_scope_epoch = 0, max_credential_epoch = 0; \
-                 DELETE FROM tenant_pull_secret_scope_fences \
-                 WHERE namespace = 'devin-stale-rollout-ns'",
-        )
-        .output();
-}
-
-struct ResetStaleRolloutAuthority;
-impl Drop for ResetStaleRolloutAuthority {
-    fn drop(&mut self) {
-        reset_stale_rollout_authority_blocking();
-    }
-}
-
 /// Devin review on #278 (SEC, "Stale rollout resurrects narrowed credentials").
 /// An older replica passes `raise_tenant_pull_secret_rollout_authority`,
 /// then a narrowing rollout deletes the secret and raises the epoch. The
@@ -9230,8 +9185,8 @@ impl Drop for ResetStaleRolloutAuthority {
 /// platform secret.
 #[tokio::test]
 async fn rollout_transition_waits_for_deploy_and_sweep_mutation_guards() {
-    let _reset = ResetStaleRolloutAuthority;
-    let pool = crate::test_support::database_test_pool().await;
+    let _env_write = crate::test_support::env_write_guard();
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     sqlx::query("UPDATE tenant_pull_secret_rollout_authority SET max_scope_epoch = 0, max_credential_epoch = 0")
             .execute(&pool).await.unwrap();
     // Deploy and sweep both hold this guard across Secret writes and
@@ -9276,8 +9231,8 @@ async fn rollout_transition_waits_for_deploy_and_sweep_mutation_guards() {
 
 #[tokio::test]
 async fn pull_secret_mutation_guard_keeps_its_lock_while_idle() {
-    let _reset = ResetStaleRolloutAuthority;
-    let pool = crate::test_support::database_test_pool().await;
+    let _env_write = crate::test_support::env_write_guard();
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     sqlx::query("UPDATE tenant_pull_secret_rollout_authority SET max_scope_epoch = 0, max_credential_epoch = 0")
             .execute(&pool).await.unwrap();
     let guarded_pool = sqlx::postgres::PgPoolOptions::new()
@@ -9320,8 +9275,8 @@ async fn pull_secret_mutation_guard_keeps_its_lock_while_idle() {
 
 #[tokio::test]
 async fn stale_replica_does_not_recreate_secret_deleted_by_newer_rollout() {
-    let _reset = ResetStaleRolloutAuthority;
-    let pool = crate::test_support::database_test_pool().await;
+    let _env_write = crate::test_support::env_write_guard();
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     sqlx::query(
             "UPDATE tenant_pull_secret_rollout_authority SET max_scope_epoch = 0, max_credential_epoch = 0",
         )
@@ -10671,7 +10626,7 @@ pub(crate) fn publication_statefulset_client(deployment_id: Uuid, fail: bool) ->
 
 #[tokio::test]
 async fn recover_unpublished_workload_spec_stamps_the_live_generation() {
-    let pool = crate::test_support::database_test_pool().await;
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     let (app, deployment_id, _, _) = crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
     sqlx::query(
         "UPDATE deployments
@@ -10718,7 +10673,7 @@ async fn recover_unpublished_workload_spec_stamps_the_live_generation() {
 
 #[tokio::test]
 async fn deleting_publication_recovery_bumps_policy_generation_with_the_stamp() {
-    let pool = crate::test_support::database_test_pool().await;
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     let (app, deployment_id, _, _) = crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
     sqlx::query(
         "UPDATE apps
@@ -10914,7 +10869,7 @@ async fn seed_deleting_crash_window(
 async fn deleting_publication_recovery_probes_a_newest_first_budget_per_pass() {
     use std::sync::atomic::Ordering;
 
-    let pool = crate::test_support::database_test_pool().await;
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     // K + 1 deleting apps: index 0 is the newest crash window (age 0),
     // index K the oldest. The budget admits only the K newest.
     let mut apps = Vec::new();
@@ -11022,7 +10977,7 @@ async fn deleting_publication_recovery_probes_a_newest_first_budget_per_pass() {
 async fn deleting_publication_recovery_budget_counts_failing_probes() {
     use std::sync::atomic::Ordering;
 
-    let pool = crate::test_support::database_test_pool().await;
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     let mut apps = Vec::new();
     for age_hours in 0..=DELETING_PUBLICATION_PROBE_BUDGET {
         apps.push(seed_deleting_crash_window(&pool, age_hours).await);
@@ -11083,7 +11038,7 @@ async fn deleting_publication_recovery_budget_counts_failing_probes() {
 
 #[tokio::test]
 async fn stamp_recovered_publications_keeps_a_foreign_stamp_and_reports_only_its_own() {
-    let pool = crate::test_support::database_test_pool().await;
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     let (app, unstamped_id, _, _) = crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
     let (foreign_app, foreign_id, _, _) =
         crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
@@ -11170,7 +11125,7 @@ async fn stamp_recovered_publications_keeps_a_foreign_stamp_and_reports_only_its
 
 #[tokio::test]
 async fn recover_unpublished_workload_spec_refuses_an_unreadable_in_flight_write() {
-    let pool = crate::test_support::database_test_pool().await;
+    let (_test_db, pool) = crate::test_support::database_test_pool().await;
     let (app, deployment_id, _, _) = crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
     sqlx::query(
         "UPDATE deployments
