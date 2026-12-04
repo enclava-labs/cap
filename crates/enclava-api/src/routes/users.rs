@@ -89,7 +89,7 @@ pub async fn current_user(
             id: auth.org_id,
             name: auth.org_name.clone(),
             display_name: None,
-            role: format!("{:?}", auth.role).to_lowercase(),
+            role: auth.role.as_str().to_string(),
             is_personal: false,
             entitlement_class: "unknown".to_string(),
             deploy_allowed: false,
