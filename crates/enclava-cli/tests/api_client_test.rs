@@ -1001,3 +1001,575 @@ async fn clear_tee_chip_pin_renders_the_409_mismatch_body() {
         other => panic!("expected an Api error, got: {other:?}"),
     }
 }
+
+// --- hosted app mutation Idempotency-Key (cap#437 BUILD A) ---
+
+/// Every hosted app mutation in the ApiClient mints one random
+/// `Idempotency-Key: cli-<op>:{uuid}` per invocation (the cap#437 signer
+/// rule): present on the wire, IDENTICAL across the invocation's own
+/// retries, distinct across two invocations.
+type MutationInvocation<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ApiError>> + 'a>>;
+
+/// One A1 table row: the operation token, the invocation under test, and
+/// the route prefix its request must hit.
+type MutationCase = (
+    &'static str,
+    for<'a> fn(&'a ApiClient) -> MutationInvocation<'a>,
+    &'static str,
+);
+
+/// Run `invoke` once against a one-request stub answering `response`, and
+/// return the full raw request (headers + body).
+async fn capture_hosted_mutation_request(
+    response: String,
+    invoke: for<'a> fn(&'a ApiClient) -> MutationInvocation<'a>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_full_request(&mut stream);
+        stream.write_all(response.as_bytes()).unwrap();
+        request
+    });
+    let client = ApiClient::new(&format!("http://{addr}"), Some("test-token".to_string()));
+    invoke(&client)
+        .await
+        .expect("the mutation succeeds against the stub");
+    handle.join().unwrap()
+}
+
+/// The key must be `cli-<op>:` + one random UUID v4: the prefix names the
+/// operation surface (grep-able in lease ledgers), the tail is the random
+/// lease token.
+fn assert_cli_idempotency_key(key: &str, op: &str) {
+    let tail = key
+        .strip_prefix(&format!("cli-{op}:"))
+        .unwrap_or_else(|| panic!("key {key:?} must be `cli-{op}:<uuid>`"));
+    uuid::Uuid::parse_str(tail).unwrap_or_else(|err| {
+        panic!("key tail {tail:?} must parse as a UUID: {err}");
+    });
+}
+
+fn fixed_agent_policy_descriptor() -> enclava_cli::descriptor::DeploymentDescriptor {
+    use chrono::TimeZone;
+    use chrono::Utc;
+    use enclava_cli::descriptor::{
+        Capabilities, DeploymentDescriptor, OciRuntimeSpec, Port, Resources, SecurityContext,
+        Sidecars, SignerIdentity,
+    };
+    DeploymentDescriptor {
+        pod_supplemental_groups: None,
+        schema_version: "v1".to_string(),
+        org_id: uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
+        org_slug: "abcd1234".to_string(),
+        app_id: uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap(),
+        app_name: "shell".to_string(),
+        deploy_id: uuid::Uuid::parse_str("33333333-3333-3333-3333-333333333333").unwrap(),
+        created_at: Utc.with_ymd_and_hms(2026, 4, 1, 12, 0, 0).unwrap(),
+        nonce: [7; 32],
+        app_domain: "shell.abcd1234.enclava.dev".to_string(),
+        tee_domain: "shell.abcd1234.tee.enclava.dev".to_string(),
+        custom_domains: vec![],
+        namespace: "cap-abcd1234-shell".to_string(),
+        service_account: "cap-shell-sa".to_string(),
+        identity_hash: [9; 32],
+        image_ref: "ghcr.io/enclava-labs/demo@sha256:aaaa".to_string(),
+        image_digest: "sha256:aaaa".to_string(),
+        signer_identity: SignerIdentity {
+            subject: "https://github.com/x/y/.github/workflows/build.yml".to_string(),
+            issuer: "https://token.actions.githubusercontent.com".to_string(),
+        },
+        oci_runtime_spec: OciRuntimeSpec {
+            command: vec!["/app".to_string()],
+            args: vec![],
+            env: vec![],
+            ports: vec![Port {
+                container_port: 3000,
+                protocol: "TCP".to_string(),
+            }],
+            mounts: vec![],
+            capabilities: Capabilities::default(),
+            security_context: SecurityContext::default(),
+            resources: Resources::default(),
+        },
+        sidecars: Sidecars {
+            attestation_proxy_digest: "sha256:1111".to_string(),
+            caddy_digest: "sha256:2222".to_string(),
+        },
+        api_signing_pubkey: "test-api-signing-pubkey".to_string(),
+        independent_verification: false,
+        expected_firmware_measurement: [3; 32].into(),
+        expected_runtime_class: "kata-qemu-snp".to_string(),
+        kbs_resource_path: "default/cap-abcd1234-shell-tls-owner".to_string(),
+        unlock_mode: "password".to_string(),
+        policy_template_id: "kbs-release-policy-v3".to_string(),
+        policy_template_sha256: [4; 32],
+        platform_release_version: "platform-2026.04".to_string(),
+        expected_agent_policy_hash: [7; 32],
+        expected_cc_init_data_hash: [5; 32],
+        expected_kbs_policy_hash: [6; 32],
+    }
+}
+
+/// One JSON 200 with a stub body for every response shape the table needs.
+const EMPTY_200: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+
+fn json_200(body: &'static str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn invoke_create_app(client: &ApiClient) -> MutationInvocation<'_> {
+    use enclava_cli::api_types::CreateAppRequest;
+    Box::pin(async move {
+        client
+            .create_app(&CreateAppRequest {
+                name: "shell".to_string(),
+                port: 3000,
+                image: None,
+                unlock_mode: "password".to_string(),
+                bootstrap_pubkey_hash: None,
+                storage_size: "1Gi".to_string(),
+                tls_storage_size: "128Mi".to_string(),
+                storage_paths: vec![],
+                cpu: "1".to_string(),
+                memory: "512Mi".to_string(),
+                services: vec![],
+                health_path: None,
+                health_interval: None,
+                health_timeout: None,
+                signer_identity_subject: None,
+                signer_identity_issuer: None,
+                egress_allowlist: vec![],
+                egress_mode: None,
+            })
+            .await
+            .map(|_| ())
+    })
+}
+
+fn invoke_issue_signer_rotation_token(client: &ApiClient) -> MutationInvocation<'_> {
+    use enclava_cli::api_types::SignerRotationTokenRequest;
+    Box::pin(async move {
+        client
+            .issue_signer_rotation_token(
+                "shell",
+                &SignerRotationTokenRequest {
+                    subject: "new-subject".to_string(),
+                    issuer: "new-issuer".to_string(),
+                },
+            )
+            .await
+            .map(|_| ())
+    })
+}
+
+fn invoke_delete_app(client: &ApiClient) -> MutationInvocation<'_> {
+    Box::pin(async move { client.delete_app("shell").await })
+}
+
+fn invoke_rollback(client: &ApiClient) -> MutationInvocation<'_> {
+    use enclava_cli::api_types::RollbackRequest;
+    Box::pin(async move {
+        client
+            .rollback(
+                "shell",
+                &RollbackRequest {
+                    deployment_id: None,
+                },
+            )
+            .await
+            .map(|_| ())
+    })
+}
+
+fn invoke_generate_agent_policy(client: &ApiClient) -> MutationInvocation<'_> {
+    use enclava_cli::api_types::AgentPolicyRequest;
+    Box::pin(async move {
+        client
+            .generate_agent_policy(
+                "shell",
+                &AgentPolicyRequest {
+                    descriptor: fixed_agent_policy_descriptor(),
+                    supports_pod_supplemental_groups: false,
+                },
+            )
+            .await
+            .map(|_| ())
+    })
+}
+
+fn invoke_release_template_customer_config_roll(client: &ApiClient) -> MutationInvocation<'_> {
+    Box::pin(async move {
+        client
+            .release_template_customer_config_roll("shell", "deploy-1")
+            .await
+    })
+}
+
+fn invoke_deliver_managed_template_config(client: &ApiClient) -> MutationInvocation<'_> {
+    Box::pin(async move {
+        client
+            .deliver_managed_template_config("shell")
+            .await
+            .map(|_| ())
+    })
+}
+
+fn invoke_register_log_key(client: &ApiClient) -> MutationInvocation<'_> {
+    use enclava_cli::api_types::RegisterLogEncryptionKeyRequest;
+    Box::pin(async move {
+        client
+            .register_log_key(
+                "shell",
+                &RegisterLogEncryptionKeyRequest {
+                    key_id: "key-1".to_string(),
+                    algorithm: "x25519".to_string(),
+                    public_key_base64url: "pub".to_string(),
+                    label: None,
+                    activate_for_app: true,
+                },
+            )
+            .await
+            .map(|_| ())
+    })
+}
+
+fn invoke_select_log_key(client: &ApiClient) -> MutationInvocation<'_> {
+    Box::pin(async move { client.select_log_key("shell", "key-1").await.map(|_| ()) })
+}
+
+fn invoke_revoke_log_key(client: &ApiClient) -> MutationInvocation<'_> {
+    Box::pin(async move { client.revoke_log_key("shell", "key-1").await.map(|_| ()) })
+}
+
+fn invoke_get_config_token(client: &ApiClient) -> MutationInvocation<'_> {
+    Box::pin(async move { client.get_config_token("shell").await.map(|_| ()) })
+}
+
+fn invoke_sync_config_key(client: &ApiClient) -> MutationInvocation<'_> {
+    Box::pin(async move { client.sync_config_key("shell", "P0_KEY", false).await })
+}
+
+fn invoke_delete_config_meta(client: &ApiClient) -> MutationInvocation<'_> {
+    Box::pin(async move { client.delete_config_meta("shell", "P0_KEY").await })
+}
+
+fn invoke_create_domain_challenge(client: &ApiClient) -> MutationInvocation<'_> {
+    use enclava_cli::api_types::CreateChallengeRequest;
+    Box::pin(async move {
+        client
+            .create_domain_challenge(
+                "shell",
+                &CreateChallengeRequest {
+                    domain: "app.example.com".to_string(),
+                    replace: false,
+                },
+            )
+            .await
+            .map(|_| ())
+    })
+}
+
+fn invoke_verify_domain(client: &ApiClient) -> MutationInvocation<'_> {
+    Box::pin(async move {
+        client
+            .verify_domain("shell", "app.example.com", false)
+            .await
+            .map(|_| ())
+    })
+}
+
+fn invoke_delete_custom_domain(client: &ApiClient) -> MutationInvocation<'_> {
+    Box::pin(async move {
+        client
+            .delete_custom_domain("shell", "app.example.com")
+            .await
+    })
+}
+
+fn invoke_update_unlock_mode(client: &ApiClient) -> MutationInvocation<'_> {
+    use enclava_cli::api_types::UpdateUnlockModeRequest;
+    Box::pin(async move {
+        client
+            .update_unlock_mode(
+                "shell",
+                &UpdateUnlockModeRequest {
+                    mode: "password".to_string(),
+                    transition_receipt: None,
+                    transition_attestation: None,
+                    customer_descriptor_blob: None,
+                    org_keyring_blob: None,
+                    signed_policy_artifact: None,
+                },
+            )
+            .await
+            .map(|_| ())
+    })
+}
+
+fn invoke_clear_tee_chip_pin(client: &ApiClient) -> MutationInvocation<'_> {
+    Box::pin(async move { client.clear_tee_chip_pin("shell").await.map(|_| ()) })
+}
+
+#[tokio::test]
+async fn hosted_app_mutations_send_one_fresh_cli_idempotency_key_per_invocation() {
+    // One entry per INCLUDED call site from the A1 table (deploy is
+    // covered by its own settle-replay test; set_signer and
+    // create_template_instance already carry their own keys).
+    let cases: Vec<MutationCase> = vec![
+        ("create-app", invoke_create_app, "POST /apps "),
+        (
+            "rotation-token",
+            invoke_issue_signer_rotation_token,
+            "POST /apps/shell/signer/rotation-token ",
+        ),
+        ("delete-app", invoke_delete_app, "DELETE /apps/shell "),
+        ("rollback", invoke_rollback, "POST /apps/shell/rollback "),
+        (
+            "agent-policy",
+            invoke_generate_agent_policy,
+            "POST /apps/shell/agent-policy ",
+        ),
+        (
+            "release-config-roll",
+            invoke_release_template_customer_config_roll,
+            "POST /apps/shell/deployments/deploy-1/customer-config-released ",
+        ),
+        (
+            "managed-config-deliver",
+            invoke_deliver_managed_template_config,
+            "POST /apps/shell/managed-config/deliver ",
+        ),
+        (
+            "register-log-key",
+            invoke_register_log_key,
+            "POST /apps/shell/logs/keys ",
+        ),
+        (
+            "select-log-key",
+            invoke_select_log_key,
+            "PUT /apps/shell/logs/keys/key-1/active ",
+        ),
+        (
+            "revoke-log-key",
+            invoke_revoke_log_key,
+            "DELETE /apps/shell/logs/keys/key-1 ",
+        ),
+        (
+            "config-token",
+            invoke_get_config_token,
+            "POST /apps/shell/config-token ",
+        ),
+        (
+            "config-sync",
+            invoke_sync_config_key,
+            "POST /apps/shell/config/sync ",
+        ),
+        (
+            "delete-config-meta",
+            invoke_delete_config_meta,
+            "DELETE /apps/shell/config/P0_KEY/meta ",
+        ),
+        (
+            "domain-challenge",
+            invoke_create_domain_challenge,
+            "POST /apps/shell/domains ",
+        ),
+        (
+            "verify-domain",
+            invoke_verify_domain,
+            "POST /apps/shell/domains/app.example.com/verify ",
+        ),
+        (
+            "delete-domain",
+            invoke_delete_custom_domain,
+            "DELETE /apps/shell/domains/app.example.com ",
+        ),
+        (
+            "unlock-mode",
+            invoke_update_unlock_mode,
+            "PUT /apps/shell/unlock/mode ",
+        ),
+        (
+            "clear-tee-chip-pin",
+            invoke_clear_tee_chip_pin,
+            "DELETE /apps/shell/tee-chip-pin ",
+        ),
+    ];
+    let app_body = r#"{"id":"a","name":"shell","namespace":"ns","instance_id":"i","domain":"d","status":"active","unlock_mode":"password","created_at":"2026-12-04T00:00:00Z"}"#;
+    let log_key_body = r#"{"key_id":"key-1","algorithm":"x25519","public_key_base64url":"pub","public_key_sha256":"h","label":null,"status":"active","active_for_app":true,"selected_at":null,"created_at":"2026-12-04T00:00:00Z","revoked_at":null}"#;
+    for (op, invoke, route) in cases {
+        // A per-case response shape: each method decodes its own body.
+        let response: String = match op {
+            "create-app" => json_200(app_body),
+            "rotation-token" => json_200(r#"{"token":"t","expires_in_seconds":60}"#),
+            "delete-app" => EMPTY_200.to_string(),
+            "rollback" => {
+                json_200(r#"{"deployment_id":"d","rolled_back_to":"r","status":"pending"}"#)
+            }
+            "agent-policy" => json_200(
+                r#"{"agent_policy_text":"p","agent_policy_sha256":"h","genpolicy_version_pin":"v"}"#,
+            ),
+            "release-config-roll" => EMPTY_200.to_string(),
+            "managed-config-deliver" => json_200(
+                r#"{"status":"delivered","app_name":"shell","template_slug":"debian-ssh-ngrok"}"#,
+            ),
+            "register-log-key" | "select-log-key" => json_200(log_key_body),
+            "revoke-log-key" => json_200(
+                r#"{"key_id":"key-1","status":"revoked","active_for_app":false,"revoked_at":"2026-12-04T00:00:00Z","cleared_app_selections":0}"#,
+            ),
+            "config-token" => json_200(r#"{"token":"t"}"#),
+            "config-sync" => EMPTY_200.to_string(),
+            "delete-config-meta" => EMPTY_200.to_string(),
+            "domain-challenge" => json_200(
+                r#"{"domain":"app.example.com","txt_record_name":"_acme-challenge.app.example.com","txt_record_value":"v","expires_at":"2026-12-04T00:00:00Z","instructions":"i"}"#,
+            ),
+            "verify-domain" => {
+                json_200(r#"{"domain":"app.example.com","verified_at":"2026-12-04T00:00:00Z"}"#)
+            }
+            "delete-domain" => EMPTY_200.to_string(),
+            "unlock-mode" => json_200(
+                r#"{"app_name":"shell","unlock_mode":"password","deployment_id":null,"status":"ok"}"#,
+            ),
+            "clear-tee-chip-pin" => json_200(r#"{"app_name":"shell","cleared":true}"#),
+            other => unreachable!("no stub response for {other}"),
+        };
+        // Two separate invocations (fresh stub each): both must carry the
+        // key, and the two keys must differ.
+        let first = capture_hosted_mutation_request(response.clone(), invoke).await;
+        let second = capture_hosted_mutation_request(response, invoke).await;
+        for (label, request) in [("first", &first), ("second", &second)] {
+            assert!(
+                request.starts_with(route),
+                "{op} {label} request hit the wrong route: {request}"
+            );
+            let key = idempotency_key_of(request)
+                .unwrap_or_else(|| panic!("{op} {label} request carries no Idempotency-Key"));
+            assert_cli_idempotency_key(&key, op);
+        }
+        let first_key = idempotency_key_of(&first).expect("first key");
+        let second_key = idempotency_key_of(&second).expect("second key");
+        assert_ne!(
+            first_key, second_key,
+            "{op}: two invocations must mint two different keys"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deploy_replays_the_settle_loop_with_one_idempotency_key() {
+    use enclava_cli::api_types::{DeployRequest, DeployResourcesSpec};
+
+    let accepted_body = r#"{"status":"accepted","operation_id":"7ba1f5c2-9b3e-4f2c-8f5c-4a0d7b9c4e7a","operation_kind":"app_deploy","app_name":"cd-test13","message":"settling"}"#;
+    let settled_body = r#"{"deployment_id":"a2b1ce2b-f2a8-4f1e-9e44-c1f7fb4f529f","status":"pending","app_domain":"deploy-fixture.invalid"}"#;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for body in [
+            ("HTTP/1.1 202 Accepted", accepted_body),
+            ("HTTP/1.1 202 Accepted", accepted_body),
+            ("HTTP/1.1 200 OK", settled_body),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_full_request(&mut stream);
+            let response = format!(
+                "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.0,
+                body.1.len(),
+                body.1
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            requests.push(request);
+        }
+        requests
+    });
+    let client = ApiClient::new(&format!("http://{addr}"), Some("test-token".to_string()));
+    let req = DeployRequest {
+        image: Some("ghcr.io/enclava-labs/cd-fixture:latest".to_string()),
+        resources: DeployResourcesSpec {
+            cpu: "1".to_string(),
+            memory: "512Mi".to_string(),
+            storage: "1Gi".to_string(),
+            tls_storage: "128Mi".to_string(),
+        },
+        customer_descriptor_blob: None,
+        org_keyring_blob: None,
+        signed_policy_artifact: None,
+    };
+    let resp = client.deploy("cd-test13", &req).await.unwrap();
+    assert_eq!(
+        resp.deployment_id.as_deref(),
+        Some("a2b1ce2b-f2a8-4f1e-9e44-c1f7fb4f529f")
+    );
+
+    let requests = handle.join().unwrap();
+    assert_eq!(
+        requests.len(),
+        3,
+        "two settle replays, then the settled 200"
+    );
+    let keys: Vec<Option<String>> = requests
+        .iter()
+        .map(|request| idempotency_key_of(request))
+        .collect();
+    for (index, key) in keys.iter().enumerate() {
+        let key = key
+            .as_ref()
+            .unwrap_or_else(|| panic!("settle-replay {index} carries no Idempotency-Key"));
+        assert_cli_idempotency_key(key, "deploy");
+    }
+    assert!(
+        keys.windows(2).all(|pair| pair[0] == pair[1]),
+        "every replay of ONE deploy invocation must reuse the SAME key: {keys:?}"
+    );
+}
+
+#[tokio::test]
+async fn config_token_bounded_retries_reuse_one_caller_owned_key() {
+    // Devin's review finding (fixed): template deploy's config-token
+    // refresh loop retries deferred 409s; each attempt must reuse ONE
+    // caller-owned key so a checkpointed issuance is reclaimed under the
+    // same lease -- CAP's preflight and receipt fallback look the request
+    // up by key.
+    let owned_key = format!("cli-config-token:{}", uuid::Uuid::new_v4());
+    let mut requests = Vec::new();
+    for _ in 0..2 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_full_request(&mut stream);
+            let body = r#"{"token":"t","expires_in_seconds":300}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            request
+        });
+        let client = ApiClient::new(&format!("http://{addr}"), Some("test-token".to_string()));
+        client
+            .get_config_token_with_idempotency_key("shell", &owned_key)
+            .await
+            .expect("the token refresh succeeds against the stub");
+        requests.push(handle.join().unwrap());
+    }
+    let [first, second]: [&str; 2] = [&requests[0], &requests[1]];
+    for (label, request) in [("first", &first), ("retry", &second)] {
+        assert!(
+            request.starts_with("POST /apps/shell/config-token "),
+            "{label} hit the wrong route: {request}"
+        );
+        assert_eq!(
+            idempotency_key_of(request).as_deref(),
+            Some(owned_key.as_str()),
+            "{label} must carry the caller-owned key"
+        );
+    }
+}
