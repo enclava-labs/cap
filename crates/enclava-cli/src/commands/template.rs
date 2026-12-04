@@ -1708,28 +1708,28 @@ where
             )
             .await;
         if let Err(error) = delivered {
-        let values_stored = error
-            .downcast_ref::<TemplateConfigStoredSyncFailed>()
-            .is_some();
-        if customer_config_hold && values_stored {
-            progress.set_message("Customer config stored; releasing workload roll...");
-            release_customer_config_roll_with_retry(
-                api,
-                instance_name,
-                deployment_id,
-                hold_expires_at.expect("a held roll always resolves an expiry"),
-            )
-            .await?;
-            return Err(error);
-        }
-        if customer_config_hold {
-            return Err(format!(
+            let values_stored = error
+                .downcast_ref::<TemplateConfigStoredSyncFailed>()
+                .is_some();
+            if customer_config_hold && values_stored {
+                progress.set_message("Customer config stored; releasing workload roll...");
+                release_customer_config_roll_with_retry(
+                    api,
+                    instance_name,
+                    deployment_id,
+                    hold_expires_at.expect("a held roll always resolves an expiry"),
+                )
+                .await?;
+                return Err(error);
+            }
+            if customer_config_hold {
+                return Err(format!(
                 "{error}\nThe workload roll was not released, so this deployment will not replace the running workload."
             )
             .into());
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
     }
     if customer_config_hold {
         if customer_config_pairs.is_empty() {
