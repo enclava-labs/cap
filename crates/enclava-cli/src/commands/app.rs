@@ -4432,6 +4432,15 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
         // The app is already absent. The unreadable-resume refusal tells the
         // user to destroy and deploy again; a dashboard destroy leaves the
         // local file, so a 404 must still remove it.
+        // cap#487: an already-gone app is a confirmed destroy, so the current
+        // org's local deploy record for the name is stale exactly like the
+        // resume file: remove it, or the record keeps refusing a same-name
+        // app of another org (cap#465's org gate) from this machine.
+        if let Some(warning) =
+            warn_forget_destroyed_app_deploy_binding(&api, &paths, &app_name).await
+        {
+            spinner.suspend(|| eprintln!("{warning}"));
+        }
         // cap#467 follow-up: the marker clears here too -- a recreated app
         // with this name must start from a first-receipt state, not a
         // replay (and the resume-removal failure below must not skip it).
@@ -4459,6 +4468,16 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
                 "app '{app_name}' was destroyed, but the stored template deploy request could not be removed: {err}. Remove that file before deploying this name again."
             )
         })?;
+
+    // cap#487: the platform confirmed the destroy, so this org's local
+    // deploy record for the name is stale: the app it bound is gone, and
+    // the record's org check (cap#465) would keep refusing a same-name app
+    // of another org from this machine. A failed removal is a warning in
+    // the resume-file removal's shape, never a failed command: the destroy
+    // is already done on the platform.
+    if let Some(warning) = warn_forget_destroyed_app_deploy_binding(&api, &paths, &app_name).await {
+        spinner.suspend(|| eprintln!("{warning}"));
+    }
 
     spinner.finish_with_message(format!("App '{app_name}' destroyed."));
 
@@ -4567,6 +4586,82 @@ fn forget_destroyed_app_template_deploy(
         scope,
         &template_resume_instance_name(app_name),
     )
+}
+
+/// cap#487: remove the current org's local deploy-binding record for an app
+/// the platform just confirmed destroyed (the success and already-gone arms
+/// of `destroy`; a platform-refused destroy never reaches this). The record
+/// lives at `<state>/<org-id>/apps/<app>.json` next to the org's keyring
+/// trust state (deploy_binding.rs); a stale one is what #487 filed: the
+/// record's org check keeps refusing a same-name app of another org from
+/// this machine after the app it bound is gone. The file is REMOVED — no
+/// tombstone, no format change (BINDING_VERSION untouched): a later deploy
+/// of the same name records it fresh. The path rule mirrors the deploy-time
+/// write's (deploy_binding.rs): a name that cannot be a record file name
+/// cannot have a record, so removing it is a no-op.
+fn forget_destroyed_app_deploy_binding(
+    paths: &CliPaths,
+    org_id: &Uuid,
+    app_name: &str,
+) -> Result<(), String> {
+    if app_name.is_empty()
+        || app_name.contains('/')
+        || app_name.contains('\\')
+        || app_name.contains("..")
+    {
+        return Ok(());
+    }
+    let path = paths
+        .root
+        .join("state")
+        .join(org_id.to_string())
+        .join("apps")
+        .join(format!("{app_name}.json"));
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        // No record under this org: already the goal state.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "could not remove the app deploy record {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+/// The cap#487 half of a confirmed destroy: resolve the current org
+/// (`/users/me`, the same resolution `rollback` uses for its local record
+/// update) and drop its deploy record for the destroyed name. Returns the
+/// warning to print when the record could not be removed — in the
+/// resume-file removal's shape — because the platform destroy already
+/// succeeded and must not be reported as a failed command.
+async fn warn_forget_destroyed_app_deploy_binding(
+    api: &ApiClient,
+    paths: &CliPaths,
+    app_name: &str,
+) -> Option<String> {
+    let org_id = match resolve_current_user_org(api).await {
+        Ok(active) => active.org_id,
+        Err(error) => {
+            return Some(format!(
+                "app '{app_name}' was destroyed, but the local deploy record for this \
+                 organization could not be removed: the current organization could not \
+                 be resolved ({error}). Until the record at \
+                 ~/.enclava/state/<org-id>/apps/{app_name}.json is removed by hand, \
+                 unlocking a same-name app of another organization from this machine \
+                 will keep being refused"
+            ));
+        }
+    };
+    forget_destroyed_app_deploy_binding(paths, &org_id, app_name)
+        .err()
+        .map(|error| {
+            format!(
+                "app '{app_name}' was destroyed, but the local deploy record for this \
+                 organization could not be removed: {error}. Until it is removed, \
+                 unlocking a same-name app of another organization from this machine \
+                 will keep being refused"
+            )
+        })
 }
 
 /// What to tell the user when a lost destroy response could not be resolved.

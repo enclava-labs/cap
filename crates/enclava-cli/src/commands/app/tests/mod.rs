@@ -1231,6 +1231,124 @@ fn destroy_removes_the_template_deploy_resume_file_for_that_name() {
     );
 }
 
+/// cap#487: `enclava destroy` removes the current org's local deploy-binding
+/// record once the platform confirmed the destroy — the 200 arm and the
+/// already-gone 404 arm — and only then: a platform-refused destroy leaves
+/// the record exactly as it was, so a record can never outlive the app it
+/// bound and keep refusing a same-name app of another org (cap#465's org
+/// gate) from this machine.
+#[tokio::test]
+async fn destroy_removes_the_orgs_deploy_binding_record_after_a_confirmed_destroy() {
+    use crate::commands::deploy_binding::{
+        advance_deploy_high_water, enforce_org_binding, record_org_binding,
+    };
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let org_id = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    // 0 = the platform refuses the delete (500); 1 = confirmed (200);
+    // 2 = already gone (404).
+    let mode = std::sync::Arc::new(AtomicU8::new(0));
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stub_mode = mode.clone();
+    let address = spawn_json_api_stub(requests.clone(), move |path| match path {
+        "/users/me" => (
+            200,
+            serde_json::json!({
+                "user_id": user_id.to_string(),
+                "display_name": "tester",
+                "active_org": {
+                    "id": org_id.to_string(),
+                    "name": "org-a",
+                    "display_name": null,
+                    "role": "owner",
+                    "is_personal": false,
+                },
+                "orgs": [],
+            }),
+        ),
+        "/apps/demo" => match stub_mode.load(Ordering::SeqCst) {
+            0 => (
+                500,
+                serde_json::json!({"error": "deletion stalled after the delete request ended"}),
+            ),
+            1 => (200, serde_json::json!({})),
+            _ => (404, serde_json::json!({})),
+        },
+        _ => (404, serde_json::json!({})),
+    })
+    .await;
+    let _env = isolated_state_env(&format!("http://{address}"), false);
+    let paths = CliPaths::resolve().unwrap();
+    record_org_binding(&paths, &org_id, "demo").unwrap();
+    let high_water = enclava_cli::descriptor::DeployHighWater {
+        deploy_id: Uuid::new_v4().to_string(),
+        created_at: chrono::Utc::now(),
+    };
+    advance_deploy_high_water(&paths, &org_id, "demo", &high_water).unwrap();
+    let record_path = paths
+        .root
+        .join("state")
+        .join(org_id.to_string())
+        .join("apps")
+        .join("demo.json");
+    assert!(record_path.exists(), "the record must start present");
+
+    // A destroy the platform refused: the command fails and the record —
+    // mark and all — is left untouched, because nothing was destroyed.
+    destroy(DestroyArgs {
+        app: Some("demo".to_string()),
+        force: true,
+        abandon_teardown: false,
+    })
+    .await
+    .expect_err("the platform refused this destroy");
+    assert_eq!(
+        enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+        Some(high_water),
+        "a refused destroy must not remove the deploy record"
+    );
+    assert!(record_path.exists());
+
+    // A confirmed destroy: the record is REMOVED (no tombstone, no
+    // mark-only clear — the whole file is gone).
+    mode.store(1, Ordering::SeqCst);
+    destroy(DestroyArgs {
+        app: Some("demo".to_string()),
+        force: true,
+        abandon_teardown: false,
+    })
+    .await
+    .expect("the platform destroyed the app");
+    assert_eq!(
+        enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+        None,
+        "a confirmed destroy must remove the deploy record"
+    );
+    assert!(
+        !record_path.exists(),
+        "the record file itself must be gone, not emptied or rewritten"
+    );
+
+    // An already-gone destroy (a dashboard or API-side destroy answering
+    // 404) is a confirmed destroy for this purpose: the 404 arm must drop
+    // a record that re-appeared, exactly like it drops the resume file.
+    record_org_binding(&paths, &org_id, "demo").unwrap();
+    assert!(record_path.exists());
+    mode.store(2, Ordering::SeqCst);
+    destroy(DestroyArgs {
+        app: Some("demo".to_string()),
+        force: true,
+        abandon_teardown: false,
+    })
+    .await
+    .expect_err("a 404 destroy surfaces the not-found error");
+    assert!(
+        !record_path.exists(),
+        "an already-gone destroy must remove the deploy record too"
+    );
+}
+
 #[test]
 fn deploy_accepts_storage_password_file_flag() {
     use clap::Parser as _;
