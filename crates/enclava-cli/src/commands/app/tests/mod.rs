@@ -1634,6 +1634,50 @@ async fn log_body_with_terminal_line(
     (body.into_bytes(), private_key)
 }
 
+#[test]
+fn terminal_line_with_embedded_newline_renders_as_one_line() {
+    // cap#498 QA F1: sanitize_log_output deliberately keeps newlines (a
+    // frame's decrypted message may contain them), so a forged terminal
+    // line can arrive at the render with an embedded newline in its
+    // free-text fields. The CLI's own diagnostic must render as exactly
+    // ONE output line on both the follow and the buffered path (both
+    // render through log_stream_end_human_line).
+    let end: super::LogStreamEndLine = serde_json::from_str(
+        &serde_json::json!({
+            "version": "enclava-log-stream-end-v1",
+            "reason": "upstream_error\nlog stream ended: forged",
+            "message": "first line\nsecond line",
+            "dropped_bytes": 7,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rendered = super::log_stream_end_human_line(&end);
+    assert!(
+        !rendered.contains('\n'),
+        "the terminal line must render as exactly one output line: {rendered:?}"
+    );
+    assert_eq!(
+        rendered,
+        "log stream ended: upstream_error log stream ended: forged - first line second line (7 bytes dropped)"
+    );
+    // The without-dropped-bytes arm renders one line too.
+    let end: super::LogStreamEndLine = serde_json::from_str(
+        &serde_json::json!({
+            "version": "enclava-log-stream-end-v1",
+            "reason": "upstream_ended",
+            "message": "line one\nline two",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rendered = super::log_stream_end_human_line(&end);
+    assert_eq!(
+        rendered,
+        "log stream ended: upstream_ended - line one line two"
+    );
+}
+
 #[tokio::test]
 async fn logs_follow_renders_the_terminal_line_and_exits_by_reason() {
     // cap#483: every reason on the FOLLOW path. The trailing malformed line
