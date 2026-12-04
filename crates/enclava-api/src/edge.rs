@@ -426,7 +426,27 @@ async fn settle_custom_domain_swaps(state: &AppState) -> Result<(), sqlx::Error>
         let removed = if dns_failed {
             0
         } else {
-            retire_settled_swap_markers(&state.db, app_id, &outgoing, &probed_row_domain).await?
+            // cap#436 review follow-up (2): a hard sqlx error here must
+            // not propagate past the lease — `?` skipped lease.finish(),
+            // stranding the outgoing domain fences on the mutation-lease
+            // reclaim clock. The markers stay for the next settlement
+            // pass (the same retry semantics as the DNS-failure path
+            // above); the lease is released now, so a same-key fence
+            // claim never waits on the reclaim clock for a failure the
+            // next pass would retry anyway.
+            match retire_settled_swap_markers(&state.db, app_id, &outgoing, &probed_row_domain)
+                .await
+            {
+                Ok(removed) => removed,
+                Err(error) => {
+                    tracing::warn!(
+                        app_id = %app_id,
+                        %error,
+                        "settled-swap marker retirement failed; the markers stay for the next settlement pass"
+                    );
+                    0
+                }
+            }
         };
         if let Err(error) = lease.finish().await {
             tracing::warn!(
