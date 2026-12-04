@@ -9993,3 +9993,133 @@ async fn outcome_unknown_5xx_is_logged_and_carries_the_cause() {
     assert_eq!(replay.0, StatusCode::CONFLICT);
     assert_eq!(replay.1, masked.1.0);
 }
+
+// --- cap#414 test debt F-2: the internal wrapper forwards the public
+// domains route's delegation pair ---
+
+#[tokio::test]
+async fn create_paas_domain_challenge_forwards_the_public_routes_delegation_pair() {
+    // F-2 (cap#414 test debt, design section 6 item 8): the internal
+    // relay wrapper must forward the same ChallengeResponse delegation
+    // fields (acme_cname_name / acme_cname_target) the public domains
+    // route returns for a delegated (out-of-zone) hostname. The PaaS
+    // tenant publishes the CNAME from the CLI's rendering of THIS
+    // response, so a wrapper that dropped the pair would surface one
+    // step later as an unactionable acme_delegation_missing refusal.
+    let pool = database_test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let org_id = Uuid::new_v4();
+    let app_id = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let org_name = format!("parity-org-{suffix}");
+    let paas_org_id = format!("paas-org-{suffix}");
+    let paas_user_id = format!("paas-user-{suffix}");
+    let app_name = format!("domains-parity-{suffix}");
+    insert_config_token_test_actor(
+        &pool,
+        org_id,
+        &org_name,
+        &paas_org_id,
+        user_id,
+        &paas_user_id,
+    )
+    .await;
+    insert_config_token_test_app(&pool, org_id, &org_name, app_id, &app_name, &suffix).await;
+
+    let mut state = idempotency_test_state(pool.clone());
+    state.management_mode = crate::state::CapManagementMode::PaasManaged;
+    // The delegated-hostname fixture: a Cloudflare zone the challenge
+    // hostname is NOT inside, with the ACME broker configured (the pair
+    // is only demanded when a certificate is issued through the zone).
+    state.dns = Some(crate::dns::DnsConfig {
+        cloudflare_api_token: "token".to_string(),
+        cloudflare_api_base_url: "https://synthetic.invalid".to_string(),
+        cloudflare_zone_id: None,
+        cloudflare_zone_name: "managed.test".to_string(),
+        target: "192.0.2.10".to_string(),
+        required: true,
+    });
+    state.acme = Some(crate::acme::AcmeConfig {
+        directory_url: "https://synthetic.invalid/dir".to_string(),
+        account_credentials_path: None,
+        dns_propagation_wait: std::time::Duration::from_secs(30),
+        dns_lookup_prefer_system: false,
+        dns_lookup_timeout: None,
+    });
+
+    // The public route on the exact same state pins the pair this
+    // fixture yields; the internal wrapper must forward it unchanged.
+    let auth = AuthContext {
+        user_id,
+        org_id,
+        org_name: org_name.clone(),
+        role: Role::Owner,
+        api_key: None,
+        management_origin: ManagementOrigin::PaasInternal,
+    };
+    let Json(public_response) = crate::routes::domains::create_challenge(
+        auth,
+        State(state.clone()),
+        Path(app_name.clone()),
+        Json(crate::routes::domains::CreateChallengeRequest {
+            domain: "app.example.com".to_string(),
+            replace: false,
+        }),
+    )
+    .await
+    .expect("public challenge route succeeds on the fixture");
+    let public_json = serde_json::to_value(&public_response).expect("serialize public response");
+
+    let (status, Json(internal_response)) = create_paas_domain_challenge(
+        internal_test_auth(),
+        State(state.clone()),
+        Path((paas_org_id, app_name)),
+        config_token_actor_headers(&format!("domains-parity-{suffix}"), &paas_user_id),
+        Json(serde_json::json!({"domain": "app.example.com"})),
+    )
+    .await
+    .expect("internal challenge wrapper succeeds on the fixture");
+    assert_eq!(status, StatusCode::OK, "the relay wrapper is a 200 route");
+
+    // The wrapper forwards the pair the public route computed.
+    assert_eq!(
+        internal_response["acme_cname_name"], "_acme-challenge.app.example.com",
+        "the wrapper must forward acme_cname_name for a delegated hostname"
+    );
+    assert_eq!(
+        internal_response["acme_cname_target"], "app.example.com.acme.managed.test",
+        "the wrapper must forward acme_cname_target for a delegated hostname"
+    );
+    assert_eq!(
+        internal_response["txt_record_name"], "_enclava-challenge.app.example.com",
+        "the ownership TXT name travels with the pair"
+    );
+    assert!(
+        internal_response["instructions"]
+            .as_str()
+            .expect("instructions are text")
+            .contains("CNAME record named _acme-challenge.app.example.com"),
+        "the both-records instructions travel with the pair: {}",
+        internal_response["instructions"]
+    );
+
+    // Field parity with the public route, computed live on the same state.
+    assert_eq!(
+        internal_response["acme_cname_name"], public_json["acme_cname_name"],
+        "internal acme_cname_name must equal the public route's"
+    );
+    assert_eq!(
+        internal_response["acme_cname_target"], public_json["acme_cname_target"],
+        "internal acme_cname_target must equal the public route's"
+    );
+    assert_eq!(
+        internal_response["txt_record_name"], public_json["txt_record_name"],
+        "internal txt_record_name must equal the public route's"
+    );
+
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(org_id)
+        .execute(&pool)
+        .await
+        .expect("clean up the parity fixture");
+}
