@@ -1,8 +1,9 @@
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -12,7 +13,8 @@ use enclava_init::config::{
     Config, LOG_SPOOL_STORAGE_STATE_BIND, LogEncryptionHandoff, LogEncryptionHandoffFile, Mode,
     VolumeConfig,
 };
-use enclava_init::safe_diagnostics::{INIT_STAGE_VOCABULARY, SafeBootstrapDiagnostic};
+use enclava_init::guest_flush::{self, FlushReason};
+use enclava_init::safe_diagnostics::{InitFailedStep, InitStepError, SafeBootstrapDiagnostic};
 use enclava_init::secrets::{DerivedSeed, OwnerSeed, Password};
 use enclava_init::{
     dev_no_luks_override, env_override, log_relay, luks, luks2_seal, seeds, served_certificate,
@@ -35,7 +37,10 @@ const CADDY_RUNTIME_SYNC_INTERVAL_SECONDS: u64 = 5;
 /// 15-minute tick leaves thousands of attempts before a 90-day
 /// certificate's renewal window closes while letting a deferred
 /// rate-limited renewal retry within 15 minutes of the cooldown ending.
-const TLS_RENEWAL_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
+// TLS_RENEWAL_CHECK_INTERVAL lives in the library
+// (tls_certificate.rs) so both the stay-alive loop here and the
+// coverage re-order backoff horizon derive from ONE definition.
+use enclava_init::tls_certificate::TLS_RENEWAL_CHECK_INTERVAL;
 /// Broker-mode readiness cadence for the dedicated served-TLS readiness
 /// watch thread: readiness follows the certificate caddy actually
 /// serves, so it is re-evaluated on a short tick of its own — apart from
@@ -50,12 +55,21 @@ const TLS_READINESS_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// accumulating longer unready spans.
 const TLS_READINESS_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_STAGE_FILE: &str = "/run/enclava/init-stage";
-/// Largest stage file ever read. The producer writes one short phrase;
-/// anything larger is host-controlled and is omitted rather than buffered.
-const INIT_STAGE_MAX_BYTES: u64 = 256;
 const MANAGED_CONFIG_ROOT: &str = ".enclava";
 const MANAGED_CONFIG_DIR: &str = ".enclava/config";
 const MANAGED_CONFIG_DIR_MODE: u32 = 0o750;
+
+/// Set by the SIGTERM/SIGINT handler. The handler itself only calls
+/// `sync(2)` — async-signal-safe — and the stay-alive loop does the
+/// second flush after workload processes exit.
+static TEARDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// The monotonic instant SIGTERM arrived, recorded by the handler BEFORE
+/// its own writeback: Kubernetes' termination grace period starts at
+/// signal delivery, so the teardown budget must include the handler's
+/// sync and every later flush, not only the monitor's sleeps
+/// (cap#378 review round 1). Zero means no signal was delivered.
+static TEARDOWN_EPOCH_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -64,7 +78,15 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("enclava-init namespace bind: {e:#}");
-                ExitCode::from(1)
+                // The typed step crosses the process boundary through the
+                // fixed exit-code table (cap#428): 3/4/5 carry the
+                // child-eligible steps, everything else stays the untyped
+                // exit 1 exactly as before.
+                let code = e
+                    .downcast_ref::<InitStepError>()
+                    .and_then(|wrapper| wrapper.0.child_exit_code())
+                    .unwrap_or(1);
+                ExitCode::from(code)
             }
         };
     }
@@ -116,13 +138,18 @@ fn main() -> ExitCode {
 /// `enclava_init_failed` code. The raw anyhow chain — which may carry
 /// paths, supplied values, or provider text — is never rendered here.
 fn report_failure(error: &anyhow::Error) {
+    // diagnose reads the stage tracker record_stage writes. There is no
+    // stage parameter, so a caller cannot name a stage the run never reached.
     let diagnostic = SafeBootstrapDiagnostic::diagnose(error);
-    let safe_json = diagnostic.render_json_with_stage(recorded_stage());
-    record_failure_file(&safe_json);
+    let stage = diagnostic.stage();
+    let safe_json = diagnostic.render_json();
+    record_failure_file(&safe_json, stage);
     tracing::error!(
         error = diagnostic.code.as_str(),
         terminal = true,
         retry_after = diagnostic.retry_after_rfc3339().as_deref(),
+        failed_stage = stage,
+        failed_step = diagnostic.step().map(InitFailedStep::as_str),
         "enclava-init failed"
     );
     eprintln!("enclava-init: {safe_json}");
@@ -143,6 +170,15 @@ fn run_with_stats(stats: &mut init_stats::BootStats) -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/etc/enclava-init/config.toml"));
     let cfg = Config::load(&cfg_path).with_context(|| format!("loading {}", cfg_path.display()))?;
+    // Start the teardown flush before anything else runs (round-2 review
+    // suggestion 4): the handler's immediate sync(2) then also covers a
+    // pod deleted mid-bootstrap, and the monitor thread owns the
+    // structured post-sibling flush no matter what the stay-alive loop is
+    // blocked in.
+    start_teardown_flush(vec![
+        PathBuf::from(&cfg.state.mount_path),
+        PathBuf::from(&cfg.tls_state.mount_path),
+    ]);
     record_stage("validating signed config").ok();
     // Read the projected cc_init_data ConfigMap exactly once per boot and use
     // this single byte snapshot for BOTH the ConfigMap transport cross-check
@@ -407,6 +443,16 @@ fn clear_error_file(path: &Path) {
     }
 }
 
+/// Drop the stage marker (a stage-less failure latched, so no marker may
+/// name a stage that failure never reached). Missing is fine.
+fn clear_stage_file(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(path = %path.display(), error = %e, "failed to clear stage file"),
+    }
+}
+
 /// Pure readiness gate: `--probe-ready` reports ready only when the
 /// init-ready file carries `ready` and no `tls-unusable` marker exists.
 /// The TLS tick never writes init-ready itself — that file is also the
@@ -448,16 +494,40 @@ fn clear_tls_unusable(path: &Path) {
     }
 }
 
-/// Write the safe failure JSON to the init-error file and the termination
-/// log.
+/// Write the failure pair — the failing stage marker first, then the safe
+/// failure JSON to the init-error file, and the termination log.
 ///
-/// Both files carry the bounded safe contract
-/// (`{"error","terminal","retry_after"}`, plus an optional exact-vocabulary
-/// `stage`) consumed by the attestation proxy worker and operators — never
-/// the anyhow chain, raw broker response text, or other supplied values.
-/// The proxy ignores `stage`; the termination log keeps it after the
-/// restarted container overwrites the stage file.
-fn record_failure_file(safe_json: &str) {
+/// The init-error file and termination log carry exactly the bounded safe
+/// contract (`{"error","terminal","retry_after","failed_stage"}`) consumed
+/// by the attestation proxy worker and operators — never the anyhow chain,
+/// raw broker response text, or other supplied values.
+///
+/// The stage file is written first and paired with this failure so it
+/// names the stage THIS run failed at (#397): while the error file is
+/// latched, [`record_stage`] freezes the stage file against a restarted
+/// instance's boot markers, and every latch re-writes both surfaces
+/// together. A latch without a recorded stage drops the marker instead of
+/// leaving one naming a stage this failure never reached. Stage markers
+/// otherwise stay in their own init-stage file.
+///
+/// The two writes are separate atomics, so a container death between
+/// them can leave the stage file naming the half-latched failure while
+/// the error file still carries the previous one. That crash window is
+/// healed at the next boot: the freeze in [`record_stage`] reconciles
+/// the stage file back to the latched error's `failed_stage`, so the
+/// last durably-latched failure is the pair that survives.
+fn record_failure_file(safe_json: &str, stage: Option<&'static str>) {
+    // Stage before error is deliberate: the inverse write order can leave a
+    // latched error whose stage file names a stage this failure never reached.
+    match stage {
+        Some(stage) => {
+            let marker = format!("{stage}\n");
+            if let Err(err) = writes::atomic_write(&stage_file_path(), marker.as_bytes(), 0o644) {
+                eprintln!("enclava-init: failed to write init stage file: {err}");
+            }
+        }
+        None => clear_stage_file(&stage_file_path()),
+    }
     let body = format!("{safe_json}\n");
     let path = error_file_path();
     if let Err(err) = writes::atomic_write(&path, body.as_bytes(), 0o644) {
@@ -490,31 +560,83 @@ fn write_termination_log_in_place(path: &Path, bytes: &[u8]) -> std::io::Result<
     file.sync_all()
 }
 
-fn record_stage(stage: &str) -> Result<()> {
+/// The fixed-vocabulary stage this run last reached ([`record_stage`]),
+/// shared with failure reporting so every latched failure can name the
+/// exact stage it occurred at (#397). Only `record_stage` literals ever
+/// land here, so the value is safe for the bounded failure payload.
+/// The tracker lives in `safe_diagnostics` so `diagnose` reads it itself
+/// and cannot be handed a different string (#402).
+fn set_last_stage(stage: Option<&'static str>) {
+    enclava_init::safe_diagnostics::set_last_stage(stage);
+}
+
+/// Record the fixed-vocabulary bootstrap stage this run has reached.
+///
+/// The in-run stage is tracked regardless of the file write. While a
+/// terminal failure is latched (the init-error file exists), the stage
+/// file is frozen: it must keep naming the latched failure's stage, so a
+/// restarted instance's boot markers can never make the stage and error
+/// files disagree — the terminal status would name a stage the failure
+/// never reached (#397). Engaging the freeze also repairs a pair left
+/// mismatched by the crash window in [`record_failure_file`]
+/// ([`reconcile_stage_file_with_latched_error`]). The freeze lifts with
+/// [`clear_error_file`] (owner seed acquired), when live stage markers
+/// resume.
+fn record_stage(stage: &'static str) -> Result<()> {
+    set_last_stage(Some(stage));
     tracing::info!(stage, "enclava-init stage");
+    if error_file_path().exists() {
+        reconcile_stage_file_with_latched_error();
+        return Ok(());
+    }
     writes::atomic_write(&stage_file_path(), format!("{stage}\n").as_bytes(), 0o644)
         .map_err(Into::into)
 }
 
-/// The last recorded stage, if it is exactly one vocabulary phrase.
-/// Anything else — missing file, extra text, a lookalike — is omitted so
-/// the diagnostic cannot become a channel for supplied values.
-fn recorded_stage() -> Option<&'static str> {
-    let file = std::fs::File::open(stage_file_path()).ok()?;
-    let len = file.metadata().ok()?.len();
-    if len == 0 || len > INIT_STAGE_MAX_BYTES {
-        return None;
+/// Crash-window recovery for the failure pair: repair the stage file to
+/// match the latched error, whose `failed_stage` is the authority.
+///
+/// [`record_failure_file`] writes the stage file and the error file as
+/// two separate atomic writes; a container death between them leaves the
+/// stage file naming the half-latched failure while the error file still
+/// carries the previous one, and the freeze alone would preserve that
+/// mismatched pair forever. Reconciling against the latched error JSON
+/// heals every half-written combination — a marker from the new failure,
+/// a marker lost entirely, or a stale marker beside a stage-less latch —
+/// so the last durably-latched failure is the pair that survives. An
+/// unreadable or `failed_stage`-less error file (legacy payload) leaves
+/// the marker untouched: the freeze still holds, there is just nothing
+/// better to repair towards. The value is echoed into the marker file
+/// only — it is not trusted input, and consumers exact-match the fixed
+/// stage vocabulary at the TEE probe trust boundary and drop anything
+/// else.
+fn reconcile_stage_file_with_latched_error() {
+    let Ok(body) = std::fs::read_to_string(error_file_path()) else {
+        return;
+    };
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return;
+    };
+    match payload.get("failed_stage") {
+        Some(serde_json::Value::String(stage)) => {
+            let marker = format!("{stage}\n");
+            if std::fs::read_to_string(stage_file_path()).unwrap_or_default() != marker
+                && let Err(err) = writes::atomic_write(&stage_file_path(), marker.as_bytes(), 0o644)
+            {
+                tracing::warn!(
+                    path = %stage_file_path().display(),
+                    error = %err,
+                    "reconciling the latched stage marker failed"
+                );
+            }
+        }
+        // A stage-less latch must not keep a marker naming a stage the
+        // latched failure never reached.
+        Some(serde_json::Value::Null) => clear_stage_file(&stage_file_path()),
+        // Legacy latches without the field, or non-string garbage: keep
+        // the frozen marker as-is.
+        _ => {}
     }
-    let mut bytes = Vec::new();
-    file.take(INIT_STAGE_MAX_BYTES)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    let text = std::str::from_utf8(&bytes).ok()?;
-    let stage = text.trim();
-    INIT_STAGE_VOCABULARY
-        .iter()
-        .copied()
-        .find(|known| *known == stage)
 }
 
 fn mark_ready_file(path: &Path) -> Result<()> {
@@ -541,6 +663,9 @@ fn write_ready_file_state(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn stay_alive_forever(cfg: &Config) -> ! {
+    // The teardown flush (handler + monitor thread) is already installed:
+    // run_with_stats starts it as soon as the config names the mounts,
+    // before readiness flips (round-2 review suggestion 4).
     let mut next_tls_check = Instant::now() + TLS_RENEWAL_CHECK_INTERVAL;
     if tls_renewal_check_required(cfg)
         && let Err(err) = spawn_served_tls_readiness_watch(cfg.clone())
@@ -698,8 +823,179 @@ where
 }
 
 fn stay_alive_after_failure() -> ! {
+    // run_with_stats installs the teardown flush as soon as the config
+    // loads. Config load itself can still fail, so cover that path here
+    // with the production default mount points (round-2 review suggestion
+    // 5: they mirror the manifest's `/state` and `/state/tls-state`
+    // mounts, which the engine pins in
+    // crates/enclava-engine/src/manifest/containers.rs). The guard inside
+    // makes the second call a no-op when the config-derived install
+    // already happened.
+    start_teardown_flush(vec![
+        PathBuf::from("/state"),
+        PathBuf::from("/state/tls-state"),
+    ]);
     loop {
         std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+fn teardown_requested() -> bool {
+    TEARDOWN_REQUESTED.load(Ordering::Acquire)
+}
+
+extern "C" fn handle_teardown_signal(_signal: i32) {
+    // The grace clock starts at the signal, not when the monitor wakes:
+    // record the epoch before the writeback below so its time is counted
+    // against the kill deadline too.
+    TEARDOWN_EPOCH_NANOS.store(
+        guest_flush::signal_safe_monotonic_nanos(),
+        Ordering::Release,
+    );
+    // Immediate flush. kubelet SIGKILLs this process at the end of the
+    // grace period whether or not the monitor thread has noticed the flag.
+    guest_flush::signal_safe_sync();
+    TEARDOWN_REQUESTED.store(true, Ordering::Release);
+}
+
+/// Guards against a second monitor when the config-derived install and the
+/// failure-path install both run.
+static TEARDOWN_FLUSH_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Install the SIGTERM/SIGINT handler and start the monitor thread that
+/// owns the structured teardown flush.
+///
+/// The teardown work runs on its own thread (round-2 review warning 2):
+/// the stay-alive loop can block for minutes inside a broker TLS renewal
+/// (its HTTP client has a 180s timeout), and the old design only polled
+/// the flag between loop iterations — SIGKILL could arrive before the
+/// post-sibling flush while the workload's shutdown writes were still in
+/// the page cache. The monitor thread is parked until SIGTERM arrives and
+/// then owns the whole wait/flush sequence, exactly like the served-TLS
+/// readiness watch thread already lives apart from the loop.
+fn start_teardown_flush(mounts: Vec<PathBuf>) {
+    if TEARDOWN_FLUSH_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    install_teardown_flush_handler();
+    let spawn_result = std::thread::Builder::new()
+        .name("teardown-flush".to_string())
+        .spawn(move || {
+            while !teardown_requested() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            complete_teardown_flush(&mounts);
+        });
+    if let Err(err) = spawn_result {
+        // The handler's immediate sync(2) is still installed; only the
+        // structured post-sibling pass is lost.
+        tracing::warn!(
+            error = %err,
+            "spawning teardown flush monitor failed; SIGTERM still triggers the immediate sync"
+        );
+    }
+}
+
+fn install_teardown_flush_handler() {
+    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+    let action = SigAction::new(
+        SigHandler::Handler(handle_teardown_signal),
+        // No SA_RESTART: a restarted sleep in the monitor's poll loop only
+        // delays the flag check by one slice, and the teardown work itself
+        // no longer runs on the interrupted thread.
+        SaFlags::empty(),
+        SigSet::empty(),
+    );
+    for signal in [Signal::SIGTERM, Signal::SIGINT] {
+        // SAFETY: the handler only calls sync(2) and stores an atomic.
+        // Both are async-signal-safe. The disposition is process-wide.
+        if let Err(err) = unsafe { sigaction(signal, &action) } {
+            tracing::warn!(
+                error = %err,
+                signal = ?signal,
+                "failed to install guest filesystem flush handler"
+            );
+        }
+    }
+}
+
+/// Flush the persistent volumes, wait for workload processes to finish
+/// their own SIGTERM handling, then flush again — and keep re-flushing
+/// until shortly before the pod grace deadline while siblings remain.
+/// Exits the process. Runs on the teardown monitor thread.
+fn complete_teardown_flush(mounts: &[PathBuf]) -> ! {
+    let siblings = guest_flush::load_siblings(&started_dir_path(), std::process::id());
+    tracing::info!(
+        siblings = siblings.len(),
+        mounts = ?mounts,
+        "pod teardown: flushing guest filesystems"
+    );
+    let teardown_epoch_nanos = TEARDOWN_EPOCH_NANOS.load(Ordering::Acquire);
+    let (reports, outcome) = guest_flush::execute_teardown_since_epoch(
+        &guest_flush::TeardownRequest {
+            mounts,
+            siblings: &siblings,
+            initial_wait: guest_flush::SIBLING_EXIT_WAIT,
+            deadline: guest_flush::TEARDOWN_DEADLINE,
+        },
+        |siblings| guest_flush::pending_siblings(Path::new("/proc"), siblings),
+        std::thread::sleep,
+        teardown_epoch_nanos,
+    );
+    for (index, report) in reports.iter().enumerate() {
+        let reason = if index == 0 {
+            FlushReason::OnSignal
+        } else {
+            FlushReason::AfterSiblings
+        };
+        log_flush_report(reason, report);
+    }
+    if outcome.after_sibling_flushes as usize + 1 != reports.len() {
+        tracing::error!(
+            reports = reports.len(),
+            after_sibling_flushes = outcome.after_sibling_flushes,
+            "teardown flush bookkeeping is inconsistent"
+        );
+    }
+    if !outcome.siblings_remaining.is_empty() {
+        tracing::warn!(
+            pids = ?outcome.siblings_remaining,
+            waited_ms = u64::try_from(outcome.waited.as_millis()).unwrap_or(u64::MAX),
+            "guest flush deadline reached with workload processes still running; their writes after the last flush until SIGKILL can still be lost"
+        );
+    }
+    std::process::exit(0);
+}
+
+fn log_flush_report(reason: FlushReason, report: &guest_flush::FlushReport) {
+    for mount in &report.mounts {
+        match &mount.result {
+            Ok(()) => tracing::info!(
+                path = %mount.path.display(),
+                reason = reason.as_str(),
+                "synced guest filesystem"
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => tracing::warn!(
+                path = %mount.path.display(),
+                reason = reason.as_str(),
+                "guest filesystem mount is not present; skipped syncfs"
+            ),
+            Err(err) => tracing::error!(
+                path = %mount.path.display(),
+                reason = reason.as_str(),
+                error = %err,
+                "failed to sync guest filesystem"
+            ),
+        }
+    }
+    if !report.global_sync {
+        tracing::error!(
+            reason = reason.as_str(),
+            "guest page cache flush did not call sync(2)"
+        );
     }
 }
 
@@ -1694,7 +1990,8 @@ fn provision_static_tls_certificate_with(
     ] {
         if path.exists() {
             chown::chown(&path, caddy_identity)
-                .with_context(|| format!("chown {}", path.display()))?;
+                .with_context(|| format!("chown {}", path.display()))
+                .context(InitStepError(InitFailedStep::TlsWriteFailed))?;
         }
     }
     let cert_path = tls_certificate::cert_path(&persistent);
@@ -1706,10 +2003,12 @@ fn publish_public_tls_certificate(source: &Path, destination: &Path) -> Result<(
     if !source.is_file() {
         return Ok(());
     }
-    let certificate =
-        std::fs::read(source).context("reading public TLS certificate for proxy handoff")?;
+    let certificate = std::fs::read(source)
+        .context("reading public TLS certificate for proxy handoff")
+        .context(InitStepError(InitFailedStep::TlsHandoffFailed))?;
     writes::atomic_write(destination, &certificate, 0o644)
         .context("publishing public TLS certificate for proxy handoff")
+        .context(InitStepError(InitFailedStep::TlsHandoffFailed))
 }
 
 fn sync_caddy_runtime_back(cfg: &Config) -> Result<()> {
