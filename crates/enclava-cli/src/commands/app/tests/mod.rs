@@ -5053,6 +5053,7 @@ const REEXPORT_TEST_MNEMONIC: &str =
 /// claim response (any non-2xx makes the CLI treat it as lost after checking
 /// `/status`); `export_status` selects the re-export surface (200 serves the
 /// mnemonic, 404 stands in for a proxy build without the route).
+#[cfg(unix)]
 fn reexport_tee_stub(
     claim_status: u16,
     export_status: u16,
@@ -5104,8 +5105,11 @@ fn reexport_tee_stub(
 
 /// Stub CAP API for the claim/re-export flows: user/org lookup and the
 /// ownership endpoint resolution, pointing at `tee_base`.
+#[cfg(unix)]
 fn reexport_api_stub(
     tee_base: String,
+    relayed_org: serde_json::Value,
+    signed_deployment: serde_json::Value,
 ) -> impl Fn(&str) -> (u16, serde_json::Value) + Send + Sync + 'static {
     move |path| {
         if path == "/users/me" {
@@ -5132,6 +5136,8 @@ fn reexport_api_stub(
                     "tee_resolve_ip": "127.0.0.1",
                     "unlock_endpoint": format!("{tee_base}/unlock"),
                     "claim_endpoint": format!("{tee_base}/bootstrap/claim"),
+                    "org_keyring": relayed_org,
+                    "signed_deployments": [signed_deployment],
                 }),
             )
         } else {
@@ -5140,10 +5146,106 @@ fn reexport_api_stub(
     }
 }
 
+/// The org the re-export tests claim under, and a fixture that satisfies
+/// main's org-signed-launch relay surface: an owner key trusted on this
+/// machine, the org's owner-signed single-member keyring, and one
+/// deployment signed by that owner for the app under test.
+#[cfg(unix)]
+fn reexport_org_fixture() -> (uuid::Uuid, enclava_cli::keys::UserSigningKey) {
+    let org_id = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap();
+    let owner = enclava_cli::keys::UserSigningKey::generate(uuid::Uuid::new_v4());
+    (org_id, owner)
+}
+
+#[cfg(unix)]
+fn reexport_relayed_keyring(
+    org_id: uuid::Uuid,
+    owner: &enclava_cli::keys::UserSigningKey,
+) -> serde_json::Value {
+    let keyring = enclava_cli::keyring::sign_keyring(
+        owner,
+        enclava_cli::keyring::single_member_keyring(
+            org_id,
+            1,
+            owner,
+            enclava_cli::keyring::Role::Owner,
+            chrono::Utc::now(),
+        ),
+    );
+    serde_json::json!({
+        "keyring_payload": keyring.keyring,
+        "signature": hex::encode(keyring.signature.to_bytes()),
+    })
+}
+
+#[cfg(unix)]
+fn reexport_signed_deployment(
+    org_id: uuid::Uuid,
+    owner: &enclava_cli::keys::UserSigningKey,
+) -> (serde_json::Value, String) {
+    let descriptor = enclava_cli::descriptor::build_descriptor(
+        enclava_cli::descriptor::DeploymentDescriptorBuildInput {
+            org_id,
+            org_slug: "test-org".to_string(),
+            app_id: uuid::Uuid::new_v4(),
+            app_name: "shell".to_string(),
+            deploy_id: uuid::Uuid::new_v4(),
+            created_at: chrono::Utc::now(),
+            app_domain: "shell.example".to_string(),
+            tee_domain: "tee.shell.example".to_string(),
+            custom_domains: Vec::new(),
+            namespace: "ns".to_string(),
+            service_account: "sa".to_string(),
+            identity_hash: [0x11; 32],
+            image_ref: "ghcr.io/test/shell".to_string(),
+            image_digest: format!("sha256:{}", "22".repeat(32)),
+            signer_identity: enclava_cli::descriptor::SignerIdentity {
+                subject: "s".to_string(),
+                issuer: "i".to_string(),
+            },
+            oci_runtime_spec: reexport_oci_runtime_spec(),
+            sidecars: enclava_cli::descriptor::Sidecars {
+                attestation_proxy_digest: format!("sha256:{}", "33".repeat(32)),
+                caddy_digest: format!("sha256:{}", "44".repeat(32)),
+            },
+            api_signing_pubkey: "pub".to_string(),
+            independent_verification: true,
+            expected_firmware_measurement: [0x55; 32],
+            expected_runtime_class: "rc".to_string(),
+            kbs_resource_path: "default/x/seed".to_string(),
+            unlock_mode: "password".to_string(),
+            policy_template_id: "pt".to_string(),
+            policy_template_sha256: [0x66; 32],
+            platform_release_version: "v9".to_string(),
+            expected_agent_policy_hash: [0x77; 32],
+            expected_cc_init_data_hash: [0x88; 32],
+            expected_kbs_policy_hash: [0x99; 32],
+        },
+    );
+    let envelope =
+        enclava_cli::descriptor::sign(owner, descriptor, "fixture-key".to_string());
+    (
+        serde_json::to_value(&envelope.descriptor).unwrap(),
+        hex::encode(envelope.signature.to_bytes()),
+    )
+}
+
+#[cfg(unix)]
+fn reexport_oci_runtime_spec() -> enclava_cli::descriptor::OciRuntimeSpec {
+    serde_json::from_value(serde_json::json!({
+        "command": [], "args": [], "env": [], "ports": [], "mounts": [],
+        "capabilities": {"add": [], "drop": []},
+        "security_context": {"run_as_user": 10001, "run_as_group": 10001, "read_only_root_fs": true, "allow_privilege_escalation": false, "privileged": false},
+        "resources": {}
+    }))
+    .expect("oci runtime spec fixture")
+}
+
 /// Parse the recorded request body of the one re-export POST and prove the
 /// ownership proof is real: a signature over the challenge bytes that verifies
 /// against the bootstrap key, and the unlock password that unwraps the TEE's
 /// owner-seed envelope.
+#[cfg(unix)]
 fn assert_valid_reexport_proof(recorded: &[String]) {
     use base64::Engine as _;
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -5180,6 +5282,7 @@ fn assert_valid_reexport_proof(recorded: &[String]) {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn claim_recovers_a_lost_response_via_the_attested_mnemonic_reexport() {
     // A claim response lost after the TEE committed ownership (transport cut)
@@ -5188,14 +5291,28 @@ async fn claim_recovers_a_lost_response_via_the_attested_mnemonic_reexport() {
     let tee_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let tee_address =
         spawn_local_tls_server(tee_requests.clone(), reexport_tee_stub(500, 200)).await;
+    let (reexport_org, reexport_owner) = reexport_org_fixture();
+    let relayed = reexport_relayed_keyring(reexport_org, &reexport_owner);
+    let (descriptor_payload, descriptor_signature) =
+        reexport_signed_deployment(reexport_org, &reexport_owner);
+    let reexport_signed = serde_json::json!({
+        "descriptor_payload": descriptor_payload,
+        "descriptor_signature": descriptor_signature,
+    });
     let api_address = spawn_json_api_stub(
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-        reexport_api_stub(format!("https://localhost:{}", tee_address.port())),
+        reexport_api_stub(
+            format!("https://localhost:{}", tee_address.port()),
+            relayed,
+            reexport_signed,
+        ),
     )
     .await;
 
     let env = pinned_tee_env(&format!("http://{api_address}"));
     let paths = env.paths();
+    enclava_cli::keyring::store_trusted_owner(&reexport_org, &reexport_owner.public)
+        .expect("org owner trust fixture");
     enclava_cli::config::save_bootstrap_key(&paths, "test-org", "shell", &hex::encode([7u8; 32]))
         .expect("bootstrap key fixture");
     let password_file = paths.keys_dir.join("claim-password.txt");
@@ -5238,6 +5355,7 @@ async fn claim_recovers_a_lost_response_via_the_attested_mnemonic_reexport() {
     assert_valid_reexport_proof(&recorded);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn claim_loss_without_a_reexport_surface_halts_with_the_incomplete_backup_error() {
     // Old proxy builds (no /bootstrap/mnemonic route): the halt remains, but
@@ -5245,14 +5363,28 @@ async fn claim_loss_without_a_reexport_surface_halts_with_the_incomplete_backup_
     let tee_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let tee_address =
         spawn_local_tls_server(tee_requests.clone(), reexport_tee_stub(500, 404)).await;
+    let (reexport_org, reexport_owner) = reexport_org_fixture();
+    let relayed = reexport_relayed_keyring(reexport_org, &reexport_owner);
+    let (descriptor_payload, descriptor_signature) =
+        reexport_signed_deployment(reexport_org, &reexport_owner);
+    let reexport_signed = serde_json::json!({
+        "descriptor_payload": descriptor_payload,
+        "descriptor_signature": descriptor_signature,
+    });
     let api_address = spawn_json_api_stub(
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-        reexport_api_stub(format!("https://localhost:{}", tee_address.port())),
+        reexport_api_stub(
+            format!("https://localhost:{}", tee_address.port()),
+            relayed,
+            reexport_signed,
+        ),
     )
     .await;
 
     let env = pinned_tee_env(&format!("http://{api_address}"));
     let paths = env.paths();
+    enclava_cli::keyring::store_trusted_owner(&reexport_org, &reexport_owner.public)
+        .expect("org owner trust fixture");
     enclava_cli::config::save_bootstrap_key(&paths, "test-org", "shell", &hex::encode([7u8; 32]))
         .expect("bootstrap key fixture");
     let password_file = paths.keys_dir.join("claim-password.txt");
@@ -5299,6 +5431,7 @@ async fn claim_loss_without_a_reexport_surface_halts_with_the_incomplete_backup_
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn export_mnemonic_command_reexports_over_the_attested_channel_and_persists() {
     // The standalone remedy named by the halt: `enclava export-mnemonic`
@@ -5307,14 +5440,28 @@ async fn export_mnemonic_command_reexports_over_the_attested_channel_and_persist
     let tee_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let tee_address =
         spawn_local_tls_server(tee_requests.clone(), reexport_tee_stub(500, 200)).await;
+    let (reexport_org, reexport_owner) = reexport_org_fixture();
+    let relayed = reexport_relayed_keyring(reexport_org, &reexport_owner);
+    let (descriptor_payload, descriptor_signature) =
+        reexport_signed_deployment(reexport_org, &reexport_owner);
+    let reexport_signed = serde_json::json!({
+        "descriptor_payload": descriptor_payload,
+        "descriptor_signature": descriptor_signature,
+    });
     let api_address = spawn_json_api_stub(
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-        reexport_api_stub(format!("https://localhost:{}", tee_address.port())),
+        reexport_api_stub(
+            format!("https://localhost:{}", tee_address.port()),
+            relayed,
+            reexport_signed,
+        ),
     )
     .await;
 
     let env = pinned_tee_env(&format!("http://{api_address}"));
     let paths = env.paths();
+    enclava_cli::keyring::store_trusted_owner(&reexport_org, &reexport_owner.public)
+        .expect("org owner trust fixture");
     enclava_cli::config::save_bootstrap_key(&paths, "test-org", "shell", &hex::encode([7u8; 32]))
         .expect("bootstrap key fixture");
     let password_file = paths.keys_dir.join("claim-password.txt");
