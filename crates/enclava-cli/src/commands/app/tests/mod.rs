@@ -5087,6 +5087,7 @@ async fn deploy_verifies_password_input_before_remote_side_effects() {
         storage_password_file: Some(env.paths().root.join("missing-password")),
         store_mnemonic: false,
         no_store_mnemonic: false,
+        accept_deployment: None,
     })
     .await;
 
@@ -5582,6 +5583,7 @@ async fn deploy_unlock_withholds_the_password_from_a_tee_it_cannot_bind_to_the_d
             deployment,
             &ProgressBar::hidden(),
             &storage_password,
+            None,
         )
         .await
         .expect_err("an unbound TEE must not be unlocked")
@@ -5652,6 +5654,7 @@ async fn deploy_unlock_touches_nothing_when_attestation_fails() {
             DeploymentWait::new("deploy-1"),
             &ProgressBar::hidden(),
             &storage_password,
+            None,
         )
         .await;
 
