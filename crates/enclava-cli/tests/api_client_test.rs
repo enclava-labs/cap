@@ -1529,3 +1529,47 @@ async fn deploy_replays_the_settle_loop_with_one_idempotency_key() {
         "every replay of ONE deploy invocation must reuse the SAME key: {keys:?}"
     );
 }
+
+#[tokio::test]
+async fn config_token_bounded_retries_reuse_one_caller_owned_key() {
+    // Devin's review finding (fixed): template deploy's config-token
+    // refresh loop retries deferred 409s; each attempt must reuse ONE
+    // caller-owned key so a checkpointed issuance is reclaimed under the
+    // same lease -- CAP's preflight and receipt fallback look the request
+    // up by key.
+    let owned_key = format!("cli-config-token:{}", uuid::Uuid::new_v4());
+    let mut requests = Vec::new();
+    for _ in 0..2 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_full_request(&mut stream);
+            let body = r#"{"token":"t","expires_in_seconds":300}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            request
+        });
+        let client = ApiClient::new(&format!("http://{addr}"), Some("test-token".to_string()));
+        client
+            .get_config_token_with_idempotency_key("shell", &owned_key)
+            .await
+            .expect("the token refresh succeeds against the stub");
+        requests.push(handle.join().unwrap());
+    }
+    let [first, second]: [&str; 2] = [&requests[0], &requests[1]];
+    for (label, request) in [("first", &first), ("retry", &second)] {
+        assert!(
+            request.starts_with("POST /apps/shell/config-token "),
+            "{label} hit the wrong route: {request}"
+        );
+        assert_eq!(
+            idempotency_key_of(request).as_deref(),
+            Some(owned_key.as_str()),
+            "{label} must carry the caller-owned key"
+        );
+    }
+}

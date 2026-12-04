@@ -742,11 +742,25 @@ impl ApiClient {
 
     pub async fn get_config_token(&self, app_name: &str) -> Result<ConfigTokenResponse, ApiError> {
         let idempotency_key = hosted_mutation_idempotency_key("config-token");
+        self.get_config_token_with_idempotency_key(app_name, &idempotency_key)
+            .await
+    }
+
+    /// The bounded-retry caller owns the key: template deploy's config
+    /// token refresh loop reuses ONE key across its retries, so a
+    /// deferred (checkpointed) issuance is reclaimed under the same lease
+    /// instead of restarted -- CAP's receipt fallback and preflight both
+    /// look the request up by key.
+    pub async fn get_config_token_with_idempotency_key(
+        &self,
+        app_name: &str,
+        idempotency_key: &str,
+    ) -> Result<ConfigTokenResponse, ApiError> {
         let resp = self
             .http
             .post(self.url(&format!("/apps/{app_name}/config-token")))
             .headers(self.auth_headers()?)
-            .header("Idempotency-Key", &idempotency_key)
+            .header("Idempotency-Key", idempotency_key)
             .send()
             .await?;
         let resp = self.check_response(resp).await?;
@@ -1103,7 +1117,7 @@ fn signer_idempotency_key() -> String {
 /// reuse it and reclaim a checkpointed CAP deferral by construction: the
 /// PaaS relay prefers a client-sent key over its per-request mint
 /// (`cli_cap_idempotency_key`, cap_proxy.rs).
-fn hosted_mutation_idempotency_key(op: &str) -> String {
+pub fn hosted_mutation_idempotency_key(op: &str) -> String {
     format!("cli-{op}:{}", uuid::Uuid::new_v4())
 }
 
