@@ -3873,7 +3873,7 @@ async fn app_delete_deferral_forwards_the_publication_refusal_code() {
     // body, so this test injects the body directly through the wrapper —
     // it does not depend on the classifier producing it, and it passes
     // with or without piece i's producer.
-    let (state, auth, app_name, _) = app_delete_fixture().await;
+    let (_test_db, state, auth, app_name, _) = app_delete_fixture().await;
     let key = format!("publication-code-{}", Uuid::new_v4());
     let headers = idempotency_headers(&key);
     let path = format!("/internal/paas/orgs/{}/apps/{app_name}", auth.org_id);
@@ -3957,7 +3957,7 @@ async fn app_delete_deferral_without_code_stays_byte_identical() {
     // key set and values — for a code-less 5xx that DOES carry a `reason`
     // (so both the pre-existing `reason` copy and the new `code` copy are
     // exercised: the former still applies, the latter must not add a key).
-    let (state, auth, app_name, _) = app_delete_fixture().await;
+    let (_test_db, state, auth, app_name, _) = app_delete_fixture().await;
     let key = format!("code-less-deferral-{}", Uuid::new_v4());
     let headers = idempotency_headers(&key);
     let path = format!("/internal/paas/orgs/{}/apps/{app_name}", auth.org_id);

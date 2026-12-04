@@ -3722,7 +3722,7 @@ mod tests {
         // minted, no lease claimed, no swap marker written. The gate
         // (custom_domain_slot_refusal, C4) fires before any of those
         // writes; this pins it mechanically end-to-end.
-        let pool = crate::test_support::database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let (app, _deployment_id, _lease, _payload) =
             crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
         // Unique per-run domains: the lease-table assertion below must
