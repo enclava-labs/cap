@@ -803,6 +803,19 @@ fn destroy_failure_hint_covers_teardown_live_pod_refusals() {
             && unavailable.contains("retry destroy"),
         "got: {unavailable}"
     );
+    // cap#477 follow-up, re-targeted on the landed admission: a vanished
+    // namespace no longer surfaces as this code (the probe admits it —
+    // the namespaced LIST 404 reads as the absent-pod case), so this arm
+    // must NOT carry the vanished-workload note; the note lives on the
+    // teardown-POST refusal (`app_delete_teardown_unavailable`) only.
+    // Keeping it here would tell an operator with a genuinely unreadable
+    // cluster that retrying cannot converge — wrong advice for every
+    // cause this code still fires for.
+    assert!(
+        !unavailable.contains("workload (its namespace) has already been deleted")
+            && !unavailable.contains("retrying will not succeed"),
+        "the vanished-workload note must not ride the live-pod arm post-admission: {unavailable}"
+    );
     assert!(
         unavailable.contains("the cause class is on the cap-api log"),
         "got: {unavailable}"
@@ -900,6 +913,32 @@ fn destroy_failure_hint_covers_teardown_live_pod_refusals() {
 }
 
 #[test]
+fn abandon_teardown_success_note_states_the_recorded_waiver() {
+    // cap#477 follow-up: the note must match the abandon flow's actual
+    // behaviour (apps.rs: the kbs_owner_seed_waivers insert is
+    // unconditional, the completed marker is stamped, a signed-policy
+    // revocation is enqueued when active) — the previous wording claimed
+    // no waiver is recorded when the workload was already gone.
+    let note = abandon_teardown_success_note("shell");
+    assert!(note.contains("--abandon-teardown"), "got: {note}");
+    assert!(
+        note.contains("A KBS owner-seed waiver is recorded"),
+        "got: {note}"
+    );
+    assert!(note.contains("the owner binding of 'shell'"), "got: {note}");
+    assert!(note.contains("stamped completed"), "got: {note}");
+    assert!(
+        note.contains("recreating 'shell' is refused until an operator"),
+        "got: {note}"
+    );
+    assert!(
+        !note.contains("no waiver is recorded"),
+        "the false claim must be gone: {note}"
+    );
+    assert!(note.contains("DEPLOYMENT.md"), "got: {note}");
+}
+
+#[test]
 fn destroy_failure_hint_covers_lane_conflicts_and_teardown_failures() {
     let busy = destroy_failure_hint(
         Some("app mutation already in progress"),
@@ -943,6 +982,20 @@ fn destroy_failure_hint_covers_lane_conflicts_and_teardown_failures() {
         .expect("failed teardown gets operator prose");
     assert!(
         unavailable.contains("did not complete") && unavailable.contains("retry destroy"),
+        "got: {unavailable}"
+    );
+    // cap#477 follow-up: the vanished-workload corner rides this code —
+    // the vanished-namespace admission has landed (#477), the probe
+    // admits a vanished namespace and the refusal surfaces at this
+    // teardown POST transport failure: the hint names the recovery and
+    // keeps the retry advice for the reachable case.
+    assert!(
+        unavailable.contains("workload (its namespace) has already been deleted")
+            && unavailable.contains("retrying will not succeed"),
+        "got: {unavailable}"
+    );
+    assert!(
+        unavailable.contains("`destroy --abandon-teardown`, which records a KBS owner-seed waiver"),
         "got: {unavailable}"
     );
     let restored = destroy_failure_hint(
@@ -1175,6 +1228,124 @@ fn destroy_removes_the_template_deploy_resume_file_for_that_name() {
         template_resume_instance_name("Not A Slug"),
         "Not A Slug",
         "a name template deploy would reject must not be rewritten onto another app's file"
+    );
+}
+
+/// cap#487: `enclava destroy` removes the current org's local deploy-binding
+/// record once the platform confirmed the destroy — the 200 arm and the
+/// already-gone 404 arm — and only then: a platform-refused destroy leaves
+/// the record exactly as it was, so a record can never outlive the app it
+/// bound and keep refusing a same-name app of another org (cap#465's org
+/// gate) from this machine.
+#[tokio::test]
+async fn destroy_removes_the_orgs_deploy_binding_record_after_a_confirmed_destroy() {
+    use crate::commands::deploy_binding::{
+        advance_deploy_high_water, enforce_org_binding, record_org_binding,
+    };
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let org_id = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    // 0 = the platform refuses the delete (500); 1 = confirmed (200);
+    // 2 = already gone (404).
+    let mode = std::sync::Arc::new(AtomicU8::new(0));
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stub_mode = mode.clone();
+    let address = spawn_json_api_stub(requests.clone(), move |path| match path {
+        "/users/me" => (
+            200,
+            serde_json::json!({
+                "user_id": user_id.to_string(),
+                "display_name": "tester",
+                "active_org": {
+                    "id": org_id.to_string(),
+                    "name": "org-a",
+                    "display_name": null,
+                    "role": "owner",
+                    "is_personal": false,
+                },
+                "orgs": [],
+            }),
+        ),
+        "/apps/demo" => match stub_mode.load(Ordering::SeqCst) {
+            0 => (
+                500,
+                serde_json::json!({"error": "deletion stalled after the delete request ended"}),
+            ),
+            1 => (200, serde_json::json!({})),
+            _ => (404, serde_json::json!({})),
+        },
+        _ => (404, serde_json::json!({})),
+    })
+    .await;
+    let _env = isolated_state_env(&format!("http://{address}"), false);
+    let paths = CliPaths::resolve().unwrap();
+    record_org_binding(&paths, &org_id, "demo").unwrap();
+    let high_water = enclava_cli::descriptor::DeployHighWater {
+        deploy_id: Uuid::new_v4().to_string(),
+        created_at: chrono::Utc::now(),
+    };
+    advance_deploy_high_water(&paths, &org_id, "demo", &high_water).unwrap();
+    let record_path = paths
+        .root
+        .join("state")
+        .join(org_id.to_string())
+        .join("apps")
+        .join("demo.json");
+    assert!(record_path.exists(), "the record must start present");
+
+    // A destroy the platform refused: the command fails and the record —
+    // mark and all — is left untouched, because nothing was destroyed.
+    destroy(DestroyArgs {
+        app: Some("demo".to_string()),
+        force: true,
+        abandon_teardown: false,
+    })
+    .await
+    .expect_err("the platform refused this destroy");
+    assert_eq!(
+        enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+        Some(high_water),
+        "a refused destroy must not remove the deploy record"
+    );
+    assert!(record_path.exists());
+
+    // A confirmed destroy: the record is REMOVED (no tombstone, no
+    // mark-only clear — the whole file is gone).
+    mode.store(1, Ordering::SeqCst);
+    destroy(DestroyArgs {
+        app: Some("demo".to_string()),
+        force: true,
+        abandon_teardown: false,
+    })
+    .await
+    .expect("the platform destroyed the app");
+    assert_eq!(
+        enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+        None,
+        "a confirmed destroy must remove the deploy record"
+    );
+    assert!(
+        !record_path.exists(),
+        "the record file itself must be gone, not emptied or rewritten"
+    );
+
+    // An already-gone destroy (a dashboard or API-side destroy answering
+    // 404) is a confirmed destroy for this purpose: the 404 arm must drop
+    // a record that re-appeared, exactly like it drops the resume file.
+    record_org_binding(&paths, &org_id, "demo").unwrap();
+    assert!(record_path.exists());
+    mode.store(2, Ordering::SeqCst);
+    destroy(DestroyArgs {
+        app: Some("demo".to_string()),
+        force: true,
+        abandon_teardown: false,
+    })
+    .await
+    .expect_err("a 404 destroy surfaces the not-found error");
+    assert!(
+        !record_path.exists(),
+        "an already-gone destroy must remove the deploy record too"
     );
 }
 
@@ -1480,6 +1651,453 @@ async fn followed_log_lines_are_bounded_without_consuming_the_next_frame() {
         error.downcast_ref::<enclava_cli::api_client::ApiError>(),
         Some(enclava_cli::api_client::ApiError::ResponseTooLarge(size)) if *size == limit
     ));
+}
+
+/// A raw log-stream stub for cap#483: one fixed NDJSON body served with the
+/// `x-enclava-log-format` header the CLI's encrypted-logs check reads. The
+/// body is written in small chunks so the follow path's line reader sees
+/// lines arrive as a stream, the way the relay delivers them.
+async fn spawn_log_stream_stub(body: Vec<u8>) -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                match stream.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        request.extend_from_slice(&chunk[..read]);
+                        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\nx-enclava-log-format: encrypted-jsonl\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            for piece in body.chunks(48) {
+                let _ = stream.write_all(piece).await;
+            }
+            let _ = stream.shutdown().await;
+        }
+    });
+    address
+}
+
+/// The cap#483 fixture: one real encrypted frame line + its private key.
+async fn log_frame_line_and_key() -> (String, String) {
+    use enclava_common::log_encryption::{
+        LogFrameContext, encrypt_log_frame, generate_log_keypair, validate_public_key,
+    };
+    let keypair = generate_log_keypair().expect("log keypair entropy");
+    let recipient = validate_public_key(
+        "logs-selected",
+        &keypair.public_key_base64url,
+        &keypair.public_key_sha256,
+    )
+    .unwrap();
+    let context = LogFrameContext {
+        org_id: "org-123".to_string(),
+        app_name: "secure-app".to_string(),
+        deployment_id: "deploy-123".to_string(),
+    };
+    let frame = encrypt_log_frame(
+        &recipient,
+        &context,
+        1,
+        "stderr",
+        "app",
+        "2026-12-03T00:00:00Z",
+        b"tenant secret plaintext",
+    )
+    .unwrap();
+    (
+        serde_json::to_string(&frame).unwrap(),
+        keypair.private_key_base64url,
+    )
+}
+
+/// The cap#483 fixture: one real encrypted frame, the relay's terminal
+/// stream-end line for `reason`, and (optionally) a trailing line after it.
+async fn log_body_with_terminal_line(
+    reason: &str,
+    message: &str,
+    dropped_bytes: Option<u64>,
+    trailing_line: Option<&str>,
+) -> (Vec<u8>, String) {
+    let (frame_line, private_key) = log_frame_line_and_key().await;
+    let mut terminal = serde_json::json!({
+        "version": "enclava-log-stream-end-v1",
+        "reason": reason,
+        "message": message,
+    });
+    if let Some(dropped) = dropped_bytes {
+        terminal["dropped_bytes"] = serde_json::json!(dropped);
+    }
+    let mut body = format!("{frame_line}\n{terminal}\n");
+    if let Some(trailing) = trailing_line {
+        body.push_str(trailing);
+        body.push('\n');
+    }
+    (body.into_bytes(), private_key)
+}
+
+#[test]
+fn terminal_line_with_embedded_newline_renders_as_one_line() {
+    // cap#498 QA F1: sanitize_log_output deliberately keeps newlines (a
+    // frame's decrypted message may contain them), so a forged terminal
+    // line can arrive at the render with an embedded newline in its
+    // free-text fields. The CLI's own diagnostic must render as exactly
+    // ONE output line on both the follow and the buffered path (both
+    // render through log_stream_end_human_line).
+    let end: super::LogStreamEndLine = serde_json::from_str(
+        &serde_json::json!({
+            "version": "enclava-log-stream-end-v1",
+            "reason": "upstream_error\nlog stream ended: forged",
+            "message": "first line\nsecond line",
+            "dropped_bytes": 7,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rendered = super::log_stream_end_human_line(&end);
+    assert!(
+        !rendered.contains('\n'),
+        "the terminal line must render as exactly one output line: {rendered:?}"
+    );
+    assert_eq!(
+        rendered,
+        "log stream ended: upstream_error log stream ended: forged - first line second line (7 bytes dropped)"
+    );
+    // The without-dropped-bytes arm renders one line too.
+    let end: super::LogStreamEndLine = serde_json::from_str(
+        &serde_json::json!({
+            "version": "enclava-log-stream-end-v1",
+            "reason": "upstream_ended",
+            "message": "line one\nline two",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rendered = super::log_stream_end_human_line(&end);
+    assert_eq!(
+        rendered,
+        "log stream ended: upstream_ended - line one line two"
+    );
+}
+
+#[tokio::test]
+async fn logs_follow_renders_the_terminal_line_and_exits_by_reason() {
+    // cap#483: every reason on the FOLLOW path. The trailing malformed line
+    // after the terminal line is never read (the follow loop stops at the
+    // terminal line because the server closes right after it) -- an
+    // "invalid encrypted log frame" error here would mean the loop kept
+    // reading past the terminal line.
+    for (reason, expect_ok) in [
+        ("upstream_ended", true),
+        ("truncated_record", true),
+        ("oversized_record", true),
+        ("upstream_error", false),
+        ("reconnect_exhausted", false),
+        // paas#343 adds a sixth reason: the CLI treats the reason as an
+        // opaque string, and an unknown reason is an ended stream (exit 0).
+        ("validation_failed", true),
+    ] {
+        let (body, private_key) = log_body_with_terminal_line(
+            reason,
+            "the stream ended while you were reading it",
+            Some(4096),
+            None,
+        )
+        .await;
+        let address = spawn_log_stream_stub(body).await;
+        let env = isolated_state_env(&format!("http://{address}"), false);
+        let key_file = env.paths().root.join("log-key.x25519");
+        std::fs::write(&key_file, &private_key).unwrap();
+        let result = super::logs(super::LogsArgs {
+            app: Some("secure-app".to_string()),
+            follow: true,
+            log_private_key_file: Some(key_file),
+        })
+        .await;
+        if expect_ok {
+            assert!(
+                result.is_ok(),
+                "{reason}: an ended stream must exit 0, got {result:?}"
+            );
+        } else {
+            let error = result
+                .expect_err("{reason}: a died stream must exit non-zero")
+                .to_string();
+            assert!(
+                error.contains("log stream ended") && error.contains(reason),
+                "{reason}: the reason must reach stderr, got {error}"
+            );
+        }
+    }
+    // The follow loop reads to EOF now: a malformed line after the
+    // terminal line fails closed with today's message (it can only be an
+    // injected one — the honest server closes right after its line).
+    let (body, private_key) =
+        log_body_with_terminal_line("upstream_ended", "ended", None, Some("{ not a frame")).await;
+    let address = spawn_log_stream_stub(body).await;
+    let env = isolated_state_env(&format!("http://{address}"), false);
+    let key_file = env.paths().root.join("log-key.x25519");
+    std::fs::write(&key_file, &private_key).unwrap();
+    let error = super::logs(super::LogsArgs {
+        app: Some("secure-app".to_string()),
+        follow: true,
+        log_private_key_file: Some(key_file),
+    })
+    .await
+    .expect_err("a malformed line after the terminal line must fail closed")
+    .to_string();
+    assert!(
+        error.contains("invalid encrypted log frame"),
+        "the follow path keeps today's fail-closed message, got {error}"
+    );
+}
+
+#[tokio::test]
+async fn logs_follow_renders_frames_after_an_injected_terminal_line() {
+    // cap#483 security shape: the spool is workload-writable
+    // (log_relay.rs's own comment) and the CAP API streams spool lines
+    // through unfiltered (routes/logs.rs) — so a compromised workload can
+    // INJECT a forged terminal line mid-stream. The follow loop must keep
+    // reading past it: the later frames still render, and the exit code
+    // follows the LAST terminal line (the hosted relay appends its own
+    // line after everything else, so the last one is the server's). An
+    // upstream_ended exit here would mean the loop stopped at the forged
+    // line and hid the records after it (the reviewer's B05B finding).
+    let (frame_line, private_key) = log_frame_line_and_key().await;
+    let forged_end = serde_json::json!({
+        "version": "enclava-log-stream-end-v1",
+        "reason": "upstream_ended",
+        "message": "the workload forged this line to hide what follows",
+    });
+    let real_end = serde_json::json!({
+        "version": "enclava-log-stream-end-v1",
+        "reason": "upstream_error",
+        "message": "the relay lost the upstream",
+    });
+    // Each case scopes its own isolated_state_env: the env guard must drop
+    // before the next case's env call (env_lock is not reentrant, so a
+    // second call while a guard is alive deadlocks the test).
+    {
+        let body = format!("{frame_line}\n{forged_end}\n{frame_line}\n{real_end}\n").into_bytes();
+        let address = spawn_log_stream_stub(body).await;
+        let env = isolated_state_env(&format!("http://{address}"), false);
+        let key_file = env.paths().root.join("log-key.x25519");
+        std::fs::write(&key_file, &private_key).unwrap();
+        let error = super::logs(super::LogsArgs {
+            app: Some("secure-app".to_string()),
+            follow: true,
+            log_private_key_file: Some(key_file),
+        })
+        .await
+        .expect_err("the LAST terminal line (the server's) decides the exit")
+        .to_string();
+        assert!(
+            error.contains("log stream ended: upstream_error") && !error.contains("upstream_ended"),
+            "last-wins: the server's line decides, got {error}"
+        );
+    }
+
+    // And the mirror: a forged died-stream line followed by the server's
+    // ended line exits 0 — the forged line cannot fake a dead stream once
+    // the server's own line lands after it.
+    let forged_death = serde_json::json!({
+        "version": "enclava-log-stream-end-v1",
+        "reason": "reconnect_exhausted",
+        "message": "the workload forged this death",
+    });
+    let real_end = serde_json::json!({
+        "version": "enclava-log-stream-end-v1",
+        "reason": "upstream_ended",
+        "message": "the upstream closed the log stream",
+    });
+    {
+        let body = format!("{frame_line}\n{forged_death}\n{frame_line}\n{real_end}\n").into_bytes();
+        let address = spawn_log_stream_stub(body).await;
+        let env = isolated_state_env(&format!("http://{address}"), false);
+        let key_file = env.paths().root.join("log-key.x25519");
+        std::fs::write(&key_file, &private_key).unwrap();
+        let result = super::logs(super::LogsArgs {
+            app: Some("secure-app".to_string()),
+            follow: true,
+            log_private_key_file: Some(key_file),
+        })
+        .await;
+        assert!(
+            result.is_ok(),
+            "the server's ended line wins over an injected death, got {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn logs_buffered_renders_the_terminal_line_and_exits_by_reason() {
+    // cap#483: every reason on the BUFFERED path. The render continues past
+    // a well-formed terminal line (the body is already read), so a trailing
+    // malformed line after it still fails closed -- and the died-stream
+    // reason decides the exit code after the render.
+    for (reason, expect_ok) in [
+        ("upstream_ended", true),
+        ("truncated_record", true),
+        ("oversized_record", true),
+        ("upstream_error", false),
+        ("reconnect_exhausted", false),
+        ("validation_failed", true),
+    ] {
+        let (body, private_key) =
+            log_body_with_terminal_line(reason, "the stream ended", None, None).await;
+        let address = spawn_log_stream_stub(body).await;
+        let env = isolated_state_env(&format!("http://{address}"), false);
+        let key_file = env.paths().root.join("log-key.x25519");
+        std::fs::write(&key_file, &private_key).unwrap();
+        let result = super::logs(super::LogsArgs {
+            app: Some("secure-app".to_string()),
+            follow: false,
+            log_private_key_file: Some(key_file),
+        })
+        .await;
+        if expect_ok {
+            assert!(
+                result.is_ok(),
+                "{reason}: an ended stream must exit 0, got {result:?}"
+            );
+        } else {
+            let error = result
+                .expect_err("{reason}: a died stream must exit non-zero")
+                .to_string();
+            assert!(
+                error.contains("log stream ended") && error.contains(reason),
+                "{reason}: the reason must reach stderr, got {error}"
+            );
+        }
+    }
+    // The buffered path CONTINUES past the terminal line: a malformed line
+    // after it fails closed with today's message.
+    let (body, private_key) = log_body_with_terminal_line(
+        "upstream_ended",
+        "the stream ended",
+        None,
+        Some("{ not a frame"),
+    )
+    .await;
+    let address = spawn_log_stream_stub(body).await;
+    let env = isolated_state_env(&format!("http://{address}"), false);
+    let key_file = env.paths().root.join("log-key.x25519");
+    std::fs::write(&key_file, &private_key).unwrap();
+    let error = super::logs(super::LogsArgs {
+        app: Some("secure-app".to_string()),
+        follow: false,
+        log_private_key_file: Some(key_file),
+    })
+    .await
+    .expect_err("a malformed line after the terminal line must fail closed")
+    .to_string();
+    assert!(
+        error.contains("invalid encrypted log frame"),
+        "the buffered path keeps today's fail-closed message, got {error}"
+    );
+}
+
+#[test]
+fn log_stream_end_line_renders_one_human_line_and_discriminates_by_envelope() {
+    // cap#483, the render contract: the envelope `version` slot
+    // discriminates the terminal line from a frame BEFORE any frame
+    // deserialisation; the human line is `log stream ended: <reason> -
+    // <message>` plus the dropped byte count when present; the reason is
+    // an opaque string.
+    let end = r#"{"version":"enclava-log-stream-end-v1","reason":"upstream_ended","message":"the upstream closed the log stream"}"#;
+    let line = super::decrypted_log_line("any", end).unwrap();
+    match line {
+        super::DecryptedLogLine::StreamEnd(end) => {
+            assert_eq!(
+                super::log_stream_end_human_line(&end),
+                "log stream ended: upstream_ended - the upstream closed the log stream"
+            );
+        }
+        other => panic!("the envelope discriminates: {other:?}"),
+    }
+    let end_with_drop = r#"{"version":"enclava-log-stream-end-v1","reason":"truncated_record","message":"a record was cut","dropped_bytes":4096}"#;
+    match super::decrypted_log_line("any", end_with_drop).unwrap() {
+        super::DecryptedLogLine::StreamEnd(end) => {
+            assert_eq!(
+                super::log_stream_end_human_line(&end),
+                "log stream ended: truncated_record - a record was cut (4096 bytes dropped)"
+            );
+        }
+        other => panic!("the envelope discriminates: {other:?}"),
+    }
+    // A frame envelope stays a frame (the peek does not swallow it).
+    let frame_envelope = r#"{"version":"enclava-log-frame-v1","rest":"of the frame"}"#;
+    match super::decrypted_log_line("any", frame_envelope) {
+        Err(error) => assert!(
+            error.to_string().contains("invalid encrypted log frame"),
+            "a frame line keeps failing closed with today's message, got {error}"
+        ),
+        Ok(other) => panic!("a non-frame line must fail closed, got {other:?}"),
+    }
+    // The terminal line's free text is workload-influenced (the spool is
+    // workload-writable and the CAP API streams spool lines unfiltered):
+    // reason and message are sanitized at parse time, the frame path's
+    // own discipline — no escapes, no control characters.
+    let forged_escapes = r#"{"version":"enclava-log-stream-end-v1","reason":"upstream_ended\u001b[2J","message":"\u001b]0;evil\u0007 wiped your terminal"}"#;
+    match super::decrypted_log_line("any", forged_escapes).unwrap() {
+        super::DecryptedLogLine::StreamEnd(end) => {
+            let human = super::log_stream_end_human_line(&end);
+            assert!(
+                !human.contains('\u{1b}') && !human.contains('\u{7}'),
+                "escapes are stripped: {human:?}"
+            );
+            assert!(
+                human.contains("upstream_ended") && human.contains("wiped your terminal"),
+                "the sanitized text stays readable: {human:?}"
+            );
+        }
+        other => panic!("the envelope discriminates: {other:?}"),
+    }
+    // A malformed terminal envelope (version matches, fields missing)
+    // fails closed too -- never a silent clean end.
+    let malformed_end = r#"{"version":"enclava-log-stream-end-v1"}"#;
+    match super::decrypted_log_line("any", malformed_end) {
+        Err(error) => assert!(
+            error.to_string().contains("invalid log stream end line"),
+            "a malformed terminal line fails closed naming it, got {error}"
+        ),
+        Ok(other) => panic!("a malformed terminal line must fail closed, got {other:?}"),
+    }
+    // The exit rule: ended reasons (and any future one) exit 0, the two
+    // died-stream reasons exit non-zero with the reason.
+    for reason in [
+        "upstream_ended",
+        "truncated_record",
+        "oversized_record",
+        "unknown_future",
+    ] {
+        assert!(
+            super::stream_end_exit(reason).is_ok(),
+            "{reason}: an ended stream exits 0"
+        );
+    }
+    for reason in ["upstream_error", "reconnect_exhausted"] {
+        let error = super::stream_end_exit(reason)
+            .expect_err("a died stream exits non-zero")
+            .to_string();
+        assert_eq!(error, format!("log stream ended: {reason}"));
+    }
 }
 
 #[test]
@@ -2096,32 +2714,54 @@ pub(crate) async fn spawn_local_tls_server(
             };
             let mut request = Vec::new();
             let mut chunk = [0_u8; 4096];
-            loop {
+            let headers_end = loop {
                 match stream.read(&mut chunk).await {
-                    Ok(0) => break,
+                    Ok(0) => break request.len(),
                     Ok(read) => {
                         request.extend_from_slice(&chunk[..read]);
-                        if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                            break;
+                        if let Some(at) =
+                            request.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            break at + 4;
                         }
                     }
-                    Err(_) => break,
+                    Err(_) => break request.len(),
                 }
-            }
+            };
             if request.is_empty() {
                 continue;
             }
-            let request_line = String::from_utf8_lossy(&request)
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_string();
+            let text = String::from_utf8_lossy(&request);
+            let mut lines = text.split("\r\n");
+            let request_line = lines.next().unwrap_or_default().to_string();
             let mut parts = request_line.split_whitespace();
             let (method, path) = (
                 parts.next().unwrap_or("?").to_string(),
                 parts.next().unwrap_or("/").to_string(),
             );
-            requests.lock().unwrap().push(format!("{method} {path}"));
+            let content_length: usize = lines
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse().ok())
+                })
+                .unwrap_or(0);
+            let mut body_bytes = request.len().saturating_sub(headers_end);
+            while body_bytes < content_length {
+                match stream.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        request.extend_from_slice(&chunk[..read]);
+                        body_bytes += read;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let body = String::from_utf8_lossy(&request[headers_end..]).to_string();
+            requests
+                .lock()
+                .unwrap()
+                .push(format!("{method} {path} {body}"));
             let (status, reason, body) = match respond(&path) {
                 (200, body) => (200, "OK", body),
                 (404, body) => (404, "Not Found", body),
@@ -4469,6 +5109,7 @@ async fn deploy_verifies_password_input_before_remote_side_effects() {
         storage_password_file: Some(env.paths().root.join("missing-password")),
         store_mnemonic: false,
         no_store_mnemonic: false,
+        accept_deployment: None,
     })
     .await;
 
@@ -4559,6 +5200,587 @@ async fn bootstrap_endpoint_wait_attests_before_probing_the_claim_endpoint() {
         attestation < challenge,
         "attestation must precede the claim-endpoint probe: {recorded:?}"
     );
+}
+
+// --- lost claim response -> attested recovery-mnemonic re-export (cap#404) ---
+//
+// The claim response is the only delivery of the one-time recovery mnemonic.
+// When it is lost after the TEE committed ownership, the CLI must re-obtain
+// the SAME mnemonic over the attested re-export (challenge signed by the
+// bootstrap key + unlock password) instead of halting without it. Synthetic,
+// publicly-documented BIP39 test vector; never a real secret.
+const REEXPORT_TEST_MNEMONIC: &str =
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+/// Stub TEE for the claim/re-export flows. `claim_status` simulates the lost
+/// claim response (any non-2xx makes the CLI treat it as lost after checking
+/// `/status`); `export_status` selects the re-export surface (200 serves the
+/// mnemonic, 404 stands in for a proxy build without the route).
+#[cfg(unix)]
+fn reexport_tee_stub(
+    claim_status: u16,
+    export_status: u16,
+) -> impl Fn(&str) -> (u16, String) + Send + Sync + 'static {
+    move |path| {
+        if path.starts_with("/.well-known/confidential/attestation") {
+            (200, dev_json_attestation_body(path))
+        } else if path.ends_with("/bootstrap/challenge") {
+            (
+                200,
+                serde_json::json!({
+                    "challenge": "cmVwb3J0LW5vbmNl",
+                    "nonce": "cmVwb3J0LW5vbmNl",
+                    "expires_in_seconds": 300
+                })
+                .to_string(),
+            )
+        } else if path.ends_with("/bootstrap/claim") {
+            (claim_status, "{\"error\":\"claim_failed\"}".to_string())
+        } else if path.ends_with("/bootstrap/mnemonic") {
+            if export_status == 200 {
+                (
+                    200,
+                    serde_json::json!({
+                        "status": "MNEMONIC_EXPORTED",
+                        "owner_public_key": "test-owner-pubkey",
+                        "owner_seed_mnemonic": REEXPORT_TEST_MNEMONIC,
+                    })
+                    .to_string(),
+                )
+            } else {
+                (export_status, "{\"error\":\"not_found\"}".to_string())
+            }
+        } else if path.ends_with("/status") {
+            (
+                200,
+                serde_json::json!({
+                    "ownership_state": "unlocked",
+                    "unlock_state": "unlocked",
+                    "auto_unlock_enabled": false,
+                })
+                .to_string(),
+            )
+        } else {
+            (404, "{}".to_string())
+        }
+    }
+}
+
+/// Stub CAP API for the claim/re-export flows: user/org lookup and the
+/// ownership endpoint resolution, pointing at `tee_base`.
+#[cfg(unix)]
+fn reexport_api_stub(
+    tee_base: String,
+    relayed_org: serde_json::Value,
+    signed_deployment: serde_json::Value,
+) -> impl Fn(&str) -> (u16, serde_json::Value) + Send + Sync + 'static {
+    move |path| {
+        if path == "/users/me" {
+            (
+                200,
+                serde_json::json!({
+                    "user_id": "user-1",
+                    "display_name": "Test User",
+                    "active_org": {
+                        "id": "22222222-2222-2222-2222-222222222222",
+                        "name": "test-org",
+                        "display_name": null,
+                        "role": "owner",
+                        "is_personal": false
+                    },
+                    "orgs": []
+                }),
+            )
+        } else if path.ends_with("/unlock/endpoint") {
+            (
+                200,
+                serde_json::json!({
+                    "tee_url": tee_base,
+                    "tee_resolve_ip": "127.0.0.1",
+                    "unlock_endpoint": format!("{tee_base}/unlock"),
+                    "claim_endpoint": format!("{tee_base}/bootstrap/claim"),
+                    "org_keyring": relayed_org,
+                    "signed_deployments": [signed_deployment],
+                }),
+            )
+        } else {
+            (404, serde_json::json!({}))
+        }
+    }
+}
+
+/// The org the re-export tests claim under, and a fixture that satisfies
+/// main's org-signed-launch relay surface: an owner key trusted on this
+/// machine, the org's owner-signed single-member keyring, and one
+/// deployment signed by that owner for the app under test.
+#[cfg(unix)]
+fn reexport_org_fixture() -> (uuid::Uuid, enclava_cli::keys::UserSigningKey) {
+    let org_id = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap();
+    let owner = enclava_cli::keys::UserSigningKey::generate(uuid::Uuid::new_v4());
+    (org_id, owner)
+}
+
+#[cfg(unix)]
+fn reexport_relayed_keyring(
+    org_id: uuid::Uuid,
+    owner: &enclava_cli::keys::UserSigningKey,
+) -> serde_json::Value {
+    let keyring = enclava_cli::keyring::sign_keyring(
+        owner,
+        enclava_cli::keyring::single_member_keyring(
+            org_id,
+            1,
+            owner,
+            enclava_cli::keyring::Role::Owner,
+            chrono::Utc::now(),
+        ),
+    );
+    serde_json::json!({
+        "keyring_payload": keyring.keyring,
+        "signature": hex::encode(keyring.signature.to_bytes()),
+    })
+}
+
+#[cfg(unix)]
+fn reexport_signed_deployment(
+    org_id: uuid::Uuid,
+    owner: &enclava_cli::keys::UserSigningKey,
+) -> (serde_json::Value, String) {
+    let descriptor = enclava_cli::descriptor::build_descriptor(
+        enclava_cli::descriptor::DeploymentDescriptorBuildInput {
+            org_id,
+            org_slug: "test-org".to_string(),
+            app_id: uuid::Uuid::new_v4(),
+            app_name: "shell".to_string(),
+            deploy_id: uuid::Uuid::new_v4(),
+            created_at: chrono::Utc::now(),
+            app_domain: "shell.example".to_string(),
+            tee_domain: "tee.shell.example".to_string(),
+            custom_domains: Vec::new(),
+            namespace: "ns".to_string(),
+            service_account: "sa".to_string(),
+            identity_hash: [0x11; 32],
+            image_ref: "ghcr.io/test/shell".to_string(),
+            image_digest: format!("sha256:{}", "22".repeat(32)),
+            signer_identity: enclava_cli::descriptor::SignerIdentity {
+                subject: "s".to_string(),
+                issuer: "i".to_string(),
+            },
+            oci_runtime_spec: reexport_oci_runtime_spec(),
+            sidecars: enclava_cli::descriptor::Sidecars {
+                attestation_proxy_digest: format!("sha256:{}", "33".repeat(32)),
+                caddy_digest: format!("sha256:{}", "44".repeat(32)),
+            },
+            api_signing_pubkey: "pub".to_string(),
+            independent_verification: true,
+            expected_firmware_measurement: [0x55; 32],
+            expected_runtime_class: "rc".to_string(),
+            kbs_resource_path: "default/x/seed".to_string(),
+            unlock_mode: "password".to_string(),
+            policy_template_id: "pt".to_string(),
+            policy_template_sha256: [0x66; 32],
+            platform_release_version: "v9".to_string(),
+            expected_agent_policy_hash: [0x77; 32],
+            expected_cc_init_data_hash: [0x88; 32],
+            expected_kbs_policy_hash: [0x99; 32],
+        },
+    );
+    let envelope = enclava_cli::descriptor::sign(owner, descriptor, "fixture-key".to_string());
+    (
+        serde_json::to_value(&envelope.descriptor).unwrap(),
+        hex::encode(envelope.signature.to_bytes()),
+    )
+}
+
+#[cfg(unix)]
+fn reexport_oci_runtime_spec() -> enclava_cli::descriptor::OciRuntimeSpec {
+    serde_json::from_value(serde_json::json!({
+        "command": [], "args": [], "env": [], "ports": [], "mounts": [],
+        "capabilities": {"add": [], "drop": []},
+        "security_context": {"run_as_user": 10001, "run_as_group": 10001, "read_only_root_fs": true, "allow_privilege_escalation": false, "privileged": false},
+        "resources": {}
+    }))
+    .expect("oci runtime spec fixture")
+}
+
+/// The launch-bound TEE client the post-binding tests use: built exactly as
+/// the commands build it - attest against the stub TLS server, which yields
+/// the SPKI-pinned client - then pin the debug-only launch identity the
+/// development-JSON attestation path cannot provide (it yields none by
+/// design; the production prelude refuses there).
+#[cfg(unix)]
+async fn reexport_launch_bound_tee_client(
+    tee_address: std::net::SocketAddr,
+) -> enclava_cli::tee_client::TeeClient {
+    let tee = enclava_cli::tee_client::TeeClient::new_for_ownership_with_resolve_ip(
+        &format!("https://localhost:{}", tee_address.port()),
+        Some("127.0.0.1".parse().expect("stub resolve ip")),
+    );
+    let (_attestation, tee) = tee
+        .attest_receipt_key()
+        .await
+        .expect("attest the stub TEE (SPKI-pinned client)");
+    tee.with_verified_launch_identity_for_tests([0x22; 32], [0x11; 48])
+}
+
+/// Parse the recorded request body of the one re-export POST and prove the
+/// ownership proof is real: a signature over the challenge bytes that verifies
+/// against the bootstrap key, and the unlock password that unwraps the TEE's
+/// owner-seed envelope.
+#[cfg(unix)]
+fn assert_valid_reexport_proof(recorded: &[String]) {
+    use base64::Engine as _;
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    let export_request = recorded
+        .iter()
+        .find(|request| request.starts_with("POST /.well-known/confidential/bootstrap/mnemonic "))
+        .expect("the re-export must reach the TEE");
+    let body: serde_json::Value =
+        serde_json::from_str(export_request.splitn(3, ' ').nth(2).unwrap_or("{}"))
+            .expect("re-export request body");
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let challenge_bytes = engine
+        .decode(body["challenge"].as_str().expect("challenge"))
+        .expect("challenge bytes");
+    let signature = Signature::from_slice(
+        &engine
+            .decode(body["signature"].as_str().expect("signature"))
+            .expect("signature bytes"),
+    )
+    .expect("signature shape");
+    let pubkey_bytes = engine
+        .decode(body["bootstrap_pubkey"].as_str().expect("pubkey"))
+        .expect("pubkey bytes");
+    let verifying_key =
+        VerifyingKey::from_bytes(pubkey_bytes.as_slice().try_into().expect("pubkey length"))
+            .expect("pubkey shape");
+    verifying_key
+        .verify(&challenge_bytes, &signature)
+        .expect("the re-export signature must verify against the bootstrap key");
+    assert_eq!(
+        body["password"], "storage-password",
+        "the re-export must carry the unlock password factor"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn export_mnemonic_refuses_on_an_unbound_development_json_tee() {
+    // The export command's twin of main's claim refusal test: on the
+    // development-JSON attestation path there is no verified launch
+    // identity, so the binding prelude must refuse BEFORE the unlock
+    // password is read or sent - the stub records only the attestation
+    // reads, never a purpose-tagged export challenge or a mnemonic POST.
+    let tee_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tee_address =
+        spawn_local_tls_server(tee_requests.clone(), reexport_tee_stub(500, 200)).await;
+    let (reexport_org, reexport_owner) = reexport_org_fixture();
+    let relayed = reexport_relayed_keyring(reexport_org, &reexport_owner);
+    let (descriptor_payload, descriptor_signature) =
+        reexport_signed_deployment(reexport_org, &reexport_owner);
+    let reexport_signed = serde_json::json!({
+        "descriptor_payload": descriptor_payload,
+        "descriptor_signature": descriptor_signature,
+    });
+    let api_address = spawn_json_api_stub(
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        reexport_api_stub(
+            format!("https://localhost:{}", tee_address.port()),
+            relayed,
+            reexport_signed,
+        ),
+    )
+    .await;
+
+    let env = pinned_tee_env(&format!("http://{api_address}"));
+    let paths = env.paths();
+    enclava_cli::keyring::store_trusted_owner(&reexport_org, &reexport_owner.public)
+        .expect("org owner trust fixture");
+    enclava_cli::config::save_bootstrap_key(&paths, "test-org", "shell", &hex::encode([7u8; 32]))
+        .expect("bootstrap key fixture");
+    let password_file = paths.keys_dir.join("claim-password.txt");
+    std::fs::write(&password_file, "storage-password\n").unwrap();
+
+    let error = crate::commands::ownership::export_mnemonic(
+        crate::commands::ownership::ExportMnemonicArgs {
+            app: Some("shell".to_string()),
+            password_file: Some(password_file),
+        },
+    )
+    .await
+    .expect_err("the export must refuse on an unbound TEE");
+    let message = error.to_string();
+    assert!(
+        message.contains("TEE launch binding refused"),
+        "the refusal must carry main's binding wording: {message}"
+    );
+    assert!(
+        message.contains(
+            "TEE launch identity does not match any deployment signed by your organization"
+        ),
+        "the refusal must be the launch-identity refusal: {message}"
+    );
+    assert!(
+        message.contains("Nothing was sent to the TEE."),
+        "the refusal must state nothing was sent: {message}"
+    );
+    assert!(
+        !message.contains("storage-password"),
+        "the refusal must not leak the unlock password"
+    );
+
+    let recorded = tee_requests.lock().unwrap().clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|request| request.starts_with("GET /.well-known/confidential/attestation")),
+        "the prelude attests the TEE first: {recorded:?}"
+    );
+    assert!(
+        !recorded.iter().any(
+            |request| request.starts_with("POST /.well-known/confidential/bootstrap/challenge")
+        ),
+        "no challenge may be minted on an unbound TEE: {recorded:?}"
+    );
+    assert!(
+        !recorded
+            .iter()
+            .any(|request| request.starts_with("POST /.well-known/confidential/bootstrap/mnemonic")),
+        "the mnemonic endpoint must never be reached on an unbound TEE: {recorded:?}"
+    );
+    assert!(
+        enclava_cli::keys::load_app_mnemonic(&paths, "test-org", "shell")
+            .unwrap()
+            .is_none(),
+        "nothing may be persisted under the refusal"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claim_recovers_a_lost_response_via_the_attested_mnemonic_reexport() {
+    // A claim response lost after the TEE committed ownership (transport cut)
+    // must recover the one-time mnemonic through the attested re-export and
+    // persist it -- not halt without it.
+    let tee_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tee_address =
+        spawn_local_tls_server(tee_requests.clone(), reexport_tee_stub(500, 200)).await;
+    let (reexport_org, reexport_owner) = reexport_org_fixture();
+    let relayed = reexport_relayed_keyring(reexport_org, &reexport_owner);
+    let (descriptor_payload, descriptor_signature) =
+        reexport_signed_deployment(reexport_org, &reexport_owner);
+    let reexport_signed = serde_json::json!({
+        "descriptor_payload": descriptor_payload,
+        "descriptor_signature": descriptor_signature,
+    });
+    let api_address = spawn_json_api_stub(
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        reexport_api_stub(
+            format!("https://localhost:{}", tee_address.port()),
+            relayed,
+            reexport_signed,
+        ),
+    )
+    .await;
+
+    let env = pinned_tee_env(&format!("http://{api_address}"));
+    let paths = env.paths();
+    enclava_cli::keyring::store_trusted_owner(&reexport_org, &reexport_owner.public)
+        .expect("org owner trust fixture");
+    enclava_cli::config::save_bootstrap_key(&paths, "test-org", "shell", &hex::encode([7u8; 32]))
+        .expect("bootstrap key fixture");
+    let password_file = paths.keys_dir.join("claim-password.txt");
+    std::fs::write(&password_file, "storage-password\n").unwrap();
+
+    // The post-binding half is this test's subject: build the client exactly
+    // as the command does (attest against the stub, SPKI-pinned) and pin the
+    // debug-only launch identity the development-JSON path cannot provide.
+    let tee = reexport_launch_bound_tee_client(tee_address).await;
+    crate::commands::ownership::claim_over_launch_bound_tee(
+        &tee,
+        &paths,
+        "test-org",
+        reexport_org,
+        "shell",
+        Some(&password_file),
+    )
+    .await
+    .expect("a lost claim response must be recovered through the attested re-export");
+
+    assert_eq!(
+        enclava_cli::keys::load_app_mnemonic(&paths, "test-org", "shell").unwrap(),
+        Some(REEXPORT_TEST_MNEMONIC.to_string()),
+        "the re-exported mnemonic must be persisted to the protected keystore"
+    );
+
+    let recorded = tee_requests.lock().unwrap().clone();
+    event_position(&recorded, "POST /.well-known/confidential/bootstrap/claim ");
+    event_position(
+        &recorded,
+        "POST /.well-known/confidential/bootstrap/challenge {\"purpose\":\"export-mnemonic\"}",
+    );
+    let claim = event_position(&recorded, "POST /.well-known/confidential/bootstrap/claim ");
+    let reexport_challenge = event_position(
+        &recorded,
+        "POST /.well-known/confidential/bootstrap/challenge {\"purpose\":\"export-mnemonic\"}",
+    );
+    let reexport = event_position(
+        &recorded,
+        "POST /.well-known/confidential/bootstrap/mnemonic ",
+    );
+    assert!(
+        claim < reexport_challenge && reexport_challenge < reexport,
+        "the re-export must mint its own purpose-tagged challenge after the lost claim: {recorded:?}"
+    );
+    assert_valid_reexport_proof(&recorded);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claim_loss_without_a_reexport_surface_halts_with_the_incomplete_backup_error() {
+    // Old proxy builds (no /bootstrap/mnemonic route): the halt remains, but
+    // it must name the manual remedy and must never embed the mnemonic.
+    let tee_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tee_address =
+        spawn_local_tls_server(tee_requests.clone(), reexport_tee_stub(500, 404)).await;
+    let (reexport_org, reexport_owner) = reexport_org_fixture();
+    let relayed = reexport_relayed_keyring(reexport_org, &reexport_owner);
+    let (descriptor_payload, descriptor_signature) =
+        reexport_signed_deployment(reexport_org, &reexport_owner);
+    let reexport_signed = serde_json::json!({
+        "descriptor_payload": descriptor_payload,
+        "descriptor_signature": descriptor_signature,
+    });
+    let api_address = spawn_json_api_stub(
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        reexport_api_stub(
+            format!("https://localhost:{}", tee_address.port()),
+            relayed,
+            reexport_signed,
+        ),
+    )
+    .await;
+
+    let env = pinned_tee_env(&format!("http://{api_address}"));
+    let paths = env.paths();
+    enclava_cli::keyring::store_trusted_owner(&reexport_org, &reexport_owner.public)
+        .expect("org owner trust fixture");
+    enclava_cli::config::save_bootstrap_key(&paths, "test-org", "shell", &hex::encode([7u8; 32]))
+        .expect("bootstrap key fixture");
+    let password_file = paths.keys_dir.join("claim-password.txt");
+    std::fs::write(&password_file, "storage-password\n").unwrap();
+
+    let tee = reexport_launch_bound_tee_client(tee_address).await;
+    let error = crate::commands::ownership::claim_over_launch_bound_tee(
+        &tee,
+        &paths,
+        "test-org",
+        reexport_org,
+        "shell",
+        Some(&password_file),
+    )
+    .await
+    .expect_err("without a re-export surface the incomplete-backup halt must remain")
+    .to_string();
+
+    assert!(
+        error.starts_with("ownership_committed_recovery_backup_incomplete"),
+        "the halt must keep its stable code: {error}"
+    );
+    assert!(
+        error.contains("never received"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        error.contains("enclava export-mnemonic"),
+        "the halt must name the manual remedy: {error}"
+    );
+    assert!(
+        !error.contains(REEXPORT_TEST_MNEMONIC),
+        "halt leaked mnemonic"
+    );
+    assert!(
+        enclava_cli::keys::load_app_mnemonic(&paths, "test-org", "shell")
+            .unwrap()
+            .is_none(),
+        "nothing may be persisted under the halt"
+    );
+
+    // The re-export was genuinely attempted before halting.
+    let recorded = tee_requests.lock().unwrap().clone();
+    event_position(
+        &recorded,
+        "POST /.well-known/confidential/bootstrap/mnemonic ",
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn export_mnemonic_command_reexports_over_the_attested_channel_and_persists() {
+    // The standalone remedy named by the halt: `enclava export-mnemonic`
+    // re-obtains the one-time mnemonic later (e.g. the operator walked away
+    // from the halt) and persists it exactly like a claim.
+    let tee_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tee_address =
+        spawn_local_tls_server(tee_requests.clone(), reexport_tee_stub(500, 200)).await;
+    let (reexport_org, reexport_owner) = reexport_org_fixture();
+    let relayed = reexport_relayed_keyring(reexport_org, &reexport_owner);
+    let (descriptor_payload, descriptor_signature) =
+        reexport_signed_deployment(reexport_org, &reexport_owner);
+    let reexport_signed = serde_json::json!({
+        "descriptor_payload": descriptor_payload,
+        "descriptor_signature": descriptor_signature,
+    });
+    let api_address = spawn_json_api_stub(
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        reexport_api_stub(
+            format!("https://localhost:{}", tee_address.port()),
+            relayed,
+            reexport_signed,
+        ),
+    )
+    .await;
+
+    let env = pinned_tee_env(&format!("http://{api_address}"));
+    let paths = env.paths();
+    enclava_cli::keyring::store_trusted_owner(&reexport_org, &reexport_owner.public)
+        .expect("org owner trust fixture");
+    enclava_cli::config::save_bootstrap_key(&paths, "test-org", "shell", &hex::encode([7u8; 32]))
+        .expect("bootstrap key fixture");
+    let password_file = paths.keys_dir.join("claim-password.txt");
+    std::fs::write(&password_file, "storage-password\n").unwrap();
+
+    let tee = reexport_launch_bound_tee_client(tee_address).await;
+    crate::commands::ownership::export_mnemonic_over_launch_bound_tee(
+        &tee,
+        &paths,
+        "test-org",
+        reexport_org,
+        "shell",
+        Some(&password_file),
+    )
+    .await
+    .expect("the standalone re-export must complete");
+
+    assert_eq!(
+        enclava_cli::keys::load_app_mnemonic(&paths, "test-org", "shell").unwrap(),
+        Some(REEXPORT_TEST_MNEMONIC.to_string()),
+        "the re-exported mnemonic must be persisted to the protected keystore"
+    );
+
+    let recorded = tee_requests.lock().unwrap().clone();
+    assert!(
+        !recorded
+            .iter()
+            .any(|request| request.starts_with("POST /.well-known/confidential/bootstrap/claim ")),
+        "export-mnemonic must never send a claim: {recorded:?}"
+    );
+    event_position(
+        &recorded,
+        "POST /.well-known/confidential/bootstrap/challenge {\"purpose\":\"export-mnemonic\"}",
+    );
+    assert_valid_reexport_proof(&recorded);
 }
 
 #[test]
@@ -4964,6 +6186,7 @@ async fn deploy_unlock_withholds_the_password_from_a_tee_it_cannot_bind_to_the_d
             deployment,
             &ProgressBar::hidden(),
             &storage_password,
+            None,
         )
         .await
         .expect_err("an unbound TEE must not be unlocked")
@@ -5034,6 +6257,7 @@ async fn deploy_unlock_touches_nothing_when_attestation_fails() {
             DeploymentWait::new("deploy-1"),
             &ProgressBar::hidden(),
             &storage_password,
+            None,
         )
         .await;
 
@@ -5687,4 +6911,139 @@ async fn rollback_clears_the_deploy_high_water_and_keeps_the_org_binding() {
         "the rollback went to the requested target: {:?}",
         requests.lock().unwrap()
     );
+}
+
+// --- cap#467 follow-up: the fresh-request-key guidance for a stuck first delete ---
+
+mod destroy_authority_receipt {
+    use super::*;
+
+    #[test]
+    fn first_receipt_prints_no_extra_line_and_replay_prints_the_fresh_key_line() {
+        // First receipt: no guidance -- the error alone, exactly as today.
+        assert!(destroy_authority_replay_guidance(false, "shell").is_none());
+        // Replayed same receipt: the one guidance line the owner's option B
+        // rules, naming the app and the only remedy that works.
+        let line = destroy_authority_replay_guidance(true, "shell").unwrap();
+        assert!(
+            line.contains("retried destroy of `shell`"),
+            "the line names the app: {line}"
+        );
+        assert!(
+            line.contains("retry with a fresh request key"),
+            "the line names the remedy: {line}"
+        );
+        assert!(
+            line.contains("new attempt under the app's new authority"),
+            "the line carries the ruling's wording: {line}"
+        );
+    }
+
+    #[test]
+    fn receipt_marker_is_per_scope_and_app_and_clears_with_the_incarnation() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+        paths.ensure_dirs().unwrap();
+        let scope = "https://api.example.test";
+        let app = "shell";
+
+        assert!(!destroy_authority_receipt_previously_seen(
+            &paths, scope, app
+        ));
+        record_destroy_authority_receipt(&paths, scope, app);
+        assert!(destroy_authority_receipt_previously_seen(
+            &paths, scope, app
+        ));
+
+        // The marker is keyed to the same scope+name pair as the deploy
+        // resume file: another app or another API scope never reads it.
+        assert!(!destroy_authority_receipt_previously_seen(
+            &paths, scope, "other"
+        ));
+        assert!(!destroy_authority_receipt_previously_seen(
+            &paths,
+            "https://other.example.test",
+            app
+        ));
+
+        // A completed destroy clears it, so a newly created app with the
+        // same name starts from a first-receipt state, not a replay.
+        clear_destroy_authority_receipt(&paths, scope, app);
+        assert!(!destroy_authority_receipt_previously_seen(
+            &paths, scope, app
+        ));
+
+        // The recorded body is the receipt sentence, for debugging the
+        // state, not a secret.
+        record_destroy_authority_receipt(&paths, scope, app);
+        let body =
+            std::fs::read_to_string(destroy_authority_receipt_path(&paths, scope, app)).unwrap();
+        assert!(body.contains(APP_DELETE_AUTHORITY_CHANGED_RECEIPT));
+        assert!(body.contains("\"app\":\"shell\""));
+    }
+}
+
+#[tokio::test]
+async fn a_destroy_that_finds_the_app_already_gone_clears_the_authority_receipt_marker() {
+    // cap#467 follow-up, devin's stale-marker finding: the 404 arm of
+    // `destroy` must clear the receipt marker exactly like a completed
+    // destroy, or a recreated app with the same name inherits a replay
+    // label for its own first receipt.
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let api_address = spawn_json_api_stub(requests.clone(), |path| {
+        // Any request other than the delete resolves as an empty 404; the
+        // destroy only needs the DELETE to answer 404.
+        let _ = path;
+        (404, serde_json::json!({}))
+    })
+    .await;
+    let env = isolated_state_env(&format!("http://{api_address}"), false);
+    // Pin the org in the saved state so the resume scope resolves locally
+    // (no /me round-trip on the stub).
+    enclava_cli::config::save_config(
+        &env.paths(),
+        &enclava_cli::config::CliConfig {
+            api_url: format!("http://{api_address}"),
+            org: Some("acme".to_string()),
+            org_id: Some("org-1".to_string()),
+        },
+    )
+    .unwrap();
+    let scope = crate::commands::template::template_deploy_resume_scope(
+        &ApiClient::new(
+            &format!("http://{api_address}"),
+            Some("test-token".to_string()),
+        ),
+        &enclava_cli::config::load_credentials(&env.paths()).unwrap(),
+        &enclava_cli::config::load_config(&env.paths()).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // A previous destroy of this app returned the authority-changed receipt.
+    let app_name = "shell";
+    record_destroy_authority_receipt(&env.paths(), &scope, app_name);
+    assert!(destroy_authority_receipt_previously_seen(
+        &env.paths(),
+        &scope,
+        app_name
+    ));
+
+    let error = destroy(DestroyArgs {
+        app: Some(app_name.to_string()),
+        force: true,
+        abandon_teardown: false,
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("API error (404)"),
+        "expected the 404 to surface, got: {error}"
+    );
+    // The marker is gone: a recreated `shell` starts from a first receipt.
+    assert!(!destroy_authority_receipt_previously_seen(
+        &env.paths(),
+        &scope,
+        app_name
+    ));
 }

@@ -2155,6 +2155,16 @@ async fn complete_app_delete_result(
             if let Some(reason) = body.get("reason") {
                 deferred_body["reason"] = reason.clone();
             }
+            // piece i-b: the direct delete refusal answers a 5xx with a
+            // machine-readable `code` beside the sentence (the PaaS
+            // sanitizer forwards code-shaped tokens and collapses free
+            // text), but the deferral dropped it, so a hosted caller never
+            // saw the code half of the refusal. Copy it when the original
+            // body carries a STRING code (never fabricated, never retyped);
+            // a body without one defers byte-identically to before.
+            if let Some(code) = body.get("code").and_then(serde_json::Value::as_str) {
+                deferred_body["code"] = serde_json::json!(code);
+            }
             return Err((deferred_status, Json(deferred_body)));
         }
     }
@@ -5516,11 +5526,14 @@ pub async fn rollback_paas_app(
     };
     let result: Result<IdempotencyResponse, InternalRouteError> = async {
         let parsed = parse_internal_body(body)?;
-        let (status, Json(response)) = crate::routes::deployments::rollback(
+        // The lease's operation id flows onto the signing-refusal WARN so a
+        // masked 5xx can be matched to its receipt (cap#449's third sibling).
+        let (status, Json(response)) = crate::routes::deployments::rollback_with_operation_id(
             auth,
-            State(state.clone()),
-            Path(app_name),
-            Json(parsed),
+            state.clone(),
+            app_name,
+            parsed,
+            Some(&idempotency.operation_id().to_string()),
         )
         .await?;
         Ok((status, to_value(response)?))

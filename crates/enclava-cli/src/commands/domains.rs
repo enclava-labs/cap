@@ -88,7 +88,15 @@ pub async fn run(cmd: DomainsCommand) -> Result<(), Box<dyn std::error::Error>> 
                 domain: domain.clone(),
                 replace,
             };
-            let resp = api.create_domain_challenge(&app_name, &req).await?;
+            let resp = match api.create_domain_challenge(&app_name, &req).await {
+                Ok(resp) => resp,
+                Err(error) => {
+                    if let Some(hint) = add_cap_response_invalid_hint(&error) {
+                        eprintln!("Hint: {hint}");
+                    }
+                    return Err(error.into());
+                }
+            };
 
             println!("Domain challenge created for: {domain}");
             println!();
@@ -144,6 +152,8 @@ pub async fn run(cmd: DomainsCommand) -> Result<(), Box<dyn std::error::Error>> 
                 Err(error) => {
                     if let Some(hint) = verify_refusal_hint(&error, &domain) {
                         eprintln!("Hint: {hint}");
+                    } else if let Some(hint) = verify_cap_response_invalid_hint(&error) {
+                        eprintln!("Hint: {hint}");
                     }
                     return Err(error.into());
                 }
@@ -170,7 +180,15 @@ pub async fn run(cmd: DomainsCommand) -> Result<(), Box<dyn std::error::Error>> 
             let app_name = resolve_app_name(&app)?;
             let api = build_api_client()?;
 
-            let resp = api.get_domain(&app_name).await?;
+            let resp = match api.get_domain(&app_name).await {
+                Ok(resp) => resp,
+                Err(error) => {
+                    if let Some(hint) = list_cap_response_invalid_hint(&error) {
+                        eprintln!("Hint: {hint}");
+                    }
+                    return Err(error.into());
+                }
+            };
 
             if json {
                 // Stable shape: the API domain object as-is — every field
@@ -196,7 +214,12 @@ pub async fn run(cmd: DomainsCommand) -> Result<(), Box<dyn std::error::Error>> 
             let app_name = resolve_app_name(&app)?;
             let api = build_api_client()?;
 
-            api.delete_custom_domain(&app_name, &domain).await?;
+            if let Err(error) = api.delete_custom_domain(&app_name, &domain).await {
+                if let Some(hint) = remove_cap_response_invalid_hint(&error) {
+                    eprintln!("Hint: {hint}");
+                }
+                return Err(error.into());
+            }
             println!("Custom domain '{domain}' removed from {app_name}.");
         }
     }
@@ -215,6 +238,45 @@ fn verify_refusal_hint(error: &ApiError, domain: &str) -> Option<String> {
     }
 }
 
+/// #453 review follow-up F3: the hosted relay's `cap_response_invalid` —
+/// CAP's answer for a domain command failed validation, so the operation's
+/// outcome is unknown from the generic error display alone. Each domain
+/// command prints its own tailored hint on stderr before the error
+/// propagates unchanged (the signer commands' `set_signer_explaining`
+/// pattern: same exit code class as the generic API-error path).
+fn is_cap_response_invalid(error: &ApiError) -> bool {
+    matches!(
+        error,
+        ApiError::Api { code, .. } if code.as_deref() == Some("cap_response_invalid")
+    )
+}
+
+/// Pure so the exact wording stays pinned by unit tests before other
+/// surfaces match on it.
+fn add_cap_response_invalid_hint(error: &ApiError) -> Option<&'static str> {
+    is_cap_response_invalid(error).then_some(
+        "the platform's CAP relay answer for this challenge request was invalid, so whether the challenge was created is unknown from this output. Re-run the command (the domain challenge is safe to retry); if it keeps failing, the platform side needs support - nothing in your DNS records or command input causes this error.",
+    )
+}
+
+fn verify_cap_response_invalid_hint(error: &ApiError) -> Option<&'static str> {
+    is_cap_response_invalid(error).then_some(
+        "the platform's CAP relay answer for this verification was invalid, so the domain's verification state is unknown from this output. Re-run verify (the TXT record stays valid to re-check); if it keeps failing, the platform side needs support - nothing in your DNS records or command input causes this error.",
+    )
+}
+
+fn list_cap_response_invalid_hint(error: &ApiError) -> Option<&'static str> {
+    is_cap_response_invalid(error).then_some(
+        "the platform's CAP relay answer for this domain read was invalid, so the domain summary could not be read. Re-run the command; if it keeps failing, the platform side needs support - nothing on your side causes this error.",
+    )
+}
+
+fn remove_cap_response_invalid_hint(error: &ApiError) -> Option<&'static str> {
+    is_cap_response_invalid(error).then_some(
+        "the platform's CAP relay answer for this removal was invalid, so whether the custom domain was removed is unknown from this output. Re-run remove or run `enclava domains list` to check the current state; if it keeps failing, the platform side needs support - nothing on your side causes this error.",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +286,15 @@ mod tests {
             status,
             code: Some("cap_operation_rejected".to_string()),
             message: "cap_operation_rejected".to_string(),
+            idempotency_disposition: None,
+        }
+    }
+
+    fn cap_response_invalid() -> ApiError {
+        ApiError::Api {
+            status: 502,
+            code: Some("cap_response_invalid".to_string()),
+            message: "cap_response_invalid".to_string(),
             idempotency_disposition: None,
         }
     }
@@ -334,5 +405,53 @@ mod tests {
             verify_refusal_hint(&ApiError::NotAuthenticated, "app.example.com"),
             None
         );
+    }
+
+    #[test]
+    fn add_cap_response_invalid_hint_pins_the_wording_and_only_the_code() {
+        let hint =
+            add_cap_response_invalid_hint(&cap_response_invalid()).expect("the code has a hint");
+        assert_eq!(
+            hint,
+            "the platform's CAP relay answer for this challenge request was invalid, so whether the challenge was created is unknown from this output. Re-run the command (the domain challenge is safe to retry); if it keeps failing, the platform side needs support - nothing in your DNS records or command input causes this error."
+        );
+        assert!(add_cap_response_invalid_hint(&refusal(502)).is_none());
+        assert!(add_cap_response_invalid_hint(&ApiError::NotAuthenticated).is_none());
+    }
+
+    #[test]
+    fn verify_cap_response_invalid_hint_pins_the_wording_and_only_the_code() {
+        let hint =
+            verify_cap_response_invalid_hint(&cap_response_invalid()).expect("the code has a hint");
+        assert_eq!(
+            hint,
+            "the platform's CAP relay answer for this verification was invalid, so the domain's verification state is unknown from this output. Re-run verify (the TXT record stays valid to re-check); if it keeps failing, the platform side needs support - nothing in your DNS records or command input causes this error."
+        );
+        assert!(verify_cap_response_invalid_hint(&refusal(502)).is_none());
+        assert!(verify_cap_response_invalid_hint(&ApiError::NotAuthenticated).is_none());
+    }
+
+    #[test]
+    fn list_cap_response_invalid_hint_pins_the_wording_and_only_the_code() {
+        let hint =
+            list_cap_response_invalid_hint(&cap_response_invalid()).expect("the code has a hint");
+        assert_eq!(
+            hint,
+            "the platform's CAP relay answer for this domain read was invalid, so the domain summary could not be read. Re-run the command; if it keeps failing, the platform side needs support - nothing on your side causes this error."
+        );
+        assert!(list_cap_response_invalid_hint(&refusal(502)).is_none());
+        assert!(list_cap_response_invalid_hint(&ApiError::NotAuthenticated).is_none());
+    }
+
+    #[test]
+    fn remove_cap_response_invalid_hint_pins_the_wording_and_only_the_code() {
+        let hint =
+            remove_cap_response_invalid_hint(&cap_response_invalid()).expect("the code has a hint");
+        assert_eq!(
+            hint,
+            "the platform's CAP relay answer for this removal was invalid, so whether the custom domain was removed is unknown from this output. Re-run remove or run `enclava domains list` to check the current state; if it keeps failing, the platform side needs support - nothing on your side causes this error."
+        );
+        assert!(remove_cap_response_invalid_hint(&refusal(502)).is_none());
+        assert!(remove_cap_response_invalid_hint(&ApiError::NotAuthenticated).is_none());
     }
 }

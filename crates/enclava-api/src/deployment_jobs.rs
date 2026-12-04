@@ -5322,7 +5322,7 @@ pub(crate) mod tests {
         descriptor_hash
     }
 
-    struct TestKeyringAuthority {
+    pub(crate) struct TestKeyringAuthority {
         owner_key: SigningKey,
         user_id: Uuid,
         signing_key_id: Uuid,
@@ -5399,7 +5399,7 @@ pub(crate) mod tests {
         envelope
     }
 
-    async fn replace_job_with_valid_signed_binding(
+    pub(crate) async fn replace_job_with_valid_signed_binding(
         pool: &PgPool,
         deployment_id: Uuid,
         mut payload: DeploymentApplyJobPayload,
