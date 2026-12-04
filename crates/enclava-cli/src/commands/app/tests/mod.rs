@@ -5464,6 +5464,261 @@ fn assert_valid_reexport_proof(recorded: &[String]) {
     );
 }
 
+/// QA S6 on cap#404/#405: the never-printed invariant. An `eprintln!` of the
+/// re-exported mnemonic (or the unlock password, or the bootstrap key) passes
+/// every other test in the crate - they only prove the keystore write. Each
+/// pin runs the flow in a CHILD harness process whose stdout/stderr are
+/// pipes owned by the parent test: the test harness's in-process output
+/// capture cannot reach a child process (proved by a probe on this toolchain:
+/// with capture on, even threads spawned inside the test are swallowed), so
+/// every `println!`/`eprintln!` of the flow is observed verbatim on the
+/// pipes. The child is the test binary itself - the only build that carries
+/// the debug-only launch-identity pin the stub TEE needs - so this is the
+/// "subprocess whose stdout/stderr you own" shape the row names, disclosed
+/// in the PR body.
+#[cfg(unix)]
+fn run_stdio_worker(worker: &str) -> (String, String, bool) {
+    use std::io::Read as _;
+
+    let exe = std::env::current_exe().expect("the test binary path");
+    let mut child = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("--ignored")
+        .arg("--nocapture")
+        .arg("--test-threads=1")
+        .arg(worker)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn the stdio worker harness");
+    // Drain both pipes concurrently while waiting, so the child can never
+    // block on a full pipe.
+    let mut child_stdout = child.stdout.take().expect("piped stdout");
+    let mut child_stderr = child.stderr.take().expect("piped stderr");
+    let stdout_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = child_stdout.read_to_string(&mut text);
+        text
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = child_stderr.read_to_string(&mut text);
+        text
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll the stdio worker") {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("the stdio worker did not finish within 180s: {worker}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let stdout = stdout_reader.join().expect("read the worker's stdout");
+    let stderr = stderr_reader.join().expect("read the worker's stderr");
+    (stdout, stderr, status.success())
+}
+
+/// The S6 clean-room: neither the re-exported mnemonic, the unlock password,
+/// nor the app bootstrap key may appear anywhere in the worker's owned
+/// stdout/stderr. Whitespace-flattened on both sides: a wrapped print of the
+/// 12-word mnemonic (newlines between words) is still a print of the mnemonic.
+#[cfg(unix)]
+fn assert_no_secret_material_on_stdio(stdout: &str, stderr: &str) {
+    let combined = format!("{stdout}{stderr}");
+    let flattened: String = combined.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mnemonic: String = REEXPORT_TEST_MNEMONIC
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !flattened.contains(&mnemonic),
+        "QA S6: the recovery mnemonic must never be printed to stdout/stderr: {combined}"
+    );
+    assert!(
+        !combined.contains("storage-password"),
+        "QA S6: the unlock password must never be printed to stdout/stderr: {combined}"
+    );
+    let bootstrap_key_hex = hex::encode([7u8; 32]);
+    assert!(
+        !combined.contains(&bootstrap_key_hex),
+        "QA S6: the app bootstrap key must never be printed to stdout/stderr: {combined}"
+    );
+}
+
+/// The full re-export fixture stack (stub TEE + API + keyring + bootstrap
+/// key + password file) shared by the two S6 stdio workers.
+#[cfg(unix)]
+struct ReexportStdioFixture {
+    tee_requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    tee_address: std::net::SocketAddr,
+    reexport_org: uuid::Uuid,
+    paths: enclava_cli::config::CliPaths,
+    /// Held alive for the fixture's lifetime so the isolated environment
+    /// (env vars and their restore) outlives the flow; never read directly.
+    #[allow(dead_code)]
+    env: IsolatedStateEnv,
+    password_file: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+async fn reexport_stdio_fixture() -> ReexportStdioFixture {
+    let tee_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tee_address =
+        spawn_local_tls_server(tee_requests.clone(), reexport_tee_stub(500, 200)).await;
+    let (reexport_org, reexport_owner) = reexport_org_fixture();
+    let relayed = reexport_relayed_keyring(reexport_org, &reexport_owner);
+    let (descriptor_payload, descriptor_signature) =
+        reexport_signed_deployment(reexport_org, &reexport_owner);
+    let reexport_signed = serde_json::json!({
+        "descriptor_payload": descriptor_payload,
+        "descriptor_signature": descriptor_signature,
+    });
+    let api_address = spawn_json_api_stub(
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        reexport_api_stub(
+            format!("https://localhost:{}", tee_address.port()),
+            relayed,
+            reexport_signed,
+        ),
+    )
+    .await;
+
+    let env = pinned_tee_env(&format!("http://{api_address}"));
+    let paths = env.paths();
+    enclava_cli::keyring::store_trusted_owner(&reexport_org, &reexport_owner.public)
+        .expect("org owner trust fixture");
+    enclava_cli::config::save_bootstrap_key(&paths, "test-org", "shell", &hex::encode([7u8; 32]))
+        .expect("bootstrap key fixture");
+    let password_file = paths.keys_dir.join("claim-password.txt");
+    std::fs::write(&password_file, "storage-password\n").unwrap();
+    ReexportStdioFixture {
+        tee_requests,
+        tee_address,
+        reexport_org,
+        paths,
+        env,
+        password_file,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn export_mnemonic_reexport_prints_no_secret_material_on_stdio() {
+    // S6, export arm: `export-mnemonic` re-obtains the one-time mnemonic and
+    // persists it - and neither the mnemonic, the unlock password, nor the
+    // bootstrap key may ever reach stdout/stderr on that path.
+    let (stdout, stderr, worker_passed) =
+        run_stdio_worker("commands::app::tests::export_mnemonic_stdio_worker");
+    assert!(
+        worker_passed,
+        "the worker must pass its own functional gates: {stdout}{stderr}"
+    );
+    assert_no_secret_material_on_stdio(&stdout, &stderr);
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("Re-exporting the recovery mnemonic"),
+        "the worker's real operator prose must appear on the owned pipes          (the window is live): {combined}"
+    );
+}
+
+/// The S6 export-arm worker: runs in a child harness (--nocapture, pipes
+/// owned by the parent test) so its prints are observable. Drives the full
+/// post-binding flow with the same stub TEE, SPKI-pinned client and
+/// debug-only launch identity pin as the neighboring tests, and passes only
+/// if the re-export completes and persists.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "driven by export_mnemonic_reexport_prints_no_secret_material_on_stdio"]
+async fn export_mnemonic_stdio_worker() {
+    let fixture = reexport_stdio_fixture().await;
+
+    let tee = reexport_launch_bound_tee_client(fixture.tee_address).await;
+    crate::commands::ownership::export_mnemonic_over_launch_bound_tee(
+        &tee,
+        &fixture.paths,
+        "test-org",
+        fixture.reexport_org,
+        "shell",
+        Some(&fixture.password_file),
+    )
+    .await
+    .expect("the standalone re-export must complete under the stdio pins");
+
+    assert_eq!(
+        enclava_cli::keys::load_app_mnemonic(&fixture.paths, "test-org", "shell").unwrap(),
+        Some(REEXPORT_TEST_MNEMONIC.to_string()),
+        "the re-exported mnemonic must be persisted to the protected keystore"
+    );
+    let recorded = fixture.tee_requests.lock().unwrap().clone();
+    assert!(
+        !recorded
+            .iter()
+            .any(|request| request.starts_with("POST /.well-known/confidential/bootstrap/claim ")),
+        "export-mnemonic must never send a claim: {recorded:?}"
+    );
+    assert_valid_reexport_proof(&recorded);
+}
+
+#[cfg(unix)]
+#[test]
+fn claim_recovery_reexport_prints_no_secret_material_on_stdio() {
+    // S6, lost-claim recovery arm: when the claim response is lost after the
+    // TEE committed ownership, the mnemonic is re-obtained over the attested
+    // re-export and persisted - and neither the mnemonic, the unlock
+    // password, nor the bootstrap key may ever reach stdout/stderr on that
+    // path either.
+    let (stdout, stderr, worker_passed) =
+        run_stdio_worker("commands::app::tests::claim_recovery_stdio_worker");
+    assert!(
+        worker_passed,
+        "the worker must pass its own functional gates: {stdout}{stderr}"
+    );
+    assert_no_secret_material_on_stdio(&stdout, &stderr);
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("The claim response was lost after the TEE committed"),
+        "the worker's real recovery prose must appear on the owned pipes          (the window is live): {combined}"
+    );
+}
+
+/// The S6 lost-claim recovery-arm worker: same child-harness shape as the
+/// export worker. Drives the claim whose response is lost after the TEE
+/// commits ownership, so the mnemonic arrives through the attested
+/// re-export, and passes only if the recovery completes and persists.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "driven by claim_recovery_reexport_prints_no_secret_material_on_stdio"]
+async fn claim_recovery_stdio_worker() {
+    let fixture = reexport_stdio_fixture().await;
+
+    let tee = reexport_launch_bound_tee_client(fixture.tee_address).await;
+    crate::commands::ownership::claim_over_launch_bound_tee(
+        &tee,
+        &fixture.paths,
+        "test-org",
+        fixture.reexport_org,
+        "shell",
+        Some(&fixture.password_file),
+    )
+    .await
+    .expect("a lost claim response must be recovered through the attested re-export");
+
+    assert_eq!(
+        enclava_cli::keys::load_app_mnemonic(&fixture.paths, "test-org", "shell").unwrap(),
+        Some(REEXPORT_TEST_MNEMONIC.to_string()),
+        "the recovered mnemonic must be persisted to the protected keystore"
+    );
+    let recorded = fixture.tee_requests.lock().unwrap().clone();
+    event_position(
+        &recorded,
+        "POST /.well-known/confidential/bootstrap/challenge {\"purpose\":\"export-mnemonic\"}",
+    );
+    assert_valid_reexport_proof(&recorded);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn export_mnemonic_refuses_on_an_unbound_development_json_tee() {
