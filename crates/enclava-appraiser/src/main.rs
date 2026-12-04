@@ -11,8 +11,8 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose};
 use ed25519_dalek::{Signer as _, SigningKey};
 use enclava_verifier::{
-    AppraisalResponse, AppraisalResult, SignedReceipt, VerificationContext,
-    appraisal_receipt_bytes, canonical_result_sha256, verify,
+    AppraisalResponse, AppraisalResult, ProofMaterial, SignedReceipt, VerificationContext,
+    appraisal_receipt_bytes, canonical_result_sha256, parse_bundle, verify, verify_v2,
 };
 use serde::Deserialize;
 
@@ -40,6 +40,47 @@ struct AppraisalRequest {
     policy_id: Option<String>,
     challenge_nonce_base64url: String,
     expected_target_origin: String,
+    /// Proof bundle v2 material (cap#459): required when (and only
+    /// when) the bundle parses as the 13-field v2 shape. The caller
+    /// fetches the three content-addressed blobs from the proxy's
+    /// `/.well-known/confidential/proof-material/<sha256-hex>` route
+    /// and carries them here; the appraiser stays I/O-free.
+    material_base64: Option<MaterialBase64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaterialBase64 {
+    tls_leaf_der_base64: String,
+    amd_endorsements_base64: String,
+    static_material_base64: String,
+}
+
+impl MaterialBase64 {
+    fn decode(&self) -> Result<DecodedMaterial, ApiError> {
+        let tls_leaf_der = general_purpose::STANDARD
+            .decode(&self.tls_leaf_der_base64)
+            .map_err(|_| ApiError::InvalidRequest)?;
+        let amd_endorsements = general_purpose::STANDARD
+            .decode(&self.amd_endorsements_base64)
+            .map_err(|_| ApiError::InvalidRequest)?;
+        let static_material = general_purpose::STANDARD
+            .decode(&self.static_material_base64)
+            .map_err(|_| ApiError::InvalidRequest)?;
+        Ok(DecodedMaterial {
+            tls_leaf_der,
+            amd_endorsements,
+            static_material,
+        })
+    }
+}
+
+/// The decoded v2 material blobs (cap#459).
+#[derive(Debug)]
+struct DecodedMaterial {
+    tls_leaf_der: Vec<u8>,
+    amd_endorsements: Vec<u8>,
+    static_material: Vec<u8>,
 }
 
 #[tokio::main]
@@ -98,21 +139,55 @@ async fn appraise(
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_err(|_| ApiError::Clock)?
         .as_secs();
+    // v2 dispatch (cap#459): 13 records parse as the v2 shape and REQUIRE
+    // the material blobs; 14 records are v1 and REJECT them (a caller
+    // sending v2 material with a v1 bundle is malformed, not failed
+    // evidence). Every other shape falls through to verify(), which
+    // reports it as a failed bundle.structure check exactly as before.
+    let material = match parse_bundle(&bundle) {
+        Ok(enclava_verifier::ParsedBundle::V2(_)) => Some(
+            request
+                .material_base64
+                .as_ref()
+                .ok_or(ApiError::InvalidRequest)?
+                .decode()?,
+        ),
+        Ok(enclava_verifier::ParsedBundle::V1(_)) => {
+            if request.material_base64.is_some() {
+                return Err(ApiError::InvalidRequest);
+            }
+            None
+        }
+        Err(_) => None,
+    };
     // Panic isolation (cap#141): a hostile or malformed bundle must fail
     // the request, never abort the appraiser process. verify() is total
     // over its inputs, but a latent panic in a parsing layer would
     // otherwise take the whole service down.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        verify(
-            &bundle,
-            &policy,
-            VerificationContext {
-                challenge_nonce: nonce,
-                expected_target_origin: request.expected_target_origin,
-                now_unix_seconds: now,
-                observed_channel_spki_sha256: None,
-            },
-        )
+        let context = VerificationContext {
+            challenge_nonce: nonce,
+            expected_target_origin: request.expected_target_origin,
+            now_unix_seconds: now,
+            observed_channel_spki_sha256: None,
+        };
+        match material {
+            Some(DecodedMaterial {
+                tls_leaf_der,
+                amd_endorsements,
+                static_material,
+            }) => verify_v2(
+                &bundle,
+                ProofMaterial {
+                    tls_leaf_der: &tls_leaf_der,
+                    amd_endorsements: &amd_endorsements,
+                    static_material: &static_material,
+                },
+                &policy,
+                context,
+            ),
+            None => verify(&bundle, &policy, context),
+        }
     }))
     .map_err(|_| ApiError::InvalidRequest)?;
     let result_hash = canonical_result_sha256(&result);
@@ -248,6 +323,261 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
+    }
+
+    // ---- cap#459 piece 3: the v2 request path ----
+
+    fn ce_v1_for_test(records: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (label, value) in records {
+            out.extend_from_slice(&(label.len() as u16).to_be_bytes());
+            out.extend_from_slice(label.as_bytes());
+            out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+            out.extend_from_slice(value);
+        }
+        out
+    }
+
+    /// The v2 twin of the live fixture (one-leaf nonce tree), plus the
+    /// fixture's own bytes for the v1 pairing test.
+    #[allow(clippy::type_complexity)]
+    fn v2_fixture_twin_for_test() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        use sha2::Digest as _;
+        let encoded: Vec<u8> = include_str!(
+            "../../../crates/enclava-verifier/tests/fixtures/prove-it-live.bundle.b64"
+        )
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+        let fixture_bytes = general_purpose::STANDARD
+            .decode(&encoded)
+            .expect("fixture decodes");
+        let fixture = enclava_verifier::parse_proof_bundle(&fixture_bytes).unwrap();
+        let leaf_spki = enclava_verifier::tls_leaf_spki_sha256(fixture.tls_leaf_der).unwrap();
+        let transcript = enclava_verifier::tee_tls_transcript_hash(
+            fixture.target_origin,
+            &fixture.challenge_nonce,
+            &leaf_spki,
+        )
+        .unwrap();
+        // A one-leaf tree: the root is the leaf hash; the audit path is
+        // empty. The transcript computation itself proves the leaf rule.
+        let _leaf = enclava_verifier::nonce_merkle_leaf_hash(&transcript);
+        let static_material = ce_v1_for_test(&[
+            ("cc_init_data_toml", fixture.cc_init_data_toml),
+            ("workload_artifacts_json", fixture.workload_artifacts_json),
+            ("trustee_policy_json", fixture.trustee_policy_json),
+            ("sigstore_material", fixture.sigstore_material),
+            ("provenance_oci_material", fixture.provenance_oci_material),
+        ]);
+        let tls_leaf_der = fixture.tls_leaf_der.to_vec();
+        let amd_endorsements = fixture.amd_endorsements.to_vec();
+        let digest = |bytes: &[u8]| -> Vec<u8> {
+            let hash: [u8; 32] = sha2::Sha256::digest(bytes).into();
+            hash.to_vec()
+        };
+        let v2_bytes = ce_v1_for_test(&[
+            ("purpose", b"enclava-proof-bundle"),
+            ("schema_version", b"2"),
+            ("target_origin", fixture.target_origin.as_bytes()),
+            ("challenge_nonce", &fixture.challenge_nonce),
+            (
+                "created_at_unix_seconds",
+                fixture.created_at_unix_seconds.to_string().as_bytes(),
+            ),
+            ("snp_report", fixture.snp_report),
+            ("nonce_tree_size", b"1"),
+            ("nonce_leaf_index", b"0"),
+            ("nonce_inclusion_path", &[]),
+            ("proxy_receipt_public_key", fixture.proxy_receipt_public_key),
+            ("tls_leaf_sha256", &digest(&tls_leaf_der)),
+            ("amd_endorsements_sha256", &digest(&amd_endorsements)),
+            ("static_material_sha256", &digest(&static_material)),
+        ]);
+        (
+            v2_bytes,
+            tls_leaf_der,
+            amd_endorsements,
+            static_material,
+            fixture_bytes,
+        )
+    }
+
+    async fn post_appraisal(app: axum::Router, body: String) -> (StatusCode, serde_json::Value) {
+        use tower::ServiceExt as _;
+        let response = app
+            .oneshot(
+                Request::post("/v1/appraise")
+                    .header(header::CONTENT_TYPE, REQUEST_MEDIA_TYPE)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 2_000_000)
+            .await
+            .unwrap();
+        let value = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn v2_bundle_with_material_appraises_the_fixture_twin() {
+        let (v2_bytes, tls_leaf_der, amd_endorsements, static_material, _) =
+            v2_fixture_twin_for_test();
+        let policy = include_bytes!(
+            "../../../crates/enclava-verifier/tests/fixtures/prove-it-live.policy.json"
+        );
+        let app = router(AppState::default());
+        let body = format!(
+            r#"{{"bundle_base64":"{}","policy_base64":"{}","challenge_nonce_base64url":"{}","expected_target_origin":"https://prove-it-independent-dev.e72a13df.dev.enclava.work","material_base64":{{"tls_leaf_der_base64":"{}","amd_endorsements_base64":"{}","static_material_base64":"{}"}}}}"#,
+            general_purpose::STANDARD.encode(&v2_bytes),
+            general_purpose::STANDARD.encode(policy),
+            "A".repeat(43),
+            general_purpose::STANDARD.encode(&tls_leaf_der),
+            general_purpose::STANDARD.encode(&amd_endorsements),
+            general_purpose::STANDARD.encode(&static_material),
+        );
+        let (status, value) = post_appraisal(app, body).await;
+        assert_eq!(status, StatusCode::OK);
+        let checks = value["result"]["checks"].as_array().unwrap();
+        let outcome = |id: &str| {
+            checks.iter().find(|check| check["id"] == id).map(|check| {
+                (
+                    check["outcome"].as_str().unwrap(),
+                    check["reason_code"].as_str().unwrap(),
+                )
+            })
+        };
+        assert_eq!(outcome("bundle.structure"), Some(("PASS", "OK")));
+        assert_eq!(outcome("material.tls_leaf_sha256"), Some(("PASS", "OK")));
+        assert_eq!(
+            outcome("material.static_material_sha256"),
+            Some(("PASS", "OK"))
+        );
+        assert_eq!(outcome("binding.nonce_inclusion"), Some(("PASS", "OK")));
+        // The captured quote carries the v1 report_data; the v2 binding
+        // is the one expected failure (a v2 quote is DEV acceptance).
+        assert_eq!(
+            outcome("binding.report_data"),
+            Some(("FAIL", "REPORT_DATA_MISMATCH"))
+        );
+        // The reassembled fields keep their v1 outcomes end to end.
+        assert_eq!(outcome("amd.certificate_chain"), Some(("PASS", "OK")));
+        assert_eq!(outcome("amd.report_signature"), Some(("PASS", "OK")));
+        assert_eq!(value["result"]["verdict"].as_str().unwrap(), "FAIL");
+    }
+
+    #[tokio::test]
+    async fn material_pairing_is_enforced() {
+        let (v2_bytes, tls_leaf_der, amd_endorsements, static_material, fixture_bytes) =
+            v2_fixture_twin_for_test();
+        let policy = include_bytes!(
+            "../../../crates/enclava-verifier/tests/fixtures/prove-it-live.policy.json"
+        );
+        // A v2 bundle without material: the caller must fetch the blobs.
+        let app = router(AppState::default());
+        let body = format!(
+            r#"{{"bundle_base64":"{}","policy_base64":"{}","challenge_nonce_base64url":"{}","expected_target_origin":"https://prove-it-independent-dev.e72a13df.dev.enclava.work"}}"#,
+            general_purpose::STANDARD.encode(&v2_bytes),
+            general_purpose::STANDARD.encode(policy),
+            "A".repeat(43),
+        );
+        let (status, value) = post_appraisal(app, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(value["error"].as_str().unwrap(), "INVALID_REQUEST");
+
+        // A v1 bundle WITH material: malformed pairing, not failed evidence.
+        let app = router(AppState::default());
+        let body = format!(
+            r#"{{"bundle_base64":"{}","policy_base64":"{}","challenge_nonce_base64url":"{}","expected_target_origin":"https://prove-it-independent-dev.e72a13df.dev.enclava.work","material_base64":{{"tls_leaf_der_base64":"{}","amd_endorsements_base64":"{}","static_material_base64":"{}"}}}}"#,
+            general_purpose::STANDARD.encode(&fixture_bytes),
+            general_purpose::STANDARD.encode(policy),
+            "A".repeat(43),
+            general_purpose::STANDARD.encode(&tls_leaf_der),
+            general_purpose::STANDARD.encode(&amd_endorsements),
+            general_purpose::STANDARD.encode(&static_material),
+        );
+        let (status, value) = post_appraisal(app, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(value["error"].as_str().unwrap(), "INVALID_REQUEST");
+    }
+
+    #[tokio::test]
+    async fn mutated_v2_requests_never_abort_the_appraiser() {
+        // Panic isolation for the v2 path: truncations and flips of the
+        // v2 response, and tampered material, must produce an HTTP
+        // response — the appraiser process must survive every input.
+        let (v2_bytes, tls_leaf_der, amd_endorsements, static_material, _) =
+            v2_fixture_twin_for_test();
+        let policy = include_bytes!(
+            "../../../crates/enclava-verifier/tests/fixtures/prove-it-live.policy.json"
+        );
+        let app = router(AppState::default());
+        let request_for = |bundle: &[u8], tls: &[u8], amd: &[u8], statik: &[u8]| {
+            format!(
+                r#"{{"bundle_base64":"{}","policy_base64":"{}","challenge_nonce_base64url":"{}","expected_target_origin":"https://prove-it-independent-dev.e72a13df.dev.enclava.work","material_base64":{{"tls_leaf_der_base64":"{}","amd_endorsements_base64":"{}","static_material_base64":"{}"}}}}"#,
+                general_purpose::STANDARD.encode(bundle),
+                general_purpose::STANDARD.encode(policy),
+                "A".repeat(43),
+                general_purpose::STANDARD.encode(tls),
+                general_purpose::STANDARD.encode(amd),
+                general_purpose::STANDARD.encode(statik),
+            )
+        };
+        let mut mutations: Vec<Vec<u8>> = Vec::new();
+        for len in (0..v2_bytes.len()).step_by(v2_bytes.len() / 32 + 1) {
+            mutations.push(v2_bytes[..len].to_vec());
+        }
+        for offset in (0..v2_bytes.len()).step_by(v2_bytes.len() / 32 + 1) {
+            let mut flipped = v2_bytes.clone();
+            flipped[offset] ^= 0xff;
+            mutations.push(flipped);
+        }
+        for mutation in mutations {
+            let (status, _) = post_appraisal(
+                app.clone(),
+                request_for(
+                    &mutation,
+                    &tls_leaf_der,
+                    &amd_endorsements,
+                    &static_material,
+                ),
+            )
+            .await;
+            // A response at all — 4xx or 2xx — is the requirement; a
+            // panic would have aborted this task before the await.
+            assert!(status.is_client_error() || status.is_success());
+        }
+        // Tampered material against the intact response: the digest
+        // checks reject it, and the service keeps answering.
+        let mut tampered_static = static_material.clone();
+        tampered_static[0] ^= 0xff;
+        let (status, value) = post_appraisal(
+            app,
+            request_for(
+                &v2_bytes,
+                &tls_leaf_der,
+                &amd_endorsements,
+                &tampered_static,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let checks = value["result"]["checks"].as_array().unwrap();
+        let digest = checks
+            .iter()
+            .find(|check| check["id"] == "material.static_material_sha256")
+            .unwrap();
+        assert_eq!(
+            digest["reason_code"].as_str().unwrap(),
+            "MATERIAL_DIGEST_MISMATCH"
+        );
     }
 
     #[tokio::test]

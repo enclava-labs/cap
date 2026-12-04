@@ -1340,6 +1340,7 @@ async fn stale_owner_and_pre_upgrade_completion_are_fenced_after_reclaim() {
     );
 
     let stale_lease = IdempotencyLease {
+        path: "/internal/test".to_string(),
         pool: pool.clone(),
         key: key.clone(),
         token: stale_token,
@@ -1811,21 +1812,50 @@ async fn config_token_finalizers_enforce_safe_return_cutoff_and_terminal_authori
 
     // Initial completion is also fenced. Even if its route future
     // succeeds, CAP must not hand a bearer across the final 30 seconds.
+    // Sit at the midpoint of that window so sub-second truncation and a
+    // slow completion cannot fall out of the cutoff or cross absolute
+    // expiry. A 1-second placement races the serialized suite (#277).
     let initial_key = format!("safe-return-initial-{suffix}");
     let initial = expect_idempotency_execution(
         begin_test_config_token_receipt(&state, &initial_key, &path, &hash, &binding)
             .await
             .expect("reserve initial safe-return receipt"),
     );
-    sqlx::query(
+    let cutoff_remaining = CONFIG_TOKEN_SAFE_RETURN_SECONDS / 2;
+    let cutoff_age = crate::auth::jwt::CONFIG_TOKEN_TTL_SECONDS - cutoff_remaining;
+    let (inside_cutoff, not_expired, remaining_seconds): (bool, bool, i64) = sqlx::query_as(
         "UPDATE cap_internal_idempotency
-                SET created_at = date_trunc('second', clock_timestamp()) - interval '271 seconds'
-              WHERE idempotency_key = $1",
+                SET created_at = date_trunc('second', clock_timestamp())
+                    - ($2::bigint * interval '1 second')
+              WHERE idempotency_key = $1
+             RETURNING
+                date_trunc('second', created_at)
+                    + ($3::bigint * interval '1 second')
+                    <= clock_timestamp() + ($4::bigint * interval '1 second'),
+                date_trunc('second', created_at)
+                    + ($3::bigint * interval '1 second')
+                    > clock_timestamp(),
+                EXTRACT(EPOCH FROM (
+                    date_trunc('second', created_at)
+                        + ($3::bigint * interval '1 second')
+                        - clock_timestamp()
+                ))::bigint",
     )
     .bind(&initial_key)
-    .execute(&pool)
+    .bind(cutoff_age)
+    .bind(crate::auth::jwt::CONFIG_TOKEN_TTL_SECONDS)
+    .bind(CONFIG_TOKEN_SAFE_RETURN_SECONDS)
+    .fetch_one(&pool)
     .await
     .expect("move initial receipt inside safe-return cutoff");
+    assert!(
+        inside_cutoff && not_expired,
+        "cutoff fixture must be inside the no-return window and not expired"
+    );
+    assert!(
+        (10..=cutoff_remaining).contains(&remaining_seconds),
+        "cutoff fixture remaining={remaining_seconds}s must keep slack on both boundaries"
+    );
     let initial_error = complete_deterministic_config_token_result_with_timeout(
         initial,
         async {
@@ -1857,6 +1887,10 @@ async fn config_token_finalizers_enforce_safe_return_cutoff_and_terminal_authori
 
     // A paused regeneration that crosses absolute expiry must observe the
     // concurrently committed terminal proof, never return its bearer.
+    // Take the lease while the receipt is still comfortably unexpired, then
+    // force expiry only after the handler is paused. Backdating to TTL-1
+    // before begin leaves a sub-second window a slow serialized run crosses,
+    // and begin returns the terminal replay instead of an execution lease (#277).
     let replay_key = format!("safe-return-replay-{suffix}");
     let first = expect_idempotency_execution(
         begin_test_config_token_receipt(&state, &replay_key, &path, &hash, &binding)
@@ -1871,21 +1905,17 @@ async fn config_token_finalizers_enforce_safe_return_cutoff_and_terminal_authori
     )
     .await
     .expect("complete replay cutoff receipt");
-    sqlx::query(
-        "UPDATE cap_internal_idempotency
-                SET created_at = date_trunc('second', clock_timestamp()) - interval '299 seconds'
-              WHERE idempotency_key = $1",
-    )
-    .bind(&replay_key)
-    .execute(&pool)
-    .await
-    .expect("move replay receipt next to expiry");
     let replay = expect_idempotency_execution(
         begin_test_config_token_receipt(&state, &replay_key, &path, &hash, &binding)
             .await
-            .expect("begin near-expiry regeneration"),
+            .expect("begin regeneration before expiry"),
     );
     let expires_at = replay.config_token_receipt().unwrap().expires_at;
+    let margin = expires_at - database_clock(&pool).await.expect("read DB clock");
+    assert!(
+        margin >= chrono::Duration::seconds(CONFIG_TOKEN_SAFE_RETURN_SECONDS),
+        "regeneration must start with at least the safe-return margin; got {margin:?}"
+    );
     let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let paused = tokio::spawn(async move {
         complete_deterministic_config_token_result_with_timeout(
@@ -1897,21 +1927,24 @@ async fn config_token_finalizers_enforce_safe_return_cutoff_and_terminal_authori
                     serde_json::json!({"token": "must-not-cross-expiry"}),
                 ))
             },
-            std::time::Duration::from_secs(5),
+            // Hang guard only. The handler is held until expiry is forced
+            // and the terminal proof is committed; this must not race the TTL.
+            std::time::Duration::from_secs(30),
             std::time::Duration::from_secs(1),
         )
         .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            if database_clock(&pool).await.expect("read DB clock") >= expires_at {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
+    sqlx::query(
+        "UPDATE cap_internal_idempotency
+                SET created_at = date_trunc('second', clock_timestamp())
+                    - ($2::bigint * interval '1 second')
+              WHERE idempotency_key = $1",
+    )
+    .bind(&replay_key)
+    .bind(crate::auth::jwt::CONFIG_TOKEN_TTL_SECONDS + 1)
+    .execute(&pool)
     .await
-    .expect("receipt reaches DB-authored expiry");
+    .expect("force receipt past absolute expiry while regeneration is paused");
     let terminal = expect_idempotency_replay(
         begin_test_config_token_receipt(&state, &replay_key, &path, &hash, &binding)
             .await
@@ -3412,9 +3445,39 @@ async fn whitelisted_known_not_applied_outcomes_preserve_binding_and_re_execute(
     let messages: Vec<&str> = TRANSIENT_RETRY_CONFLICT_MESSAGES.to_vec();
     assert_eq!(
         messages.len(),
-        7,
+        9,
         "whitelist drift: update this count when editing the constant"
     );
+    // Hand-written literals pinning BOTH directions against the hosted
+    // verification guards (Devin T2): every refusal code the verify path
+    // can return is either transient-whitelisted (re-execute on retry) or
+    // deliberately surfaced as-is (cached and replayed).
+    // - deployment_in_progress (the apply-lane guard, domains.rs
+    //   ensure_no_apply_in_progress): transient — whitelisted above.
+    // - volume_init_unproven (the restart-admission refusal, domains.rs
+    //   verify_challenge): recovery-needed, NOT whitelisted — a same-key
+    //   retry replays the refusal with its code + message instead of
+    //   hiding behind idempotency_request_in_progress.
+    // - acme_delegation_missing (the CNAME gate): a 422, not a conflict —
+    //   cached as the completed refusal and surfaced the same way.
+    assert_eq!(
+        idempotency_error_disposition(
+            StatusCode::CONFLICT,
+            &serde_json::json!({"error": "deployment_in_progress"}),
+        ),
+        IdempotencyErrorDisposition::KnownNotApplied,
+        "the transient apply-lane guard code re-executes on same-key retry"
+    );
+    for surfaced in ["volume_init_unproven", "custom_domain_limit_exceeded"] {
+        assert_eq!(
+            idempotency_error_disposition(
+                StatusCode::CONFLICT,
+                &serde_json::json!({"error": surfaced}),
+            ),
+            IdempotencyErrorDisposition::Completed,
+            "{surfaced} stays cached and surfaced: recovery guidance must reach the caller"
+        );
+    }
     for (i, message) in messages.iter().enumerate() {
         let key = format!("transient-retry-cancel-{suffix}-{i}");
         let path = format!("/internal/test/transient-retry-cancel-{suffix}/{i}");
@@ -3501,12 +3564,15 @@ async fn permanent_conflicts_are_stamped_completed_and_cached() {
         "rollback target has no valid immutable apply snapshot",
         "external_id already exists with different security.log_encryption",
         // former substring matches, now correctly terminal (CAS-guard
-        // "changed"/"authority" + one-way deletion; same-key retry re-fails):
+        // "changed"/"authority" + one-way deletion; same-key retry re-fails).
+        // "app resource authority changed; retry deletion" left this list on
+        // cap#438 part 3: the destroy pre-flight fires before any resource
+        // teardown is applied, so it is known-not-applied and re-executes
+        // on same-key retries (and terminalized receipts revive).
         "app authority changed",
         "custom domain authority changed",
         "app deployment inputs changed while deployment was validating; retry the deployment",
         "app metadata changed while deployment was validating; retry the deployment",
-        "app resource authority changed; retry deletion",
         "app deletion is in progress",
         "rollback target changed while validating; retry the rollback",
         "rollback target authority changed; retry the rollback",
@@ -3514,6 +3580,12 @@ async fn permanent_conflicts_are_stamped_completed_and_cached() {
         "app changed while unlock mode transition was validating; retry",
         "app runtime changed while unlock mode transition was validating; retry",
         "deployment generation changed while unlock mode transition was validating; retry",
+        // The recovery-needed verify refusal (Devin on #415/#416): same
+        // terminal treatment, and the assertions below prove its code AND
+        // message survive completion stamping and the same-key replay —
+        // the hosted caller always sees the recovery guidance, never the
+        // generic in-progress shape.
+        "volume_init_unproven",
     ];
     for (i, message) in messages.iter().enumerate() {
         let key = format!("permanent-stamp-{suffix}-{i}");
@@ -3523,13 +3595,16 @@ async fn permanent_conflicts_are_stamped_completed_and_cached() {
                 .await
                 .expect("reserve permanent-conflict handler"),
         );
-        let result: Result<IdempotencyResponse, InternalRouteError> = async {
-            Err((
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({"error": message})),
-            ))
-        }
-        .await;
+        let message_value = if *message == "volume_init_unproven" {
+            serde_json::json!({
+                "error": message,
+                "message": "volume initialization has not proven complete; recover the deployment before changing domains",
+            })
+        } else {
+            serde_json::json!({"error": message})
+        };
+        let result: Result<IdempotencyResponse, InternalRouteError> =
+            async { Err((StatusCode::CONFLICT, Json(message_value.clone()))) }.await;
         let stamped = complete_idempotent_result(lease, result)
             .await
             .expect_err("permanent 409 is stamped completed and returned");
@@ -3537,6 +3612,13 @@ async fn permanent_conflicts_are_stamped_completed_and_cached() {
         assert_eq!(stamped.1["error"], *message);
         assert_eq!(stamped.1["idempotency_disposition"], "completed");
         assert_eq!(stamped.1["retryable"], false);
+        if *message == "volume_init_unproven" {
+            assert_eq!(
+                stamped.1["message"],
+                "volume initialization has not proven complete; recover the deployment before changing domains",
+                "the recovery guidance survives the completion stamping"
+            );
+        }
 
         // Cached as completed: a same-key retry replays the stamped body.
         let replay = expect_idempotency_replay(
@@ -3547,6 +3629,13 @@ async fn permanent_conflicts_are_stamped_completed_and_cached() {
         assert_eq!(replay.0, StatusCode::CONFLICT);
         assert_eq!(replay.1["error"], *message);
         assert_eq!(replay.1["idempotency_disposition"], "completed");
+        if *message == "volume_init_unproven" {
+            assert_eq!(
+                replay.1["message"],
+                "volume initialization has not proven complete; recover the deployment before changing domains",
+                "the same-key replay still carries the recovery guidance"
+            );
+        }
     }
 }
 
@@ -3796,6 +3885,158 @@ async fn app_delete_partial_failure_defers_and_same_key_reexecutes() {
                 .unwrap(),
         ),
         response
+    );
+}
+
+#[tokio::test]
+async fn app_delete_authority_changed_conflict_defers_and_same_key_reexecutes() {
+    // cap#438 part 3, the forward behavior: the destroy pre-flight's
+    // authority-changed 409 is known-not-applied. The body is NOT cached
+    // terminal; the caller sees the uniform in-progress deferral, and a
+    // same-key retry re-executes the authority check instead of replaying
+    // the receipt forever.
+    let (state, auth, app_name, _) = app_delete_fixture().await;
+    let key = format!("authority-changed-{}", Uuid::new_v4());
+    let headers = idempotency_headers(&key);
+    let path = format!("/internal/paas/orgs/{}/apps/{app_name}", auth.org_id);
+    let body = serde_json::json!({});
+    let lease = expect_idempotency_execution(
+        begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+            .await
+            .unwrap(),
+    );
+    let failure = complete_app_delete_result(
+        lease,
+        Err(json_error(
+            StatusCode::CONFLICT,
+            crate::routes::apps::APP_DELETE_AUTHORITY_CHANGED_MESSAGE,
+        )),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failure.0, StatusCode::CONFLICT);
+    assert_eq!(
+        failure.1.0["error"], "idempotency_request_in_progress",
+        "known-not-applied defers instead of terminalizing: {:?}",
+        failure.1.0
+    );
+    let receipt: (bool, bool, bool) = sqlx::query_as(
+        "SELECT completed_at IS NULL, response_body IS NULL, known_not_applied
+               FROM cap_internal_idempotency WHERE idempotency_key = $1",
+    )
+    .bind(&key)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        receipt,
+        (true, true, true),
+        "the authority-changed body must not be cached on the row"
+    );
+    expire_idempotency_lease(&state.db, &key).await;
+    let retry = expect_idempotency_execution(
+        begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+            .await
+            .unwrap(),
+    );
+    assert!(retry.reclaimed(), "the same-key retry re-executes");
+    complete_app_delete_result(
+        retry,
+        Ok((
+            StatusCode::NO_CONTENT,
+            serde_json::json!({"status": "deleted"}),
+        )),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn app_delete_authority_changed_receipt_revives_on_same_key() {
+    // cap#438 part 3, the receipt side: receipts terminalized BEFORE the
+    // known-not-applied reclassification cached the completion-stamped
+    // authority-changed 409. The same-key retry must EXECUTE (reopen the
+    // receipt for a fresh delete) instead of replaying it, while the app is
+    // still the same deleting incarnation.
+    let (state, auth, app_name, _) = app_delete_fixture().await;
+    let key = format!("authority-receipt-{}", Uuid::new_v4());
+    let headers = idempotency_headers(&key);
+    let path = format!("/internal/paas/orgs/{}/apps/{app_name}", auth.org_id);
+    let body = serde_json::json!({});
+    let lease = expect_idempotency_execution(
+        begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+            .await
+            .unwrap(),
+    );
+    let operation_id = lease.operation_id();
+    // The exact pre-fix terminalization: the 409 was stamped completed and
+    // cached through the completed channel.
+    let mut cached = json_error(
+        StatusCode::CONFLICT,
+        crate::routes::apps::APP_DELETE_AUTHORITY_CHANGED_MESSAGE,
+    )
+    .1
+    .0;
+    cached["idempotency_disposition"] = serde_json::json!("completed");
+    cached["retryable"] = serde_json::json!(false);
+    finish_idempotent_request(lease, StatusCode::CONFLICT, &cached)
+        .await
+        .unwrap();
+    let next = begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+        .await
+        .unwrap();
+    let recovered = expect_idempotency_execution(next);
+    assert!(recovered.reclaimed(), "the cached receipt reopens");
+    assert_eq!(recovered.operation_id(), operation_id);
+    complete_app_delete_result(
+        recovered,
+        Ok((
+            StatusCode::NO_CONTENT,
+            serde_json::json!({"status": "deleted"}),
+        )),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn known_not_applied_rewrite_carries_lease_hints() {
+    // cap#438 part 4: the conflict body assembled by apps.rs carries the
+    // in-band lease hint (held_by / retry_after). The uniform
+    // idempotency_request_in_progress rewrite must not drop it: the
+    // caller's retry decision depends on who holds the lane and for how
+    // long.
+    let pool = database_test_pool().await;
+    let state = idempotency_test_state(pool.clone());
+    let key = format!("hint-carry-{}", Uuid::new_v4());
+    let path = format!("/internal/test/hint-carry-{}", Uuid::new_v4());
+    let hash = Sha256::digest(b"hint-carry-request").to_vec();
+    let lease = expect_idempotency_execution(
+        begin_idempotent_request(&state, &key, "POST", &path, &hash)
+            .await
+            .expect("reserve hint-carry handler"),
+    );
+    let conflict = serde_json::json!({
+        "error": "app mutation already in progress",
+        "held_by": "app_delete",
+        "retry_after": 90,
+    });
+    let rewritten =
+        complete_idempotent_result(lease, Err((StatusCode::CONFLICT, Json(conflict.clone()))))
+            .await
+            .expect_err("known-not-applied defers");
+    assert_eq!(rewritten.0, StatusCode::CONFLICT);
+    assert_eq!(rewritten.1.0["error"], "idempotency_request_in_progress");
+    assert_eq!(rewritten.1.0["idempotency_disposition"], "deferred");
+    assert_eq!(
+        rewritten.1.0["held_by"], "app_delete",
+        "the holder hint must survive the rewrite: {:?}",
+        rewritten.1.0
+    );
+    assert_eq!(
+        rewritten.1.0["retry_after"], 90,
+        "the retry hint must survive the rewrite: {:?}",
+        rewritten.1.0
     );
 }
 
@@ -4310,18 +4551,28 @@ async fn app_delete_retry_finishes_after_namespace_removal() {
                         resources.lock().unwrap().insert(path, resource.clone());
                         return (StatusCode::OK, Json(resource));
                     }
+
+                    if method == axum::http::Method::PATCH {
+                        // CAP merge-patches the DaemonSet's top-level annotations
+                        // (never PUTs the object, never touches spec).
+                        let bytes = axum::body::to_bytes(request.into_body(), 1_048_576).await.unwrap();
+                        let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        assert!(patch.get("spec").is_none(), "CAP must never patch a spec: {patch}");
+                        let base = resources
+                            .lock()
+                            .unwrap()
+                            .get(&path)
+                            .cloned()
+                            .unwrap_or_else(|| default_kube_resource(&path, metadata.clone()));
+                        let mut merged = base;
+                        merge_json_patch(&mut merged, &patch);
+                        resources.lock().unwrap().insert(path, merged.clone());
+                        return (StatusCode::OK, Json(merged));
+                    }
                     if let Some(resource) = resources.lock().unwrap().get(&path).cloned() {
                         return (StatusCode::OK, Json(resource));
                     }
-                    let resource = if path.contains("/configmaps/") {
-                        serde_json::json!({"apiVersion":"v1", "kind":"ConfigMap", "metadata":metadata,
-                            "data":{"haproxy.cfg":"", "policy.rego":"package policy\nresource_bindings := {}\nowner_resource_bindings := {}\n"}})
-                    } else {
-                        assert!(path.contains("/daemonsets/") || path.contains("/deployments/"), "unexpected provider request {path}");
-                        serde_json::json!({"apiVersion":"apps/v1", "kind": if path.contains("/daemonsets/") {"DaemonSet"} else {"Deployment"},
-                            "metadata":metadata, "spec":{"replicas":1, "selector":{}, "template":{"metadata":{}, "spec":{"containers":[]}}},
-                            "status":{"replicas":1, "readyReplicas":1, "availableReplicas":1, "updatedReplicas":1, "observedGeneration":1}})
-                    };
+                    let resource = default_kube_resource(&path, metadata.clone());
                     (StatusCode::OK, Json(resource))
                 }
             });
@@ -4496,6 +4747,7 @@ async fn app_delete_retry_finishes_after_namespace_removal() {
         required: true,
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
+        policy_probe: None,
     });
     for _ in 0..2 {
         let (status, _) = delete_paas_app(
@@ -4602,18 +4854,28 @@ async fn app_delete_retry_finishes_after_teardown_completion_marker() {
                             resources.lock().unwrap().insert(path, resource.clone());
                             return (StatusCode::OK, Json(resource));
                         }
+
+                        if method == axum::http::Method::PATCH {
+                            // CAP merge-patches the DaemonSet's top-level annotations
+                            // (never PUTs the object, never touches spec).
+                            let bytes = axum::body::to_bytes(request.into_body(), 1_048_576).await.unwrap();
+                            let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                            assert!(patch.get("spec").is_none(), "CAP must never patch a spec: {patch}");
+                            let base = resources
+                                .lock()
+                                .unwrap()
+                                .get(&path)
+                                .cloned()
+                                .unwrap_or_else(|| default_kube_resource(&path, metadata.clone()));
+                            let mut merged = base;
+                            merge_json_patch(&mut merged, &patch);
+                            resources.lock().unwrap().insert(path, merged.clone());
+                            return (StatusCode::OK, Json(merged));
+                        }
                         if let Some(resource) = resources.lock().unwrap().get(&path).cloned() {
                             return (StatusCode::OK, Json(resource));
                         }
-                        let resource = if path.contains("/configmaps/") {
-                            serde_json::json!({"apiVersion":"v1", "kind":"ConfigMap", "metadata":metadata,
-                                "data":{"haproxy.cfg":"", "policy.rego":"package policy\nresource_bindings := {}\nowner_resource_bindings := {}\n"}})
-                        } else {
-                            assert!(path.contains("/daemonsets/") || path.contains("/deployments/"), "unexpected provider request {path}");
-                            serde_json::json!({"apiVersion":"apps/v1", "kind": if path.contains("/daemonsets/") {"DaemonSet"} else {"Deployment"},
-                                "metadata":metadata, "spec":{"replicas":1, "selector":{}, "template":{"metadata":{}, "spec":{"containers":[]}}},
-                                "status":{"replicas":1, "readyReplicas":1, "availableReplicas":1, "updatedReplicas":1, "observedGeneration":1}})
-                        };
+                        let resource = default_kube_resource(&path, metadata.clone());
                         (StatusCode::OK, Json(resource))
                     }
                 },
@@ -4700,6 +4962,7 @@ async fn app_delete_retry_finishes_after_teardown_completion_marker() {
         required: true,
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
+        policy_probe: None,
     });
     // The TEE is unreachable for both attempts; only the durable marker
     // can let the retry through.
@@ -4863,22 +5126,28 @@ async fn abandoned_destroy_records_waiver_and_blocks_recreate() {
                             resources.lock().unwrap().insert(path, resource.clone());
                             return (StatusCode::OK, Json(resource));
                         }
+
+                        if method == axum::http::Method::PATCH {
+                            // CAP merge-patches the DaemonSet's top-level annotations
+                            // (never PUTs the object, never touches spec).
+                            let bytes = axum::body::to_bytes(request.into_body(), 1_048_576).await.unwrap();
+                            let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                            assert!(patch.get("spec").is_none(), "CAP must never patch a spec: {patch}");
+                            let base = resources
+                                .lock()
+                                .unwrap()
+                                .get(&path)
+                                .cloned()
+                                .unwrap_or_else(|| default_kube_resource(&path, metadata.clone()));
+                            let mut merged = base;
+                            merge_json_patch(&mut merged, &patch);
+                            resources.lock().unwrap().insert(path, merged.clone());
+                            return (StatusCode::OK, Json(merged));
+                        }
                         if let Some(resource) = resources.lock().unwrap().get(&path).cloned() {
                             return (StatusCode::OK, Json(resource));
                         }
-                        let resource = if path.contains("/configmaps/") {
-                            serde_json::json!({"apiVersion":"v1", "kind":"ConfigMap", "metadata":metadata,
-                                "data":{"haproxy.cfg":"", "policy.rego":"package policy\nresource_bindings := {}\nowner_resource_bindings := {}\n"}})
-                        } else {
-                            assert!(path.contains("/daemonsets/") || path.contains("/deployments/"), "unexpected provider request {path}");
-                            // Status must include `replicas`: the rollout
-                            // readiness check treats missing status.replicas as
-                            // a not-yet-converged rollout (available replicas
-                            // may belong to the previous ReplicaSet).
-                            serde_json::json!({"apiVersion":"apps/v1", "kind": if path.contains("/daemonsets/") {"DaemonSet"} else {"Deployment"},
-                                "metadata":metadata, "spec":{"replicas":1, "selector":{}, "template":{"metadata":{}, "spec":{"containers":[]}}},
-                                "status":{"replicas":1, "readyReplicas":1, "availableReplicas":1, "updatedReplicas":1, "observedGeneration":1}})
-                        };
+                        let resource = default_kube_resource(&path, metadata.clone());
                         (StatusCode::OK, Json(resource))
                     }
                 },
@@ -5027,6 +5296,7 @@ async fn abandoned_destroy_records_waiver_and_blocks_recreate() {
         required: true,
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
+        policy_probe: None,
     });
     state.tee_http_client = reqwest::Client::builder()
         .no_proxy()
@@ -6700,6 +6970,7 @@ fn signed_rotation_body(
     user_id: Uuid,
     current_key: &ed25519_dalek::SigningKey,
     replacement_key: &ed25519_dalek::SigningKey,
+    base: crate::test_support::KeyringBase,
 ) -> serde_json::Value {
     use chrono::TimeZone;
     use ed25519_dalek::Signer;
@@ -6720,6 +6991,8 @@ fn signed_rotation_body(
         org_id,
         &current_pubkey,
         &replacement_pubkey,
+        base.version,
+        base.created_at,
         signed_at,
         reason,
     );
@@ -6740,6 +7013,8 @@ fn signed_rotation_body(
         "signature": hex::encode(keyring_signature.to_bytes()),
         "replacement_signing_pubkey": hex::encode(replacement_pubkey),
         "current_signing_pubkey": hex::encode(current_pubkey),
+        "base_keyring_version": base.version,
+        "base_keyring_created_at": base.created_at.to_rfc3339(),
         "signed_at": signed_at,
         "reason": reason,
         "rotation_signature": hex::encode(rotation_signature.to_bytes()),
@@ -6882,7 +7157,7 @@ async fn put_keyring_committed_pending_defers_and_same_key_reexecutes() {
         .await;
     let (_db_cleanup, pool) =
         crate::test_support::isolated_database_test_pool("cap_keyring_pending_put").await;
-    let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = ed25519_dalek::SigningKey::generate(&mut rand::rng());
     let (org_id, user_id, paas_org_id, paas_user_id) =
         seed_keyring_pending_org(&pool, std::slice::from_ref(&key)).await;
     let mut state = idempotency_test_state(pool.clone());
@@ -7085,8 +7360,8 @@ async fn rotate_owner_committed_pending_defers_and_exact_replay_retries_publicat
         .await;
     let (_db_cleanup, pool) =
         crate::test_support::isolated_database_test_pool("cap_keyring_pending_rotate").await;
-    let current_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-    let replacement_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let current_key = ed25519_dalek::SigningKey::generate(&mut rand::rng());
+    let replacement_key = ed25519_dalek::SigningKey::generate(&mut rand::rng());
     let (org_id, user_id, paas_org_id, paas_user_id) =
         seed_keyring_pending_org(&pool, &[current_key.clone(), replacement_key.clone()]).await;
 
@@ -7131,7 +7406,13 @@ async fn rotate_owner_committed_pending_defers_and_exact_replay_retries_publicat
 
     let idempotency_key = format!("keyring-pending-rotate-{}", Uuid::new_v4());
     let headers = config_token_actor_headers(&idempotency_key, &paas_user_id);
-    let rotation = signed_rotation_body(org_id, user_id, &current_key, &replacement_key);
+    let rotation = signed_rotation_body(
+        org_id,
+        user_id,
+        &current_key,
+        &replacement_key,
+        crate::test_support::latest_keyring_base(&pool, org_id).await,
+    );
 
     let deferred = rotate_paas_keyring_owner(
         internal_test_auth(),
@@ -7333,6 +7614,7 @@ async fn rotate_signer_committed_pending_defers_and_same_key_retry_is_publicatio
         required: true,
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
+        policy_probe: None,
     });
     let provider = std::sync::Arc::new(tokio::sync::Mutex::new(
         crate::test_support::KbsPolicyProvider::new(false),
@@ -7555,6 +7837,7 @@ async fn rotate_signer_publication_retry_publishes_after_kbs_recovery() {
         required: true,
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
+        policy_probe: None,
     });
     let previous_subject =
         "https://github.com/enclava/test/.github/workflows/build.yml@refs/heads/main";
@@ -7767,6 +8050,7 @@ async fn rotate_signer_retry_after_superseding_rotation_is_terminal_conflict() {
         required: true,
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
+        policy_probe: None,
     });
     let previous_subject =
         "https://github.com/enclava/test/.github/workflows/build.yml@refs/heads/main";
@@ -7976,6 +8260,7 @@ async fn rotate_signer_retry_after_app_removal_is_terminal_conflict() {
         required: true,
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
+        policy_probe: None,
     });
     let previous_subject =
         "https://github.com/enclava/test/.github/workflows/build.yml@refs/heads/main";
@@ -8198,6 +8483,7 @@ async fn signer_rotation_publication_state(
         required: true,
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
+        policy_probe: None,
     });
     let provider = std::sync::Arc::new(tokio::sync::Mutex::new(
         crate::test_support::KbsPolicyProvider::new(false),
@@ -8877,8 +9163,8 @@ async fn signer_checkpoint_without_generation_terminalizes_to_new_key_dispositio
 async fn keyring_unrelated_five_xx_stays_fail_closed() {
     let (_db_cleanup, pool) =
         crate::test_support::isolated_database_test_pool("cap_keyring_pending_unrelated").await;
-    let current_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-    let replacement_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let current_key = ed25519_dalek::SigningKey::generate(&mut rand::rng());
+    let replacement_key = ed25519_dalek::SigningKey::generate(&mut rand::rng());
     let (org_id, user_id, paas_org_id, paas_user_id) =
         seed_keyring_pending_org(&pool, &[current_key.clone(), replacement_key.clone()]).await;
     seed_owner_keyring_v1(&pool, org_id, user_id, &current_key).await;
@@ -8886,7 +9172,13 @@ async fn keyring_unrelated_five_xx_stays_fail_closed() {
     state.management_mode = crate::state::CapManagementMode::PaasManaged;
     let idempotency_key = format!("keyring-pending-unrelated-{}", Uuid::new_v4());
     let headers = config_token_actor_headers(&idempotency_key, &paas_user_id);
-    let rotation = signed_rotation_body(org_id, user_id, &current_key, &replacement_key);
+    let rotation = signed_rotation_body(
+        org_id,
+        user_id,
+        &current_key,
+        &replacement_key,
+        crate::test_support::latest_keyring_base(&pool, org_id).await,
+    );
     let call = |state: AppState, headers: HeaderMap| {
         rotate_paas_keyring_owner(
             internal_test_auth(),
@@ -9510,4 +9802,194 @@ async fn idempotency_reaper_terminalizes_only_long_abandoned_reservations() {
         "a recent deferred reservation must stay reclaimable"
     );
     drop(live_lease);
+}
+
+// --- cap#422: a 5xx masked as idempotency_recovery_required logs and
+// carries the upstream cause ---
+
+struct CapturedErrorLogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedErrorLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("captured log mutex").extend(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The default resource this fake's GET fallthrough fabricates, shared
+/// with the PATCH branch so an unstored DaemonSet merges correctly. The
+/// Deployment status includes `replicas`: the rollout readiness checks
+/// treat a missing status.replicas as a not-yet-converged rollout
+/// (available replicas may belong to the previous ReplicaSet).
+fn default_kube_resource(path: &str, metadata: serde_json::Value) -> serde_json::Value {
+    if path.contains("/configmaps/") {
+        serde_json::json!({"apiVersion":"v1", "kind":"ConfigMap", "metadata":metadata,
+            "data":{"haproxy.cfg":"", "policy.rego":"package policy\nresource_bindings := {}\nowner_resource_bindings := {}\n"}})
+    } else {
+        assert!(
+            path.contains("/daemonsets/") || path.contains("/deployments/"),
+            "unexpected provider request {path}"
+        );
+        serde_json::json!({"apiVersion":"apps/v1", "kind": if path.contains("/daemonsets/") {"DaemonSet"} else {"Deployment"},
+            "metadata":metadata, "spec":{"replicas":1, "selector":{}, "template":{"metadata":{}, "spec":{"containers":[]}}},
+            "status":{"replicas":1, "readyReplicas":1, "availableReplicas":1, "updatedReplicas":1, "observedGeneration":1}})
+    }
+}
+
+/// RFC 7386-ish merge: objects merge recursively, everything else replaces.
+fn merge_json_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
+    match (target, patch) {
+        (serde_json::Value::Object(target), serde_json::Value::Object(patch)) => {
+            for (key, value) in patch {
+                match target.get_mut(key) {
+                    Some(existing) => merge_json_patch(existing, value),
+                    None => {
+                        target.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (target, patch) => *target = patch.clone(),
+    }
+}
+
+fn captured_error_logs() -> (
+    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    tracing::subscriber::DefaultGuard,
+) {
+    let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_max_level(tracing::Level::ERROR)
+        .with_writer({
+            let logs = std::sync::Arc::clone(&logs);
+            move || CapturedErrorLogWriter(std::sync::Arc::clone(&logs))
+        })
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    (logs, guard)
+}
+
+fn captured_error_log_text(logs: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>) -> String {
+    String::from_utf8(logs.lock().expect("captured log mutex").clone())
+        .expect("captured logs are UTF-8")
+}
+
+#[test]
+fn outcome_unknown_cause_code_is_bounded_and_code_shaped() {
+    assert_eq!(
+        outcome_unknown_cause_code(&serde_json::json!({
+            "error": "edge_route_backend_unavailable"
+        })),
+        "edge_route_backend_unavailable"
+    );
+    // Over-long code-shaped tokens are cut at 128, not passed through
+    // wholesale.
+    let long = "x".repeat(300);
+    let bounded = outcome_unknown_cause_code(&serde_json::json!({ "error": long }));
+    assert_eq!(bounded.chars().count(), 128);
+    // Provider text — free-form strings, kube object names — is never
+    // carried into the stored receipt; it degrades to `unavailable`.
+    for text in [
+        "internal error",
+        "sni route: InvalidBackendTag",
+        "haproxy update: configmaps \"cap-edge\" not found",
+        "resolve backend: service not found in namespace",
+    ] {
+        assert_eq!(
+            outcome_unknown_cause_code(&serde_json::json!({ "error": text })),
+            "unavailable",
+            "provider text must not reach the receipt: {text}"
+        );
+    }
+    // No error key, or a non-string one, degrades to a fixed code.
+    assert_eq!(
+        outcome_unknown_cause_code(&serde_json::json!({})),
+        "unavailable"
+    );
+    assert_eq!(
+        outcome_unknown_cause_code(&serde_json::json!({ "error": 5 })),
+        "unavailable"
+    );
+}
+
+#[tokio::test]
+async fn outcome_unknown_5xx_is_logged_and_carries_the_cause() {
+    let pool = database_test_pool().await;
+    let state = idempotency_test_state(pool.clone());
+    let suffix = Uuid::new_v4().simple().to_string();
+    let key = format!("outcome-unknown-cause-{suffix}");
+    let path = format!("/internal/test/outcome-unknown-cause/{suffix}");
+    let hash = Sha256::digest(b"outcome-unknown-cause").to_vec();
+    let lease = expect_idempotency_execution(
+        begin_idempotent_request(&state, &key, "POST", &path, &hash)
+            .await
+            .expect("reserve the idempotent lease"),
+    );
+    let operation_id = lease.operation_id;
+
+    let (logs, _guard) = captured_error_logs();
+    let masked = complete_idempotent_result(
+        lease,
+        Err((
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({"error": "edge_route_backend_unavailable"})),
+        )),
+    )
+    .await
+    .expect_err("the 5xx converts into the fail-closed 409 receipt");
+    assert_eq!(masked.0, StatusCode::CONFLICT);
+    assert_eq!(masked.1.0["error"], "idempotency_recovery_required");
+    // The outcome cause is strictly additive: the upstream status + a
+    // code-shaped error, nothing else. It is `outcome_cause`, not `cause`:
+    // the PaaS relay reads the existing `cause` field as a plain string.
+    assert_eq!(masked.1.0["outcome_cause"]["status"], 502);
+    assert_eq!(
+        masked.1.0["outcome_cause"]["error"],
+        "edge_route_backend_unavailable"
+    );
+    assert!(
+        masked.1.0.get("cause").is_none(),
+        "the string-typed cause field is untouched"
+    );
+    let expected_base = idempotency_recovery_required_body();
+    let masked_object = masked.1.0.as_object().expect("the receipt is an object");
+    for (field, value) in expected_base
+        .as_object()
+        .expect("the base receipt is an object")
+    {
+        assert_eq!(masked_object.get(field), Some(value), "{field} unchanged");
+    }
+    assert_eq!(
+        masked_object.len(),
+        expected_base.as_object().expect("object").len() + 1
+    );
+
+    // The ERROR record names the operation id, the path, the upstream
+    // status and the code-shaped error — no provider text, no secrets.
+    let text = captured_error_log_text(&logs);
+    assert!(
+        text.contains(&operation_id.to_string()),
+        "names the operation id"
+    );
+    assert!(text.contains(&path), "names the request path");
+    assert!(text.contains("502"), "names the upstream status");
+    assert!(
+        text.contains("edge_route_backend_unavailable"),
+        "names the code-shaped error"
+    );
+
+    // Terminal: a same-key retry replays the receipt, never in-progress.
+    let replay = expect_idempotency_replay(
+        begin_idempotent_request(&state, &key, "POST", &path, &hash)
+            .await
+            .expect("replay the terminal receipt"),
+    );
+    assert_eq!(replay.0, StatusCode::CONFLICT);
+    assert_eq!(replay.1, masked.1.0);
 }

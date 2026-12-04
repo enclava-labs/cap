@@ -24,8 +24,12 @@
 //! certificate and key are regular files and the full anchored validation
 //! passes. Anything else — non-regular files, symlinks (including dangling
 //! ones), unreadable state, malformed/expired-otherwise-invalid/untrusted
-//! chains, key mismatches — aborts provisioning without ordering a
-//! replacement certificate and without replacing the retained private key.
+//! chains, key mismatches, and un-parseable configured hostnames — aborts
+//! provisioning without ordering a replacement certificate and without
+//! replacing the retained private key. A pure hostname-coverage miss on an
+//! otherwise-trustworthy chain re-orders with the retained key (the
+//! configured set can grow after the first deploy; see
+//! `TLS_CERTIFICATE_VALIDATION.md`).
 //! Only an actually absent certificate (ENOENT) starts issuance; a
 //! certificate-less retained key is reused for the new CSR so an
 //! interrupted first issuance retries with the same key.
@@ -55,7 +59,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use rcgen::{CertificateParams, DistinguishedName, KeyPair, SigningKey};
 use rustls_pki_types::{
     CertificateDer, ServerName, SignatureVerificationAlgorithm, TrustAnchor, UnixTime,
@@ -67,6 +71,7 @@ use webpki_roots::TLS_SERVER_ROOTS;
 use x509_parser::prelude::FromDer;
 
 use crate::config::Config;
+use crate::safe_diagnostics::{InitFailedStep, InitStepError};
 use crate::safe_diagnostics::{SafeBootstrapDiagnostic, SafeDiagnosticCode};
 use crate::{trustee_verify, writes};
 
@@ -114,6 +119,22 @@ const MAX_BROKER_RESPONSE_BYTES: usize = 64 * 1024;
 /// bootstrap for an operator-invisible span. Four hours comfortably covers
 /// the Let's Encrypt rate-limit windows observed in production telemetry
 /// (~40-minute order spacing) while still bounding the certificate phase.
+/// Overall clock-time budget for retrying the broker POST on TRANSPORT
+/// errors only (cap#471): connect refused, reset, or timed out — never a
+/// broker-returned failure body. Sized to ride out a cap-api rollout stop
+/// (observed 1-4 minutes of producer downtime on every ops-manifests
+/// merge) without killing the app's first boot.
+const TLS_BROKER_TRANSPORT_RETRY_BUDGET_SECS: i64 = 300;
+/// Connect timeout for the broker POST: a refused or unroutable broker
+/// must fail in seconds, not eat the 180 s request timeout, so the retry
+/// loop gets its attempts inside the budget.
+const TLS_BROKER_CONNECT_TIMEOUT_SECS: u64 = 5;
+/// Backoff between transport attempts: exponential from
+/// [`TLS_BROKER_TRANSPORT_RETRY_BACKOFF_START_SECS`], doubling up to
+/// [`TLS_BROKER_TRANSPORT_RETRY_BACKOFF_MAX_SECS`].
+const TLS_BROKER_TRANSPORT_RETRY_BACKOFF_START_SECS: i64 = 1;
+const TLS_BROKER_TRANSPORT_RETRY_BACKOFF_MAX_SECS: i64 = 15;
+
 const ACME_RETRY_MAX_WAIT_SECS: i64 = 4 * 60 * 60;
 
 /// Most rate-limit waits honored per provisioning call. A provider that
@@ -128,6 +149,29 @@ const ACME_RETRY_MAX_ROUNDS: u32 = 12;
 /// otherwise a long cooldown would be forgotten and the next renewal check
 /// would re-order inside the same limit.
 const ACME_RETRY_MAX_DEFER_SECS: i64 = 8 * 24 * 60 * 60;
+/// Bounded backoff persisted when a coverage re-order fails for a
+/// non-waitable reason (broker 5xx, ACME rejection, delegation CNAME
+/// removed after verify): the retained certificate still serves, so
+/// init keeps booting on it and the re-order is retried at most once
+/// per window instead of once per pod start and per renewal tick.
+const ACME_COVERAGE_REISSUE_BACKOFF_SECS: i64 = 30 * 60;
+
+/// The stay-alive renewal tick cadence used by the bin's broker-mode
+/// loop. Lives here (not in main.rs) so the coverage re-order backoff
+/// horizon below can derive from the SAME definition — one constant,
+/// no duplicated literal.
+pub const TLS_RENEWAL_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+/// D7: the shortest remaining certificate lifetime for which the
+/// coverage re-order backoff may arm — the backoff window plus one
+/// renewal tick. Derived from [`TLS_RENEWAL_CHECK_INTERVAL`], so a
+/// backoff marker can never still be pending when the certificate that
+/// armed it has expired: the marker expires a full tick before the
+/// certificate does.
+fn coverage_reissue_backoff_horizon_secs() -> i64 {
+    ACME_COVERAGE_REISSUE_BACKOFF_SECS + TLS_RENEWAL_CHECK_INTERVAL.as_secs() as i64
+}
+
 /// Location of the persisted rate-limit deadline relative to the
 /// confidential persistent root, next to the retained key. Surviving a pod
 /// restart is the whole point: a restarted init resumes the honored wait
@@ -255,6 +299,59 @@ fn persisted_retry_deadline(
     match deadline {
         Some(deadline) => Some(deadline),
         None => drop_marker("expired-or-out-of-bounds"),
+    }
+}
+
+/// Best-effort persist of the coverage re-order backoff: the v1 marker
+/// under the same request sha (D3), a warn naming the backoff and
+/// retry_after, and — per D4 — a failed write is logged and never masks
+/// the broker/transport failure or fails provisioning by itself.
+///
+/// D8: the write never SHORTENS a deadline already persisted for the same
+/// request sha — a longer broker deadline persisted earlier in this call
+/// (or by a previous call) stays in force; the marker written is
+/// `max(existing, now + backoff)`. No existing or an expired marker means
+/// `now + backoff`.
+fn persist_coverage_reissue_backoff(
+    persistent_root: &Path,
+    request_sha256: &str,
+    now: DateTime<Utc>,
+    backoff: TimeDelta,
+    retained_chain_pem: &str,
+) {
+    // D7 re-checked at write time: the call-site gate used the clock at
+    // call start, but a live rate-limit wait inside this call can have
+    // advanced the clock past that gate's margin. Re-read the retained
+    // leaf's own expiry from disk and skip the write entirely when the
+    // marker could still be pending at expiry — a skipped backoff only
+    // degrades to today's per-tick cadence, never to a gated recovery.
+    if let Ok((_, not_after)) = leaf_validity_secs(retained_chain_pem) {
+        // deadline (now + backoff) plus one renewal tick must still be
+        // inside the leaf's validity — the same form as the call-site
+        // gate, evaluated at the write clock.
+        let horizon = now + TimeDelta::seconds(coverage_reissue_backoff_horizon_secs());
+        if horizon.timestamp() >= not_after {
+            tracing::info!(
+                not_after,
+                "coverage re-order failed near certificate expiry; skipping the backoff write so the marker can never outlive the certificate"
+            );
+            return;
+        }
+    }
+    let deadline = now + backoff;
+    let deadline = persisted_retry_deadline(persistent_root, request_sha256, now)
+        .map_or(deadline, |existing| existing.max(deadline));
+    if let Err(error) = persist_retry_deadline(persistent_root, request_sha256, deadline) {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "failed to persist the coverage re-order backoff; the broker failure is unchanged"
+        );
+    } else {
+        tracing::warn!(
+            backoff_secs = backoff.num_seconds(),
+            retry_after = %deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "coverage re-order failed; bounding re-orders with a persisted backoff"
+        );
     }
 }
 
@@ -408,14 +505,13 @@ fn broker_failure_diagnostic(body: &[u8], now: DateTime<Utc>) -> SafeBootstrapDi
     let Some(code) = SafeDiagnosticCode::from_broker_code(&parsed.error) else {
         return SafeBootstrapDiagnostic::acme_failed();
     };
-    SafeBootstrapDiagnostic {
+    SafeBootstrapDiagnostic::new(
         code,
-        retry_after: parsed
+        parsed
             .retry_after
             .as_deref()
             .and_then(|value| SafeBootstrapDiagnostic::parse_retry_after(value, now)),
-        stage: None,
-    }
+    )
 }
 
 /// Read at most `limit` bytes of a blocking response body. Returns `None`
@@ -548,35 +644,45 @@ fn provision_with_policy(
     let cert_path = cert_path(persistent_root);
     let key_path = key_path(persistent_root);
     if retained_path_is_regular_file(&cert_path)
-        .with_context(|| format!("checking retained TLS certificate {}", cert_path.display()))?
+        .with_context(|| format!("checking retained TLS certificate {}", cert_path.display()))
+        .context(InitStepError(InitFailedStep::TlsDecodeFailed))?
     {
         // Retained state stays fail-closed: an incomplete, malformed,
         // untrusted, or mismatched certificate never reaches the broker and
-        // the retained private key is never replaced. The only new exit
-        // from this branch is renewal: a certificate that is expired but
-        // otherwise valid, or valid but inside its last third of lifetime,
-        // is reordered with the retained key instead of wedging the boot.
+        // the retained private key is never replaced. Two legitimate exits
+        // re-order with the retained key: renewal (expired but otherwise
+        // valid, or valid inside its last third of lifetime), and a pure
+        // hostname-coverage miss — the configured set grew after the first
+        // deploy (custom domain on an already-deployed app).
         if !retained_path_is_regular_file(&key_path)
-            .with_context(|| format!("checking retained TLS private key {}", key_path.display()))?
+            .with_context(|| format!("checking retained TLS private key {}", key_path.display()))
+            .context(InitStepError(InitFailedStep::TlsDecodeFailed))?
         {
             return Err(anyhow!(
                 "retained TLS certificate {} exists but private key {} is missing; \
                  refusing to order a replacement certificate or replace the private key",
                 cert_path.display(),
                 key_path.display()
-            ));
+            )
+            .context(InitStepError(InitFailedStep::TlsDecodeFailed)));
         }
         let chain_pem = std::fs::read_to_string(&cert_path)
-            .with_context(|| format!("reading retained TLS certificate {}", cert_path.display()))?;
+            .with_context(|| format!("reading retained TLS certificate {}", cert_path.display()))
+            .context(InitStepError(InitFailedStep::TlsDecodeFailed))?;
         let key_pem = std::fs::read_to_string(&key_path)
-            .with_context(|| format!("reading retained TLS private key {}", key_path.display()))?;
+            .with_context(|| format!("reading retained TLS private key {}", key_path.display()))
+            .context(InitStepError(InitFailedStep::TlsDecodeFailed))?;
         let key_pair = KeyPair::from_pem(&key_pem)
-            .with_context(|| format!("parsing retained TLS private key {}", key_path.display()))?;
+            .with_context(|| format!("parsing retained TLS private key {}", key_path.display()))
+            .context(InitStepError(InitFailedStep::TlsDecodeFailed))?;
 
         let validity = leaf_validity_secs(&chain_pem);
         let expired = validity
             .as_ref()
             .is_ok_and(|(_, not_after)| (wait.now)().timestamp() > *not_after);
+        // Captured before the `due` match consumes `validity`: the D7 arm
+        // gate below reads the retained leaf's own expiry.
+        let retained_not_after = validity.as_ref().ok().map(|(_, not_after)| *not_after);
         let at = if expired {
             // The certificate is expired, but renewal applies only when the
             // chain was otherwise trustworthy: re-run the full anchored
@@ -598,6 +704,7 @@ fn provision_with_policy(
             trust_anchors,
             at,
         );
+        let mut coverage_reissue = false;
         let due = match (validated, validity) {
             (Ok(()), Ok((not_before, not_after))) => {
                 let now_secs = (wait.now)().timestamp();
@@ -608,8 +715,40 @@ fn provision_with_policy(
                     "validated TLS certificate leaf validity could not be re-parsed"
                 ));
             }
-            (Err(err), _) => {
-                return Err(err.context("validating retained static TLS certificate"));
+            (Err(err), Ok(_)) => {
+                // A retained chain that is otherwise trustworthy — PEM
+                // shape, key binding, anchored path at the same instant —
+                // but does not cover the configured hostname set is a
+                // legitimate re-order with the retained key: the set can
+                // legitimately change after the first deploy (a custom
+                // domain verified on an already-deployed app rides the
+                // next redeploy's descriptor). Re-validate with the
+                // hostname check removed: only a pure coverage miss
+                // re-orders; any other defect keeps the original error
+                // and fails closed.
+                let hostnames_parse = cfg
+                    .tls_certificate_hostnames
+                    .iter()
+                    .all(|hostname| ServerName::try_from(hostname.as_str()).is_ok());
+                let coverage_only_miss = hostnames_parse
+                    && validate_certificate_chain(&chain_pem, &key_pair, &[], trust_anchors, at)
+                        .is_ok();
+                if !coverage_only_miss {
+                    return Err(err
+                        .context(InitStepError(InitFailedStep::TlsValidateFailed))
+                        .context("validating retained static TLS certificate"));
+                }
+                tracing::info!(
+                    cert = %cert_path.display(),
+                    "retained static TLS certificate does not cover the configured hostname set; re-ordering with the retained key"
+                );
+                coverage_reissue = true;
+                true
+            }
+            (Err(err), Err(_)) => {
+                return Err(err
+                    .context(InitStepError(InitFailedStep::TlsValidateFailed))
+                    .context("validating retained static TLS certificate"));
             }
         };
         if !due {
@@ -632,6 +771,26 @@ fn provision_with_policy(
             &key_pair,
             trust_anchors,
             wait,
+            // Only a coverage re-issue of a not-expired retained certificate
+            // with MORE than the backoff plus one renewal tick of life
+            // arms the failure backoff (D7): exactly the arm below whose
+            // failure keeps the retained certificate and lets init
+            // continue, and never a certificate whose backoff could still
+            // be pending at expiry — the expired path's cadence is
+            // unchanged in every case. A certificate inside its last
+            // backoff-plus-tick of life keeps today's behaviour on this
+            // arm: it orders on every tick and restart, nothing persisted.
+            //
+            // The DEFER signal is the same arm without the D7 life
+            // requirement: a sub-horizon certificate still never sleeps
+            // out a marker an earlier call armed (D2).
+            coverage_reissue && !expired,
+            (!expired
+                && coverage_reissue
+                && retained_not_after.is_some_and(|not_after| {
+                    (wait.now)().timestamp() + coverage_reissue_backoff_horizon_secs() < not_after
+                }))
+            .then(|| TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS)),
         ) {
             Ok(()) => {
                 tracing::info!(
@@ -650,7 +809,11 @@ fn provision_with_policy(
                 return Ok(());
             }
             Err(err) => {
-                return Err(err.context("renewing expired retained static TLS certificate"));
+                return Err(err.context(if coverage_reissue {
+                    "re-ordering retained static TLS certificate for the grown hostname set"
+                } else {
+                    "renewing expired retained static TLS certificate"
+                }));
             }
         }
     }
@@ -663,6 +826,9 @@ fn provision_with_policy(
         &key_pair,
         trust_anchors,
         wait,
+        // First issuance: no coverage defer, no failure backoff.
+        false,
+        None,
     )
 }
 
@@ -671,6 +837,10 @@ fn provision_with_policy(
 /// with the same anchored checks, and atomically replace the retained
 /// `tls.crt`. Used for first issuance and for renewals alike; the caller
 /// guarantees `key_pair` is the retained workload key on renewal.
+// Eight parameters: the two coverage-reissue signals (D2 defer + D7 arm)
+// stay explicit rather than folded into a combined call-kind type, which
+// is a named follow-up. Repo precedent: see enclava-api deploy.rs.
+#[allow(clippy::too_many_arguments)]
 fn issue_via_broker(
     cfg: &Config,
     broker_url: &str,
@@ -678,8 +848,27 @@ fn issue_via_broker(
     key_pair: &KeyPair,
     trust_anchors: &[TrustAnchor<'_>],
     wait: &AcmeWait,
+    // True for a coverage re-issue of a NOT-expired retained certificate:
+    // the arm whose failure keeps the retained certificate and lets init
+    // continue. Gates the D2 defer on a persisted deadline — independently
+    // of the arm-eligibility below, so a certificate inside its last
+    // backoff-plus-tick of life still DEFERS (never sleeps) on a marker an
+    // earlier call armed while it had life left.
+    coverage_reissue_defer: bool,
+    // `Some(backoff)` marks the same arm AND enough remaining certificate
+    // life (D7: more than the backoff plus one renewal tick at call
+    // start, re-checked at write time against the retained leaf on disk):
+    // a non-waitable or transport failure then persists `now + backoff`
+    // (the v1 marker, the same request sha) so pod restarts and renewal
+    // ticks inside the window defer instead of re-ordering. First
+    // issuance, renewal, and the expired path pass `None` and keep
+    // today's behaviour.
+    coverage_reissue_backoff: Option<TimeDelta>,
 ) -> Result<()> {
     let cert_path = cert_path(persistent_root);
+    // The retained chain (when one exists) for the write-time D7
+    // re-check: the certificate this call would keep serving on failure.
+    let retained_chain_pem = std::fs::read_to_string(&cert_path).unwrap_or_default();
     let csr_der = build_csr_der(&cfg.tls_certificate_hostnames, key_pair)?;
     let request_sha256 =
         acme_request_fingerprint(&key_pair.serialize_pem(), &cfg.tls_certificate_hostnames);
@@ -697,15 +886,23 @@ fn issue_via_broker(
         );
         write_acme_cooldown_marker(&wait.cooldown_file, deadline);
         let remaining = (deadline - (wait.now)()).num_seconds();
-        if wait.max_wait_rounds == 0 || remaining > ACME_RETRY_MAX_WAIT_SECS {
+        // A coverage re-issue never sleeps out a persisted deadline — not
+        // at boot, not on the renewal tick: the workload boots on the
+        // retained certificate and the re-order is tried again once the
+        // deadline passes. Waiting the 30-minute backoff (or any other
+        // persisted deadline) out at boot would park the workload for the
+        // whole window on every pod start.
+        if wait.max_wait_rounds == 0
+            || remaining > ACME_RETRY_MAX_WAIT_SECS
+            || coverage_reissue_defer
+        {
             // Defer to a later check instead of sleeping or ordering; the
             // persisted deadline stays in force.
             return Err(anyhow::Error::new(TlsBrokerFailure {
-                diagnostic: SafeBootstrapDiagnostic {
-                    code: SafeDiagnosticCode::AcmeRateLimited,
-                    retry_after: Some(deadline),
-                    stage: None,
-                },
+                diagnostic: SafeBootstrapDiagnostic::new(
+                    SafeDiagnosticCode::AcmeRateLimited,
+                    Some(deadline),
+                ),
             }));
         }
         (wait.sleep_until)(deadline);
@@ -717,6 +914,10 @@ fn issue_via_broker(
     }
 
     let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(TLS_BROKER_CONNECT_TIMEOUT_SECS))
+        // Per-attempt request timeout: the client-level default stays the
+        // 180 s contract; each transport attempt narrows it to the retry
+        // budget's remainder so one hung send cannot eat the whole window.
         .timeout(Duration::from_secs(180))
         .build()
         .context("building TLS certificate broker client")?;
@@ -735,12 +936,86 @@ fn issue_via_broker(
             Duration::from_secs(15),
         )
         .context("resolving KBS attestation token for TLS certificate broker")?;
-        let mut response = client
-            .post(broker_url)
-            .header("Authorization", format!("Attestation {token}"))
-            .json(&request)
-            .send()
-            .context("requesting TLS certificate from broker")?;
+        // Bounded transport-only retry (cap#471): a broker restart under
+        // the POST used to be a terminal generic failure that killed the
+        // app's first boot mid-rollout. Transport errors (refused, reset,
+        // timeout) are retried inside one shared clock-time budget; a
+        // broker-ANSWERED failure (the loop's body handling below) is
+        // never retried here, and the coverage re-order arm keeps its own
+        // immediate persist-and-defer so its volume bound is unchanged.
+        let transport_started = (wait.now)();
+        let transport_deadline =
+            transport_started + TimeDelta::seconds(TLS_BROKER_TRANSPORT_RETRY_BUDGET_SECS);
+        let mut transport_attempts: u32 = 0;
+        let mut transport_backoff_secs = TLS_BROKER_TRANSPORT_RETRY_BACKOFF_START_SECS;
+        let mut response = loop {
+            let now = (wait.now)();
+            let remaining_secs = (transport_deadline - now).num_seconds();
+            if remaining_secs <= 0 {
+                // Budget exhausted with no broker answer at all.
+                let elapsed_ms = ((now - transport_started).num_milliseconds()).max(0) as u64;
+                return Err(anyhow::Error::new(TlsBrokerFailure {
+                    diagnostic: SafeBootstrapDiagnostic::transport_failed(
+                        transport_attempts,
+                        elapsed_ms,
+                    ),
+                }));
+            }
+            transport_attempts += 1;
+            let attempt_timeout = Duration::from_secs(remaining_secs.clamp(1, 180) as u64);
+            match client
+                .post(broker_url)
+                .header("Authorization", format!("Attestation {token}"))
+                .json(&request)
+                .timeout(attempt_timeout)
+                .send()
+            {
+                Ok(response) => break response,
+                Err(error) => {
+                    tracing::warn!(
+                        error_code = "tls_broker_transport_attempt_failed",
+                        attempt = transport_attempts,
+                        backoff_secs = transport_backoff_secs,
+                        remaining_secs = remaining_secs,
+                        "TLS certificate broker unreachable at the transport layer; retrying"
+                    );
+                    // A transport failure (timeout, refused, reset) can land
+                    // AFTER the broker already created the ACME order — only
+                    // the response never arrived. The coverage re-order arm
+                    // persists its backoff here too, so the volume bound
+                    // holds for transport failures as well, not only
+                    // answered ones, and never sleeps the window out at boot.
+                    if let Some(backoff) = coverage_reissue_backoff {
+                        persist_coverage_reissue_backoff(
+                            persistent_root,
+                            &request_sha256,
+                            (wait.now)(),
+                            backoff,
+                            &retained_chain_pem,
+                        );
+                        return Err(anyhow::Error::new(error)
+                            .context("requesting TLS certificate from broker"));
+                    }
+                    let now = (wait.now)();
+                    if now + TimeDelta::seconds(transport_backoff_secs) >= transport_deadline {
+                        let elapsed_ms =
+                            ((now - transport_started).num_milliseconds()).max(0) as u64;
+                        return Err(anyhow::Error::new(TlsBrokerFailure {
+                            diagnostic: SafeBootstrapDiagnostic::transport_failed(
+                                transport_attempts,
+                                elapsed_ms,
+                            ),
+                        }));
+                    }
+                    // Sleep the backoff through the same injectable wait
+                    // the rate-limit rounds use (tests drive it with a fake
+                    // clock), then back off exponentially up to the cap.
+                    (wait.sleep_until)(now + TimeDelta::seconds(transport_backoff_secs));
+                    transport_backoff_secs = (transport_backoff_secs * 2)
+                        .min(TLS_BROKER_TRANSPORT_RETRY_BACKOFF_MAX_SECS);
+                }
+            }
+        };
         let status = response.status();
         let body = read_response_body_bounded(&mut response, MAX_BROKER_RESPONSE_BYTES);
         if status.is_success() {
@@ -771,6 +1046,19 @@ fn issue_via_broker(
             .filter(|_| wait.max_wait_rounds == 0 || rate_limit_rounds < wait.max_wait_rounds)
         else {
             clear_acme_cooldown_marker(&wait.cooldown_file);
+            // A failed coverage re-issue of a not-expired retained
+            // certificate persists a bounded backoff: the certificate still
+            // serves, so re-order volume is capped at one broker order per
+            // window instead of one per pod start and per renewal tick.
+            if let Some(backoff) = coverage_reissue_backoff {
+                persist_coverage_reissue_backoff(
+                    persistent_root,
+                    &request_sha256,
+                    now,
+                    backoff,
+                    &retained_chain_pem,
+                );
+            }
             tracing::warn!(
                 error = diagnostic.code.as_str(),
                 terminal = true,
@@ -824,9 +1112,11 @@ fn issue_via_broker(
         trust_anchors,
         UnixTime::now(),
     )
+    .context(InitStepError(InitFailedStep::TlsValidateFailed))
     .context("validating TLS certificate broker response")?;
     writes::atomic_write(&cert_path, body.certificate_chain_pem.as_bytes(), 0o644)
-        .with_context(|| format!("writing {}", cert_path.display()))?;
+        .with_context(|| format!("writing {}", cert_path.display()))
+        .context(InitStepError(InitFailedStep::TlsWriteFailed))?;
     Ok(())
 }
 
@@ -1118,7 +1408,8 @@ fn load_or_generate_key(path: &Path) -> Result<KeyPair> {
     }
     let key_pair = KeyPair::generate().context("generating TLS private key")?;
     writes::atomic_write(path, key_pair.serialize_pem().as_bytes(), 0o600)
-        .with_context(|| format!("writing TLS private key {}", path.display()))?;
+        .with_context(|| format!("writing TLS private key {}", path.display()))
+        .context(InitStepError(InitFailedStep::TlsWriteFailed))?;
     Ok(key_pair)
 }
 
@@ -1655,6 +1946,77 @@ hkdf-info = "tls-state-luks-key"
     }
 
     #[test]
+    fn retained_expired_certificate_renewal_200_invalid_body_fails_and_keeps_certificate() {
+        // QA S4 / review F-2: a 200 response whose body does not validate —
+        // here a chain that covers the configured set and anchors to the
+        // test root but was minted for a DIFFERENT key than the retained
+        // one — must be rejected BEFORE tls.crt is written. The retained
+        // certificate is expired, so the failed renewal stays terminal, and
+        // the retained file must be byte-identical afterwards (no partial
+        // or garbage write).
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (root, chain) = mint_test_chain(TEST_HOSTNAMES, |params| {
+            params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        });
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let cert_before = std::fs::read(cert_path(&persistent)).unwrap();
+        let key_before = std::fs::read(key_path(&persistent)).unwrap();
+        // The invalid success body: a well-formed, anchored, full-coverage
+        // replacement minted for the WRONG key. Only the leaf/key binding
+        // check distinguishes it from a legitimate response.
+        let wrong_key = KeyPair::generate().unwrap();
+        let wrong_leaf = mint_leaf_for_key(&root.params, &root.key, &wrong_key, TEST_HOSTNAMES);
+        let wrong_chain = full_chain_pem(&[&wrong_leaf, &root.cert.pem()]);
+        let success_body = json!({"certificate_chain_pem": wrong_chain}).to_string();
+        let (base, _server) =
+            spawn_scripted_broker(vec![("200 OK".to_string(), success_body)], events.clone());
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, _clock) = fake_wait(
+            dir.path().join("init-acme-cooldown"),
+            Utc::now(),
+            events.clone(),
+        );
+
+        let error = provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap_err();
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("validating TLS certificate broker response"),
+            "the response must be validated before any write: {rendered}"
+        );
+        assert!(
+            rendered.contains("leaf does not match the retained TLS private key"),
+            "the wrong-key body is what fails validation: {rendered}"
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["post"],
+            "the broker was called"
+        );
+        assert_eq!(
+            std::fs::read(cert_path(&persistent)).unwrap(),
+            cert_before,
+            "an invalid broker response must never write tls.crt"
+        );
+        assert_eq!(
+            std::fs::read(key_path(&persistent)).unwrap(),
+            key_before,
+            "the retained private key is never touched"
+        );
+    }
+
+    #[test]
     fn retained_due_but_valid_certificate_renews_with_retained_key() {
         // A retained certificate inside its last third of validity is due:
         // the renewal order goes out while the old certificate still
@@ -1850,9 +2212,15 @@ hkdf-info = "tls-state-luks-key"
     }
 
     #[test]
-    fn retained_hostname_mismatch_fails_closed() {
+    fn retained_hostname_mismatch_reorders_and_keeps_retained_on_broker_failure() {
+        // F-D changed this contract: an otherwise-trustworthy retained
+        // chain that does not cover a configured hostname is a legitimate
+        // re-order with the retained key (the configured set can grow
+        // after the first deploy), NOT a fail-closed abort. The broker
+        // here is unroutable, so the re-order fails and provisioning keeps
+        // the retained certificate (renewal-failure semantics: it still
+        // serves the hostnames it covers; the next boot retries).
         let dir = tempdir().unwrap();
-        let cfg = broker_config(dir.path(), &["app.example.test"]);
         let (root, chain) = mint_test_chain(&["other.example.test"], |_| {});
         let anchors = [root.anchor()];
         let persistent = write_retained_state(
@@ -1860,13 +2228,31 @@ hkdf-info = "tls-state-luks-key"
             &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
             &chain.leaf_key_pem,
         );
+        let cert_before = std::fs::read(cert_path(&persistent)).unwrap();
+        let key_before = std::fs::read(key_path(&persistent)).unwrap();
 
-        let error = provision_with_trust_anchors(&cfg, &persistent, &anchors).unwrap_err();
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("does not cover configured hostname app.example.test"),
-            "unexpected error: {message}"
+        // The re-order must reach the BROKER (not die at token resolution):
+        // a scripted broker that answers 500 proves the POST happened and
+        // the failure keeps the retained certificate.
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (base, _server) = spawn_scripted_broker(
+            vec![("500 Internal Server Error".to_string(), String::new())],
+            events.clone(),
         );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            &["app.example.test"],
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        provision_with_trust_anchors(&cfg, &persistent, &anchors).unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["post"],
+            "the re-order must reach the broker POST"
+        );
+        assert_eq!(std::fs::read(cert_path(&persistent)).unwrap(), cert_before);
+        assert_eq!(std::fs::read(key_path(&persistent)).unwrap(), key_before);
     }
 
     #[test]
@@ -2452,6 +2838,9 @@ hkdf-info = "tls-state-luks-key"
                 "terminal": true,
                 "retry_after": deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 "failed_stage": null,
+                "failed_step": serde_json::Value::Null,
+                "transport_attempts": serde_json::Value::Null,
+                "transport_elapsed_ms": serde_json::Value::Null,
             })
         );
     }
@@ -2481,6 +2870,9 @@ hkdf-info = "tls-state-luks-key"
                 "terminal": true,
                 "retry_after": elapsed.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 "failed_stage": null,
+                "failed_step": serde_json::Value::Null,
+                "transport_attempts": serde_json::Value::Null,
+                "transport_elapsed_ms": serde_json::Value::Null,
             })
         );
     }
@@ -2688,6 +3080,9 @@ hkdf-info = "tls-state-luks-key"
                 "terminal": true,
                 "retry_after": null,
                 "failed_stage": null,
+                "failed_step": serde_json::Value::Null,
+                "transport_attempts": serde_json::Value::Null,
+                "transport_elapsed_ms": serde_json::Value::Null,
             })
         );
     }
@@ -2765,6 +3160,120 @@ hkdf-info = "tls-state-luks-key"
         broker_script: Vec<(String, String)>,
         events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) -> (String, std::thread::JoinHandle<()>) {
+        let (base, handle, _bodies) =
+            spawn_scripted_broker_with_body_capture(broker_script, events, None);
+        (base, handle)
+    }
+
+    /// One step of a transport-scripted broker: either answer the POST with
+    /// a scripted HTTP response, or accept the request and close the
+    /// connection WITHOUT answering — a transport-layer failure the client
+    /// sees as a connection error, exactly the cap#471 failure mode.
+    enum TransportStep {
+        Drop,
+        Respond(String, String),
+    }
+
+    /// Scripted broker for the cap#471 transport-retry tests: every POST
+    /// either gets its scripted response or is dropped at the transport
+    /// layer; the token GET is always answered. Records `post` events so
+    /// tests can assert the exact attempt count, and counts drops.
+    fn spawn_transport_scripted_broker(
+        script: Vec<TransportStep>,
+        events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> (
+        String,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<usize>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let script = std::sync::Arc::new(std::sync::Mutex::new(
+            script
+                .into_iter()
+                .collect::<std::collections::VecDeque<_>>(),
+        ));
+        let drops = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let drops_counter = drops.clone();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(0) => break,
+                        Ok(_) => head.push(byte[0]),
+                        Err(_) => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let content_length = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut request_body = vec![0u8; content_length];
+                if content_length > 0 {
+                    stream.read_exact(&mut request_body).ok();
+                }
+                if head.starts_with("GET /kbs-token") {
+                    let body = "{\"token\":\"test-token\"}".to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).ok();
+                    stream.flush().ok();
+                    continue;
+                }
+                events.lock().unwrap().push("post".to_string());
+                let step = {
+                    let mut script = script.lock().unwrap();
+                    match script.len() {
+                        0 => TransportStep::Respond(
+                            "503 Service Unavailable".to_string(),
+                            "{\"error\":\"acme_certificate_issuance_failed\",\"terminal\":true,\"retry_after\":null}".to_string(),
+                        ),
+                        _ => script.pop_front().unwrap(),
+                    }
+                };
+                match step {
+                    TransportStep::Drop => {
+                        *drops_counter.lock().unwrap() += 1;
+                        // No response bytes: the client sees a transport error.
+                        drop(stream);
+                    }
+                    TransportStep::Respond(status_line, body) => {
+                        let response = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        stream.write_all(response.as_bytes()).ok();
+                        stream.flush().ok();
+                    }
+                }
+            }
+        });
+        (base, handle, drops)
+    }
+
+    /// Scripted broker that ALSO captures every POSTed request body, so a
+    /// test can decode the re-order request (`csr_der_base64`) the way the
+    /// real broker sees it.
+    #[allow(clippy::type_complexity)]
+    fn spawn_scripted_broker_with_body_capture(
+        broker_script: Vec<(String, String)>,
+        events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        bodies: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+    ) -> (
+        String,
+        std::thread::JoinHandle<()>,
+        Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let script = std::sync::Arc::new(std::sync::Mutex::new(
@@ -2772,6 +3281,7 @@ hkdf-info = "tls-state-luks-key"
                 .into_iter()
                 .collect::<std::collections::VecDeque<_>>(),
         ));
+        let captured_bodies = bodies.clone();
         let handle = std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
@@ -2804,6 +3314,12 @@ hkdf-info = "tls-state-luks-key"
                     )
                 } else {
                     events.lock().unwrap().push("post".to_string());
+                    if let Some(bodies) = &captured_bodies {
+                        bodies
+                            .lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&request_body).into_owned());
+                    }
                     let mut script = script.lock().unwrap();
                     match script.len() {
                         0 => panic!("broker script exhausted"),
@@ -2819,7 +3335,7 @@ hkdf-info = "tls-state-luks-key"
                 stream.flush().ok();
             }
         });
-        (base, handle)
+        (base, handle, bodies)
     }
 
     /// Mint a leaf for an explicitly supplied key — needed when the broker
@@ -2898,6 +3414,195 @@ hkdf-info = "tls-state-luks-key"
         .unwrap();
         let full_chain = full_chain_pem(&[&chain_pem, &root.cert.pem()]);
         (root, full_chain, persistent)
+    }
+
+    #[test]
+    fn transport_retry_rides_out_a_broker_restart_then_succeeds() {
+        // cap#471 (a): two transport failures (connection dropped with no
+        // response) inside the bounded window, then the broker answers —
+        // the issuance succeeds and no terminal error is raised.
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, chain_pem, persistent) = seed_retained_key_and_chain(dir.path(), TEST_HOSTNAMES);
+        let anchors = [root.anchor()];
+        let success_body = json!({"certificate_chain_pem": chain_pem}).to_string();
+        let (base, _server, drops) = spawn_transport_scripted_broker(
+            vec![
+                TransportStep::Drop,
+                TransportStep::Drop,
+                TransportStep::Respond("200 OK".to_string(), success_body),
+            ],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let cooldown = dir.path().join("init-acme-cooldown");
+        let (wait, clock) = fake_wait(cooldown.clone(), start, events.clone());
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        // Three broker POSTs (two dropped, one answered) with exactly the
+        // two transport backoffs between them.
+        assert_eq!(*drops.lock().unwrap(), 2);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["post", "sleep", "post", "sleep", "post"]
+        );
+        assert_eq!(clock.sleeps.lock().unwrap().len(), 2);
+        // The certificate landed and the cooldown marker never appeared.
+        assert!(cert_path(&persistent).exists());
+        assert!(!cooldown.exists());
+    }
+
+    #[test]
+    fn transport_retry_exhaustion_is_typed_never_generic() {
+        // cap#471 (b): the broker stays unreachable past the whole bounded
+        // window — the failure is `tls_broker_transport_failed` with the
+        // attempt count and elapsed time, never the generic
+        // `enclava_init_failed`.
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, _chain_pem, persistent) =
+            seed_retained_key_and_chain(dir.path(), TEST_HOSTNAMES);
+        let anchors = [root.anchor()];
+        let drops: Vec<TransportStep> = (0..40).map(|_| TransportStep::Drop).collect();
+        let (base, _server, drop_count) = spawn_transport_scripted_broker(drops, events.clone());
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, clock) = fake_wait(dir.path().join("init-acme-cooldown"), start, events);
+
+        let error = provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap_err();
+
+        let failure = error
+            .downcast_ref::<TlsBrokerFailure>()
+            .expect("the exhaustion must be the typed broker failure");
+        assert_eq!(
+            failure.diagnostic.code,
+            SafeDiagnosticCode::TlsBrokerTransportFailed
+        );
+        assert_ne!(
+            failure.diagnostic.code,
+            SafeDiagnosticCode::EnclavaInitFailed
+        );
+        // The recorded attempt count matches the dropped POSTs exactly.
+        assert_eq!(
+            failure.diagnostic.transport_attempts(),
+            Some(*drop_count.lock().unwrap() as u32)
+        );
+        // The elapsed clock time is inside the bounded window (the last
+        // backoff would have carried the clock past the deadline, so the
+        // failure is raised just short of it).
+        let elapsed = failure
+            .diagnostic
+            .transport_elapsed_ms()
+            .expect("elapsed recorded");
+        assert!(
+            (280_000..300_000).contains(&elapsed),
+            "elapsed {elapsed} must sit inside the bounded window"
+        );
+        // Every sleep advanced the fake clock; the total stayed under the
+        // budget by construction.
+        let sleeps = clock.sleeps.lock().unwrap().clone();
+        assert!(
+            sleeps
+                .iter()
+                .all(|wake| *wake < start + TimeDelta::seconds(300))
+        );
+    }
+
+    #[test]
+    fn broker_answered_failure_is_never_transport_retried() {
+        // cap#471 (c): a broker-RETURNED failure body (an `acme_*` code) is
+        // terminal on the first answer — zero transport retries, the
+        // mapping is the unchanged acme code.
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (root, _chain_pem, persistent) =
+            seed_retained_key_and_chain(dir.path(), TEST_HOSTNAMES);
+        let anchors = [root.anchor()];
+        let body = json!({
+            "error": "acme_certificate_issuance_failed",
+            "terminal": true,
+            "retry_after": null,
+        })
+        .to_string();
+        let (base, _server, drops) = spawn_transport_scripted_broker(
+            vec![TransportStep::Respond(
+                "503 Service Unavailable".to_string(),
+                body,
+            )],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let cooldown = dir.path().join("init-acme-cooldown");
+        let (wait, _clock) = fake_wait(
+            cooldown,
+            DateTime::from_timestamp(1789000000, 0).unwrap(),
+            events.clone(),
+        );
+
+        let error = provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap_err();
+
+        let failure = error.downcast_ref::<TlsBrokerFailure>().unwrap();
+        assert_eq!(
+            failure.diagnostic.code,
+            SafeDiagnosticCode::AcmeCertificateIssuanceFailed
+        );
+        // Exactly one POST, no drops, no sleeps: the answered-body path
+        // never entered the transport retry arm.
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["post"],
+            "an answered failure body must not be retried"
+        );
+        assert_eq!(*drops.lock().unwrap(), 0);
+        assert_eq!(failure.diagnostic.transport_attempts(), None);
+        assert_eq!(failure.diagnostic.transport_elapsed_ms(), None);
+    }
+
+    #[test]
+    fn transport_failure_shape_carries_only_allowlisted_fields() {
+        // cap#471 (e): the safe diagnostic for the new code renders the
+        // exact allowlisted key set with two small integers — no URL, host,
+        // or provider bytes can appear, because none exist on the type.
+        let diagnostic = SafeBootstrapDiagnostic::transport_failed(23, 285_000);
+        let rendered = diagnostic.render_json();
+        let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "error": "tls_broker_transport_failed",
+                "terminal": true,
+                "retry_after": null,
+                "failed_stage": null,
+                "failed_step": null,
+                "transport_attempts": serde_json::Value::Null,
+                "transport_elapsed_ms": serde_json::Value::Null,
+                "transport_attempts": 23,
+                "transport_elapsed_ms": 285_000,
+            })
+        );
+        // The broker-body parser never recognizes the new code: it is
+        // init-local, never produced from a broker answer.
+        assert_eq!(
+            SafeDiagnosticCode::from_broker_code("tls_broker_transport_failed"),
+            None
+        );
     }
 
     #[test]
@@ -3111,22 +3816,20 @@ hkdf-info = "tls-state-luks-key"
     #[test]
     fn waitable_rate_limit_predicate_is_exact() {
         let now = DateTime::from_timestamp(1789000000, 0).unwrap();
-        let fresh = SafeBootstrapDiagnostic {
-            code: SafeDiagnosticCode::AcmeRateLimited,
-            retry_after: Some(now + TimeDelta::minutes(30)),
-            stage: None,
-        };
+        let fresh = SafeBootstrapDiagnostic::new(
+            SafeDiagnosticCode::AcmeRateLimited,
+            Some(now + TimeDelta::minutes(30)),
+        );
         assert_eq!(
             waitable_rate_limit(&fresh, now, ACME_RETRY_MAX_WAIT_SECS),
             Some(now + TimeDelta::minutes(30))
         );
         // A deadline beyond the given bound is not actionable under it:
         // out of the boot wait bound, inside the no-wait defer bound.
-        let long = SafeBootstrapDiagnostic {
-            code: SafeDiagnosticCode::AcmeRateLimited,
-            retry_after: Some(now + TimeDelta::seconds(ACME_RETRY_MAX_DEFER_SECS)),
-            stage: None,
-        };
+        let long = SafeBootstrapDiagnostic::new(
+            SafeDiagnosticCode::AcmeRateLimited,
+            Some(now + TimeDelta::seconds(ACME_RETRY_MAX_DEFER_SECS)),
+        );
         assert_eq!(
             waitable_rate_limit(&long, now, ACME_RETRY_MAX_WAIT_SECS),
             None
@@ -3141,11 +3844,8 @@ hkdf-info = "tls-state-luks-key"
             None,
             Some(now + TimeDelta::seconds(ACME_RETRY_MAX_WAIT_SECS + 1)),
         ] {
-            let diagnostic = SafeBootstrapDiagnostic {
-                code: SafeDiagnosticCode::AcmeRateLimited,
-                retry_after,
-                stage: None,
-            };
+            let diagnostic =
+                SafeBootstrapDiagnostic::new(SafeDiagnosticCode::AcmeRateLimited, retry_after);
             assert_eq!(
                 waitable_rate_limit(&diagnostic, now, ACME_RETRY_MAX_WAIT_SECS),
                 None
@@ -3536,6 +4236,1408 @@ hkdf-info = "tls-state-luks-key"
                 "retry_after": deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 "retry_after_unix": deadline.timestamp(),
             })
+        );
+    }
+
+    #[test]
+    fn retained_certificate_reissues_when_hostname_set_grows() {
+        // F-D: the retained chain covers only the first deploy's platform
+        // hostname, but the configured set now includes the custom domain
+        // verified on the already-deployed app. The otherwise-trustworthy
+        // chain (key binding + anchored path) re-orders with the retained
+        // key: the broker is called, tls.crt is replaced, the key never is.
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (root, chain) = mint_test_chain(&["app.example.test"], |_| {});
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let retained_key = KeyPair::from_pem(&chain.leaf_key_pem).unwrap();
+        // The broker's replacement covers the FULL configured list.
+        let full_set: [&str; 2] = ["app.example.test", "www.example.test"];
+        let renewed_pem = mint_leaf_for_key(&root.params, &root.key, &retained_key, &full_set);
+        let renewed_chain = full_chain_pem(&[&renewed_pem, &root.cert.pem()]);
+        let success_body = json!({"certificate_chain_pem": renewed_chain}).to_string();
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (base, _server, _) = spawn_scripted_broker_with_body_capture(
+            vec![("200 OK".to_string(), success_body)],
+            events.clone(),
+            Some(bodies.clone()),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            &full_set,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, _clock) = fake_wait(
+            dir.path().join("init-acme-cooldown"),
+            Utc::now(),
+            events.clone(),
+        );
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert_eq!(*events.lock().unwrap(), vec!["post"]);
+        assert_eq!(
+            std::fs::read_to_string(cert_path(&persistent)).unwrap(),
+            renewed_chain
+        );
+        assert_eq!(
+            std::fs::read_to_string(key_path(&persistent)).unwrap(),
+            chain.leaf_key_pem,
+            "the retained private key is never replaced"
+        );
+        // QA S3 / review SHOULD-FIX: the re-order REQUEST must carry a CSR
+        // covering the FULL configured hostname set (issue_via_broker
+        // builds it from cfg.tls_certificate_hostnames). The scripted
+        // broker ignores the request body, so pin the protocol ask, not
+        // just the written end state.
+        let request_bodies = bodies.lock().unwrap().clone();
+        assert_eq!(request_bodies.len(), 1, "one re-order POST");
+        let request: serde_json::Value =
+            serde_json::from_str(&request_bodies[0]).expect("parsing re-order request JSON");
+        // The request carries the hostname list twice: `hostnames` (what
+        // the broker places the ACME order for — enclava-api
+        // routes/workload_tls.rs) and the CSR's SANs. Both must cover the
+        // full configured set.
+        let mut posted_hostnames: Vec<String> = request["hostnames"]
+            .as_array()
+            .expect("re-order request carries hostnames")
+            .iter()
+            .map(|value| value.as_str().expect("hostname entry").to_string())
+            .collect();
+        posted_hostnames.sort();
+        let mut configured: Vec<String> = full_set.iter().map(|h| h.to_string()).collect();
+        configured.sort();
+        assert_eq!(
+            posted_hostnames, configured,
+            "the re-order request's hostnames field must carry the FULL configured set"
+        );
+        let csr_der = base64::engine::general_purpose::STANDARD
+            .decode(
+                request["csr_der_base64"]
+                    .as_str()
+                    .expect("re-order request carries csr_der_base64"),
+            )
+            .expect("base64-decoding csr_der_base64");
+        use x509_parser::certification_request::X509CertificationRequest;
+        use x509_parser::extensions::{GeneralName, ParsedExtension};
+        use x509_parser::prelude::FromDer;
+        let (_, csr) =
+            X509CertificationRequest::from_der(&csr_der).expect("parsing the re-order CSR");
+        let mut requested: Vec<String> = csr
+            .requested_extensions()
+            .into_iter()
+            .flatten()
+            .filter_map(|extension| match extension {
+                ParsedExtension::SubjectAlternativeName(san) => Some(san),
+                _ => None,
+            })
+            .flat_map(|san| san.general_names.iter())
+            .filter_map(|name| match name {
+                GeneralName::DNSName(dns) => Some(dns.to_string()),
+                _ => None,
+            })
+            .collect();
+        requested.sort();
+        assert_eq!(
+            requested, configured,
+            "the re-order CSR must request the FULL configured hostname set"
+        );
+    }
+
+    #[test]
+    fn retained_key_mismatched_chain_stays_fail_closed_on_hostname_growth() {
+        // A coverage miss alone re-orders; a chain whose leaf does not
+        // match the retained key never reaches the broker, even when the
+        // configured set also grew.
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (root, chain) = mint_test_chain(&["app.example.test"], |_| {});
+        let anchors = [root.anchor()];
+        // Retain a DIFFERENT private key than the leaf was minted for.
+        let foreign_key = KeyPair::generate().unwrap();
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &foreign_key.serialize_pem(),
+        );
+        let (base, _server) =
+            spawn_scripted_broker(vec![("200 OK".to_string(), String::new())], events.clone());
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            &["app.example.test", "www.example.test"],
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, _clock) = fake_wait(
+            dir.path().join("init-acme-cooldown"),
+            Utc::now(),
+            events.clone(),
+        );
+
+        let error = provision_with_policy(&cfg, &persistent, &anchors, &wait)
+            .expect_err("a key-mismatched retained chain must abort provisioning");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("validating retained static TLS certificate"),
+            "error context: {rendered}"
+        );
+        assert!(
+            !rendered.contains("re-ordering"),
+            "the coverage re-order path must not run for a key mismatch: {rendered}"
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "no broker call may happen"
+        );
+    }
+
+    #[test]
+    fn uncovered_then_malformed_hostname_stays_fail_closed() {
+        // Devin 4686759885: validate_certificate_chain stops at the first
+        // uncovered hostname, so [uncovered, un-parseable] must still abort
+        // — the hostnames_parse gate runs BEFORE the coverage-only
+        // re-check, and a malformed configured hostname can never ride the
+        // coverage path. No broker POST; retained state byte-identical.
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (root, chain) = mint_test_chain(&["app.example.test"], |_| {});
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let cert_before = std::fs::read(cert_path(&persistent)).unwrap();
+        let key_before = std::fs::read(key_path(&persistent)).unwrap();
+        let (base, _server) =
+            spawn_scripted_broker(vec![("200 OK".to_string(), String::new())], events.clone());
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            &["www.example.test", "not a server name"],
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, _clock) = fake_wait(
+            dir.path().join("init-acme-cooldown"),
+            Utc::now(),
+            events.clone(),
+        );
+
+        let error = provision_with_policy(&cfg, &persistent, &anchors, &wait)
+            .expect_err("a malformed configured hostname must abort provisioning");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("validating retained static TLS certificate"),
+            "error context: {rendered}"
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "no broker POST may happen"
+        );
+        assert_eq!(std::fs::read(cert_path(&persistent)).unwrap(), cert_before);
+        assert_eq!(std::fs::read(key_path(&persistent)).unwrap(), key_before);
+    }
+
+    // ---- cap#417 follow-up: the persisted coverage re-order backoff ----
+
+    /// Read a persisted marker's deadline directly (no bounds filtering),
+    /// for asserting what the failure arm wrote.
+    fn marker_deadline(persistent: &Path) -> Option<DateTime<Utc>> {
+        let body = std::fs::read_to_string(acme_retry_marker_path(persistent)).ok()?;
+        let marker: AcmeRetryMarker = serde_json::from_str(&body).ok()?;
+        DateTime::parse_from_rfc3339(&marker.retry_after)
+            .ok()
+            .map(DateTime::from)
+    }
+
+    /// Retained state whose certificate is valid, not due, and does NOT
+    /// cover the configured hostname set: the coverage re-issue arm.
+    fn seed_coverage_miss_state(dir: &Path, minted_hostnames: &[&str]) -> (TestRoot, PathBuf) {
+        let (root, chain) = mint_test_chain(minted_hostnames, |_| {});
+        let persistent = write_retained_state(
+            dir,
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        (root, persistent)
+    }
+
+    /// T1: boot + persisted backoff marker (matching fingerprint, future
+    /// deadline) + production boot policy + non-expired retained
+    /// certificate: no sleep, no broker POST, init continues on the
+    /// retained certificate. Sabotage (drop the coverage arm from the
+    /// defer condition): the boot policy sleeps -> the sleep event fires.
+    #[test]
+    fn coverage_reissue_boot_never_sleeps_out_a_persisted_backoff() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let deadline = start + TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS);
+        let (root, persistent) = seed_coverage_miss_state(dir.path(), &["app.example.test"]);
+        let anchors = [root.anchor()];
+        let hosts: Vec<String> = TEST_HOSTNAMES.iter().map(|h| h.to_string()).collect();
+        let fingerprint = acme_request_fingerprint(
+            &std::fs::read_to_string(key_path(&persistent)).unwrap(),
+            &hosts,
+        );
+        persist_retry_deadline(&persistent, &fingerprint, deadline).unwrap();
+        let retained_key =
+            KeyPair::from_pem(&std::fs::read_to_string(key_path(&persistent)).unwrap()).unwrap();
+        let grown_pem = mint_leaf_for_key(&root.params, &root.key, &retained_key, TEST_HOSTNAMES);
+        let success_body =
+            json!({"certificate_chain_pem": full_chain_pem(&[&grown_pem, &root.cert.pem()])})
+                .to_string();
+        let (base, _server) =
+            spawn_scripted_broker(vec![("200 OK".to_string(), success_body)], events.clone());
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, clock) = fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "no broker POST and no sleep may happen: {:?}",
+            events.lock().unwrap()
+        );
+        assert!(clock.sleeps.lock().unwrap().is_empty());
+        assert_eq!(marker_deadline(&persistent), Some(deadline));
+        // The retained certificate still covers the hostnames it covered.
+        assert!(
+            std::fs::read_to_string(cert_path(&persistent))
+                .unwrap()
+                .contains("BEGIN CERTIFICATE")
+        );
+    }
+
+    /// T2: a hostname added while a backoff marker is persisted changes
+    /// the fingerprint: the marker is dropped and the order fires
+    /// immediately. Sabotage (fingerprint ignores the hostname list): the
+    /// marker matches and the call defers instead of ordering.
+    #[test]
+    fn coverage_reissue_backoff_is_bypassed_by_a_grown_hostname_set() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let deadline = start + TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS);
+        let (root, persistent) = seed_coverage_miss_state(dir.path(), &["app.example.test"]);
+        let anchors = [root.anchor()];
+        // The marker is keyed on the OLD (minted) hostname set.
+        let old_hosts: Vec<String> = vec!["app.example.test".to_string()];
+        let fingerprint = acme_request_fingerprint(
+            &std::fs::read_to_string(key_path(&persistent)).unwrap(),
+            &old_hosts,
+        );
+        persist_retry_deadline(&persistent, &fingerprint, deadline).unwrap();
+        let retained_key =
+            KeyPair::from_pem(&std::fs::read_to_string(key_path(&persistent)).unwrap()).unwrap();
+        let grown_pem = mint_leaf_for_key(&root.params, &root.key, &retained_key, TEST_HOSTNAMES);
+        let grown_chain = full_chain_pem(&[&grown_pem, &root.cert.pem()]);
+        let success_body = json!({"certificate_chain_pem": grown_chain}).to_string();
+        let (base, _server) =
+            spawn_scripted_broker(vec![("200 OK".to_string(), success_body)], events.clone());
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, _clock) =
+            fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["post"],
+            "the grown set must order immediately despite the future marker"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cert_path(&persistent)).unwrap(),
+            grown_chain
+        );
+        assert!(!acme_retry_marker_path(&persistent).exists());
+    }
+
+    /// T3: a non-waitable broker failure on a coverage re-issue of a
+    /// non-expired retained certificate persists the 30-minute backoff.
+    /// Sabotage (no-op the new persist): no marker file.
+    #[test]
+    fn coverage_reissue_failure_persists_the_thirty_minute_backoff() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, persistent) = seed_coverage_miss_state(dir.path(), &["app.example.test"]);
+        let anchors = [root.anchor()];
+        let cert_before = std::fs::read(cert_path(&persistent)).unwrap();
+        let key_before = std::fs::read(key_path(&persistent)).unwrap();
+        let (base, _server) = spawn_scripted_broker(
+            vec![("500 Internal Server Error".to_string(), String::new())],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, _clock) =
+            fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert_eq!(*events.lock().unwrap(), vec!["post"]);
+        assert_eq!(std::fs::read(cert_path(&persistent)).unwrap(), cert_before);
+        assert_eq!(std::fs::read(key_path(&persistent)).unwrap(), key_before);
+        assert_eq!(
+            marker_deadline(&persistent),
+            Some(start + TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS)),
+            "the backoff marker must be persisted for now + 30 minutes"
+        );
+    }
+
+    /// T4: the backoff marker is gone once a later order succeeds. The
+    /// sabotage (no-op the success-path clear) reddens
+    /// `persisted_deadline_resumes_wait_before_new_order`, which asserts
+    /// the marker's absence after a successful order.
+    #[test]
+    fn coverage_reissue_backoff_clears_when_the_next_order_succeeds() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, persistent) = seed_coverage_miss_state(dir.path(), &["app.example.test"]);
+        let anchors = [root.anchor()];
+        let retained_key =
+            KeyPair::from_pem(&std::fs::read_to_string(key_path(&persistent)).unwrap()).unwrap();
+        let grown_pem = mint_leaf_for_key(&root.params, &root.key, &retained_key, TEST_HOSTNAMES);
+        let grown_chain = full_chain_pem(&[&grown_pem, &root.cert.pem()]);
+        let success_body = json!({"certificate_chain_pem": grown_chain}).to_string();
+        let (base, _server) = spawn_scripted_broker(
+            vec![
+                ("500 Internal Server Error".to_string(), String::new()),
+                ("200 OK".to_string(), success_body),
+            ],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, clock) = fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        // First call: the re-order fails, provisioning keeps the retained
+        // certificate, the backoff marker is armed.
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+        assert!(acme_retry_marker_path(&persistent).exists());
+
+        // The renewal tick after the deadline passes re-orders; the success
+        // must leave no marker behind.
+        *clock.now.lock().unwrap() =
+            start + TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS + 60);
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert_eq!(*events.lock().unwrap(), vec!["post", "post"]);
+        assert_eq!(
+            std::fs::read_to_string(cert_path(&persistent)).unwrap(),
+            grown_chain
+        );
+        assert!(!acme_retry_marker_path(&persistent).exists());
+    }
+
+    /// T5: a failed plain renewal and a failed first issuance arm NO
+    /// backoff marker, and a boot-time plain renewal still honors an
+    /// existing persisted deadline's wait. Sabotage (widen the arm gate
+    /// beyond the coverage re-issue): the plain renewal failure writes a
+    /// marker.
+    #[test]
+    fn plain_renewal_and_first_issuance_failures_arm_no_backoff() {
+        // (a) A due-but-valid retained certificate (plain renewal) whose
+        // broker order fails: no marker.
+        {
+            let dir = tempdir().unwrap();
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+            let (root, chain) = mint_test_chain(TEST_HOSTNAMES, |params| {
+                params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+                params.not_after = rcgen::date_time_ymd(2030, 1, 1);
+            });
+            let anchors = [root.anchor()];
+            let persistent = write_retained_state(
+                dir.path(),
+                &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+                &chain.leaf_key_pem,
+            );
+            let (base, _server) = spawn_scripted_broker(
+                vec![("500 Internal Server Error".to_string(), String::new())],
+                events.clone(),
+            );
+            let cfg = broker_config_with_endpoints(
+                dir.path(),
+                TEST_HOSTNAMES,
+                &format!("{base}/broker"),
+                &format!("{base}/kbs-token"),
+            );
+            let (wait, _clock) =
+                fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+            provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+            assert_eq!(*events.lock().unwrap(), vec!["post"]);
+            assert!(
+                !acme_retry_marker_path(&persistent).exists(),
+                "a failed plain renewal must not arm the backoff"
+            );
+        }
+        // (b) First issuance (no retained certificate at all) failing: no
+        // marker, and the failure is the provisioning error.
+        {
+            let dir = tempdir().unwrap();
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+            let (root, _chain) = mint_test_chain(TEST_HOSTNAMES, |_| {});
+            let anchors = [root.anchor()];
+            let persistent = dir.path().join("persistent");
+            std::fs::create_dir_all(&persistent).unwrap();
+            let (base, _server) = spawn_scripted_broker(
+                vec![("500 Internal Server Error".to_string(), String::new())],
+                events.clone(),
+            );
+            let cfg = broker_config_with_endpoints(
+                dir.path(),
+                TEST_HOSTNAMES,
+                &format!("{base}/broker"),
+                &format!("{base}/kbs-token"),
+            );
+            let (wait, _clock) =
+                fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+            let error = provision_with_policy(&cfg, &persistent, &anchors, &wait)
+                .expect_err("a failed first issuance is the provisioning error");
+            let error = error
+                .downcast_ref::<TlsBrokerFailure>()
+                .expect("a broker failure must surface as the typed failure");
+            assert_eq!(
+                error.diagnostic.code.as_str(),
+                "acme_certificate_issuance_failed"
+            );
+            assert_eq!(*events.lock().unwrap(), vec!["post"]);
+            assert!(
+                !acme_retry_marker_path(&persistent).exists(),
+                "a failed first issuance must not arm the backoff"
+            );
+        }
+        // (c) A boot-time plain renewal with a persisted deadline still
+        // waits it out exactly as before this change.
+        {
+            let dir = tempdir().unwrap();
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+            let deadline = start + TimeDelta::minutes(45);
+            let (root, chain) = mint_test_chain(TEST_HOSTNAMES, |params| {
+                params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+                params.not_after = rcgen::date_time_ymd(2030, 1, 1);
+            });
+            let anchors = [root.anchor()];
+            let persistent = write_retained_state(
+                dir.path(),
+                &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+                &chain.leaf_key_pem,
+            );
+            let hosts: Vec<String> = TEST_HOSTNAMES.iter().map(|h| h.to_string()).collect();
+            let fingerprint = acme_request_fingerprint(
+                &std::fs::read_to_string(key_path(&persistent)).unwrap(),
+                &hosts,
+            );
+            persist_retry_deadline(&persistent, &fingerprint, deadline).unwrap();
+            let renewed_pem = mint_leaf_for_key(
+                &root.params,
+                &root.key,
+                &KeyPair::from_pem(&chain.leaf_key_pem).unwrap(),
+                TEST_HOSTNAMES,
+            );
+            let success_body =
+                json!({"certificate_chain_pem": full_chain_pem(&[&renewed_pem, &root.cert.pem()])})
+                    .to_string();
+            let (base, _server) =
+                spawn_scripted_broker(vec![("200 OK".to_string(), success_body)], events.clone());
+            let cfg = broker_config_with_endpoints(
+                dir.path(),
+                TEST_HOSTNAMES,
+                &format!("{base}/broker"),
+                &format!("{base}/kbs-token"),
+            );
+            let (wait, clock) =
+                fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+            provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+            assert_eq!(*clock.sleeps.lock().unwrap(), vec![deadline]);
+            assert_eq!(*events.lock().unwrap(), vec!["sleep", "post"]);
+        }
+    }
+
+    /// T6: the renewal tick (no-wait policy) with a persisted backoff
+    /// marker defers — never sleeps. Sabotage (remove the no-wait term
+    /// from the defer condition): the call sleeps out the deadline.
+    #[test]
+    fn no_wait_renewal_tick_defers_on_a_persisted_backoff_marker() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let deadline = start + TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS);
+        let (root, chain) = mint_test_chain(TEST_HOSTNAMES, |params| {
+            params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2030, 1, 1);
+        });
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let hosts: Vec<String> = TEST_HOSTNAMES.iter().map(|h| h.to_string()).collect();
+        let fingerprint = acme_request_fingerprint(
+            &std::fs::read_to_string(key_path(&persistent)).unwrap(),
+            &hosts,
+        );
+        persist_retry_deadline(&persistent, &fingerprint, deadline).unwrap();
+        let (base, _server) =
+            spawn_scripted_broker(vec![("200 OK".to_string(), String::new())], events.clone());
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (mut wait, clock) =
+            fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+        wait.max_wait_rounds = 0;
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "no broker POST and no sleep may happen: {:?}",
+            events.lock().unwrap()
+        );
+        assert!(clock.sleeps.lock().unwrap().is_empty());
+        assert_eq!(marker_deadline(&persistent), Some(deadline));
+    }
+
+    /// T6b: the coverage re-issue arm under the no-wait renewal tick also
+    /// defers on a persisted backoff marker (no sleep, no broker POST).
+    #[test]
+    fn coverage_reissue_no_wait_tick_defers_on_a_persisted_backoff_marker() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let deadline = start + TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS);
+        let (root, persistent) = seed_coverage_miss_state(dir.path(), &["app.example.test"]);
+        let anchors = [root.anchor()];
+        let hosts: Vec<String> = TEST_HOSTNAMES.iter().map(|h| h.to_string()).collect();
+        let fingerprint = acme_request_fingerprint(
+            &std::fs::read_to_string(key_path(&persistent)).unwrap(),
+            &hosts,
+        );
+        persist_retry_deadline(&persistent, &fingerprint, deadline).unwrap();
+        let (base, _server) =
+            spawn_scripted_broker(vec![("200 OK".to_string(), String::new())], events.clone());
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (mut wait, clock) =
+            fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+        wait.max_wait_rounds = 0;
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "no broker POST and no sleep may happen: {:?}",
+            events.lock().unwrap()
+        );
+        assert!(clock.sleeps.lock().unwrap().is_empty());
+    }
+
+    /// T7: an EXPIRED retained certificate with a coverage miss fails
+    /// closed on a non-waitable failure — no backoff marker, the error is
+    /// returned. Sabotage (arm the backoff on the expired path): a marker
+    /// appears.
+    #[test]
+    fn expired_coverage_reissue_failure_stays_fail_closed_without_backoff() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, chain) = mint_test_chain(&["other.example.test"], |params| {
+            params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        });
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let (base, _server) = spawn_scripted_broker(
+            vec![("500 Internal Server Error".to_string(), String::new())],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, _clock) =
+            fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        let error = provision_with_policy(&cfg, &persistent, &anchors, &wait)
+            .expect_err("an expired certificate must fail closed");
+
+        assert_eq!(*events.lock().unwrap(), vec!["post"]);
+        assert!(
+            format!("{error:#}").contains("re-ordering retained static TLS certificate"),
+            "error context: {error:#}"
+        );
+        assert!(
+            !acme_retry_marker_path(&persistent).exists(),
+            "the expired path must not arm the backoff"
+        );
+    }
+
+    /// T8: once the backoff deadline passes, the next renewal tick orders
+    /// again — the expired marker no longer suppresses the order.
+    #[test]
+    fn coverage_reissue_orders_again_once_the_backoff_deadline_passes() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, persistent) = seed_coverage_miss_state(dir.path(), &["app.example.test"]);
+        let anchors = [root.anchor()];
+        let retained_key =
+            KeyPair::from_pem(&std::fs::read_to_string(key_path(&persistent)).unwrap()).unwrap();
+        let grown_pem = mint_leaf_for_key(&root.params, &root.key, &retained_key, TEST_HOSTNAMES);
+        let grown_chain = full_chain_pem(&[&grown_pem, &root.cert.pem()]);
+        let success_body = json!({"certificate_chain_pem": grown_chain}).to_string();
+        let (base, _server) = spawn_scripted_broker(
+            vec![
+                ("500 Internal Server Error".to_string(), String::new()),
+                ("200 OK".to_string(), success_body),
+            ],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, clock) = fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        // The re-order fails and arms the marker.
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+        // Inside the window the renewal tick defers (no new order).
+        let (mut no_wait, _no_wait_clock) = fake_wait(
+            dir.path().join("init-acme-cooldown"),
+            start + TimeDelta::seconds(60),
+            events.clone(),
+        );
+        no_wait.max_wait_rounds = 0;
+        provision_with_policy(&cfg, &persistent, &anchors, &no_wait).unwrap();
+        assert_eq!(*events.lock().unwrap(), vec!["post"]);
+
+        // Past the deadline the tick orders again and succeeds.
+        *clock.now.lock().unwrap() =
+            start + TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS + 60);
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert_eq!(*events.lock().unwrap(), vec!["post", "post"]);
+        assert_eq!(
+            std::fs::read_to_string(cert_path(&persistent)).unwrap(),
+            grown_chain
+        );
+    }
+
+    /// Review 4728768041: a transport failure of a coverage re-order (the
+    /// broker never answers — timeout, refused, reset) arms the backoff
+    /// too: the order may already exist server-side, so the volume bound
+    /// must hold for unanswered requests as well. Sabotage (no transport
+    /// arm): no marker.
+    #[test]
+    fn coverage_reissue_transport_failure_arms_the_backoff() {
+        let dir = tempdir().unwrap();
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, persistent) = seed_coverage_miss_state(dir.path(), &["app.example.test"]);
+        let anchors = [root.anchor()];
+        // A local server that answers the token GET but drops the broker
+        // POST without any response: the client's send fails as a
+        // transport error, before a status line exists.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(0) => break,
+                        Ok(_) => head.push(byte[0]),
+                        Err(_) => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let content_length = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut request_body = vec![0u8; content_length];
+                if content_length > 0 {
+                    stream.read_exact(&mut request_body).ok();
+                }
+                if head.starts_with("GET /kbs-token") {
+                    let body = "{\"token\":\"test-token\"}";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).ok();
+                }
+                // The broker POST gets NO response: the stream is dropped.
+            }
+        });
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, _clock) = fake_wait(
+            dir.path().join("init-acme-cooldown"),
+            start,
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
+
+        // The re-order fails at transport level; provisioning keeps the
+        // retained certificate (the not-expired arm).
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+        drop(handle);
+
+        assert_eq!(
+            marker_deadline(&persistent),
+            Some(start + TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS)),
+            "a transport failure must arm the same 30-minute backoff"
+        );
+    }
+
+    /// T10a (D7): boot with a retained certificate expiring in 10 minutes
+    /// — inside the backoff-plus-one-tick horizon — a coverage miss and a
+    /// non-waitable broker failure write NO marker: this close to expiry
+    /// the arm keeps today's per-tick cadence, so the expired path's
+    /// cadence can never be gated by a marker this certificate armed.
+    /// Sabotage: drop condition (iii) from the arm gate.
+    #[test]
+    fn short_lived_coverage_reissue_failure_arms_no_backoff_at_boot() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // The fake clock sits at 2099-01-01T23:50:00Z while the minted
+        // leaf expires at 2099-01-02T00:00 UTC — 10 minutes of life at
+        // the decision clock (the anchored re-validation uses the real
+        // clock, well inside the leaf's window), inside 30m backoff +
+        // 15m tick.
+        let start = DateTime::from_timestamp(4070994600, 0).unwrap();
+        let (root, chain) = mint_test_chain(&["app.example.test"], |params| {
+            params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2099, 1, 2);
+        });
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let (base, _server) = spawn_scripted_broker(
+            vec![("500 Internal Server Error".to_string(), String::new())],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, clock) = fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert_eq!(*events.lock().unwrap(), vec!["post"]);
+        assert!(clock.sleeps.lock().unwrap().is_empty());
+        assert!(
+            !acme_retry_marker_path(&persistent).exists(),
+            "a certificate inside its last backoff-plus-tick of life must not arm the backoff"
+        );
+    }
+
+    /// T10b (D7): the renewal tick on the same short-lived certificate
+    /// also writes no marker, and once the certificate has expired the
+    /// next tick orders immediately — no persisted deadline was read, the
+    /// expired path's cadence is unchanged. Sabotage: arm without
+    /// condition (iii) — the marker then defers the expired tick.
+    #[test]
+    fn short_lived_coverage_reissue_keeps_expired_tick_cadence() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(4070994600, 0).unwrap();
+        let (root, chain) = mint_test_chain(&["app.example.test"], |params| {
+            params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2099, 1, 2);
+        });
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let retained_key = KeyPair::from_pem(&chain.leaf_key_pem).unwrap();
+        let grown_pem = mint_leaf_for_key(&root.params, &root.key, &retained_key, TEST_HOSTNAMES);
+        let success_body =
+            json!({"certificate_chain_pem": full_chain_pem(&[&grown_pem, &root.cert.pem()])})
+                .to_string();
+        let (base, _server) = spawn_scripted_broker(
+            vec![
+                ("500 Internal Server Error".to_string(), String::new()),
+                ("200 OK".to_string(), success_body),
+            ],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+
+        // Renewal tick (no-wait) while the certificate still lives: the
+        // re-order fails, no marker.
+        let (mut no_wait, _clock) =
+            fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+        no_wait.max_wait_rounds = 0;
+        provision_with_policy(&cfg, &persistent, &anchors, &no_wait).unwrap();
+        assert_eq!(*events.lock().unwrap(), vec!["post"]);
+        assert!(!acme_retry_marker_path(&persistent).exists());
+
+        // Past notAfter the next tick orders immediately: no persisted
+        // deadline defers it.
+        let (mut expired_tick, _clock2) = fake_wait(
+            dir.path().join("init-acme-cooldown"),
+            DateTime::from_timestamp(4070995201, 0).unwrap(),
+            events.clone(),
+        );
+        expired_tick.max_wait_rounds = 0;
+        provision_with_policy(&cfg, &persistent, &anchors, &expired_tick).unwrap();
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["post", "post"],
+            "the expired tick must order immediately"
+        );
+    }
+
+    /// T10c (D7 invariant, arithmetic pin): a marker armed just outside
+    /// the horizon expires a full renewal tick before the certificate
+    /// does — a backoff marker can never still be pending at expiry.
+    #[test]
+    fn armed_backoff_expires_one_tick_before_the_certificate() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // The fake clock sits at 2099-01-01T23:14:58Z; notAfter
+        // (2099-01-02T00:00:00Z) is the horizon (45m) plus 2 seconds
+        // away — the arm fires.
+        let start = DateTime::from_timestamp(4070992498, 0).unwrap();
+        let not_after = DateTime::from_timestamp(4070995200, 0).unwrap();
+        let (root, chain) = mint_test_chain(&["app.example.test"], |params| {
+            params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2099, 1, 2);
+        });
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let (base, _server) = spawn_scripted_broker(
+            vec![("500 Internal Server Error".to_string(), String::new())],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, _clock) =
+            fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        let deadline =
+            marker_deadline(&persistent).expect("the arm fires just outside the horizon");
+        assert_eq!(
+            deadline,
+            start + TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS)
+        );
+        assert!(
+            deadline + TimeDelta::from_std(TLS_RENEWAL_CHECK_INTERVAL).expect("tick fits")
+                < not_after,
+            "the marker must expire a full renewal tick before the certificate: {deadline} + tick vs {not_after}"
+        );
+    }
+
+    /// T11 (D8): a deadline further out than now + backoff already
+    /// persisted for the same request sha is never shortened by the
+    /// backoff write. Constructed through the reachable in-call sequence:
+    /// a waitable rate limit persists D, and the next broker answer is a
+    /// non-waitable failure while D is still in the future (the test's
+    /// sleep seam does not advance the clock). Sabotage: write
+    /// now + backoff unconditionally in the helper.
+    #[test]
+    fn backoff_write_never_shortens_a_persisted_deadline() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let provider_deadline = start + TimeDelta::hours(2);
+        let (root, persistent) = seed_coverage_miss_state(dir.path(), &["app.example.test"]);
+        let anchors = [root.anchor()];
+        let (base, _server) = spawn_scripted_broker(
+            vec![
+                (
+                    "503 Service Unavailable".to_string(),
+                    rate_limited_body(Some(provider_deadline)),
+                ),
+                ("500 Internal Server Error".to_string(), String::new()),
+            ],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        // Boot policy, but the sleep seam does NOT advance the clock, so
+        // the provider deadline is still pending when the terminal arm
+        // runs and D8's max() is exercised.
+        let events_for_sleep = events.clone();
+        let wait = AcmeWait {
+            cooldown_file: dir.path().join("init-acme-cooldown"),
+            now: Box::new(move || start),
+            sleep_until: Box::new(move |_deadline| {
+                events_for_sleep.lock().unwrap().push("sleep".to_string());
+            }),
+            max_wait_rounds: ACME_RETRY_MAX_ROUNDS,
+        };
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert_eq!(*events.lock().unwrap(), vec!["post", "sleep", "post"]);
+        assert_eq!(
+            marker_deadline(&persistent),
+            Some(provider_deadline),
+            "the persisted provider deadline must survive the backoff write"
+        );
+    }
+
+    /// T12 (review 4728909932): a pod restarting in the certificate's last
+    /// backoff-plus-tick window with a pending marker DEFERS — never
+    /// sleeps — and boots on the still-valid retained certificate. The
+    /// defer keys on the coverage arm itself, not on the arm-eligibility.
+    /// Sabotage: key the defer term on the backoff parameter again.
+    #[test]
+    fn sub_horizon_restart_with_pending_marker_defers_instead_of_sleeping() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // 2099-01-01T23:20:00Z: 40 minutes of life left (inside the
+        // 45-minute horizon); a marker armed at 23:00 expires at 23:30.
+        let start = DateTime::from_timestamp(4070992800, 0).unwrap();
+        let marker_deadline_time = DateTime::from_timestamp(4070993400, 0).unwrap();
+        let (root, chain) = mint_test_chain(&["app.example.test"], |params| {
+            params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2099, 1, 2);
+        });
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let hosts: Vec<String> = TEST_HOSTNAMES.iter().map(|h| h.to_string()).collect();
+        let fingerprint = acme_request_fingerprint(
+            &std::fs::read_to_string(key_path(&persistent)).unwrap(),
+            &hosts,
+        );
+        persist_retry_deadline(&persistent, &fingerprint, marker_deadline_time).unwrap();
+        let (base, _server) =
+            spawn_scripted_broker(vec![("200 OK".to_string(), String::new())], events.clone());
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, clock) = fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "no broker POST and no sleep may happen: {:?}",
+            events.lock().unwrap()
+        );
+        assert!(clock.sleeps.lock().unwrap().is_empty());
+        assert_eq!(marker_deadline(&persistent), Some(marker_deadline_time));
+    }
+
+    /// T13 (review 4728909987): a live rate-limit wait inside the call
+    /// advances the clock past the call-site D7 gate's margin — the
+    /// write-time re-check then skips the backoff write, so the marker
+    /// can never outlive the certificate. Sabotage: remove the write-time
+    /// gate (the marker would be written past expiry).
+    #[test]
+    fn in_call_wait_past_the_horizon_skips_the_backoff_write() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // 2099-01-01T23:14:00Z: 46 minutes of life — the call-site gate
+        // passes (46 > 45); the provider deadline waits 30 minutes, so
+        // the failure arm runs at 23:44 with only 16 minutes left.
+        let start = DateTime::from_timestamp(4070992440, 0).unwrap();
+        let provider_deadline = DateTime::from_timestamp(4070994240, 0).unwrap();
+        let (root, chain) = mint_test_chain(&["app.example.test"], |params| {
+            params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2099, 1, 2);
+        });
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let (base, _server) = spawn_scripted_broker(
+            vec![
+                (
+                    "503 Service Unavailable".to_string(),
+                    rate_limited_body(Some(provider_deadline)),
+                ),
+                ("500 Internal Server Error".to_string(), String::new()),
+            ],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        // The standard fake wait ADVANCES the clock through the live
+        // rate-limit wait, exactly as production would.
+        let (wait, _clock) =
+            fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert_eq!(*events.lock().unwrap(), vec!["post", "sleep", "post"]);
+        assert_eq!(
+            marker_deadline(&persistent),
+            Some(provider_deadline),
+            "no backoff may be written past the certificate's horizon: the marker stays the provider's own (expired) deadline, dropped at the next read"
+        );
+    }
+
+    /// T9: a LIVE waitable rate limit answered during a coverage re-issue
+    /// at boot still waits exactly as before this change.
+    #[test]
+    fn live_waitable_rate_limit_during_coverage_reissue_still_waits() {
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let deadline = start + TimeDelta::minutes(40);
+        let (root, persistent) = seed_coverage_miss_state(dir.path(), &["app.example.test"]);
+        let anchors = [root.anchor()];
+        let retained_key =
+            KeyPair::from_pem(&std::fs::read_to_string(key_path(&persistent)).unwrap()).unwrap();
+        let grown_pem = mint_leaf_for_key(&root.params, &root.key, &retained_key, TEST_HOSTNAMES);
+        let grown_chain = full_chain_pem(&[&grown_pem, &root.cert.pem()]);
+        let success_body = json!({"certificate_chain_pem": grown_chain}).to_string();
+        let (base, _server) = spawn_scripted_broker(
+            vec![
+                (
+                    "503 Service Unavailable".to_string(),
+                    rate_limited_body(Some(deadline)),
+                ),
+                ("200 OK".to_string(), success_body),
+            ],
+            events.clone(),
+        );
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let (wait, clock) = fake_wait(dir.path().join("init-acme-cooldown"), start, events.clone());
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        assert_eq!(*clock.sleeps.lock().unwrap(), vec![deadline]);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["post", "sleep", "post"],
+            "the rate-limited answer arrives after the first POST; the wait happens between the two orders"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cert_path(&persistent)).unwrap(),
+            grown_chain
+        );
+    }
+
+    // --- merged from main (cap#428 failed-step tests) ---
+    // --- cap#428: the failing step rides the failed_step sibling field ---
+
+    fn assert_step(error: &anyhow::Error, step: InitFailedStep) {
+        let diagnostic = SafeBootstrapDiagnostic::diagnose(error);
+        assert_eq!(diagnostic.code, SafeDiagnosticCode::EnclavaInitFailed);
+        assert_eq!(diagnostic.step(), Some(step));
+        let rendered = diagnostic.render_json();
+        assert_eq!(
+            rendered,
+            format!(
+                "{{\"error\":\"enclava_init_failed\",\"failed_stage\":null,\"failed_step\":\"{}\",\"retry_after\":null,\"terminal\":true,\"transport_attempts\":null,\"transport_elapsed_ms\":null}}",
+                step.as_str()
+            ),
+            "the rendered contract must carry the step literal and nothing else"
+        );
+    }
+
+    #[test]
+    fn retained_missing_key_failure_reports_decode_step() {
+        let dir = tempdir().unwrap();
+        let cfg = broker_config(dir.path(), TEST_HOSTNAMES);
+        let (root, chain) = mint_test_chain(TEST_HOSTNAMES, |_| {});
+        let anchors = [root.anchor()];
+        let persistent = dir.path().join("persistent");
+        writes::atomic_write(
+            &cert_path(&persistent),
+            full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]).as_bytes(),
+            0o644,
+        )
+        .unwrap();
+        let error = provision_with_trust_anchors(&cfg, &persistent, &anchors).unwrap_err();
+        assert_step(&error, InitFailedStep::TlsDecodeFailed);
+    }
+
+    #[test]
+    fn retained_unparseable_key_reports_decode_step() {
+        let dir = tempdir().unwrap();
+        let cfg = broker_config(dir.path(), TEST_HOSTNAMES);
+        let (root, chain) = mint_test_chain(TEST_HOSTNAMES, |_| {});
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            "not a pem private key",
+        );
+        let error = provision_with_trust_anchors(&cfg, &persistent, &anchors).unwrap_err();
+        assert_step(&error, InitFailedStep::TlsDecodeFailed);
+    }
+
+    #[test]
+    fn retained_unreadable_certificate_reports_decode_step() {
+        if nix::unistd::Uid::effective().is_root() {
+            // Root bypasses file permissions, so the read would succeed.
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let cfg = broker_config(dir.path(), TEST_HOSTNAMES);
+        let (root, chain) = mint_test_chain(TEST_HOSTNAMES, |_| {});
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let cert = cert_path(&persistent);
+        let mut perms = std::fs::metadata(&cert).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&cert, perms).unwrap();
+        let error = provision_with_trust_anchors(&cfg, &persistent, &anchors).unwrap_err();
+        assert_step(&error, InitFailedStep::TlsDecodeFailed);
+    }
+
+    #[test]
+    fn malformed_retained_chain_reports_validate_step() {
+        let dir = tempdir().unwrap();
+        let cfg = broker_config(dir.path(), TEST_HOSTNAMES);
+        let (root, valid_chain) = mint_test_chain(TEST_HOSTNAMES, |_| {});
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            "not a pem certificate",
+            &valid_chain.leaf_key_pem,
+        );
+        let error = provision_with_trust_anchors(&cfg, &persistent, &anchors).unwrap_err();
+        assert_step(&error, InitFailedStep::TlsValidateFailed);
+    }
+
+    #[test]
+    fn untrusted_retained_chain_reports_validate_step() {
+        // The chain is well-formed and key-bound, but issued under an
+        // anchor the config does not trust: not a pure coverage miss, so
+        // the fail-closed branch keeps the original validation error.
+        let dir = tempdir().unwrap();
+        let cfg = broker_config(dir.path(), TEST_HOSTNAMES);
+        let (root, chain) = mint_test_chain(TEST_HOSTNAMES, |_| {});
+        let (other_root, _other_chain) = mint_test_chain(TEST_HOSTNAMES, |_| {});
+        let other_anchors = [other_root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let error = provision_with_trust_anchors(&cfg, &persistent, &other_anchors).unwrap_err();
+        assert_step(&error, InitFailedStep::TlsValidateFailed);
+    }
+
+    #[test]
+    fn key_persistence_write_failure_reports_write_step() {
+        if nix::unistd::Uid::effective().is_root() {
+            return;
+        }
+        // No retained state, so provisioning reaches the order path's key
+        // generation and persistence; the read-only persistent directory
+        // fails the write before any broker request is sent (the config's
+        // broker URL is unreachable and is never contacted).
+        let dir = tempdir().unwrap();
+        let cfg = broker_config(dir.path(), TEST_HOSTNAMES);
+        let persistent = dir.path().join("persistent");
+        std::fs::create_dir_all(&persistent).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&persistent).unwrap().permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(&persistent, perms).unwrap();
+        let (root, _chain) = mint_test_chain(TEST_HOSTNAMES, |_| {});
+        let anchors = [root.anchor()];
+        let error = provision_with_trust_anchors(&cfg, &persistent, &anchors).unwrap_err();
+        assert_step(&error, InitFailedStep::TlsWriteFailed);
+    }
+
+    #[test]
+    fn broker_response_validation_failure_reports_validate_step() {
+        // The response chain is key-matched (issued for the RETAINED key an
+        // expired certificate's renewal carries) but signed under an issuer
+        // the config does not trust: validation fails at the ANCHOR check,
+        // not a key mismatch. The expired retained certificate no longer
+        // serves, so the failed renewal propagates as the provisioning
+        // error instead of staying warn-only.
+        let dir = tempdir().unwrap();
+        let (root, chain) = mint_test_chain(TEST_HOSTNAMES, |params| {
+            params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        });
+        let (other_root, _other_chain) = mint_test_chain(TEST_HOSTNAMES, |_| {});
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let retained_key = KeyPair::from_pem(&chain.leaf_key_pem).unwrap();
+        let unanchored_pem = mint_leaf_for_key(
+            &other_root.params,
+            &other_root.key,
+            &retained_key,
+            TEST_HOSTNAMES,
+        );
+        let body = json!({
+            "certificate_chain_pem":
+                full_chain_pem(&[&unanchored_pem, &other_root.cert.pem()]),
+        })
+        .to_string();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (base, _server) =
+            spawn_scripted_broker(vec![("200 OK".to_string(), body)], events.clone());
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let error = provision_with_trust_anchors(&cfg, &persistent, &anchors).unwrap_err();
+        // The broker POST was observed, so the failure came from the
+        // RESPONSE's anchored validation — not from the retained chain,
+        // whose own (expired) validation arm would produce the same step
+        // without ever contacting the broker.
+        assert_eq!(*events.lock().unwrap(), vec!["post"]);
+        assert_step(&error, InitFailedStep::TlsValidateFailed);
+    }
+
+    #[test]
+    fn broker_body_decode_failure_keeps_acme_code_and_carries_no_step() {
+        let dir = tempdir().unwrap();
+        let (root, _chain) = mint_test_chain(TEST_HOSTNAMES, |_| {});
+        let (base, _server) = spawn_local_broker("200 OK", "200 OK", "not json".to_string());
+        let cfg = broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let persistent = dir.path().join("persistent");
+        let anchors = [root.anchor()];
+        let error = provision_with_trust_anchors(&cfg, &persistent, &anchors).unwrap_err();
+        let diagnostic = SafeBootstrapDiagnostic::diagnose(&error);
+        assert_eq!(
+            diagnostic.code,
+            SafeDiagnosticCode::AcmeCertificateIssuanceFailed
+        );
+        assert_eq!(diagnostic.step(), None);
+        assert!(
+            !diagnostic.render_json().contains("failed_step\":\""),
+            "broker failures carry no step: {}",
+            diagnostic.render_json()
+        );
+    }
+
+    #[test]
+    fn uninstrumented_failure_keeps_step_null() {
+        // A failing site that carries no typed step context — the
+        // deliberately uninstrumented arms — renders failed_step null.
+        let error = anyhow!("a site with no instrumented step");
+        let diagnostic = SafeBootstrapDiagnostic::diagnose(&error);
+        assert_eq!(diagnostic.code, SafeDiagnosticCode::EnclavaInitFailed);
+        assert_eq!(diagnostic.step(), None);
+        assert!(
+            !diagnostic.render_json().contains("failed_step\":\""),
+            "no step literal may appear: {}",
+            diagnostic.render_json()
         );
     }
 }

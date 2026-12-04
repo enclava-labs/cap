@@ -756,19 +756,109 @@ fn tenant_image_pull_secret_applies_to_containers(
 }
 
 fn image_matches_repository_scope(image: &ImageRef, scope: &ImagePullRepositoryScope) -> bool {
-    // Same host, different spelling (`GHCR.IO` vs the canonical `ghcr.io`
-    // stored on the scope). Repository paths stay case-sensitive.
-    if !image.registry().eq_ignore_ascii_case(&scope.registry) {
+    repository_in_pull_scope(image.registry(), image.repository(), scope)
+}
+
+/// Same host, different spelling (`GHCR.IO` vs the canonical `ghcr.io`
+/// stored on the scope). Repository paths stay case-sensitive. An exact
+/// scope matches only that repository; `/*` also matches subrepositories
+/// and never a sibling prefix (`team/app` does not match `team/app-other`).
+fn repository_in_pull_scope(
+    registry: &str,
+    repository: &str,
+    scope: &ImagePullRepositoryScope,
+) -> bool {
+    // A tenant-controlled image can contain `.` or `..` (ImageRef allows
+    // them; the allowlist parser does not). reqwest normalizes those
+    // segments out of the manifest URL, so a string prefix match would
+    // attach credentials for a different repository than the one fetched.
+    // Literal segments only — the same rule the allowlist parser uses.
+    if !enclava_common::registry::repository_path_is_literal(repository) {
         return false;
     }
-    if image.repository() == scope.repository {
+    if !registry.eq_ignore_ascii_case(&scope.registry) {
+        return false;
+    }
+    if repository == scope.repository {
         return true;
     }
     scope.include_subrepositories
-        && image
-            .repository()
+        && repository
             .strip_prefix(&scope.repository)
             .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+/// Platform pull credentials for OCI tag resolution (issue #228).
+///
+/// Fail-closed, and deliberately stricter than pull-secret attachment:
+/// both `GHCR_USERNAME` and `GHCR_TOKEN` must be nonempty, and the image
+/// must match a non-empty `TENANT_IMAGE_PULL_ALLOWED_REPOSITORIES` entry.
+/// An empty, absent, or invalid allowlist yields no credentials — anonymous
+/// resolution — never a universal attach. These credentials authenticate
+/// only `ghcr.io`; any other registry is refused even before the allowlist
+/// is consulted, so a scope typo cannot forward the platform PAT elsewhere.
+pub(crate) fn resolution_pull_credentials(
+    registry: &str,
+    repository: &str,
+) -> Option<(String, String)> {
+    resolution_pull_credentials_from(
+        registry,
+        repository,
+        env_nonempty("GHCR_USERNAME").as_deref(),
+        env_nonempty("GHCR_TOKEN").as_deref(),
+        env_nonempty(TENANT_IMAGE_PULL_ALLOWED_REPOSITORIES_ENV).as_deref(),
+    )
+}
+
+pub(crate) fn resolution_pull_credentials_from(
+    registry: &str,
+    repository: &str,
+    username: Option<&str>,
+    token: Option<&str>,
+    allowed_repositories: Option<&str>,
+) -> Option<(String, String)> {
+    if !registry.eq_ignore_ascii_case("ghcr.io") {
+        return None;
+    }
+    let username = trimmed_nonempty(username)?;
+    let token = trimmed_nonempty(token)?;
+    let Some(raw) = trimmed_nonempty(allowed_repositories) else {
+        tracing::debug!(
+            registry,
+            "platform pull credentials not used for tag resolution: \
+             TENANT_IMAGE_PULL_ALLOWED_REPOSITORIES is empty or unset"
+        );
+        return None;
+    };
+    let Ok(scopes) = parse_image_pull_scopes_strict(&raw) else {
+        tracing::debug!(
+            registry,
+            "platform pull credentials not used for tag resolution: \
+             TENANT_IMAGE_PULL_ALLOWED_REPOSITORIES is unusable"
+        );
+        return None;
+    };
+    if scopes.is_empty()
+        || !scopes
+            .iter()
+            .any(|scope| repository_in_pull_scope(registry, repository, scope))
+    {
+        tracing::debug!(
+            registry,
+            repository,
+            "platform pull credentials not used for tag resolution: repository is outside \
+             TENANT_IMAGE_PULL_ALLOWED_REPOSITORIES"
+        );
+        return None;
+    }
+    Some((username, token))
+}
+
+fn trimmed_nonempty(value: Option<&str>) -> Option<String> {
+    value.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
 }
 
 fn public_internet_egress_excluded_cidrs_from_env() -> Vec<String> {
@@ -5877,6 +5967,10 @@ pub struct ApplyDeploymentManifestsRequest {
     pub sigstore_material: Vec<u8>,
     pub provenance_oci_material: Vec<u8>,
     pub log_encryption: Option<LogEncryptionConfig>,
+    /// Contract v1 (policy-templates#23): the signed descriptor's declared
+    /// pod-level supplemental groups, rendered into the real StatefulSet.
+    /// None for unsigned/legacy renders (platform baseline [0, 6]).
+    pub pod_supplemental_groups: Option<Vec<i64>>,
 }
 
 /// Immutable database-row inputs captured for one queued deployment apply.
@@ -6091,13 +6185,114 @@ pub(crate) fn descriptor_storage_paths(
         .oci_runtime_spec
         .mounts
         .iter()
-        .filter(|mount| {
-            mount.mount_type == "kubernetes-volume-subpath"
-                || mount.source.starts_with("state-mount:")
-        })
+        .filter(|mount| descriptor_storage_bind(mount))
         .map(|mount| mount.destination.clone())
-        .filter(|path| path != "/state")
+        .filter(|path| !storage_destination_is_state_root(path))
         .collect()
+}
+
+/// A storage bind in the signed descriptor: a `kubernetes-volume-subpath`
+/// mount or a `state-mount:`-sourced mount — the destinations the customer
+/// chose for state-volume-backed storage. Shared by the destination-set
+/// computation and the reserved-subtree validation so the two cannot drift.
+fn descriptor_storage_bind(mount: &enclava_common::descriptor::Mount) -> bool {
+    mount.mount_type == "kubernetes-volume-subpath" || mount.source.starts_with("state-mount:")
+}
+
+/// The platform-reserved state subtree carrying the config store (cap#447,
+/// review thread 4729741686). A customer storage destination at or under it
+/// binds a state-volume subdirectory over the store in the workload
+/// namespace — `bind_mount_plan_for_workload` applies app binds to the
+/// workload view only — so stored config keys and files silently stop
+/// arriving at the workload while the proxy's write path stays unaffected.
+/// Validation refuses such destinations instead.
+pub(crate) const RESERVED_CONFIG_STATE_SUBTREE: &str = "/state/.enclava";
+
+/// Lexically normalise a storage destination into its path components:
+/// trailing slashes and `.` components drop out, and `..` resolves against
+/// the preceding component exactly as the kernel resolves the bind target,
+/// so `/data/../state/.enclava/x` is the reserved path it becomes at mount
+/// time, not the literal string it started as.
+fn normalised_path_components(path: &str) -> Vec<String> {
+    let mut components: Vec<String> = Vec::new();
+    for component in path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                components.pop();
+            }
+            component => components.push(component.to_string()),
+        }
+    }
+    components
+}
+
+/// The destination resolves to the state volume root itself — the
+/// platform's own state mount, not an app-data bind. Every spelling of the
+/// root counts (`/state`, `/state/`, `/state/.`, `/data/../state`): the
+/// literal `/state` form already meant "the state volume" and was filtered
+/// out of the app binds, and the alternative spellings would otherwise bind
+/// a state-volume subdirectory OVER the state root in the workload view,
+/// hiding `/state/.enclava` (and everything else on the volume) — the same
+/// shadowing the reserved-subtree guard refuses, reached through the parent.
+/// Absolute paths only: a relative `state` is not a state-root reference.
+fn storage_destination_is_state_root(destination: &str) -> bool {
+    destination.starts_with('/')
+        && normalised_path_components(destination) == normalised_path_components("/state")
+}
+
+/// A state-root ALIAS: a spelling of the state volume root other than the
+/// literal `/state` (`/state/`, `/state/.`, `/data/../state`). The literal
+/// keeps its existing meaning — the platform state mount, dropped from the
+/// app binds, present in every descriptor — but an alias would otherwise
+/// either become a shadowing bind over the state root or sign a render the
+/// API's filtered bind list can never match (the cc_init_data parity check
+/// hashes the bind list), so validation refuses every other spelling with a
+/// targeted message instead.
+fn storage_destination_is_state_root_alias(destination: &str) -> bool {
+    destination != "/state" && storage_destination_is_state_root(destination)
+}
+
+/// Component-wise containment: `destination` is the reserved subtree itself
+/// or a path underneath it. Components are compared, never string prefixes:
+/// `/state/.enclava-x` is a sibling, not a descendant.
+fn storage_destination_under_reserved_subtree(destination: &str) -> bool {
+    let destination = normalised_path_components(destination);
+    let reserved = normalised_path_components(RESERVED_CONFIG_STATE_SUBTREE);
+    destination.len() >= reserved.len() && destination[..reserved.len()] == reserved[..]
+}
+
+/// Descriptor validation (cap#447 review thread 4729741686): storage
+/// destinations may not be at or under [`RESERVED_CONFIG_STATE_SUBTREE`].
+/// Reuses the existing validation carrier — `DeployError::Validation`,
+/// public code `deployment_validation_error` — so the CLI surfaces the
+/// message through its existing `code = body.code.or(body.error)` path
+/// with no new error code. The message names the reserved subtree and the
+/// offending destination; it never carries a stored value.
+pub(crate) fn validate_descriptor_storage_destinations(
+    descriptor: &enclava_common::descriptor::DeploymentDescriptor,
+) -> Result<(), DeployError> {
+    for mount in &descriptor.oci_runtime_spec.mounts {
+        if !descriptor_storage_bind(mount) {
+            continue;
+        }
+        if storage_destination_under_reserved_subtree(&mount.destination) {
+            return Err(DeployError::Validation(format!(
+                "storage destination {} is at or under the platform-reserved {} subtree; \
+                 the workload's view of the config store must stay visible",
+                mount.destination, RESERVED_CONFIG_STATE_SUBTREE
+            )));
+        }
+        if storage_destination_is_state_root_alias(&mount.destination) {
+            return Err(DeployError::Validation(format!(
+                "storage destination {} resolves to the state volume root /state, which \
+                 the platform already mounts in every workload and which carries the \
+                 reserved {} subtree; remove the destination from storage paths",
+                mount.destination, RESERVED_CONFIG_STATE_SUBTREE
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn deserialize_workload_command(command: Option<&str>) -> Option<Vec<String>> {
@@ -6298,6 +6493,7 @@ pub(crate) fn build_confidential_app_from_rows(
         },
         attestation: attestation_config.clone(),
         egress_mode,
+        pod_supplemental_groups: None,
         public_internet_egress_excluded_cidrs: public_internet_egress_excluded_cidrs_from_env(),
         allow_internal_egress: crate::routes::apps::internal_egress_allowlist_enabled()
             && app.egress_allowlist.0.iter().any(|rule| {
@@ -6939,15 +7135,18 @@ pub async fn reapply_tenant_ingress(
     let ledger = crate::deployment_failure_cleanup::load_creation_ledger(pool, app.id).await?;
     let engine =
         ApplyEngine::new(client.clone(), ApplyConfig::default()).with_creation_ledger(ledger);
-    // Domain-only reapply: the pod restart re-opens existing volumes, so the
-    // base rollout budget applies — the fresh-initialization allowance is
-    // reserved for renders that provision a new claim.
-    let rollout_timeout = engine.config().rollout_timeout;
     ensure_statefulset_exists(&engine, &app_spec.namespace, &app_spec.name).await?;
     let generation = MutationGeneration::new(kubernetes_mutation_generation)?;
-    mutation
-        .arm_resource_scope_until_reconciled("kubernetes_namespace")
-        .await?;
+    // No infinite namespace fence here, unlike a real deployment apply.
+    // This domain-only reapply never deletes the namespace and its only
+    // Kubernetes writes are generation-CAS'd and idempotent (the ConfigMap
+    // SSA apply and the rollout-restart annotation patch below), so a
+    // cancelled request leaves desired state applied and the ordinary
+    // finite fence from the lease claim self-heals on the normal
+    // expiry/quarantine clock. Arming `until_reconciled` here — the tool
+    // for precondition-less provider writes and namespace-delete races —
+    // wedged apps forever when the request was cancelled mid-rollout (the
+    // retained-fence reconciler did not cover custom_domain_set).
     let step = apply_namespaced_resource(&engine, &app_spec.namespace, &cm, generation).await;
     complete_creation_step(
         step,
@@ -6964,22 +7163,13 @@ pub async fn reapply_tenant_ingress(
     restart_statefulset_for_ingress(&engine, &app_spec.namespace, &app_spec.name, generation)
         .await?;
 
-    let status = watch_rollout(
-        &engine,
-        &app_spec.namespace,
-        &app_spec.name,
-        rollout_timeout,
-    )
-    .await?;
-    if status.phase != DeployPhase::Running {
-        return Err(enclava_engine::apply::engine::ApplyError::RolloutFailed(
-            status
-                .message
-                .unwrap_or_else(|| format!("tenant ingress rollout ended in {:?}", status.phase)),
-        )
-        .into());
-    }
-
+    // The restart is SCHEDULED, not waited on: the replacement pod becomes
+    // Ready on its own clock — in password mode only after the owner's
+    // unlock — and the verify request must return well inside the hosted
+    // proxy timeout instead of holding the app lease through a rollout
+    // that cannot converge (F-C). The annotation patch above is
+    // generation-pinned, so the restart happens exactly once; convergence
+    // is observed by the app's normal readiness path.
     Ok(())
 }
 
@@ -7121,6 +7311,13 @@ const ROLLOUT_OBSERVATION_SLICE: std::time::Duration = std::time::Duration::from
 /// trip, and probes run on their own bounded dispatch lane
 /// (`MAX_OWNER_WAIT_PROBE_WORKERS` in deployment_jobs.rs), never on a shared
 /// apply-worker slot (#231, #387).
+///
+/// The one-poll property is pinned against `ApplyConfig::default().poll_interval`
+/// only (`extended_owner_wait_probe_slice_covers_a_single_poll`): a runtime
+/// `poll_interval` configured at or below this slice silently degrades a probe
+/// to repeated polls. That shape is deliberately tolerated (the rollout tests
+/// run a 5 ms poll interval under the full slice), so this stays a documented
+/// coupling instead of a debug assertion (#402).
 const EXTENDED_OWNER_WAIT_PROBE_SLICE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A rollout handle returned after Kubernetes accepted the rendered manifests.
@@ -7271,11 +7468,18 @@ fn app_status_label(status: AppStatus) -> &'static str {
 /// carrying this label has had that operation's spec accepted by the API
 /// server — the fact `workload_spec_published_at` records, and the fact a
 /// crash between `apply_statefulset` and the stamp can lose.
-const WORKLOAD_DEPLOYMENT_ID_LABEL: &str = "enclava.dev/deployment-id";
+const WORKLOAD_DEPLOYMENT_ID_LABEL: &str = enclava_engine::manifest::DEPLOYMENT_ID_LABEL;
 
 /// Bound for the publication-recovery GET. Matches the rollout-settling
 /// probe: a hung API server must not hold the deployment lane forever.
 const WORKLOAD_PUBLICATION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Per-pass budget of probed apps for `recover_deleting_workload_publications`.
+/// Every probe counts against it regardless of outcome, so a pass's worst-case
+/// probe time is this budget times [`WORKLOAD_PUBLICATION_PROBE_TIMEOUT`] —
+/// a bounded 40 s today, where the unbounded loop could serialize the whole
+/// signed-policy pass on a fleet of unread namespaces.
+const DELETING_PUBLICATION_PROBE_BUDGET: i64 = 4;
 
 /// How strictly a failed cluster read blocks the caller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -7309,6 +7513,15 @@ pub(crate) struct PublicationRecoveryDeployment {
     /// generation that did it. The deployment-id label is their proof.
     pub provenance_incomplete: bool,
     pub published: bool,
+    /// Whether the deployment's apply reached the StatefulSet step at all
+    /// (`apply_committed_at`, `sts_apply_started_at`, or `observing_since`
+    /// is set). A NEGATIVE witness only: a row that never entered cannot
+    /// have written the live object, so it cannot compete with a recorded
+    /// writer. It never selects a deployment — an entered row is not proof
+    /// of a write (the apply may have failed after entering), so the
+    /// positive direction stays unused and the fail-closed answers do not
+    /// relax.
+    pub entered_statefulset: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -7364,6 +7577,39 @@ fn hashes_disagree(live: &LiveWorkloadPublication, row: &PublicationRecoveryDepl
     }
 }
 
+/// cap destroy-classifier (piece i of the silent-destroy fix): whether the
+/// label row is admissible as the live object's RECORDED writer even when
+/// other signals would stay ambiguous. The triple guard, all three required:
+///
+/// (i) the label row is published — its spec is the recorded writer, so
+///     its own outcome is AlreadyRecorded, never a stamp of new authority;
+/// (ii) the label's manifest hash does not disagree with the live object —
+///     a missing hash on either side counts as not-disagreeing, exactly as
+///     `hashes_disagree` reads today (a label with no recorded hash cannot
+///     be excluded by one, and the live object may legitimately lack the
+///     annotation);
+/// (iii) every OTHER unpublished row of the app never entered the
+///     StatefulSet step — one helper over the full deployments slice, not
+///     just the rows claiming the live generation: a row that never
+///     entered cannot have written, so no unpublished row can compete with
+///     the label, and a row that DID enter keeps the ambiguous answer.
+///
+/// The override fires only where the decision would otherwise answer
+/// Ambiguous; every NotWritten / Stamp / AlreadyRecorded answer and every
+/// hash disagreement is untouched.
+fn label_override_applies(
+    live: &LiveWorkloadPublication,
+    label: &PublicationRecoveryDeployment,
+    deployments: &[PublicationRecoveryDeployment],
+) -> bool {
+    label.published
+        && !hashes_disagree(live, label)
+        && deployments
+            .iter()
+            .filter(|row| row.id != label.id && !row.published)
+            .all(|row| !row.entered_statefulset)
+}
+
 /// Decide which deployment, if any, the live StatefulSet proves was written.
 ///
 /// `apply_committed_at` and `manifest_hash` are stored before
@@ -7386,6 +7632,15 @@ pub(crate) fn decide_workload_publication_recovery(
                 .filter(|row| row.fence_generations.contains(&generation));
             let first = matches.next();
             if matches.next().is_some() {
+                // Two rows claim the live generation. The label row is
+                // still admissible as the recorded writer when the triple
+                // guard holds: the claiming rows are unpublished and never
+                // entered, so neither can be the live object's writer.
+                if let Some(label) = label_owner
+                    && label_override_applies(live, label, deployments)
+                {
+                    return PublicationRecoveryDecision::AlreadyRecorded;
+                }
                 return PublicationRecoveryDecision::Ambiguous;
             }
             first
@@ -7396,12 +7651,26 @@ pub(crate) fn decide_workload_publication_recovery(
     if let Some(label) = label_owner {
         if let Some(generation) = generation_owner {
             if generation.id != label.id {
+                // Label and generation name different deployments. The
+                // named generation's row is unpublished and never entered
+                // (the triple guard), so it cannot be the writer the live
+                // object's label already names: the label's own outcome
+                // stands.
+                if label_override_applies(live, label, deployments) {
+                    return PublicationRecoveryDecision::AlreadyRecorded;
+                }
                 return PublicationRecoveryDecision::Ambiguous;
             }
         } else if let Some(generation) = live.mutation_generation {
             let fenced = label.fence_generations.contains(&generation);
             let historical = label.provenance_incomplete || label.fence_generations.is_empty();
             if !fenced && !historical {
+                // The live generation is not the label's and the label has
+                // fence provenance. The row that claims it cannot have
+                // written (the triple guard), so the label stands.
+                if label_override_applies(live, label, deployments) {
+                    return PublicationRecoveryDecision::AlreadyRecorded;
+                }
                 return PublicationRecoveryDecision::Ambiguous;
             }
         }
@@ -7460,6 +7729,7 @@ impl PublicationRecoveryRow {
             fence_generations: self.namespace_fence_generations.clone().unwrap_or_default(),
             provenance_incomplete: self.namespace_fence_provenance_incomplete,
             published: self.published,
+            entered_statefulset: self.entered_statefulset,
         }
     }
 }
@@ -7688,15 +7958,34 @@ async fn read_live_statefulset(
 /// still depends on `workload_spec_published_at`. A single unread namespace
 /// must not fail the global policy pass.
 ///
-/// Returns whether a stamp was committed. The stamp and the signed-policy
-/// generation bump are one transaction: a recovered selector must not be
-/// published at a generation Trustee already applied.
+/// The pass is bounded: at most [`DELETING_PUBLICATION_PROBE_BUDGET`] apps are
+/// probed per run, newest unstamped deployment first (then app id). A wedged
+/// namespace cannot crowd younger apps out of the budget indefinitely — a
+/// fresh crash-window stamp is always a recent deployment — and an app the
+/// budget left out is retried on a later pass. Apps older than K wedged ones
+/// still wait behind them: rotating those needs persisted probe-attempt
+/// state, which is a follow-up on #402, not this pass.
+///
+/// Planning goes through `plan_unpublished_workload_spec` in
+/// [`PublicationRecoveryMode::BestEffort`] — the same rows loader, bounded
+/// GET and `None` mapping the supersession and admission paths use — so a
+/// stamp another writer lands between the probe and the commit reads as
+/// `AlreadyRecorded` instead of a `Stamp` this pass would re-commit (the
+/// superseded path's guarded UPDATE was a no-op for that id anyway).
+///
+/// The stamp keeps its first-writer-wins gate: each row is written only
+/// while `workload_spec_published_at IS NULL`, and the generation bump fires
+/// only when this pass itself stamped at least one row.
+///
+/// Returns whether this pass stamped at least one deployment. The stamp and
+/// the signed-policy generation bump are one transaction: a recovered
+/// selector must not be published at a generation Trustee already applied.
 pub(crate) async fn recover_deleting_workload_publications(
     pool: &PgPool,
     client: &kube::Client,
 ) -> Result<bool, DeployError> {
-    let apps: Vec<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT app.id, app.namespace, app.name
+    let apps: Vec<(Uuid, String, String, i64)> = sqlx::query_as(
+        "SELECT app.id, app.namespace, app.name, COUNT(*) OVER ()
            FROM apps AS app
           WHERE app.status = 'deleting'
             AND app.workload_teardown_required
@@ -7706,16 +7995,38 @@ pub(crate) async fn recover_deleting_workload_publications(
                   FROM deployments AS deployment
                  WHERE deployment.app_id = app.id
                    AND deployment.workload_spec_published_at IS NULL
-            )",
+            )
+          ORDER BY (
+                SELECT MAX(deployment.created_at)
+                  FROM deployments AS deployment
+                 WHERE deployment.app_id = app.id
+                   AND deployment.workload_spec_published_at IS NULL
+            ) DESC,
+            app.id ASC
+          LIMIT $1",
     )
+    .bind(DELETING_PUBLICATION_PROBE_BUDGET)
     .fetch_all(pool)
     .await?;
+    let probed = apps.len();
+    let candidates: usize = apps.first().map(|row| row.3).unwrap_or(0) as usize;
     let mut pending = Vec::new();
-    for (app_id, namespace, name) in apps {
-        match publication_stamp_candidate(pool, client, app_id, &namespace, &name).await {
+    let mut skipped = 0usize;
+    for (app_id, namespace, name, _) in apps {
+        match plan_unpublished_workload_spec(
+            pool,
+            client,
+            app_id,
+            &namespace,
+            &name,
+            PublicationRecoveryMode::BestEffort,
+        )
+        .await
+        {
             Ok(Some(deployment_id)) => pending.push(deployment_id),
             Ok(None) => {}
             Err(error) => {
+                skipped += 1;
                 tracing::warn!(
                     %app_id,
                     error = %error,
@@ -7724,12 +8035,44 @@ pub(crate) async fn recover_deleting_workload_publications(
             }
         }
     }
-    if pending.is_empty() {
-        return Ok(false);
+    let mut stamped = 0usize;
+    if !pending.is_empty() {
+        let mut tx = pool.begin().await?;
+        stamped = stamp_recovered_publications(&mut tx, &pending).await?;
+        if stamped > 0 {
+            crate::kbs::enqueue_signed_policy_reconciliation(&mut tx)
+                .await
+                .map_err(DeployError::KbsPolicy)?;
+        }
+        tx.commit().await?;
     }
-    let mut tx = pool.begin().await?;
-    let mut stamped = false;
-    for deployment_id in pending {
+    if candidates > probed || skipped > 0 {
+        tracing::info!(
+            candidates,
+            probed,
+            stamped,
+            "bounded deleting workload publication recovery pass"
+        );
+    }
+    Ok(stamped > 0)
+}
+
+/// Stamp the deployment ids a recovery pass planned, in the caller's
+/// transaction, and report how many rows THIS pass stamped.
+///
+/// First-writer-wins: the per-row `IS NULL` gate means an id another writer
+/// (delete admission, the deployment pipeline) already stamped in the
+/// probe→commit window keeps its original stamp and does not count as this
+/// pass's work. `record_workload_spec_published_in_tx`'s COALESCE contract
+/// reports success for such a foreign stamp — right for the authority paths
+/// that hold the deployment lane, wrong for this background pass, whose bump
+/// must not fire a second time for a stamp it did not land.
+async fn stamp_recovered_publications(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    deployment_ids: &[Uuid],
+) -> Result<usize, DeployError> {
+    let mut stamped = 0usize;
+    for deployment_id in deployment_ids {
         let result = sqlx::query(
             "UPDATE deployments
                 SET workload_spec_published_at = clock_timestamp()
@@ -7737,83 +8080,17 @@ pub(crate) async fn recover_deleting_workload_publications(
                 AND workload_spec_published_at IS NULL",
         )
         .bind(deployment_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         if result.rows_affected() == 1 {
-            stamped = true;
+            stamped += 1;
             tracing::info!(
                 %deployment_id,
                 "recovered workload publication from the live StatefulSet"
             );
         }
     }
-    if stamped {
-        crate::kbs::enqueue_signed_policy_reconciliation(&mut tx)
-            .await
-            .map_err(DeployError::KbsPolicy)?;
-    }
-    tx.commit().await?;
     Ok(stamped)
-}
-
-/// The deployment a live StatefulSet proves should be stamped, if any.
-/// Does not write. Best-effort: ambiguous or unreadable evidence is None
-/// so one namespace cannot fail the global pass.
-async fn publication_stamp_candidate(
-    pool: &PgPool,
-    client: &kube::Client,
-    app_id: Uuid,
-    namespace: &str,
-    workload_name: &str,
-) -> Result<Option<Uuid>, DeployError> {
-    let rows = load_publication_recovery_rows(pool, app_id).await?;
-    if rows.iter().all(|row| row.published) {
-        return Ok(None);
-    }
-    let live = match tokio::time::timeout(
-        WORKLOAD_PUBLICATION_PROBE_TIMEOUT,
-        read_live_statefulset(client, namespace, workload_name),
-    )
-    .await
-    {
-        Ok(Ok(Some(sts))) => live_workload_publication(&sts),
-        Ok(Ok(None)) => return Ok(None),
-        Ok(Err(error)) => {
-            tracing::warn!(
-                %app_id,
-                error = %error,
-                "could not read the live StatefulSet to recover workload publication"
-            );
-            return Ok(None);
-        }
-        Err(elapsed) => {
-            tracing::warn!(
-                %app_id,
-                error = %elapsed,
-                "live StatefulSet publication probe timed out"
-            );
-            return Ok(None);
-        }
-    };
-    let deployments: Vec<_> = rows
-        .iter()
-        .map(PublicationRecoveryRow::deployment)
-        .collect();
-    match decide_workload_publication_recovery(&live, &deployments) {
-        PublicationRecoveryDecision::Stamp(deployment_id) => Ok(Some(deployment_id)),
-        PublicationRecoveryDecision::AlreadyRecorded | PublicationRecoveryDecision::NotWritten => {
-            Ok(None)
-        }
-        PublicationRecoveryDecision::Ambiguous => {
-            tracing::warn!(
-                %app_id,
-                ?live.deployment_id,
-                ?live.mutation_generation,
-                "leaving workload publication unstamped after ambiguous live evidence"
-            );
-            Ok(None)
-        }
-    }
 }
 
 /// Stamp attempts for `record_workload_spec_published` before the failure is
@@ -7933,6 +8210,7 @@ pub async fn apply_deployment_manifests(
         sigstore_material,
         provenance_oci_material,
         log_encryption,
+        pod_supplemental_groups,
     } = request;
     let attestation_config = attestation_config.ok_or(DeployError::MissingAttestationConfig)?;
 
@@ -7947,6 +8225,7 @@ pub async fn apply_deployment_manifests(
     )?;
     app_spec.workload_artifact_binding = workload_artifact_binding;
     app_spec.log_encryption = log_encryption;
+    app_spec.pod_supplemental_groups = pod_supplemental_groups;
     if let (Some(workload_artifacts), Some(trustee_policy)) = (
         local_workload_artifacts_json.as_ref(),
         local_trustee_policy_json.as_ref(),

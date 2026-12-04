@@ -7,7 +7,8 @@ use enclava_verifier::{
     report_data_matches, tls_leaf_spki_sha256, verify_amd_certificate_chain, verify_snp_signature,
     verify_vcek_report_binding, verify_workload_artifacts,
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::TryRng;
+use rand::rngs::SysRng;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -71,8 +72,22 @@ pub async fn run(args: DescribeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let (bytes, live_ctx) = if live {
         let origin = normalize_origin(&args.target)?;
         let mut nonce = [0u8; 32];
-        OsRng.fill_bytes(&mut nonce);
-        let (bytes, channel_spki) = fetch_bundle(&origin, &nonce).await?;
+        SysRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|err| format!("os entropy unavailable: {err}"))?;
+        // --describe observes the v1 bundle shape, so it advertises v1
+        // ONLY (devin review, PR #479): a v2 proxy answers v1
+        // byte-identically to a v1-only Accept, keeping describe working
+        // across a proxy upgrade. The v2 guard below stays as defense
+        // against a proxy that answers v2 anyway.
+        let (bytes, media, channel_spki) =
+            fetch_bundle(&origin, &nonce, crate::commands::verify::BundleMedia::V1).await?;
+        if media == crate::commands::verify::BundleMedia::V2 {
+            return Err(
+                "the endpoint answered with a v2 proof bundle against a v1-only request; --describe is v1-only — use `enclava verify` for the v2 path"
+                    .into(),
+            );
+        }
         if let Some(path) = &args.save_bundle {
             tokio::fs::write(path, &bytes).await?;
         }

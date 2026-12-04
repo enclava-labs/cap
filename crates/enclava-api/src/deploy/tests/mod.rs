@@ -523,6 +523,176 @@ fn tenant_image_pull_secret_without_scope_fails_closed() {
     ));
 }
 
+/// Issue #228: tag resolution may use the platform pull credentials only
+/// for a repository the operator explicitly allowed. Empty, absent, or
+/// invalid allowlists, incomplete credentials, other registries, and
+/// out-of-scope repositories all fail closed to anonymous resolution.
+#[test]
+fn tag_resolution_credentials_fail_closed_without_explicit_scope() {
+    let allow = Some("ghcr.io/team/app,ghcr.io/team/nested/*");
+    assert!(
+        resolution_pull_credentials_from("ghcr.io", "team/app", Some("cap-bot"), Some("tok"), None)
+            .is_none()
+    );
+    for raw in [
+        "",
+        "   ",
+        "bogus",
+        "ghcr.io/team/app,bogus",
+        "docker.io/team/app",
+    ] {
+        assert!(
+            resolution_pull_credentials_from(
+                "ghcr.io",
+                "team/app",
+                Some("cap-bot"),
+                Some("tok"),
+                Some(raw),
+            )
+            .is_none(),
+            "allowlist {raw:?} must not yield credentials"
+        );
+    }
+    assert!(
+        resolution_pull_credentials_from("ghcr.io", "team/app", None, Some("tok"), allow).is_none()
+    );
+    assert!(
+        resolution_pull_credentials_from("ghcr.io", "team/app", Some("cap-bot"), None, allow)
+            .is_none()
+    );
+    assert!(
+        resolution_pull_credentials_from("ghcr.io", "team/app", Some("  "), Some("tok"), allow)
+            .is_none()
+    );
+    assert!(
+        resolution_pull_credentials_from("ghcr.io", "team/app", Some("cap-bot"), Some("  "), allow)
+            .is_none()
+    );
+    // GHCR credentials must never be returned for a registry they cannot
+    // authenticate, even when the repository path matches an entry.
+    assert!(
+        resolution_pull_credentials_from(
+            "docker.io",
+            "team/app",
+            Some("cap-bot"),
+            Some("tok"),
+            allow
+        )
+        .is_none()
+    );
+    assert!(
+        resolution_pull_credentials_from(
+            "ghcr.io.attacker.example",
+            "team/app",
+            Some("cap-bot"),
+            Some("tok"),
+            allow,
+        )
+        .is_none()
+    );
+    assert!(
+        resolution_pull_credentials_from(
+            "ghcr.io",
+            "other/app",
+            Some("cap-bot"),
+            Some("tok"),
+            allow
+        )
+        .is_none()
+    );
+    // An exact entry does not widen to subrepositories.
+    assert!(
+        resolution_pull_credentials_from(
+            "ghcr.io",
+            "team/app/child",
+            Some("cap-bot"),
+            Some("tok"),
+            Some("ghcr.io/team/app"),
+        )
+        .is_none()
+    );
+    // A wildcard must not match a sibling prefix.
+    assert!(
+        resolution_pull_credentials_from(
+            "ghcr.io",
+            "team/nested-evil",
+            Some("cap-bot"),
+            Some("tok"),
+            Some("ghcr.io/team/nested/*"),
+        )
+        .is_none()
+    );
+    // Repository paths stay case-sensitive.
+    assert!(
+        resolution_pull_credentials_from(
+            "GHCR.IO",
+            "Org/app",
+            Some("cap-bot"),
+            Some("tok"),
+            Some("ghcr.io/org/app"),
+        )
+        .is_none()
+    );
+    // Dot segments satisfy a string prefix and then normalize to a different
+    // repository once reqwest builds the URL. They must not receive credentials.
+    for repository in [
+        "team/app/../other",
+        "team/app/../../victim/private",
+        "team/nested/../nested-evil",
+        "team/./app",
+        "team//app",
+    ] {
+        assert!(
+            resolution_pull_credentials_from(
+                "ghcr.io",
+                repository,
+                Some("cap-bot"),
+                Some("tok"),
+                Some("ghcr.io/team/app/*,ghcr.io/team/nested/*"),
+            )
+            .is_none(),
+            "{repository} must not yield credentials"
+        );
+    }
+}
+
+/// Issue #228: a matching ghcr.io repository returns the trimmed platform
+/// credentials and nothing else. Wildcard entries include subrepositories;
+/// registry spelling is case-insensitive.
+#[test]
+fn tag_resolution_credentials_attach_only_for_matching_ghcr_repository() {
+    let exact = resolution_pull_credentials_from(
+        "ghcr.io",
+        "team/app",
+        Some(" cap-bot "),
+        Some(" test-token "),
+        Some("ghcr.io/team/app"),
+    )
+    .unwrap();
+    assert_eq!(exact, ("cap-bot".to_string(), "test-token".to_string()));
+
+    let wildcard = resolution_pull_credentials_from(
+        "GHCR.IO",
+        "team/nested/child",
+        Some("cap-bot"),
+        Some("test-token"),
+        Some("ghcr.io/team/nested/*"),
+    )
+    .unwrap();
+    assert_eq!(wildcard.0, "cap-bot");
+    assert_eq!(wildcard.1, "test-token");
+
+    let second = resolution_pull_credentials_from(
+        "ghcr.io",
+        "other/app",
+        Some("cap-bot"),
+        Some("test-token"),
+        Some("ghcr.io/team/app, ghcr.io/other/app"),
+    )
+    .unwrap();
+    assert_eq!(second.1, "test-token");
+}
+
 /// Issue #225: a scope list with invalid entries must not silently
 /// degrade into a different (or missing) scope.
 #[test]
@@ -735,6 +905,7 @@ fn signed_deploy_with_local_artifacts_still_reconciles_global_kbs_policy() {
 
 fn customer_app_descriptor() -> DeploymentDescriptor {
     DeploymentDescriptor {
+        pod_supplemental_groups: None,
             schema_version: "v1".to_string(),
             org_id: uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
             org_slug: "8f346820".to_string(),
@@ -812,6 +983,151 @@ fn customer_app_descriptor() -> DeploymentDescriptor {
         }
 }
 
+/// A descriptor whose only storage bind points at `destination` (subpath
+/// form, like the fixture's /data mount).
+fn descriptor_with_storage_destination(destination: &str) -> DeploymentDescriptor {
+    let mut descriptor = customer_app_descriptor();
+    descriptor.oci_runtime_spec.mounts = vec![
+        Mount {
+            source: "state-mount".to_string(),
+            destination: "/state".to_string(),
+            mount_type: "kubernetes-volume".to_string(),
+            options: vec!["rw".to_string()],
+        },
+        Mount {
+            source: format!("state-mount:{}", destination.trim_start_matches('/')),
+            destination: destination.to_string(),
+            mount_type: "kubernetes-volume-subpath".to_string(),
+            options: vec!["rw".to_string()],
+        },
+    ];
+    descriptor
+}
+
+#[test]
+fn storage_destination_equal_to_reserved_subtree_is_rejected() {
+    let err = validate_descriptor_storage_destinations(&descriptor_with_storage_destination(
+        "/state/.enclava",
+    ))
+    .unwrap_err();
+    assert_eq!(err.public_code(), "deployment_validation_error");
+}
+
+#[test]
+fn storage_destination_one_level_under_reserved_subtree_is_rejected() {
+    assert!(
+        validate_descriptor_storage_destinations(&descriptor_with_storage_destination(
+            "/state/.enclava/x"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn storage_destination_two_levels_under_reserved_subtree_is_rejected() {
+    assert!(
+        validate_descriptor_storage_destinations(&descriptor_with_storage_destination(
+            "/state/.enclava/x/y"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn storage_destination_sibling_prefix_is_accepted() {
+    // Component comparison, not a string prefix: /state/.enclava-x is a
+    // sibling of the reserved subtree, not a descendant.
+    assert_eq!(
+        descriptor_storage_paths(&descriptor_with_storage_destination("/state/.enclava-x")),
+        vec!["/state/.enclava-x".to_string()]
+    );
+    assert!(
+        validate_descriptor_storage_destinations(&descriptor_with_storage_destination(
+            "/state/.enclava-x"
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn storage_destination_trailing_slash_form_is_rejected() {
+    assert!(
+        validate_descriptor_storage_destinations(&descriptor_with_storage_destination(
+            "/state/.enclava/"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn literal_state_destination_is_still_accepted() {
+    // The literal /state keeps its existing meaning (the state volume
+    // itself); the guard must not widen that rejection.
+    let descriptor = descriptor_with_storage_destination("/state");
+    assert!(validate_descriptor_storage_destinations(&descriptor).is_ok());
+    assert_eq!(descriptor_storage_paths(&descriptor), Vec::<String>::new());
+}
+
+#[test]
+fn every_state_root_alias_is_refused_with_a_targeted_error() {
+    // Review threads 4730043913 + 4730156663: `/state/` (and `/state/.`,
+    // and a `..`-route like `/data/../state`) previously escaped the
+    // literal-`/state` filter and became an app bind OVER the state root,
+    // hiding the reserved `/state/.enclava` subtree through its parent —
+    // and, because the CLI signs its raw storage list while the API
+    // filtered the destination out, the cc_init_data parity check would
+    // reject the signed request as a hash mismatch instead. Every alias
+    // spelling is now refused at descriptor validation with a message that
+    // names the state root and the reserved subtree, so a signed request
+    // (including an older artifact) gets the actionable error and never
+    // reaches the hash check. The mount-level filter stays as the backstop:
+    // an alias can never become a bind even if validation is bypassed.
+    for destination in ["/state/", "/state/.", "/state/././", "/data/../state"] {
+        let descriptor = descriptor_with_storage_destination(destination);
+        let err = validate_descriptor_storage_destinations(&descriptor).unwrap_err();
+        assert_eq!(err.public_code(), "deployment_validation_error");
+        let message = err.to_string();
+        assert!(message.contains("/state"), "{destination}: {message}");
+        assert!(message.contains(".enclava"), "{destination}: {message}");
+        assert_eq!(
+            descriptor_storage_paths(&descriptor),
+            Vec::<String>::new(),
+            "no app bind for the state-root alias {destination}"
+        );
+    }
+}
+
+#[test]
+fn ordinary_storage_destination_is_accepted() {
+    let descriptor = descriptor_with_storage_destination("/data");
+    assert!(validate_descriptor_storage_destinations(&descriptor).is_ok());
+    assert_eq!(
+        descriptor_storage_paths(&descriptor),
+        vec!["/data".to_string()]
+    );
+}
+
+#[test]
+fn reserved_subtree_rejection_names_the_subtree_and_never_a_value() {
+    // The message must name the reserved subtree (so the refusal is
+    // actionable) and must never carry a stored value: a sentinel value in
+    // the descriptor's env — the only value-shaped content in scope —
+    // must stay out of the message.
+    let mut descriptor = descriptor_with_storage_destination("/state/.enclava/customer-keys");
+    descriptor.oci_runtime_spec.env = vec![EnvVar {
+        name: "CONFIG".to_string(),
+        value: "sentinel-config-value-9f2a".to_string(),
+    }];
+    let err = validate_descriptor_storage_destinations(&descriptor).unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("/state/.enclava"), "{message}");
+    assert!(message.contains("reserved"), "{message}");
+    assert!(
+        !message.contains("sentinel-config-value-9f2a"),
+        "the rejection must never echo a value: {message}"
+    );
+}
+
 #[test]
 fn signed_descriptor_runtime_fields_match_descriptor_expectations() {
     let descriptor = customer_app_descriptor();
@@ -831,6 +1147,7 @@ fn signed_descriptor_runtime_fields_match_descriptor_expectations() {
 fn descriptor_runtime_overrides_stale_primary_container_fields() {
     let descriptor = customer_app_descriptor();
     let mut app = ConfidentialApp {
+        pod_supplemental_groups: None,
             app_id: descriptor.app_id,
             deployment_id: descriptor.deploy_id,
             name: descriptor.app_name.clone(),
@@ -916,6 +1233,7 @@ fn signed_descriptor_without_subpath_mounts_clears_stale_storage_paths() {
         .mounts
         .retain(|mount| mount.destination == "/state");
     let mut app = ConfidentialApp {
+        pod_supplemental_groups: None,
             app_id: descriptor.app_id,
             deployment_id: descriptor.deploy_id,
             name: descriptor.app_name.clone(),
@@ -1598,6 +1916,21 @@ impl GateCluster {
     /// ordering satisfied), mounting both claims, with configurable
     /// readiness — a still-formatting initializer reports `ready=false`.
     fn with_pod(&mut self, namespace: &str, workload: &str, ready: bool) {
+        // Claims are created at 00:00:00Z; the default pod at 00:01:00Z —
+        // strictly later, the shape the whole-second waiver rule accepts.
+        self.with_pod_created_at(namespace, workload, ready, "2025-01-01T00:01:00Z");
+    }
+
+    /// Ordinal-0 pod at an explicit creation timestamp; pass the claims'
+    /// own second ("2025-01-01T00:00:00Z") to reproduce the normal
+    /// StatefulSet first-deploy flow (claim + pod within one second).
+    fn with_pod_created_at(
+        &mut self,
+        namespace: &str,
+        workload: &str,
+        ready: bool,
+        created_at: &str,
+    ) {
         let pod_name = format!("{workload}-0");
         let state_claim = format!("state-{workload}-0");
         let tls_claim = format!("tls-state-{workload}-0");
@@ -1608,7 +1941,7 @@ impl GateCluster {
                 "metadata": {
                     "name": pod_name,
                     "namespace": namespace,
-                    "creationTimestamp": "2025-01-01T00:01:00Z",
+                    "creationTimestamp": created_at,
                 },
                 "spec": {
                     "containers": [],
@@ -1625,6 +1958,45 @@ impl GateCluster {
                         "status": ready_status,
                     }],
                 },
+        });
+        self.put(
+            format!("/api/v1/namespaces/{namespace}/pods"),
+            200,
+            serde_json::json!({"apiVersion": "v1", "kind": "PodList", "items": [pod]}),
+        );
+    }
+
+    /// Ordinal-0 pod mounting a SUBSET of the claims, to prove the relaxed
+    /// admission requires both volumes.
+    fn with_pod_mounting(
+        &mut self,
+        namespace: &str,
+        workload: &str,
+        ready: bool,
+        claims: &[&str],
+        created_at: &str,
+    ) {
+        let pod_name = format!("{workload}-0");
+        let ready_status = if ready { "True" } else { "False" };
+        let volumes: Vec<serde_json::Value> = claims
+            .iter()
+            .map(|vct| {
+                serde_json::json!({
+                    "name": vct,
+                    "persistentVolumeClaim": {"claimName": format!("{vct}-{workload}-0")},
+                })
+            })
+            .collect();
+        let pod = serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": pod_name,
+                    "namespace": namespace,
+                    "creationTimestamp": created_at,
+                },
+                "spec": {"containers": [], "volumes": volumes},
+                "status": {"conditions": [{"type": "Ready", "status": ready_status}]},
         });
         self.put(
             format!("/api/v1/namespaces/{namespace}/pods"),
@@ -1680,6 +2052,70 @@ fn gate_engine(cluster: GateCluster) -> ApplyEngine {
         cluster.client(),
         enclava_engine::apply::types::ApplyConfig::default(),
     )
+}
+
+#[tokio::test]
+async fn ingress_restart_unproven_when_pod_shares_claims_second() {
+    // The normal StatefulSet first-deploy flow: the controller creates the
+    // ordinal-0 PVCs and then the pod within one whole second (observed on
+    // dev for every fresh app). The strict verdict stays Unproven — the
+    // whole-second rule exists to defend the size-floor waiver against a
+    // pod predating a REPLACED claim — which is exactly the case the
+    // domains route's first-add admission relaxes with
+    // inspect_ready_pod_mounts_all_claims.
+    let mut cluster = GateCluster::deployed("cap-app", "app");
+    cluster.with_pod_created_at("cap-app", "app", true, "2025-01-01T00:00:00Z");
+    let engine = gate_engine(cluster);
+    let verdict = ingress_restart_verdict(&engine, "cap-app", "app")
+        .await
+        .expect("live cluster proof must resolve");
+    assert_eq!(verdict, IngressRestartVerdict::Unproven);
+    assert!(
+        enclava_engine::apply::orchestrator::inspect_ready_pod_mounts_all_claims(
+            &engine, "cap-app", "app"
+        )
+        .await
+        .expect("relaxed admission probe must resolve"),
+        "a same-second Ready pod mounting both claims proves first-boot completed: the first domain verify must be admitted"
+    );
+}
+
+#[tokio::test]
+async fn relaxed_restart_admission_requires_ready_pod_mounting_both_claims() {
+    // Not Ready (first-boot still running): no admission.
+    let mut cluster = GateCluster::deployed("cap-app", "app");
+    cluster.with_pod_created_at("cap-app", "app", false, "2025-01-01T00:00:00Z");
+    let engine = gate_engine(cluster);
+    assert!(
+        !enclava_engine::apply::orchestrator::inspect_ready_pod_mounts_all_claims(
+            &engine, "cap-app", "app"
+        )
+        .await
+        .expect("probe must resolve")
+    );
+
+    // No pod at all: no admission.
+    let engine = gate_engine(GateCluster::deployed("cap-app", "app"));
+    assert!(
+        !enclava_engine::apply::orchestrator::inspect_ready_pod_mounts_all_claims(
+            &engine, "cap-app", "app"
+        )
+        .await
+        .expect("probe must resolve")
+    );
+
+    // Pod mounting only one of the two claims: no admission (the restart
+    // re-opens both volumes).
+    let mut cluster = GateCluster::deployed("cap-app", "app");
+    cluster.with_pod_mounting("cap-app", "app", true, &["state"], "2025-01-01T00:00:00Z");
+    let engine = gate_engine(cluster);
+    assert!(
+        !enclava_engine::apply::orchestrator::inspect_ready_pod_mounts_all_claims(
+            &engine, "cap-app", "app"
+        )
+        .await
+        .expect("probe must resolve")
+    );
 }
 
 #[tokio::test]
@@ -2012,6 +2448,16 @@ struct FakeCluster {
     /// secret after this replica passed its pre-write check.
     raise_rollout_authority_on_secret_get: Option<(i64, i64)>,
     rollout_authority_pool: Option<PgPool>,
+    /// One-shot: the first cluster-scoped Namespace GET raises fleet
+    /// rollout authority before answering. Models a narrowing rollout
+    /// publishing a newer epoch after this replica's pre-probe authority
+    /// check and before the mutation guard accepts the absent-namespace
+    /// skip (#310).
+    raise_rollout_authority_on_namespace_get: Option<(i64, i64)>,
+    /// Secret POSTs observed by the fake, including ones rejected before
+    /// the object is stored (a missing namespace 404s the create). The
+    /// absent-namespace skip must leave this at zero (#310).
+    secret_create_attempts: u32,
     /// When set, cluster-scoped Namespace GET/PATCH echo this mutation
     /// generation so deploy-path tests can pass `apply_namespace`.
     echo_namespace_generation: Option<i64>,
@@ -2197,6 +2643,46 @@ fn reconcile_engine(cluster: Arc<Mutex<FakeCluster>>) -> ApplyEngine {
                         .await
                         .expect("raise rollout authority from the fake");
                     }
+                }
+                // #310: the absence probe is a cluster-scoped Namespace GET.
+                // Raising authority here is the only way a test can publish a
+                // newer epoch after the sweep's pre-probe check and before
+                // the mutation guard re-reads it.
+                let namespace_get = method.as_str() == "GET"
+                    && path
+                        .trim_start_matches('/')
+                        .starts_with("api/v1/namespaces/")
+                    && path
+                        .trim_start_matches("/api/v1/namespaces/")
+                        .trim_end_matches('/')
+                        .find('/')
+                        .is_none();
+                if namespace_get {
+                    let raise = {
+                        let mut state = cluster.lock().unwrap();
+                        state
+                            .raise_rollout_authority_on_namespace_get
+                            .take()
+                            .zip(state.rollout_authority_pool.clone())
+                    };
+                    if let Some(((scope_epoch, credential_epoch), pool)) = raise {
+                        sqlx::query(
+                            "UPDATE tenant_pull_secret_rollout_authority \
+                                 SET max_scope_epoch = GREATEST(max_scope_epoch, $1), \
+                                     max_credential_epoch = GREATEST(max_credential_epoch, $2)",
+                        )
+                        .bind(scope_epoch)
+                        .bind(credential_epoch)
+                        .execute(&pool)
+                        .await
+                        .expect("raise rollout authority from the namespace probe");
+                    }
+                }
+                // Count creates rejected by the missing-namespace short-circuit
+                // too: that arm returns before the POST handler records a
+                // field manager.
+                if method.as_str() == "POST" && path.contains("/secrets") {
+                    cluster.lock().unwrap().secret_create_attempts += 1;
                 }
                 let mut state = cluster.lock().unwrap();
                 let (status, value) =
@@ -3385,6 +3871,202 @@ async fn exhausted_shared_budget_does_not_buy_a_second_window() {
         started.elapsed() < std::time::Duration::from_secs(1),
         "both steps must fall through immediately: the shared budget is one window, not one per step"
     );
+}
+
+/// Process-wide env mutation with restore, including on panic. The sweep
+/// reads pull-secret scope from the environment; a leaked value would
+/// change later tests in the same process.
+struct RestoreProcessEnv {
+    previous: Vec<(&'static str, Option<String>)>,
+}
+
+impl RestoreProcessEnv {
+    fn set(pairs: &[(&'static str, &str)]) -> Self {
+        let previous = pairs
+            .iter()
+            .map(|(key, value)| {
+                let previous = std::env::var(key).ok();
+                unsafe { std::env::set_var(key, value) };
+                (*key, previous)
+            })
+            .collect();
+        Self { previous }
+    }
+}
+
+impl Drop for RestoreProcessEnv {
+    fn drop(&mut self) {
+        for (key, previous) in &self.previous {
+            unsafe {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+async fn insert_deleting_in_scope_app(pool: &PgPool, namespace: &str, image_ref: &str) {
+    let org_id = uuid::Uuid::new_v4();
+    let app_id = uuid::Uuid::new_v4();
+    let suffix = app_id.simple().to_string();
+    sqlx::query("INSERT INTO organizations (id, name, cust_slug) VALUES ($1, $2, $3)")
+        .bind(org_id)
+        .bind(format!("absent-ns-{org_id}"))
+        .bind(&suffix[..8])
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO apps (
+             id, org_id, name, namespace, instance_id, tenant_id,
+             service_account, bootstrap_owner_pubkey_hash,
+             tenant_instance_identity_hash, unlock_mode, domain, tee_domain,
+             status, egress_allowlist, egress_mode, created_at, updated_at
+         ) VALUES (
+             $1, $2, $3, $4, $5, $6, $7, $8, $9, 'password',
+             $10, $11, 'deleting', '[]'::jsonb, 'restricted',
+             clock_timestamp(), clock_timestamp()
+         )",
+    )
+    .bind(app_id)
+    .bind(org_id)
+    .bind(format!("absent-ns-{}", &suffix[..12]))
+    .bind(namespace)
+    .bind(&suffix[..8])
+    .bind(format!("absent-ns-{suffix}"))
+    .bind("cap-absent-ns-sa")
+    .bind("11".repeat(32))
+    .bind("22".repeat(32))
+    .bind(format!("{namespace}.example.test"))
+    .bind(format!("{namespace}.tee.example.test"))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO app_containers (id, app_id, name, image_ref, is_primary)
+         VALUES ($1, $2, 'web', $3, true)",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(app_id)
+    .bind(image_ref)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// #310: the helper tests call `namespace_absent` directly, so deleting the
+/// sweep's skip — or moving it back above the mutation guard — stays green
+/// while an in-scope row whose namespace is already gone wedges admission
+/// (#305). This drives `cleanup_stale_tenant_image_pull_secrets` (the
+/// function that would call `ensure_configured_pull_secret_for_in_scope_accounts`)
+/// against a fake cluster:
+///
+/// - a current replica skips the absent namespace only after the guard
+///   accepts, stays converged, and never POSTs the configured secret;
+/// - an epoch published by the probe itself is caught by the guard's
+///   re-read, so the skip is not accepted and the sweep stays unconverged.
+#[tokio::test]
+async fn sweep_skips_absent_in_scope_namespace_only_after_guard_acceptance() {
+    let _env = RestoreProcessEnv::set(&[
+        ("GHCR_USERNAME", "cap-bot"),
+        ("GHCR_TOKEN", "ghp_platform"),
+        (
+            "TENANT_IMAGE_PULL_ALLOWED_REPOSITORIES",
+            "ghcr.io/enclava-ai/templates/*",
+        ),
+        ("TENANT_IMAGE_PULL_SCOPE_GENERATION", "0"),
+        ("TENANT_IMAGE_PULL_CREDENTIAL_GENERATION", "0"),
+    ]);
+    let image_ref = format!(
+        "ghcr.io/enclava-ai/templates/demo@sha256:{}",
+        "a".repeat(64)
+    );
+    let config = tenant_image_pull_secret_config_from_env().expect("scoped pull-secret config");
+    let image = ImageRef::parse(&image_ref).unwrap();
+    assert!(
+        app_keeps_tenant_image_pull_secret(&config, Some(&vec![image])),
+        "the fixture row must be in scope, or deleting the skip still converges"
+    );
+
+    let isolated_name = "cap310_absent_ns";
+    let (_cleanup, pool) = crate::test_support::isolated_database_test_pool(isolated_name).await;
+    let namespace = "cap310-absent-ns";
+    insert_deleting_in_scope_app(&pool, namespace, &image_ref).await;
+
+    let cluster = Arc::new(Mutex::new(FakeCluster {
+        namespace_missing: true,
+        ..Default::default()
+    }));
+    let engine = reconcile_engine(cluster.clone());
+    let converged = cleanup_stale_tenant_image_pull_secrets(&pool, engine.client())
+        .await
+        .expect("absent-namespace sweep must not error");
+    assert!(
+        converged,
+        "an in-scope row whose namespace is absent must leave the sweep converged"
+    );
+    assert_eq!(
+        cluster.lock().unwrap().secret_create_attempts,
+        0,
+        "the skip must not enter ensure_configured_pull_secret_for_in_scope_accounts"
+    );
+    let fence: i64 = sqlx::query_scalar(
+        "SELECT scope_epoch FROM tenant_pull_secret_scope_fences WHERE namespace = $1",
+    )
+    .bind(namespace)
+    .fetch_one(&pool)
+    .await
+    .expect("the sweep must reach the per-namespace fence before skipping");
+    assert_eq!(
+        fence, 0,
+        "the current replica records its own epoch, then skips"
+    );
+    let leases: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM external_resource_mutation_leases \
+         WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
+    )
+    .bind(namespace)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        leases, 0,
+        "the skip must happen before the missing-lease publish"
+    );
+
+    // Epoch published by the probe, after the pre-probe authority check.
+    // Acceptance is the guard's re-read: a skip placed above the guard would
+    // report this namespace converged.
+    sqlx::query(
+        "UPDATE tenant_pull_secret_rollout_authority \
+         SET max_scope_epoch = 0, max_credential_epoch = 0",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let cluster = Arc::new(Mutex::new(FakeCluster {
+        namespace_missing: true,
+        raise_rollout_authority_on_namespace_get: Some((9, 9)),
+        rollout_authority_pool: Some(pool.clone()),
+        ..Default::default()
+    }));
+    let engine = reconcile_engine(cluster.clone());
+    let converged = cleanup_stale_tenant_image_pull_secrets(&pool, engine.client())
+        .await
+        .expect("guard-deferred absent-namespace sweep must not error");
+    assert!(
+        !converged,
+        "an epoch raised before guard acceptance must defer; the skip is not a bypass"
+    );
+    assert_eq!(
+        cluster.lock().unwrap().secret_create_attempts,
+        0,
+        "a deferred guard must not fall through into secret creation"
+    );
+
+    crate::test_support::drop_isolated_database(isolated_name, pool).await;
 }
 
 /// Self-check blocking finding on #243 ("a delete conflict is treated as
@@ -9537,6 +10219,7 @@ fn publication_row(
     fence: &[i64],
     published: bool,
     provenance_incomplete: bool,
+    entered_statefulset: bool,
 ) -> PublicationRecoveryDeployment {
     PublicationRecoveryDeployment {
         id,
@@ -9544,6 +10227,7 @@ fn publication_row(
         fence_generations: fence.to_vec(),
         provenance_incomplete,
         published,
+        entered_statefulset,
     }
 }
 
@@ -9557,8 +10241,8 @@ fn publication_recovery_stamps_the_live_deployment_id_not_an_entered_apply() {
         manifest_hash: Some("hash-a".to_string()),
     };
     let rows = vec![
-        publication_row(entered_only, &[8], false, false),
-        publication_row(written, &[7], false, false),
+        publication_row(entered_only, &[8], false, false, true),
+        publication_row(written, &[7], false, false, false),
     ];
     assert_eq!(
         decide_workload_publication_recovery(&live, &rows),
@@ -9578,8 +10262,8 @@ fn publication_recovery_does_not_treat_a_planned_hash_as_a_write() {
         manifest_hash: Some("hash-a".to_string()),
     };
     let rows = vec![
-        publication_row(previous, &[4], true, false),
-        publication_row(planned, &[], false, false),
+        publication_row(previous, &[4], true, false, false),
+        publication_row(planned, &[], false, false, false),
     ];
     assert_eq!(
         decide_workload_publication_recovery(&live, &rows),
@@ -9598,7 +10282,7 @@ fn publication_recovery_accepts_a_fenced_generation_when_the_label_was_stripped(
     assert_eq!(
         decide_workload_publication_recovery(
             &live,
-            &[publication_row(written, &[9], false, false)]
+            &[publication_row(written, &[9], false, false, false)]
         ),
         PublicationRecoveryDecision::Stamp(written)
     );
@@ -9612,7 +10296,7 @@ fn publication_recovery_refuses_a_stripped_label_when_the_manifest_hash_disagree
         mutation_generation: Some(9),
         manifest_hash: Some("live-hash".to_string()),
     };
-    let mut row = publication_row(written, &[9], false, false);
+    let mut row = publication_row(written, &[9], false, false, false);
     row.manifest_hash = Some("row-hash".to_string());
     assert_eq!(
         decide_workload_publication_recovery(&live, &[row]),
@@ -9628,7 +10312,7 @@ fn publication_recovery_covers_a_historical_label_without_fence_provenance() {
         mutation_generation: Some(3),
         manifest_hash: None,
     };
-    let mut row = publication_row(historical, &[], false, true);
+    let mut row = publication_row(historical, &[], false, true, false);
     row.manifest_hash = None;
     assert_eq!(
         decide_workload_publication_recovery(&live, &[row]),
@@ -9646,12 +10330,255 @@ fn publication_recovery_refuses_disagreeing_label_and_generation() {
         manifest_hash: Some("hash-a".to_string()),
     };
     let rows = vec![
-        publication_row(labeled, &[4], false, false),
-        publication_row(fenced, &[5], false, false),
+        publication_row(labeled, &[4], false, false, false),
+        publication_row(fenced, &[5], false, false, true),
     ];
     assert_eq!(
         decide_workload_publication_recovery(&live, &rows),
         PublicationRecoveryDecision::Ambiguous
+    );
+}
+
+/// The eleven-shape table for the destroy-classifier override (cap piece i
+/// of the silent-destroy fix): where the label-owner path and the
+/// double-generation-match early return would answer Ambiguous, the label
+/// row's own outcome (AlreadyRecorded) stands when the triple guard holds —
+/// the label is published, its hash does not disagree with the live object,
+/// and every OTHER unpublished row never entered the StatefulSet step (a row
+/// that never entered cannot have written). A competing row that DID enter
+/// keeps the ambiguous answer; every other shape is unchanged.
+#[test]
+fn publication_recovery_eleven_shape_table() {
+    use PublicationRecoveryDecision::*;
+    let label = Uuid::new_v4();
+    let competitor = Uuid::new_v4();
+    let foreign = Uuid::new_v4();
+    let generation_row = Uuid::new_v4();
+    let live = |deployment_id: Option<Uuid>, generation: Option<i64>, hash: Option<&str>| {
+        LiveWorkloadPublication {
+            deployment_id,
+            mutation_generation: generation,
+            manifest_hash: hash.map(str::to_string),
+        }
+    };
+
+    // Shape 1 (unchanged): the happy label path — label published, the live
+    // generation is the label's fence, the hash agrees.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(7), Some("hash-a")),
+            &[publication_row(label, &[7], true, false, false)],
+        ),
+        AlreadyRecorded
+    );
+
+    // Shape 2: two rows claim the live generation (the double-generation
+    // match early return) — the label is published, its hash agrees, and
+    // every other unpublished row never entered: the label's outcome stands.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(7), Some("hash-a")),
+            &[
+                publication_row(label, &[7], true, false, false),
+                publication_row(competitor, &[7], false, false, false),
+                publication_row(generation_row, &[7], false, false, false),
+            ],
+        ),
+        AlreadyRecorded
+    );
+    // Shape 2-prime: a competing claimant ENTERED the StatefulSet step —
+    // it may be the writer, so the answer stays ambiguous.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(7), Some("hash-a")),
+            &[
+                publication_row(label, &[7], true, false, false),
+                publication_row(competitor, &[7], false, false, true),
+            ],
+        ),
+        Ambiguous
+    );
+
+    // Shape 3 (unchanged): the happy label path with an unpublished label —
+    // the stamp is the recovery's own job, no override involved.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(7), Some("hash-a")),
+            &[publication_row(label, &[7], false, false, false)],
+        ),
+        Stamp(label)
+    );
+
+    // Shape 4: label and generation name different deployments — the named
+    // generation's row is unpublished and never entered, so it cannot be
+    // the writer the live object's label already names.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(5), Some("hash-a")),
+            &[
+                publication_row(label, &[4], true, false, false),
+                publication_row(competitor, &[5], false, false, false),
+            ],
+        ),
+        AlreadyRecorded
+    );
+    // Shape 4-prime: the competing generation row ENTERED — ambiguous.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(5), Some("hash-a")),
+            &[
+                publication_row(label, &[4], true, false, false),
+                publication_row(competitor, &[5], false, false, true),
+            ],
+        ),
+        Ambiguous
+    );
+
+    // Shape 4-unpublished (clause (i) is load-bearing): the same mismatch
+    // shape with an UNPUBLISHED label stays ambiguous — an unpublished row
+    // is not the recorded writer, and the override must never turn it into
+    // one.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(5), Some("hash-a")),
+            &[
+                publication_row(label, &[4], false, false, false),
+                publication_row(competitor, &[5], false, false, false),
+            ],
+        ),
+        Ambiguous
+    );
+
+    // Shape 4-hash-disagree (clause (ii) is load-bearing at the override
+    // sites): the same mismatch shape with a hash DISAGREEMENT — the label
+    // is published and the competitor never entered, but the live object's
+    // hash is not the label's, so the label is not the recorded writer of
+    // what is live.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(5), Some("live-hash")),
+            &[
+                publication_row(label, &[4], true, false, false),
+                publication_row(competitor, &[5], false, false, false),
+            ],
+        ),
+        Ambiguous
+    );
+
+    // Shape 5: the label's manifest hash DISAGREES with the live object —
+    // clause (ii) fails, the answer stays ambiguous whatever entered.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(7), Some("live-hash")),
+            &[
+                publication_row(label, &[7], true, false, false),
+                publication_row(competitor, &[], false, false, false),
+            ],
+        ),
+        Ambiguous
+    );
+
+    // Shape 6: the live generation is not the label's fence and the label
+    // has fence provenance (the unfenced-generation site) — no other row
+    // claims it, and every unpublished row never entered: the label stands.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(9), Some("hash-a")),
+            &[
+                publication_row(label, &[7], true, false, false),
+                publication_row(competitor, &[], false, false, false),
+            ],
+        ),
+        AlreadyRecorded
+    );
+    // Shape 6-prime: an unpublished row that ENTERED exists — ambiguous.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(label), Some(9), Some("hash-a")),
+            &[
+                publication_row(label, &[7], true, false, false),
+                publication_row(competitor, &[], false, false, true),
+            ],
+        ),
+        Ambiguous
+    );
+
+    // Shape 7: a FOREIGN label (the live object names a deployment that is
+    // not this app's) plus a generation owner — ambiguous, and no override
+    // applies: there is no label row to admit.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(foreign), Some(7), Some("hash-a")),
+            &[publication_row(generation_row, &[7], true, false, false)],
+        ),
+        Ambiguous
+    );
+
+    // Shape 8: no label at all, no generation owner — NotWritten.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(None, None, Some("hash-a")),
+            &[publication_row(label, &[7], true, false, false)],
+        ),
+        NotWritten
+    );
+
+    // Shape 9: a foreign label with no generation owner — NotWritten.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(Some(foreign), None, Some("hash-a")),
+            &[publication_row(label, &[7], true, false, false)],
+        ),
+        NotWritten
+    );
+
+    // Shape 10 (unchanged): the label was stripped, the generation names
+    // this app's row, the hash agrees — the stamp is the recovery's job.
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(None, Some(9), Some("hash-a")),
+            &[publication_row(generation_row, &[9], false, false, false)],
+        ),
+        Stamp(generation_row)
+    );
+
+    // Shape 11: the label was stripped and the generation row's hash
+    // disagrees — ambiguous (no label to admit).
+    assert_eq!(
+        decide_workload_publication_recovery(
+            &live(None, Some(9), Some("live-hash")),
+            &[publication_row(generation_row, &[9], false, false, false)],
+        ),
+        Ambiguous
+    );
+}
+
+/// The diagnosed fixture itself (diagnosis qitem-cap446-drift-destroy-wedge
+/// -20261203, the dev residue qa446b): the label row is published, the live
+/// object carries generation 2, and the competitor — a redeploy whose CLI
+/// call dropped mid-flight — completed out of band WITHOUT the pod ever
+/// running its spec (unpublished, never entered the StatefulSet step).
+/// Before the override this answered Ambiguous and the destroy 503-wedged
+/// forever; now the label's own outcome stands and the admission proceeds.
+#[test]
+fn publication_recovery_admits_the_diagnosed_destroy_wedge_fixture() {
+    let label =
+        Uuid::parse_str("f1779e4f-0000-4000-8000-000000000000").expect("diagnosed label id");
+    let competitor =
+        Uuid::parse_str("ae6376ce-0000-4000-8000-000000000000").expect("diagnosed competitor id");
+    let mut label_row = publication_row(label, &[1], true, false, false);
+    label_row.manifest_hash = Some("written".to_string());
+    let mut competitor_row = publication_row(competitor, &[2], false, false, false);
+    competitor_row.manifest_hash = None;
+    let live = LiveWorkloadPublication {
+        deployment_id: Some(label),
+        mutation_generation: Some(2),
+        manifest_hash: Some("written".to_string()),
+    };
+    assert_eq!(
+        decide_workload_publication_recovery(&live, &[label_row, competitor_row]),
+        PublicationRecoveryDecision::AlreadyRecorded,
+        "the diagnosed shape must admit the label as the recorded writer"
     );
 }
 
@@ -9672,7 +10599,7 @@ fn live_workload_publication_reads_the_applied_spec_identity() {
         "spec": {
             "template": {
                 "metadata": {
-                    "labels": { "enclava.dev/deployment-id": deployment_id.to_string() }
+                    "labels": { (enclava_engine::manifest::DEPLOYMENT_ID_LABEL): deployment_id.to_string() }
                 }
             }
         }
@@ -9728,7 +10655,7 @@ pub(crate) fn publication_statefulset_client(deployment_id: Uuid, fail: bool) ->
                     "replicas": 1,
                     "template": {
                         "metadata": {
-                            "labels": { "enclava.dev/deployment-id": deployment_id.to_string() }
+                            "labels": { (enclava_engine::manifest::DEPLOYMENT_ID_LABEL): deployment_id.to_string() }
                         }
                     }
                 }
@@ -9863,6 +10790,382 @@ async fn deleting_publication_recovery_bumps_policy_generation_with_the_stamp() 
         .execute(&pool)
         .await
         .expect("delete generation-bump fixture");
+}
+
+/// A routing, counting fake for the deleting-recovery pass tests: every GET
+/// is counted, and the response proves the deployment of the namespace being
+/// probed, matched off the request path like a real kube read. `fail` answers
+/// every probe with a server error instead, so a failing probe still consumes
+/// budget.
+#[allow(clippy::type_complexity)]
+fn counting_publication_recovery_client(
+    routes: Vec<(String, Uuid)>,
+    fail: bool,
+) -> (kube::Client, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::http::{Request, Response};
+    use http_body_util::BodyExt;
+    use kube::client::Body;
+    use std::sync::atomic::Ordering;
+    use tower::service_fn;
+
+    let gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let routes = std::sync::Arc::new(routes);
+    let counter = std::sync::Arc::clone(&gets);
+    let client = kube::Client::new(
+        service_fn(move |request: Request<Body>| {
+            let routes = std::sync::Arc::clone(&routes);
+            let counter = std::sync::Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let path = request.uri().path().to_string();
+                let _ = request.into_body().collect().await;
+                let deployment_id = routes
+                    .iter()
+                    .find(|(namespace, _)| path.contains(&format!("/namespaces/{namespace}/")))
+                    .map(|(_, deployment_id)| *deployment_id);
+                if fail || deployment_id.is_none() {
+                    let status = serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "status": "Failure",
+                        "reason": "ServerTimeout",
+                        "message": "timed out",
+                        "code": 500,
+                    });
+                    return Ok::<_, std::io::Error>(
+                        Response::builder()
+                            .status(500)
+                            .body(Body::from(serde_json::to_vec(&status).unwrap()))
+                            .unwrap(),
+                    );
+                }
+                let sts = serde_json::json!({
+                    "apiVersion": "apps/v1",
+                    "kind": "StatefulSet",
+                    "metadata": {
+                        "name": "queued-app",
+                        "namespace": "cap-queued-app",
+                        "annotations": {
+                            "enclava.dev/cap-provider-mutation-generation": "4",
+                            "enclava.dev/manifest-hash": "written"
+                        }
+                    },
+                    "spec": {
+                        "replicas": 1,
+                        "template": {
+                            "metadata": {
+                                "labels": {
+                                    (enclava_engine::manifest::DEPLOYMENT_ID_LABEL):
+                                        deployment_id.unwrap().to_string()
+                                }
+                            }
+                        }
+                    }
+                });
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::from(serde_json::to_vec(&sts).unwrap()))
+                    .unwrap())
+            }
+        }),
+        "default",
+    );
+    (client, gets)
+}
+
+/// Seed one deleting app with a single unstamped crash-window deployment.
+/// `age_hours` spaces `deployments.created_at` so the pass order is
+/// unambiguous: a bigger age is an older deployment.
+async fn seed_deleting_crash_window(
+    pool: &sqlx::PgPool,
+    age_hours: i64,
+) -> (crate::models::App, Uuid) {
+    let (app, deployment_id, _, _) = crate::deployment_jobs::tests::insert_job_fixture(pool).await;
+    sqlx::query(
+        "UPDATE apps
+            SET status = 'deleting',
+                workload_teardown_required = true,
+                workload_teardown_completed_at = NULL
+          WHERE id = $1",
+    )
+    .bind(app.id)
+    .execute(pool)
+    .await
+    .expect("mark deleting teardown");
+    sqlx::query(
+        "UPDATE deployments
+            SET status = 'failed',
+                apply_committed_at = clock_timestamp(),
+                manifest_hash = 'written',
+                namespace_fence_generations = ARRAY[4]::bigint[],
+                workload_spec_published_at = NULL,
+                created_at = clock_timestamp() - ($2::bigint * interval '1 hour')
+          WHERE id = $1",
+    )
+    .bind(deployment_id)
+    .bind(age_hours)
+    .execute(pool)
+    .await
+    .expect("open the crash window");
+    (app, deployment_id)
+}
+
+#[tokio::test]
+async fn deleting_publication_recovery_probes_a_newest_first_budget_per_pass() {
+    use std::sync::atomic::Ordering;
+
+    let pool = crate::test_support::database_test_pool().await;
+    // K + 1 deleting apps: index 0 is the newest crash window (age 0),
+    // index K the oldest. The budget admits only the K newest.
+    let mut apps = Vec::new();
+    for age_hours in 0..=DELETING_PUBLICATION_PROBE_BUDGET {
+        apps.push(seed_deleting_crash_window(&pool, age_hours).await);
+    }
+    let budget = DELETING_PUBLICATION_PROBE_BUDGET as usize;
+    let routes = apps
+        .iter()
+        .map(|(app, deployment_id)| (app.namespace.clone(), *deployment_id))
+        .collect();
+    let (client, gets) = counting_publication_recovery_client(routes, false);
+    let before: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation");
+
+    let stamped = recover_deleting_workload_publications(&pool, &client)
+        .await
+        .expect("bounded first pass");
+    assert!(stamped, "the first pass must stamp the budget's apps");
+    assert_eq!(
+        gets.load(Ordering::SeqCst),
+        budget,
+        "the pass must stop at the per-pass probe budget"
+    );
+    for (index, (_, deployment_id)) in apps.iter().enumerate() {
+        let published: bool = sqlx::query_scalar(
+            "SELECT workload_spec_published_at IS NOT NULL FROM deployments WHERE id = $1",
+        )
+        .bind(deployment_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read budget stamp");
+        if index < budget {
+            assert!(
+                published,
+                "pass 1 must stamp the {index}-th newest deployment"
+            );
+        } else {
+            assert!(
+                !published,
+                "the oldest app is beyond the budget and must wait for pass 2"
+            );
+        }
+    }
+    let after: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation after pass 1");
+    assert_eq!(
+        after,
+        before + 1,
+        "the bounded pass bumps the policy generation exactly once"
+    );
+
+    // Pass 2: the oldest app is the only candidate left and heals.
+    let stamped_again = recover_deleting_workload_publications(&pool, &client)
+        .await
+        .expect("second pass");
+    assert!(
+        stamped_again,
+        "pass 2 must heal the app left out by the budget"
+    );
+    assert_eq!(
+        gets.load(Ordering::SeqCst),
+        budget + 1,
+        "pass 2 probes only the remaining candidate"
+    );
+    let (_, oldest_id) = apps[budget];
+    let oldest_published: bool = sqlx::query_scalar(
+        "SELECT workload_spec_published_at IS NOT NULL FROM deployments WHERE id = $1",
+    )
+    .bind(oldest_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read oldest stamp");
+    assert!(oldest_published, "pass 2 must stamp the oldest app");
+    let after_second: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation after pass 2");
+    assert_eq!(
+        after_second,
+        before + 2,
+        "pass 2 bumps the policy generation exactly once"
+    );
+
+    for (app, _) in &apps {
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(app.org_id)
+            .execute(&pool)
+            .await
+            .expect("delete budget fixture organization");
+    }
+}
+
+#[tokio::test]
+async fn deleting_publication_recovery_budget_counts_failing_probes() {
+    use std::sync::atomic::Ordering;
+
+    let pool = crate::test_support::database_test_pool().await;
+    let mut apps = Vec::new();
+    for age_hours in 0..=DELETING_PUBLICATION_PROBE_BUDGET {
+        apps.push(seed_deleting_crash_window(&pool, age_hours).await);
+    }
+    let budget = DELETING_PUBLICATION_PROBE_BUDGET as usize;
+    let routes = apps
+        .iter()
+        .map(|(app, deployment_id)| (app.namespace.clone(), *deployment_id))
+        .collect();
+    // Every probe fails: a failed GET still consumes budget, and none of
+    // the failures may fail the global pass (BestEffort).
+    let (client, gets) = counting_publication_recovery_client(routes, true);
+    let before: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation");
+
+    let stamped = recover_deleting_workload_publications(&pool, &client)
+        .await
+        .expect("bounded failing pass");
+    assert!(!stamped, "failed probes must not stamp anything");
+    assert_eq!(
+        gets.load(Ordering::SeqCst),
+        budget,
+        "failed probes must consume the per-pass budget"
+    );
+    for (_, deployment_id) in &apps {
+        let published: bool = sqlx::query_scalar(
+            "SELECT workload_spec_published_at IS NOT NULL FROM deployments WHERE id = $1",
+        )
+        .bind(deployment_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read failed-probe stamp");
+        assert!(!published, "no stamp may land from a failed probe");
+    }
+    let after: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation after failed probes");
+    assert_eq!(
+        after, before,
+        "failed probes must not bump the policy generation"
+    );
+
+    for (app, _) in &apps {
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(app.org_id)
+            .execute(&pool)
+            .await
+            .expect("delete failed-probe fixture organization");
+    }
+}
+
+#[tokio::test]
+async fn stamp_recovered_publications_keeps_a_foreign_stamp_and_reports_only_its_own() {
+    let pool = crate::test_support::database_test_pool().await;
+    let (app, unstamped_id, _, _) = crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    let (foreign_app, foreign_id, _, _) =
+        crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    // Simulate the probe→commit window: a foreign writer (delete admission,
+    // the deployment pipeline) stamped one of the ids the pass planned,
+    // out-of-band, at a distinguishably earlier timestamp.
+    sqlx::query(
+        "UPDATE deployments
+            SET workload_spec_published_at = clock_timestamp() - interval '1 hour'
+          WHERE id = $1",
+    )
+    .bind(foreign_id)
+    .execute(&pool)
+    .await
+    .expect("stamp the foreign id out-of-band");
+    let foreign_stamp: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT workload_spec_published_at FROM deployments WHERE id = $1")
+            .bind(foreign_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the foreign stamp");
+    let before: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation");
+
+    // The reconciler's commit shape: one transaction, stamp, bump only when
+    // the pass itself stamped.
+    let mut tx = pool.begin().await.expect("begin stamp transaction");
+    let stamped = stamp_recovered_publications(&mut tx, &[unstamped_id, foreign_id])
+        .await
+        .expect("stamp the planned ids");
+    assert_eq!(
+        stamped, 1,
+        "the gate must report only the row this pass stamped"
+    );
+    assert!(stamped > 0, "the helper reports a stamp landed");
+    if stamped > 0 {
+        crate::kbs::enqueue_signed_policy_reconciliation(&mut tx)
+            .await
+            .expect("enqueue reconciliation as the reconciler does");
+    }
+    tx.commit().await.expect("commit the stamp transaction");
+
+    let kept: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT workload_spec_published_at FROM deployments WHERE id = $1")
+            .bind(foreign_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the kept foreign stamp");
+    assert_eq!(
+        kept, foreign_stamp,
+        "the pre-stamped id must keep its original stamp"
+    );
+    let own_stamp: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT workload_spec_published_at FROM deployments WHERE id = $1")
+            .bind(unstamped_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read this pass's stamp");
+    assert!(own_stamp.is_some(), "the unstamped id must be stamped");
+    let after: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM kbs_signed_policy_reconciliation WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read policy generation after the stamp");
+    assert_eq!(
+        after,
+        before + 1,
+        "exactly one generation bump for the pass's own stamp"
+    );
+
+    for org_id in [app.org_id, foreign_app.org_id] {
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .execute(&pool)
+            .await
+            .expect("delete stamp-gate fixture organization");
+    }
 }
 
 #[tokio::test]
