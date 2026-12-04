@@ -437,13 +437,43 @@ pub async fn claim(args: ClaimArgs) -> Result<(), Box<dyn std::error::Error>> {
     let (_attestation, tee) = tee.attest_receipt_key().await?;
     require_org_signed_launch(&tee, &deployments, high_water.as_ref())?;
 
+    claim_over_launch_bound_tee(
+        &tee,
+        &paths,
+        &me.active_org.name,
+        org_id,
+        &app_name,
+        args.password_file.as_deref(),
+    )
+    .await
+}
+
+/// Post-binding half of [`claim`]: the challenge / claim / lost-response
+/// re-export / persist flow, over a TEE client whose launch identity has
+/// already been bound to an org-signed deployment.
+///
+/// PRECONDITION: the caller ran [`require_org_signed_launch`] on this exact
+/// client (org binding -> endpoint -> org-signed deployments ->
+/// `attest_receipt_key` -> the launch binding). The only production caller is
+/// [`claim`]; tests pin the identity with the debug-only
+/// [`TeeClient::with_verified_launch_identity_for_tests`] and call this
+/// directly, because the development-JSON attestation path yields no
+/// verified launch identity by design.
+pub(crate) async fn claim_over_launch_bound_tee(
+    tee: &TeeClient,
+    paths: &enclava_cli::config::CliPaths,
+    org_name: &str,
+    org_id: Uuid,
+    app_name: &str,
+    password_file: Option<&std::path::Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
     println!("Claiming ownership of {app_name}...");
 
     let challenge = tee.bootstrap_challenge().await?;
     println!("Challenge received (expires in {}s)", challenge.ttl_seconds);
 
     let private_key_bytes =
-        load_or_derive_bootstrap_private_key(&paths, &me.active_org.name, org_id, &app_name)?;
+        load_or_derive_bootstrap_private_key(paths, org_name, org_id, app_name)?;
 
     let signing_key = SigningKey::from_bytes(&private_key_bytes);
     let verifying_key = signing_key.verifying_key();
@@ -459,7 +489,7 @@ pub async fn claim(args: ClaimArgs) -> Result<(), Box<dyn std::error::Error>> {
     let signature = URL_SAFE_NO_PAD.encode(signature_bytes.to_bytes());
 
     let password = secret_from_file_or_prompt(
-        args.password_file.as_deref(),
+        password_file,
         "password",
         "Set unlock password",
         Some(("Confirm password", "Passwords don't match")),
@@ -477,7 +507,7 @@ pub async fn claim(args: ClaimArgs) -> Result<(), Box<dyn std::error::Error>> {
             // rollback, never print secrets: re-obtain the SAME mnemonic over the
             // attested re-export, and halt with the incomplete-backup error if
             // that cannot complete either.
-            let mnemonic = match reexport_recovery_mnemonic(&tee, &signing_key, &password).await {
+            let mnemonic = match reexport_recovery_mnemonic(tee, &signing_key, &password).await {
                 Ok(mnemonic) => mnemonic,
                 Err(reexport_error) => {
                     return Err(ownership_committed_recovery_backup_incomplete(format!(
@@ -491,7 +521,7 @@ pub async fn claim(args: ClaimArgs) -> Result<(), Box<dyn std::error::Error>> {
                 "The claim response was lost after the TEE committed ownership; the one-time \
                  recovery mnemonic was re-exported over the attested ownership channel."
             );
-            store_recovery_mnemonic_after_claim(&paths, &me.active_org.name, &app_name, &mnemonic)?;
+            store_recovery_mnemonic_after_claim(paths, org_name, app_name, &mnemonic)?;
             return Ok(());
         }
         Err(err) => return Err(err.into()),
@@ -504,7 +534,7 @@ pub async fn claim(args: ClaimArgs) -> Result<(), Box<dyn std::error::Error>> {
     // ownership-committed/incomplete-backup error and halts.
     let mnemonic = match result.mnemonic {
         Some(mnemonic) => mnemonic,
-        None => match reexport_recovery_mnemonic(&tee, &signing_key, &password).await {
+        None => match reexport_recovery_mnemonic(tee, &signing_key, &password).await {
             Ok(mnemonic) => mnemonic,
             Err(reexport_error) => {
                 return Err(ownership_committed_recovery_backup_incomplete(format!(
@@ -514,7 +544,7 @@ pub async fn claim(args: ClaimArgs) -> Result<(), Box<dyn std::error::Error>> {
             }
         },
     };
-    store_recovery_mnemonic_after_claim(&paths, &me.active_org.name, &app_name, &mnemonic)?;
+    store_recovery_mnemonic_after_claim(paths, org_name, app_name, &mnemonic)?;
     Ok(())
 }
 
@@ -542,18 +572,59 @@ pub async fn export_mnemonic(args: ExportMnemonicArgs) -> Result<(), Box<dyn std
         args.password_file.is_some(),
     )?;
 
+    // The same binding prelude as claim: the org this machine deployed the
+    // app under must agree with the org `/users/me` reports (cap#465 gap 1),
+    // and the attested TEE must run a deployment the organization signed
+    // before the unlock password is read or sent. On the development-JSON
+    // attestation path this refuses, exactly as it does for claims.
+    let org_id = Uuid::parse_str(&me.active_org.id)?;
+    let high_water =
+        crate::commands::deploy_binding::enforce_org_binding(&paths, &app_name, &org_id)
+            .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
     let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
+    let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
     let tee =
         TeeClient::new_for_ownership_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
+    require_org_signed_launch(&tee, &deployments, high_water.as_ref())?;
 
-    let org_id = Uuid::parse_str(&me.active_org.id)?;
+    export_mnemonic_over_launch_bound_tee(
+        &tee,
+        &paths,
+        &me.active_org.name,
+        org_id,
+        &app_name,
+        args.password_file.as_deref(),
+    )
+    .await
+}
+
+/// Post-binding half of [`export_mnemonic`]: the re-export and persist flow,
+/// over a TEE client whose launch identity has already been bound to an
+/// org-signed deployment.
+///
+/// PRECONDITION: the caller ran [`require_org_signed_launch`] on this exact
+/// client (org binding -> endpoint -> org-signed deployments ->
+/// `attest_receipt_key` -> the launch binding). The only production caller is
+/// [`export_mnemonic`]; tests pin the identity with the debug-only
+/// [`TeeClient::with_verified_launch_identity_for_tests`] and call this
+/// directly, because the development-JSON attestation path yields no
+/// verified launch identity by design.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn export_mnemonic_over_launch_bound_tee(
+    tee: &TeeClient,
+    paths: &enclava_cli::config::CliPaths,
+    org_name: &str,
+    org_id: Uuid,
+    app_name: &str,
+    password_file: Option<&std::path::Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let private_key_bytes =
-        load_or_derive_bootstrap_private_key(&paths, &me.active_org.name, org_id, &app_name)?;
+        load_or_derive_bootstrap_private_key(paths, org_name, org_id, app_name)?;
     let signing_key = SigningKey::from_bytes(&private_key_bytes);
 
     let password = secret_from_file_or_prompt(
-        args.password_file.as_deref(),
+        password_file,
         "password",
         "Unlock password",
         None,
@@ -563,8 +634,8 @@ pub async fn export_mnemonic(args: ExportMnemonicArgs) -> Result<(), Box<dyn std
     println!(
         "Re-exporting the recovery mnemonic for {app_name} over the attested ownership channel..."
     );
-    let mnemonic = reexport_recovery_mnemonic(&tee, &signing_key, &password).await?;
-    store_recovery_mnemonic_after_claim(&paths, &me.active_org.name, &app_name, &mnemonic)?;
+    let mnemonic = reexport_recovery_mnemonic(tee, &signing_key, &password).await?;
+    store_recovery_mnemonic_after_claim(paths, org_name, app_name, &mnemonic)?;
     Ok(())
 }
 

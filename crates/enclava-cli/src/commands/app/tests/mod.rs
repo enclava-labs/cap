@@ -5222,8 +5222,7 @@ fn reexport_signed_deployment(
             expected_kbs_policy_hash: [0x99; 32],
         },
     );
-    let envelope =
-        enclava_cli::descriptor::sign(owner, descriptor, "fixture-key".to_string());
+    let envelope = enclava_cli::descriptor::sign(owner, descriptor, "fixture-key".to_string());
     (
         serde_json::to_value(&envelope.descriptor).unwrap(),
         hex::encode(envelope.signature.to_bytes()),
@@ -5239,6 +5238,26 @@ fn reexport_oci_runtime_spec() -> enclava_cli::descriptor::OciRuntimeSpec {
         "resources": {}
     }))
     .expect("oci runtime spec fixture")
+}
+
+/// The launch-bound TEE client the post-binding tests use: built exactly as
+/// the commands build it - attest against the stub TLS server, which yields
+/// the SPKI-pinned client - then pin the debug-only launch identity the
+/// development-JSON attestation path cannot provide (it yields none by
+/// design; the production prelude refuses there).
+#[cfg(unix)]
+async fn reexport_launch_bound_tee_client(
+    tee_address: std::net::SocketAddr,
+) -> enclava_cli::tee_client::TeeClient {
+    let tee = enclava_cli::tee_client::TeeClient::new_for_ownership_with_resolve_ip(
+        &format!("https://localhost:{}", tee_address.port()),
+        Some("127.0.0.1".parse().expect("stub resolve ip")),
+    );
+    let (_attestation, tee) = tee
+        .attest_receipt_key()
+        .await
+        .expect("attest the stub TEE (SPKI-pinned client)");
+    tee.with_verified_launch_identity_for_tests([0x22; 32], [0x11; 48])
 }
 
 /// Parse the recorded request body of the one re-export POST and prove the
@@ -5284,6 +5303,99 @@ fn assert_valid_reexport_proof(recorded: &[String]) {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn export_mnemonic_refuses_on_an_unbound_development_json_tee() {
+    // The export command's twin of main's claim refusal test: on the
+    // development-JSON attestation path there is no verified launch
+    // identity, so the binding prelude must refuse BEFORE the unlock
+    // password is read or sent - the stub records only the attestation
+    // reads, never a purpose-tagged export challenge or a mnemonic POST.
+    let tee_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tee_address =
+        spawn_local_tls_server(tee_requests.clone(), reexport_tee_stub(500, 200)).await;
+    let (reexport_org, reexport_owner) = reexport_org_fixture();
+    let relayed = reexport_relayed_keyring(reexport_org, &reexport_owner);
+    let (descriptor_payload, descriptor_signature) =
+        reexport_signed_deployment(reexport_org, &reexport_owner);
+    let reexport_signed = serde_json::json!({
+        "descriptor_payload": descriptor_payload,
+        "descriptor_signature": descriptor_signature,
+    });
+    let api_address = spawn_json_api_stub(
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        reexport_api_stub(
+            format!("https://localhost:{}", tee_address.port()),
+            relayed,
+            reexport_signed,
+        ),
+    )
+    .await;
+
+    let env = pinned_tee_env(&format!("http://{api_address}"));
+    let paths = env.paths();
+    enclava_cli::keyring::store_trusted_owner(&reexport_org, &reexport_owner.public)
+        .expect("org owner trust fixture");
+    enclava_cli::config::save_bootstrap_key(&paths, "test-org", "shell", &hex::encode([7u8; 32]))
+        .expect("bootstrap key fixture");
+    let password_file = paths.keys_dir.join("claim-password.txt");
+    std::fs::write(&password_file, "storage-password\n").unwrap();
+
+    let error = crate::commands::ownership::export_mnemonic(
+        crate::commands::ownership::ExportMnemonicArgs {
+            app: Some("shell".to_string()),
+            password_file: Some(password_file),
+        },
+    )
+    .await
+    .expect_err("the export must refuse on an unbound TEE");
+    let message = error.to_string();
+    assert!(
+        message.contains("TEE launch binding refused"),
+        "the refusal must carry main's binding wording: {message}"
+    );
+    assert!(
+        message.contains(
+            "TEE launch identity does not match any deployment signed by your organization"
+        ),
+        "the refusal must be the launch-identity refusal: {message}"
+    );
+    assert!(
+        message.contains("Nothing was sent to the TEE."),
+        "the refusal must state nothing was sent: {message}"
+    );
+    assert!(
+        !message.contains("storage-password"),
+        "the refusal must not leak the unlock password"
+    );
+
+    let recorded = tee_requests.lock().unwrap().clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|request| request.starts_with("GET /.well-known/confidential/attestation")),
+        "the prelude attests the TEE first: {recorded:?}"
+    );
+    assert!(
+        !recorded.iter().any(
+            |request| request.starts_with("POST /.well-known/confidential/bootstrap/challenge")
+        ),
+        "no challenge may be minted on an unbound TEE: {recorded:?}"
+    );
+    assert!(
+        !recorded
+            .iter()
+            .any(|request| request.starts_with("POST /.well-known/confidential/bootstrap/mnemonic")),
+        "the mnemonic endpoint must never be reached on an unbound TEE: {recorded:?}"
+    );
+    assert!(
+        enclava_cli::keys::load_app_mnemonic(&paths, "test-org", "shell")
+            .unwrap()
+            .is_none(),
+        "nothing may be persisted under the refusal"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn claim_recovers_a_lost_response_via_the_attested_mnemonic_reexport() {
     // A claim response lost after the TEE committed ownership (transport cut)
     // must recover the one-time mnemonic through the attested re-export and
@@ -5318,12 +5430,18 @@ async fn claim_recovers_a_lost_response_via_the_attested_mnemonic_reexport() {
     let password_file = paths.keys_dir.join("claim-password.txt");
     std::fs::write(&password_file, "storage-password\n").unwrap();
 
-    crate::commands::ownership::claim(crate::commands::ownership::ClaimArgs {
-        app: Some("shell".to_string()),
-        password_file: Some(password_file),
-        store_mnemonic: false,
-        no_store_mnemonic: false,
-    })
+    // The post-binding half is this test's subject: build the client exactly
+    // as the command does (attest against the stub, SPKI-pinned) and pin the
+    // debug-only launch identity the development-JSON path cannot provide.
+    let tee = reexport_launch_bound_tee_client(tee_address).await;
+    crate::commands::ownership::claim_over_launch_bound_tee(
+        &tee,
+        &paths,
+        "test-org",
+        reexport_org,
+        "shell",
+        Some(&password_file),
+    )
     .await
     .expect("a lost claim response must be recovered through the attested re-export");
 
@@ -5390,12 +5508,15 @@ async fn claim_loss_without_a_reexport_surface_halts_with_the_incomplete_backup_
     let password_file = paths.keys_dir.join("claim-password.txt");
     std::fs::write(&password_file, "storage-password\n").unwrap();
 
-    let error = crate::commands::ownership::claim(crate::commands::ownership::ClaimArgs {
-        app: Some("shell".to_string()),
-        password_file: Some(password_file),
-        store_mnemonic: false,
-        no_store_mnemonic: false,
-    })
+    let tee = reexport_launch_bound_tee_client(tee_address).await;
+    let error = crate::commands::ownership::claim_over_launch_bound_tee(
+        &tee,
+        &paths,
+        "test-org",
+        reexport_org,
+        "shell",
+        Some(&password_file),
+    )
     .await
     .expect_err("without a re-export surface the incomplete-backup halt must remain")
     .to_string();
@@ -5467,10 +5588,15 @@ async fn export_mnemonic_command_reexports_over_the_attested_channel_and_persist
     let password_file = paths.keys_dir.join("claim-password.txt");
     std::fs::write(&password_file, "storage-password\n").unwrap();
 
-    crate::commands::ownership::export_mnemonic(crate::commands::ownership::ExportMnemonicArgs {
-        app: Some("shell".to_string()),
-        password_file: Some(password_file),
-    })
+    let tee = reexport_launch_bound_tee_client(tee_address).await;
+    crate::commands::ownership::export_mnemonic_over_launch_bound_tee(
+        &tee,
+        &paths,
+        "test-org",
+        reexport_org,
+        "shell",
+        Some(&password_file),
+    )
     .await
     .expect("the standalone re-export must complete");
 
