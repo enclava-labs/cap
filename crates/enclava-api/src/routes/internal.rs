@@ -2155,6 +2155,16 @@ async fn complete_app_delete_result(
             if let Some(reason) = body.get("reason") {
                 deferred_body["reason"] = reason.clone();
             }
+            // piece i-b: the direct delete refusal answers a 5xx with a
+            // machine-readable `code` beside the sentence (the PaaS
+            // sanitizer forwards code-shaped tokens and collapses free
+            // text), but the deferral dropped it, so a hosted caller never
+            // saw the code half of the refusal. Copy it when the original
+            // body carries a STRING code (never fabricated, never retyped);
+            // a body without one defers byte-identically to before.
+            if let Some(code) = body.get("code").and_then(serde_json::Value::as_str) {
+                deferred_body["code"] = serde_json::json!(code);
+            }
             return Err((deferred_status, Json(deferred_body)));
         }
     }
