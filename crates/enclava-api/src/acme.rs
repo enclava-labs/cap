@@ -608,7 +608,7 @@ async fn issue_dns01_certificate_attempt(
     // the first TXT record is created -- a later create, the propagation
     // wait, set_ready, poll_ready, finalize, or poll_certificate -- runs
     // the same cleanup over the records created so far, as does success.
-    let mut challenges = ChallengeCleanup::arm(http_client.clone(), dns_config.clone());
+    let challenges = ChallengeCleanup::arm(http_client.clone(), dns_config.clone());
     let outcome = async {
         {
             let mut authorizations = order.authorizations();
