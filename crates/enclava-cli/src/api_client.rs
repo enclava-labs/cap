@@ -248,10 +248,12 @@ impl ApiClient {
     // --- Apps ---
 
     pub async fn create_app(&self, req: &CreateAppRequest) -> Result<AppResponse, ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("create-app");
         let resp = self
             .http
             .post(self.url("/apps"))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(req)
             .send()
             .await?;
@@ -333,10 +335,12 @@ impl ApiClient {
         app_name: &str,
         req: &SignerRotationTokenRequest,
     ) -> Result<SignerRotationTokenResponse, ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("rotation-token");
         let resp = self
             .http
             .post(self.url(&format!("/apps/{app_name}/signer/rotation-token")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(req)
             .send()
             .await?;
@@ -353,11 +357,16 @@ impl ApiClient {
         name: &str,
         abandon_teardown: bool,
     ) -> Result<(), ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("delete-app");
         let mut request = self.http.delete(self.url(&format!("/apps/{name}")));
         if abandon_teardown {
             request = request.json(&serde_json::json!({ "abandon_teardown": true }));
         }
-        let resp = request.headers(self.auth_headers()?).send().await?;
+        let resp = request
+            .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
+            .send()
+            .await?;
         self.check_response(resp).await?;
         Ok(())
     }
@@ -377,11 +386,16 @@ impl ApiClient {
         // expires, then return the (possibly still-unsettled) response for
         // the command layer to handle.
         let deadline = std::time::Instant::now() + DEPLOY_SETTLE_RETRY_WINDOW;
+        // One key per deploy invocation: every settle-replay POST in the
+        // loop below reuses it, so a checkpointed CAP deferral is reclaimed
+        // under the same lease instead of a fresh one per replay.
+        let idempotency_key = hosted_mutation_idempotency_key("deploy");
         loop {
             let resp = self
                 .http
                 .post(self.url(&format!("/apps/{app_name}/deploy")))
                 .headers(self.auth_headers()?)
+                .header("Idempotency-Key", &idempotency_key)
                 .json(req)
                 .send()
                 .await?;
@@ -421,10 +435,12 @@ impl ApiClient {
         app_name: &str,
         req: &RollbackRequest,
     ) -> Result<RollbackResponse, ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("rollback");
         let resp = self
             .http
             .post(self.url(&format!("/apps/{app_name}/rollback")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(req)
             .send()
             .await?;
@@ -437,10 +453,12 @@ impl ApiClient {
         app_name: &str,
         req: &AgentPolicyRequest,
     ) -> Result<AgentPolicyResponse, ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("agent-policy");
         let resp = self
             .http
             .post(self.url(&format!("/apps/{app_name}/agent-policy")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(req)
             .send()
             .await?;
@@ -511,12 +529,14 @@ impl ApiClient {
     ) -> Result<(), ApiError> {
         let app_name = path_segment(app_name);
         let deployment_id = path_segment(deployment_id);
+        let idempotency_key = hosted_mutation_idempotency_key("release-config-roll");
         let resp = self
             .http
             .post(self.url(&format!(
                 "/apps/{app_name}/deployments/{deployment_id}/customer-config-released"
             )))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(&serde_json::json!({}))
             .send()
             .await?;
@@ -529,10 +549,12 @@ impl ApiClient {
         app_name: &str,
     ) -> Result<ManagedConfigDeliveryResponse, ApiError> {
         let app_name = path_segment(app_name);
+        let idempotency_key = hosted_mutation_idempotency_key("managed-config-deliver");
         let resp = self
             .http
             .post(self.url(&format!("/apps/{app_name}/managed-config/deliver")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .send()
             .await?;
         let resp = self.check_response(resp).await?;
@@ -639,10 +661,12 @@ impl ApiClient {
         req: &RegisterLogEncryptionKeyRequest,
     ) -> Result<LogEncryptionKey, ApiError> {
         let app_name = path_segment(app_name);
+        let idempotency_key = hosted_mutation_idempotency_key("register-log-key");
         let resp = self
             .http
             .post(self.url(&format!("/apps/{app_name}/logs/keys")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(req)
             .send()
             .await?;
@@ -657,10 +681,12 @@ impl ApiClient {
     ) -> Result<LogEncryptionKey, ApiError> {
         let app_name = path_segment(app_name);
         let key_id = path_segment(key_id);
+        let idempotency_key = hosted_mutation_idempotency_key("select-log-key");
         let resp = self
             .http
             .put(self.url(&format!("/apps/{app_name}/logs/keys/{key_id}/active")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .send()
             .await?;
         let resp = self.check_response(resp).await?;
@@ -674,10 +700,12 @@ impl ApiClient {
     ) -> Result<RevokeLogEncryptionKeyResponse, ApiError> {
         let app_name = path_segment(app_name);
         let key_id = path_segment(key_id);
+        let idempotency_key = hosted_mutation_idempotency_key("revoke-log-key");
         let resp = self
             .http
             .delete(self.url(&format!("/apps/{app_name}/logs/keys/{key_id}")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .send()
             .await?;
         let resp = self.check_response(resp).await?;
@@ -713,10 +741,12 @@ impl ApiClient {
     // --- Config ---
 
     pub async fn get_config_token(&self, app_name: &str) -> Result<ConfigTokenResponse, ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("config-token");
         let resp = self
             .http
             .post(self.url(&format!("/apps/{app_name}/config-token")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .send()
             .await?;
         let resp = self.check_response(resp).await?;
@@ -741,10 +771,12 @@ impl ApiClient {
         deleted: bool,
     ) -> Result<(), ApiError> {
         let app_name = path_segment(app_name);
+        let idempotency_key = hosted_mutation_idempotency_key("config-sync");
         let resp = self
             .http
             .post(self.url(&format!("/apps/{app_name}/config/sync")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(&serde_json::json!({
                 "key_name": key,
                 "deleted": deleted,
@@ -756,10 +788,12 @@ impl ApiClient {
     }
 
     pub async fn delete_config_meta(&self, app_name: &str, key: &str) -> Result<(), ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("delete-config-meta");
         let resp = self
             .http
             .delete(self.url(&format!("/apps/{app_name}/config/{key}/meta")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .send()
             .await?;
         self.check_response(resp).await?;
@@ -773,10 +807,12 @@ impl ApiClient {
         app_name: &str,
         req: &CreateChallengeRequest,
     ) -> Result<ChallengeResponse, ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("domain-challenge");
         let resp = self
             .http
             .post(self.url(&format!("/apps/{app_name}/domains")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(req)
             .send()
             .await?;
@@ -799,10 +835,12 @@ impl ApiClient {
         } else {
             self.url(&format!("/apps/{app_name}/domains/{domain}/verify"))
         };
+        let idempotency_key = hosted_mutation_idempotency_key("verify-domain");
         let resp = self
             .http
             .post(url)
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .send()
             .await?;
         let resp = self.check_response(resp).await?;
@@ -821,10 +859,12 @@ impl ApiClient {
     }
 
     pub async fn delete_custom_domain(&self, app_name: &str, domain: &str) -> Result<(), ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("delete-domain");
         let resp = self
             .http
             .delete(self.url(&format!("/apps/{app_name}/domains/{domain}")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .send()
             .await?;
         self.check_response(resp).await?;
@@ -866,10 +906,12 @@ impl ApiClient {
         app_name: &str,
         req: &UpdateUnlockModeRequest,
     ) -> Result<UpdateUnlockModeResponse, ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("unlock-mode");
         let resp = self
             .http
             .put(self.url(&format!("/apps/{app_name}/unlock/mode")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(req)
             .send()
             .await?;
@@ -880,10 +922,12 @@ impl ApiClient {
     /// Clear the app's pinned TEE chip (cap#379): the next attested
     /// unlock-mode transition re-pins.
     pub async fn clear_tee_chip_pin(&self, app_name: &str) -> Result<serde_json::Value, ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("clear-tee-chip-pin");
         let resp = self
             .http
             .delete(self.url(&format!("/apps/{}/tee-chip-pin", path_segment(app_name))))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .send()
             .await?;
         let resp = self.check_response(resp).await?;
@@ -1049,6 +1093,18 @@ const SIGNER_DEFERRED_RETRY_AFTER_DEFAULT_SECONDS: i64 = 5;
 /// let a later invocation replay an old lease.
 fn signer_idempotency_key() -> String {
     format!("cli-signer:{}", uuid::Uuid::new_v4())
+}
+
+/// One fresh `Idempotency-Key` per CLI invocation for every hosted app
+/// mutation that has no more specific key pattern -- the cap#437 signer
+/// rule. Random, not derived from the body (a deterministic key would let
+/// a later invocation replay an old lease), minted once per invocation so
+/// the invocation's own bounded retries (the deploy 202-settle replays)
+/// reuse it and reclaim a checkpointed CAP deferral by construction: the
+/// PaaS relay prefers a client-sent key over its per-request mint
+/// (`cli_cap_idempotency_key`, cap_proxy.rs).
+fn hosted_mutation_idempotency_key(op: &str) -> String {
+    format!("cli-{op}:{}", uuid::Uuid::new_v4())
 }
 
 /// CAP's deferred-409 contract: the request is deferred under a live or
