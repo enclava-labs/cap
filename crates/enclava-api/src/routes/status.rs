@@ -262,7 +262,7 @@ pub async fn app_status(
         ))?;
 
     let domain = app.custom_domain.as_deref().unwrap_or(&app.domain);
-    let recorded_status = format!("{:?}", app.status).to_lowercase();
+    let recorded_status = app.status.as_str().to_string();
     let observed = observe_app_status(&state, &app).await;
     let status = observed.effective_status(&recorded_status);
     // The deployment block is additive diagnosis (#90): a failure of this
@@ -277,7 +277,7 @@ pub async fn app_status(
         status,
         recorded_status,
         domain: domain.to_string(),
-        unlock_mode: format!("{:?}", app.unlock_mode).to_lowercase(),
+        unlock_mode: app.unlock_mode.as_str().to_string(),
         pod_phase: observed.pod_phase,
         pod_status: observed.pod_status,
         tee_status: observed.tee_status,
@@ -1246,7 +1246,7 @@ pub async fn app_logs(
                 "Tenant-controlled encrypted log streaming is required before workload logs can leave the confidential boundary for {}; use `enclava status` for current state.",
                 app.name
             ),
-            "status": format!("{:?}", app.status).to_lowercase(),
+            "status": app.status.as_str().to_string(),
         })),
     )
         .into_response();
