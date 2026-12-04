@@ -10669,6 +10669,103 @@ pub(crate) fn publication_statefulset_client(deployment_id: Uuid, fail: bool) ->
     )
 }
 
+/// The cross-mode contract (cap#499 follow-up): the row shape the
+/// triple-guard override (`label_override_applies`) admits - a published
+/// label row whose live object agrees, plus an unpublished competing row
+/// that never entered the StatefulSet step (clause iii) - is probed and
+/// resolved under BeforeTeardownSelection, but BeforeSupersession must
+/// never admit it: `recovery_must_classify` requires an in-flight ENTERED
+/// row, and the override's clause (iii) requires exactly the opposite, so
+/// the mode gate answers before any probe is made.
+#[tokio::test]
+async fn before_supersession_never_probes_the_triple_guard_override_shape() {
+    use std::sync::atomic::Ordering;
+
+    let pool = crate::test_support::database_test_pool().await;
+    // The fixture's own deployment is the competitor: freshly queued, so it
+    // is in flight and has NEVER entered the StatefulSet step (the
+    // override's clause iii holds), unpublished, claiming the live
+    // generation once its fence is set. It is exactly the row the
+    // BeforeSupersession gate must NOT count: classification requires
+    // in_flight AND entered.
+    let (app, competitor_id, _, _) = crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    sqlx::query(
+        "UPDATE deployments
+            SET manifest_hash = 'written',
+                namespace_fence_generations = ARRAY[4]::bigint[]
+          WHERE id = $1",
+    )
+    .bind(competitor_id)
+    .execute(&pool)
+    .await
+    .expect("seed the unpublished in-flight never-entered competitor");
+    // The label: published, its fence owns the live generation (4), and the
+    // live object's hash agrees ('written').
+    let label_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO deployments (
+             id, org_id, app_id, trigger, status, spec_snapshot, image_digest,
+             manifest_hash, namespace_fence_generations, apply_committed_at,
+             workload_spec_published_at
+         ) SELECT $1, org_id, app_id, 'api'::trigger_enum, 'failed'::deploy_status_enum,
+                  spec_snapshot, image_digest, 'written', ARRAY[4]::bigint[],
+                  clock_timestamp(), clock_timestamp()
+             FROM deployments WHERE id = $2",
+    )
+    .bind(label_id)
+    .bind(competitor_id)
+    .execute(&pool)
+    .await
+    .expect("seed the published label row");
+
+    let (client, gets) =
+        counting_publication_recovery_client(vec![(app.namespace.clone(), label_id)], false);
+
+    // BeforeTeardownSelection: an unpublished row exists, so the probe
+    // proceeds and the override resolves the double-generation claim to
+    // AlreadyRecorded - nothing to stamp, exactly one probe.
+    let admitted = plan_unpublished_workload_spec(
+        &pool,
+        &client,
+        app.id,
+        &app.namespace,
+        &app.name,
+        PublicationRecoveryMode::BeforeTeardownSelection,
+    )
+    .await
+    .expect("teardown selection probes the shape");
+    assert!(admitted.is_none(), "a published label needs no stamp");
+    assert_eq!(
+        gets.load(Ordering::SeqCst),
+        1,
+        "BeforeTeardownSelection probes the live object"
+    );
+
+    // BeforeSupersession: the same shape is NOT admitted - no probe at all.
+    let refused = plan_unpublished_workload_spec(
+        &pool,
+        &client,
+        app.id,
+        &app.namespace,
+        &app.name,
+        PublicationRecoveryMode::BeforeSupersession,
+    )
+    .await
+    .expect("before-supersession refuses without erroring");
+    assert!(refused.is_none());
+    assert_eq!(
+        gets.load(Ordering::SeqCst),
+        1,
+        "BeforeSupersession must not probe the shape at all"
+    );
+
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(app.org_id)
+        .execute(&pool)
+        .await
+        .expect("delete override-mode fixture organization");
+}
+
 #[tokio::test]
 async fn recover_unpublished_workload_spec_stamps_the_live_generation() {
     let pool = crate::test_support::database_test_pool().await;
@@ -10876,6 +10973,29 @@ fn counting_publication_recovery_client(
 /// Seed one deleting app with a single unstamped crash-window deployment.
 /// `age_hours` spaces `deployments.created_at` so the pass order is
 /// unambiguous: a bigger age is an older deployment.
+/// Close every deleting-app crash-window candidate a panicked or aborted
+/// earlier run left on the shared test database (cap#499 follow-up). The
+/// recovery pass is database-wide (newest-first, LIMIT budget), so any
+/// foreign candidate would consume this test's probe budget and corrupt the
+/// per-pass counts. Stamping the unpublished deployments removes them from
+/// candidacy without deleting anything; on a fresh database this is a no-op.
+async fn sweep_deleting_publication_candidates(pool: &sqlx::PgPool) {
+    sqlx::query(
+        "UPDATE deployments
+            SET workload_spec_published_at = clock_timestamp()
+          WHERE workload_spec_published_at IS NULL
+            AND app_id IN (
+                SELECT id FROM apps
+                 WHERE status = 'deleting'
+                   AND workload_teardown_required
+                   AND workload_teardown_completed_at IS NULL
+            )",
+    )
+    .execute(pool)
+    .await
+    .expect("sweep foreign deleting publication candidates");
+}
+
 async fn seed_deleting_crash_window(
     pool: &sqlx::PgPool,
     age_hours: i64,
@@ -10915,6 +11035,11 @@ async fn deleting_publication_recovery_probes_a_newest_first_budget_per_pass() {
     use std::sync::atomic::Ordering;
 
     let pool = crate::test_support::database_test_pool().await;
+    // Self-containment (cap#499 follow-up): close any crash-window residue
+    // a panicked or aborted earlier run left behind BEFORE seeding this
+    // run's rows, so the pass sees only them - the assertion set is
+    // unchanged on a fresh database and now holds on a shared one too.
+    sweep_deleting_publication_candidates(&pool).await;
     // K + 1 deleting apps: index 0 is the newest crash window (age 0),
     // index K the oldest. The budget admits only the K newest.
     let mut apps = Vec::new();
