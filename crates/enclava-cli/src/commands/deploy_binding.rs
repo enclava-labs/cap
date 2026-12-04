@@ -251,7 +251,14 @@ pub(crate) fn enforce_org_binding(
     ))
 }
 
-fn binding_path(paths: &CliPaths, org_id: &Uuid, app_name: &str) -> Result<PathBuf, String> {
+/// cap#488: the record's path, shared by the deploy-time write, the
+/// rollback clear, and (since the #488 refusal prints the REAL path
+/// instead of a placeholder) the launch selection's refusal message.
+pub(crate) fn binding_path(
+    paths: &CliPaths,
+    org_id: &Uuid,
+    app_name: &str,
+) -> Result<PathBuf, String> {
     let state_root = paths.root.join("state");
     app_binding_path(&state_root, org_id, app_name)
 }

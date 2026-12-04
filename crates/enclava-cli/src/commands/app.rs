@@ -466,6 +466,9 @@ pub struct DeployArgs {
     /// Unsupported for password-mode first deploys (which auto-claim): rejected before the deployment is submitted.
     #[arg(long, conflicts_with = "store_mnemonic")]
     pub no_store_mnemonic: bool,
+    /// Accept the TEE's deployment even when it is older than the newest deployment this machine recorded for the app (for example after a rollback performed from another machine or the console). The deployment must still be org-signed and bind the TEE, and the id must name exactly the TEE's deployment; accepting clears this machine's newest-deployment mark for the app.
+    #[arg(long, value_name = "DEPLOY_ID")]
+    pub accept_deployment: Option<String>,
 }
 
 /// D3: whether the app's storage paths are the default in play -- the serde
@@ -679,6 +682,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
                     DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
                     &pb,
                     &storage_password,
+                    args.accept_deployment.as_deref(),
                 )
                 .await?;
             }
@@ -710,6 +714,7 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
                 DeploymentWait::trusted(deployment_id, Some(&trusted_deployment)),
                 &pb,
                 &storage_password,
+                args.accept_deployment.as_deref(),
             )
             .await?;
         }
@@ -2462,6 +2467,7 @@ async fn ensure_password_storage_unlocked_for_config(
     deployment: DeploymentWait<'_>,
     pb: &ProgressBar,
     storage_password: &StoragePasswordInput,
+    accept_deployment: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let endpoint = api.get_unlock_endpoint(app_name).await?;
     let tee =
@@ -2477,8 +2483,8 @@ async fn ensure_password_storage_unlocked_for_config(
             // must first be shown to run a deployment this org signed: the
             // one this command just signed when the wait carries it, else
             // the org-signed deployments the platform relays.
-            let (deployments, high_water) = match deployment.expectation {
-                Some(expectation) => (vec![expectation.clone()], None),
+            let (deployments, high_water, binding_state) = match deployment.expectation {
+                Some(expectation) => (vec![expectation.clone()], None, None),
                 None => {
                     let org_id = resolve_current_user_org(api).await?.org_id;
                     // The org `/users/me` reports must agree with the org
@@ -2496,13 +2502,27 @@ async fn ensure_password_storage_unlocked_for_config(
                             org_id, app_name, &endpoint,
                         )?,
                         high_water,
+                        Some((state_paths, org_id)),
                     )
                 }
             };
+            // cap#488: `--accept-deployment` reaches the refusal here too —
+            // an older TEE deployment can meet this command between deploys.
+            // The wait-carried arm has no local gate (its high-water is
+            // None), so no refusal can fire there and no binding is built.
+            let launch_binding = binding_state.as_ref().map(|(state_paths, org_id)| {
+                crate::commands::ownership::LaunchBinding {
+                    paths: state_paths,
+                    org_id,
+                    app_name,
+                    accept_deployment,
+                }
+            });
             crate::commands::ownership::require_org_signed_launch(
                 &tee,
                 &deployments,
                 high_water.as_ref(),
+                launch_binding.as_ref(),
             )?;
             pb.set_message("Unlocking storage before config delivery...");
             let password = storage_password.unlock_password()?;
@@ -2722,11 +2742,35 @@ pub(crate) async fn claim_initial_ownership(
         );
     }
 
-    let result = match tee
+    let mnemonic = match tee
         .bootstrap_claim(&challenge.nonce, &bootstrap_pubkey, &signature, &password)
         .await
     {
-        Ok(result) => result,
+        Ok(result) => match result.mnemonic {
+            Some(mnemonic) => mnemonic,
+            None => {
+                match crate::commands::ownership::reexport_recovery_mnemonic(
+                    &tee,
+                    &signing_key,
+                    &password,
+                )
+                .await
+                {
+                    Ok(mnemonic) => mnemonic,
+                    Err(reexport_error) => {
+                        return Err(
+                            crate::commands::ownership::ownership_committed_recovery_backup_incomplete(
+                                format!(
+                                    "the TEE's claim response contained no recovery mnemonic, \
+                                     and the immediate attested re-export did not complete \
+                                     ({reexport_error})"
+                                ),
+                            ),
+                        );
+                    }
+                }
+            }
+        },
         Err(error) => {
             // One safe status read decides the indeterminate-claim fallback:
             // an already-committed claim keeps the recovery-mnemonic halt (it
@@ -2738,13 +2782,39 @@ pub(crate) async fn claim_initial_ownership(
                 .await
             {
                 Ok(status) if status.claimed => {
-                    return Err(
-                        crate::commands::ownership::ownership_committed_recovery_backup_incomplete(
-                            "the claim response was lost after the TEE committed ownership, so the \
-                             one-time recovery mnemonic was never received"
-                                .to_string(),
-                        ),
-                    );
+                    // Ownership is committed and stays committed; re-obtain
+                    // the SAME mnemonic over the attested re-export instead
+                    // of halting without it. The re-export is not cancelled
+                    // at the hold deadline either: it is the one-time
+                    // mnemonic delivery itself.
+                    match crate::commands::ownership::reexport_recovery_mnemonic(
+                        &tee,
+                        &signing_key,
+                        &password,
+                    )
+                    .await
+                    {
+                        Ok(mnemonic) => {
+                            eprintln!(
+                                "The claim response was lost after the TEE committed ownership; \
+                                 the one-time recovery mnemonic was re-exported over the \
+                                 attested ownership channel."
+                            );
+                            mnemonic
+                        }
+                        Err(reexport_error) => {
+                            return Err(
+                                crate::commands::ownership::ownership_committed_recovery_backup_incomplete(
+                                    format!(
+                                        "the claim response was lost after the TEE committed \
+                                         ownership, so the one-time recovery mnemonic was \
+                                         never received, and the immediate attested re-export \
+                                         did not complete ({reexport_error})"
+                                    ),
+                                ),
+                            );
+                        }
+                    }
                 }
                 Ok(status) => {
                     if status.terminal_bootstrap_error.is_some()
@@ -2777,11 +2847,6 @@ pub(crate) async fn claim_initial_ownership(
     // is never written to stdout/stderr; on failure this returns the
     // ownership-committed/incomplete-backup error and the deploy/template flow
     // halts rather than proceeding past a claim whose backup is incomplete.
-    let mnemonic = result.mnemonic.ok_or_else(|| {
-        crate::commands::ownership::ownership_committed_recovery_backup_incomplete(
-            "the TEE's claim response contained no recovery mnemonic".to_string(),
-        )
-    })?;
     crate::commands::ownership::store_recovery_mnemonic_after_claim(
         paths,
         &active.org_name,
@@ -3564,12 +3629,21 @@ fn decrypted_log_line(
 /// The terminal line's human render: `log stream ended: <reason> - <message>`
 /// plus the dropped byte count when the relay reported one.
 fn log_stream_end_human_line(end: &LogStreamEndLine) -> String {
+    // cap#498 QA F1: `sanitize_log_output` deliberately keeps newlines (a
+    // frame's decrypted message may contain them), so a forged terminal
+    // line can carry an embedded newline in its free-text fields. The
+    // terminal line is the CLI's own diagnostic and must render as exactly
+    // ONE output line on both the follow and the buffered path — both
+    // render through this one function — so the two rendered fields are
+    // newline-replaced here. The exit code stays keyed on the sanitized
+    // `reason` alone, unchanged.
+    let reason = end.reason.replace('\n', " ");
+    let message = end.message.replace('\n', " ");
     match end.dropped_bytes {
-        Some(dropped) => format!(
-            "log stream ended: {} - {} ({} bytes dropped)",
-            end.reason, end.message, dropped
-        ),
-        None => format!("log stream ended: {} - {}", end.reason, end.message),
+        Some(dropped) => {
+            format!("log stream ended: {reason} - {message} ({dropped} bytes dropped)")
+        }
+        None => format!("log stream ended: {reason} - {message}"),
     }
 }
 
@@ -4423,6 +4497,15 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
         // The app is already absent. The unreadable-resume refusal tells the
         // user to destroy and deploy again; a dashboard destroy leaves the
         // local file, so a 404 must still remove it.
+        // cap#487: an already-gone app is a confirmed destroy, so the current
+        // org's local deploy record for the name is stale exactly like the
+        // resume file: remove it, or the record keeps refusing a same-name
+        // app of another org (cap#465's org gate) from this machine.
+        if let Some(warning) =
+            warn_forget_destroyed_app_deploy_binding(&api, &paths, &app_name).await
+        {
+            spinner.suspend(|| eprintln!("{warning}"));
+        }
         // cap#467 follow-up: the marker clears here too -- a recreated app
         // with this name must start from a first-receipt state, not a
         // replay (and the resume-removal failure below must not skip it).
@@ -4450,6 +4533,16 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
                 "app '{app_name}' was destroyed, but the stored template deploy request could not be removed: {err}. Remove that file before deploying this name again."
             )
         })?;
+
+    // cap#487: the platform confirmed the destroy, so this org's local
+    // deploy record for the name is stale: the app it bound is gone, and
+    // the record's org check (cap#465) would keep refusing a same-name app
+    // of another org from this machine. A failed removal is a warning in
+    // the resume-file removal's shape, never a failed command: the destroy
+    // is already done on the platform.
+    if let Some(warning) = warn_forget_destroyed_app_deploy_binding(&api, &paths, &app_name).await {
+        spinner.suspend(|| eprintln!("{warning}"));
+    }
 
     spinner.finish_with_message(format!("App '{app_name}' destroyed."));
 
@@ -4558,6 +4651,82 @@ fn forget_destroyed_app_template_deploy(
         scope,
         &template_resume_instance_name(app_name),
     )
+}
+
+/// cap#487: remove the current org's local deploy-binding record for an app
+/// the platform just confirmed destroyed (the success and already-gone arms
+/// of `destroy`; a platform-refused destroy never reaches this). The record
+/// lives at `<state>/<org-id>/apps/<app>.json` next to the org's keyring
+/// trust state (deploy_binding.rs); a stale one is what #487 filed: the
+/// record's org check keeps refusing a same-name app of another org from
+/// this machine after the app it bound is gone. The file is REMOVED — no
+/// tombstone, no format change (BINDING_VERSION untouched): a later deploy
+/// of the same name records it fresh. The path rule mirrors the deploy-time
+/// write's (deploy_binding.rs): a name that cannot be a record file name
+/// cannot have a record, so removing it is a no-op.
+fn forget_destroyed_app_deploy_binding(
+    paths: &CliPaths,
+    org_id: &Uuid,
+    app_name: &str,
+) -> Result<(), String> {
+    if app_name.is_empty()
+        || app_name.contains('/')
+        || app_name.contains('\\')
+        || app_name.contains("..")
+    {
+        return Ok(());
+    }
+    let path = paths
+        .root
+        .join("state")
+        .join(org_id.to_string())
+        .join("apps")
+        .join(format!("{app_name}.json"));
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        // No record under this org: already the goal state.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "could not remove the app deploy record {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+/// The cap#487 half of a confirmed destroy: resolve the current org
+/// (`/users/me`, the same resolution `rollback` uses for its local record
+/// update) and drop its deploy record for the destroyed name. Returns the
+/// warning to print when the record could not be removed — in the
+/// resume-file removal's shape — because the platform destroy already
+/// succeeded and must not be reported as a failed command.
+async fn warn_forget_destroyed_app_deploy_binding(
+    api: &ApiClient,
+    paths: &CliPaths,
+    app_name: &str,
+) -> Option<String> {
+    let org_id = match resolve_current_user_org(api).await {
+        Ok(active) => active.org_id,
+        Err(error) => {
+            return Some(format!(
+                "app '{app_name}' was destroyed, but the local deploy record for this \
+                 organization could not be removed: the current organization could not \
+                 be resolved ({error}). Until the record at \
+                 ~/.enclava/state/<org-id>/apps/{app_name}.json is removed by hand, \
+                 unlocking a same-name app of another organization from this machine \
+                 will keep being refused"
+            ));
+        }
+    };
+    forget_destroyed_app_deploy_binding(paths, &org_id, app_name)
+        .err()
+        .map(|error| {
+            format!(
+                "app '{app_name}' was destroyed, but the local deploy record for this \
+                 organization could not be removed: {error}. Until it is removed, \
+                 unlocking a same-name app of another organization from this machine \
+                 will keep being refused"
+            )
+        })
 }
 
 /// What to tell the user when a lost destroy response could not be resolved.

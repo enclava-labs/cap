@@ -3882,6 +3882,120 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn verify_challenge_slot_refusal_writes_nothing_end_to_end() {
+        // cap#436 review follow-up (1): drive verify_challenge into the
+        // one-slot refusal through the route on a live DB, and assert the
+        // app row and the edge desired set are unchanged — nothing
+        // minted, no lease claimed, no swap marker written. The gate
+        // (custom_domain_slot_refusal, C4) fires before any of those
+        // writes; this pins it mechanically end-to-end.
+        let pool = crate::test_support::database_test_pool().await;
+        let (app, _deployment_id, _lease, _payload) =
+            crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+        // Unique per-run domains: the lease-table assertion below must
+        // see only this fixture's fences, never another test's leftovers.
+        let suffix = Uuid::new_v4().simple().to_string();
+        let occupied_domain = format!("old-{suffix}.example.com");
+        let foreign_domain = format!("new-{suffix}.example.com");
+        sqlx::query("UPDATE apps SET custom_domain = $2 WHERE id = $1")
+            .bind(app.id)
+            .bind(&occupied_domain)
+            .execute(&pool)
+            .await
+            .expect("occupy the app's custom-domain slot");
+
+        let state = {
+            let mut state = crate::test_support::lazy_state();
+            state.db = pool.clone();
+            state
+        };
+        use crate::auth::middleware::ManagementOrigin;
+        use crate::models::Role;
+        let auth = AuthContext {
+            user_id: Uuid::new_v4(),
+            org_id: app.org_id,
+            org_name: "verify-refusal-org".to_string(),
+            role: Role::Owner,
+            api_key: None,
+            management_origin: ManagementOrigin::Public,
+        };
+
+        let refusal = verify_challenge(
+            auth,
+            State(state),
+            Path((app.name.clone(), foreign_domain.clone())),
+            Query(VerifyParams { replace: false }),
+        )
+        .await
+        .expect_err("a foreign domain must be refused while the slot is occupied");
+        assert_eq!(refusal.0, StatusCode::CONFLICT);
+        assert_eq!(refusal.1["error"], "custom_domain_slot_occupied");
+        assert_eq!(refusal.1["current_domain"], occupied_domain);
+        assert_eq!(
+            refusal.1["message"],
+            format!(
+                "this app already serves {occupied_domain}; remove it first, or pass --replace; the replacement's certificate arrives on the next deploy"
+            )
+        );
+
+        // The app row is untouched: the slot keeps its domain and the
+        // recorded status.
+        let row: (Option<String>, crate::models::AppStatus) =
+            sqlx::query_as("SELECT custom_domain, status FROM apps WHERE id = $1")
+                .bind(app.id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the app row back");
+        assert_eq!(row.0.as_deref(), Some(occupied_domain.as_str()));
+        assert_eq!(row.1, app.status, "the recorded status must be untouched");
+
+        // The desired set is unchanged: no challenge was minted for the
+        // foreign domain, no swap marker exists, and no mutation lease or
+        // fence was claimed.
+        let challenges: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM custom_domain_challenges WHERE app_id = $1")
+                .bind(app.id)
+                .fetch_one(&pool)
+                .await
+                .expect("count challenges");
+        assert_eq!(challenges, 0, "nothing may be minted before the gate");
+        let swaps: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM custom_domain_swaps WHERE app_id = $1")
+                .bind(app.id)
+                .fetch_one(&pool)
+                .await
+                .expect("count swap markers");
+        assert_eq!(swaps, 0, "the desired set may not change before the gate");
+        // No mutation lease or fence was claimed for THIS app's unique
+        // resources (the shared edge_config fence is not app-scoped in
+        // the table, so the assertion covers the domains and the
+        // namespace, which are unique to this fixture).
+        let leases: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM external_resource_mutation_leases
+              WHERE resource_key = ANY($1)",
+        )
+        .bind(vec![
+            format!("dns:{foreign_domain}"),
+            format!("edge:{foreign_domain}"),
+            format!("dns:{occupied_domain}"),
+            format!("edge:{occupied_domain}"),
+            format!("kubernetes_namespace:{}", app.namespace),
+        ])
+        .fetch_one(&pool)
+        .await
+        .expect("count verify leases");
+        assert_eq!(
+            leases, 0,
+            "no mutation lease may be claimed before the gate"
+        );
+
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(app.org_id)
+            .execute(&pool)
+            .await
+            .expect("clean up the refusal fixture");
+    }
     // --- cap#427: the remove path's settlement tests (T1'a/T1'b/T2/T3/T6) ---
 
     /// A minimal Cloudflare stand-in for the remove path's DNS deletes:

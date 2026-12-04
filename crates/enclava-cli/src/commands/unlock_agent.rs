@@ -413,7 +413,13 @@ async fn unlock_if_locked(
 ) -> Result<UnlockOutcome, UnlockFailure> {
     let before =
         |error: Box<dyn std::error::Error>| UnlockFailure::BeforePassword(error.to_string());
-    let tee = super::ownership::attest_org_bound_tee(api, org_id, name)
+    // cap#488: the agent daemon takes no per-app --accept-deployment
+    // override (a daemon has no human in the loop to confirm one); an
+    // older-deployment refusal surfaces in the log with the flag's
+    // guidance, and the override is exercised from the interactive
+    // commands (unlock, claim, recover, change-password, auto-unlock
+    // disable, deploy).
+    let tee = super::ownership::attest_org_bound_tee(api, org_id, name, None)
         .await
         .map_err(before)?;
     let status = tee
