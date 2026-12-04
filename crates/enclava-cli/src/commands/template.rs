@@ -1038,14 +1038,10 @@ async fn deploy_with_timings(
                 );
             }
             TemplateConfigPhase::CustomerWrite => {
-                let token = response
-                    .config_token
-                    .as_ref()
-                    .ok_or("PaaS did not return a TEE config token")?;
                 deliver_customer_template_config(
                     api,
                     timings,
-                    token,
+                    response.config_token.as_ref(),
                     &instance_name,
                     deployment,
                     template.unlock_mode == "password",
@@ -1638,7 +1634,7 @@ where
 async fn deliver_customer_template_config<F>(
     api: &ApiClient,
     timings: &DeployTimings<F>,
-    token: &ConfigTokenResponse,
+    token: Option<&ConfigTokenResponse>,
     instance_name: &str,
     deployment: DeploymentWait<'_>,
     password_mode: bool,
@@ -1660,6 +1656,9 @@ where
     // entirely and the held roll is still released.
     if !customer_config_pairs.is_empty() {
         progress.set_message("Delivering config to TEE...");
+        // Main required the token only for a nonempty customer-config batch;
+        // a configless deploy (and its held-roll release) must not need one.
+        let token = token.ok_or("PaaS did not return a TEE config token")?;
         let tee_url = token
             .tee_url
             .as_deref()
@@ -5823,6 +5822,115 @@ mod tests {
             !message.contains("did not deliver customer config"),
             "the timeout must not claim the customer key is missing: {message}"
         );
+    }
+
+    #[tokio::test]
+    async fn configless_deploys_need_no_tee_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Devin, thread at 2026-12-04T01:12:04Z: the phase-loop arm required
+        // the TEE config token unconditionally, so a configless deploy (no
+        // customer keys, `config_token: null`) failed with a missing-token
+        // error instead of completing - and a HELD configless deploy never
+        // reached its roll release. Main required the token only for a
+        // nonempty customer-config batch; the helper keeps that scope.
+        let timings = DeployTimings::new(false, |_line: &[u8]| Ok(()));
+        let api = ApiClient::new("http://127.0.0.1:1", Some("test-token".to_string()));
+        deliver_customer_template_config(
+            &api,
+            &timings,
+            None,
+            "shell",
+            DeploymentWait::trusted("deploy-1", None),
+            false,
+            1,
+            None,
+            &ProgressBar::hidden(),
+            false,
+            &[],
+            false,
+            "deploy-1",
+            None,
+        )
+        .await
+        .expect("a configless unheld deploy must not require a TEE config token");
+
+        // A held configless deploy still releases its roll without a token.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind configless release fixture");
+        let addr = listener
+            .local_addr()
+            .expect("configless release fixture addr");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0_u8; 1024];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request[..read]).to_string());
+                stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n")
+                    .await
+                    .expect("write release response");
+            }
+        });
+        let api = ApiClient::new(&format!("http://{addr}"), Some("test-token".to_string()));
+        deliver_customer_template_config(
+            &api,
+            &timings,
+            None,
+            "shell",
+            DeploymentWait::trusted("deploy-1", None),
+            false,
+            1,
+            None,
+            &ProgressBar::hidden(),
+            false,
+            &[],
+            true,
+            "deploy-1",
+            Some(Instant::now() + Duration::from_secs(60)),
+        )
+        .await
+        .expect("a configless held deploy must release its roll without a TEE config token");
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(
+                requests.len(),
+                1,
+                "the held roll must be released exactly once: {requests:?}"
+            );
+            assert!(
+                requests[0]
+                    .contains("POST /apps/shell/deployments/deploy-1/customer-config-released"),
+                "unexpected release request: {requests:?}"
+            );
+        }
+
+        // A deploy WITH customer config still requires the token (main's
+        // guard, now scoped to the nonempty batch).
+        let error = deliver_customer_template_config(
+            &api,
+            &timings,
+            None,
+            "shell",
+            DeploymentWait::trusted("deploy-1", None),
+            false,
+            1,
+            None,
+            &ProgressBar::hidden(),
+            false,
+            &[("SSH_PUBLIC_KEYS", "key-material".to_string())],
+            false,
+            "deploy-1",
+            None,
+        )
+        .await
+        .expect_err("a deploy with customer config must still require the TEE token");
+        assert_eq!(error.to_string(), "PaaS did not return a TEE config token");
     }
 
     #[test]
