@@ -41,8 +41,14 @@ pub enum KeyringError {
         "keyring divergence refused: version {version} is already cached with different content; a compromised API can hold a valid signature on a rejected concurrent update. Clear ~/.enclava/state/<org_id>/ only after verifying the accepted keyring out-of-band."
     )]
     Divergent { version: u64 },
+    #[error(
+        "keyring floor refused: v{incoming} is below the minimum version v{floor} this machine trusts for this org (recorded by `enclava org keyring trust --min-version`)"
+    )]
+    BelowFloor { floor: u64, incoming: u64 },
     #[error("keyring not yet trusted; run `enclava org keyring trust` to confirm owner pubkey")]
     Untrusted,
+    #[error("keyring belongs to another organization")]
+    OtherOrg,
     #[error("hex: {0}")]
     Hex(#[from] hex::FromHexError),
 }
@@ -212,6 +218,28 @@ pub fn verify_keyring<'e>(
     Ok(&envelope.keyring)
 }
 
+/// Verify a keyring the platform relayed as the org's current one: it must
+/// be for `org_id` and signed by the owner key pinned on this machine.
+pub fn verify_relayed_keyring(
+    relayed: &crate::api_types::SignedOrgKeyring,
+    trusted_owner: &VerifyingKey,
+    org_id: Uuid,
+) -> Result<OrgKeyringEnvelope, KeyringError> {
+    let signature: [u8; 64] = hex::decode(&relayed.signature)?
+        .try_into()
+        .map_err(|_| KeyringError::BadSignature)?;
+    let envelope = OrgKeyringEnvelope {
+        keyring: serde_json::from_value(relayed.keyring_payload.clone())?,
+        signature: Signature::from_bytes(&signature),
+        signing_pubkey: *trusted_owner,
+    };
+    if envelope.keyring.org_id != org_id {
+        return Err(KeyringError::OtherOrg);
+    }
+    verify_keyring(&envelope, trusted_owner)?;
+    Ok(envelope)
+}
+
 fn state_dir(org_id: &Uuid) -> Result<PathBuf, KeyringError> {
     let root = crate::config::CliPaths::resolve()
         .map_err(|_| KeyringError::NoHome)?
@@ -232,6 +260,52 @@ fn owner_pubkey_path(org_id: &Uuid) -> Result<PathBuf, KeyringError> {
 
 fn keyring_envelope_path(org_id: &Uuid) -> Result<PathBuf, KeyringError> {
     Ok(state_dir(org_id)?.join("org_keyring.json"))
+}
+
+fn keyring_floor_path(org_id: &Uuid) -> Result<PathBuf, KeyringError> {
+    Ok(state_dir(org_id)?.join("keyring_floor"))
+}
+
+/// Record a minimum keyring version for the org: every keyring stored from
+/// now on must be at this version or newer. A compromised platform that
+/// only ever relays older owner-signed keyrings (ones that may still list a
+/// since-removed deployer) is refused from the first contact, including
+/// before any keyring has been cached.
+pub fn store_keyring_floor(org_id: &Uuid, min_version: u64) -> Result<(), KeyringError> {
+    let path = keyring_floor_path(org_id)?;
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, min_version.to_string())?;
+    set_file_0600(&tmp);
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Remove the recorded minimum keyring version (back to "no floor").
+pub fn remove_keyring_floor(org_id: &Uuid) -> Result<(), KeyringError> {
+    let path = keyring_floor_path(org_id)?;
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(KeyringError::Io(error)),
+    }
+}
+
+/// The recorded minimum keyring version, `None` when no floor is set.
+/// A floor file that exists but cannot be parsed is an error, never a
+/// silent "no floor": the operator recorded a trust decision and the
+/// machine must not quietly forget it.
+pub fn load_keyring_floor(org_id: &Uuid) -> Result<Option<u64>, KeyringError> {
+    let raw = match fs::read_to_string(keyring_floor_path(org_id)?) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(KeyringError::Io(error)),
+    };
+    let parsed = raw.trim().parse::<u64>().map_err(|_| {
+        KeyringError::Io(std::io::Error::other(
+            "keyring floor is not a version number",
+        ))
+    })?;
+    Ok(Some(parsed))
 }
 
 pub fn load_trusted_owner(org_id: &Uuid) -> Result<Option<VerifyingKey>, KeyringError> {
@@ -321,6 +395,20 @@ pub fn store_keyring_envelope(
             }
             Err(KeyringError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
+        }
+        // The explicitly-trusted minimum version is enforced here, at the
+        // single choke point every stored keyring passes through (the relay
+        // path, `org keyring fetch`, and -- by construction -- the unlock
+        // agent's periodic refresh). It covers first contact, where the
+        // cached-version rollback check above cannot see anything yet, and
+        // an explicit floor set above the cached version.
+        if let Some(floor) = load_keyring_floor(org_id)?
+            && envelope.keyring.version < floor
+        {
+            return Err(KeyringError::BelowFloor {
+                floor,
+                incoming: envelope.keyring.version,
+            });
         }
         write_keyring_envelope(org_id, envelope)
     })

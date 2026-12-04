@@ -14,6 +14,7 @@ use base64::{
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, VerifyingKey};
 use enclava_common::canonical::ce_v1_bytes;
+use enclava_common::descriptor::LaunchIdentity;
 use enclava_engine::types::LogEncryptionConfig;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -347,6 +348,18 @@ enum TransitionQuoteError {
     /// Revocation/validity collateral was missing, malformed, stale, or it
     /// revoked the ASK/VCEK.
     RevocationRejected,
+    /// The app has no recorded TEE instance identity to bind the quote to.
+    NoRecordedIdentity,
+    /// The report is not from one of the app's recorded TEE instances:
+    /// its HOST_DATA / launch measurement match no admitted launch identity.
+    IdentityMismatch,
+    /// The quote reports an all-zero chip_id: never a real chip, never
+    /// pinned, never matched (defense in depth on top of the VCEK binding,
+    /// which proves the reporting chip belongs to the signing VCEK).
+    ZeroChipId,
+    /// The quote is from a different TEE chip than the app's pin: the
+    /// transition is refused until an owner clears the pin (cap#379 hybrid).
+    ChipChanged,
 }
 
 impl TransitionQuoteError {
@@ -366,6 +379,18 @@ impl TransitionQuoteError {
             }
             Self::RevocationRejected => {
                 "transition_attestation.quote failed AMD revocation/validity checking"
+            }
+            Self::NoRecordedIdentity => {
+                "the app has no recorded TEE instance identity to bind the transition quote"
+            }
+            Self::IdentityMismatch => {
+                "transition_attestation.quote is not from the app's recorded TEE instance identity"
+            }
+            Self::ZeroChipId => {
+                "transition_attestation.quote reports an all-zero chip_id; refusing to pin"
+            }
+            Self::ChipChanged => {
+                "the app's pinned TEE chip changed; clear the pin to re-pin on the next attested transition"
             }
         }
     }
@@ -442,7 +467,28 @@ fn decode_bounded_quote_b64(field: &str, max_der_bytes: usize) -> Option<Vec<u8>
 ///   not confidential, mirroring the CLI's
 ///   `ensure_snp_report_production_policy`),
 /// - the report is signed by the VCEK and the VCEK binds to the report's
-///   chipID and reported TCB, and
+///   chipID and reported TCB,
+/// - the report's HOST_DATA and launch measurement match one of the app's
+///   recorded TEE launch identities ([`LaunchIdentity`] as loaded from the
+///   app's admitted workload artifacts, the same authority every
+///   SNP-attested channel binds to). `report_data`'s binding inputs below
+///   are all caller-observable, so without this check an app owner
+///   controlling any other production-policy EPYC/SNP machine could
+///   fabricate a matching `report_data`; HOST_DATA (the cc_init_data hash,
+///   which commits the app's `tenant_instance_identity_hash`) and the
+///   launch measurement are frozen at VM launch, so a match proves the
+///   report came from a VM launched with THIS app's recorded launch
+///   inputs (#192) — a guest/tenant attacker cannot set either field.
+///   Residual risk (the explicit decision #192 asks for): a foreign HOST
+///   operator launching a VM with these exact launch inputs (the platform
+///   firmware image plus this app's cc_init_data as HOST_DATA) would also
+///   match — closing that needs per-instance `chip_id` pinning, for which
+///   no server-side record exists yet (follow-up #379). This gate lifts
+///   the bar from "unforgeable by software" to "unforgeable without a
+///   launch-capable SNP host presenting the recorded launch inputs".
+///   Legacy descriptors pin only the first 32 of the 48 measurement bytes
+///   ([`enclava_common::descriptor::FirmwareMeasurement::Legacy`]), which
+///   is commensurately weaker for those apps, and
 /// - the guest-committed `report_data` binds the TEE domain, the caller
 ///   nonce, the observed TLS leaf SPKI, and the TEE receipt key -- the same
 ///   values `verify_transition_receipt`/`verify_transition_attestation`
@@ -451,8 +497,10 @@ fn decode_bounded_quote_b64(field: &str, max_der_bytes: usize) -> Option<Vec<u8>
 fn verify_transition_snp_quote(
     attestation: &TransitionReceiptAttestation,
     receipt: &SignedReceiptResponse,
+    recorded_identities: &[LaunchIdentity],
+    pinned_chip: Option<&[u8; 64]>,
     now_unix_seconds: u64,
-) -> Result<(), TransitionQuoteError> {
+) -> Result<[u8; 64], TransitionQuoteError> {
     use enclava_verifier::{
         expected_report_data, parse_snp_report, verify_amd_certificate_chain,
         verify_amd_revocation, verify_snp_signature, verify_vcek_report_binding,
@@ -547,6 +595,33 @@ fn verify_transition_snp_quote(
     verify_vcek_report_binding(&report, &vcek_der)
         .map_err(|_| TransitionQuoteError::InvalidEvidence)?;
 
+    // Instance binding (#192): the report must come from one of the app's
+    // recorded TEE launch identities, not merely from some genuine
+    // production-policy AMD machine. HOST_DATA (the cc_init_data hash) and
+    // the launch measurement are frozen at VM launch, so only a VM launched
+    // with this app's recorded launch inputs can report them; both must
+    // match the same identity (`LaunchIdentity::matches_report`), so a
+    // partial match still fails closed. An app with no recorded identity
+    // has nothing to bind to and fails closed as well, matching the
+    // SNP-attested channel posture (`tee_attestation`). Residual risk: a
+    // foreign host operator replaying these exact launch inputs is
+    // indistinguishable here (chip_id pinning, follow-up #379); see the
+    // fn doc for the full decision.
+    if recorded_identities.is_empty() {
+        return Err(TransitionQuoteError::NoRecordedIdentity);
+    }
+    if !recorded_identities
+        .iter()
+        .any(|identity| identity.matches_report(&report.host_data, &report.measurement))
+    {
+        return Err(TransitionQuoteError::IdentityMismatch);
+    }
+
+    // TEE chip pin (cap#379 hybrid, TOFU): the zero-chip guard and the pin
+    // check. Ordering is contract — the identity mismatch above refuses
+    // FIRST, so a wrong-identity quote never pins or re-pins anything.
+    check_pinned_chip(&report.chip_id, pinned_chip)?;
+
     // The report_data binding reproduces the client-side
     // `tee_tls_report_data` contract: transcript hash over domain, nonce,
     // leaf SPKI, then a binding hash including the receipt key hash. The
@@ -574,6 +649,24 @@ fn verify_transition_snp_quote(
         return Err(TransitionQuoteError::InvalidEvidence);
     }
 
+    Ok(report.chip_id)
+}
+
+/// The cap#379 pin arms, extracted for direct testing: a zero chip_id
+/// never pins and never matches; a pinned chip pins the quote to it. The
+/// identity arms in the gate refuse first (contract ordering).
+fn check_pinned_chip(
+    report_chip_id: &[u8; 64],
+    pinned_chip: Option<&[u8; 64]>,
+) -> Result<(), TransitionQuoteError> {
+    if report_chip_id == &[0u8; 64] {
+        return Err(TransitionQuoteError::ZeroChipId);
+    }
+    if let Some(pinned) = pinned_chip
+        && report_chip_id != pinned
+    {
+        return Err(TransitionQuoteError::ChipChanged);
+    }
     Ok(())
 }
 
@@ -589,12 +682,65 @@ fn unlock_database_error() -> UnlockModeError {
 fn unlock_transition_conflict(message: &'static str) -> UnlockModeError {
     (
         StatusCode::CONFLICT,
-        Json(serde_json::json!({"error": message})),
+        Json(serde_json::json!({ "error": message })),
+    )
+}
+
+/// Fixed-shape rejection for the SNP quote gate: content-free reasons only
+/// (`TransitionQuoteError::reason`).
+fn quote_gate_error_response(error: TransitionQuoteError) -> UnlockModeError {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({
+            "error": "invalid transition_attestation",
+            "field": "transition_attestation.quote",
+            "reason": error.reason(),
+        })),
     )
 }
 
 fn auto_unlock_disabled_error() -> UnlockModeError {
     crate::routes::apps::auto_unlock_disabled_response()
+}
+
+/// The cap#379 chip-change refusal: a deliberate 409 through its own
+/// response, not the generic quote-gate 400 (a chip change is a refusal,
+/// not a malformed request).
+fn app_chip_pin_mismatch_response() -> UnlockModeError {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": "app_chip_pin_mismatch",
+            "reason": "the app's pinned TEE chip changed; clear the pin to re-pin on the next attested transition",
+        })),
+    )
+}
+
+/// Load the app's pinned TEE chip (cap#379), if any. A missing row is no
+/// pin (the first attested contact pins — TOFU); a read error fails the
+/// transition closed rather than pinning blind.
+async fn load_app_tee_chip_pin(
+    db: &sqlx::PgPool,
+    app_id: Uuid,
+) -> Result<Option<[u8; 64]>, UnlockModeError> {
+    let pinned: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT chip_id FROM app_tee_chip_pins WHERE app_id = $1")
+            .bind(app_id)
+            .fetch_optional(db)
+            .await
+            .map_err(|_| unlock_database_error())?;
+    pinned
+        .map(|bytes| {
+            <[u8; 64]>::try_from(bytes.as_slice()).map_err(|_| {
+                tracing::error!(
+                    app = %app_id,
+                    len = bytes.len(),
+                    "stored TEE chip pin has an invalid length; refusing the transition"
+                );
+                app_chip_pin_mismatch_response()
+            })
+        })
+        .transpose()
 }
 
 async fn reject_replayed_transition_receipt(
@@ -622,6 +768,11 @@ struct UnlockModeCommitRequest<'a> {
     app_name: &'a str,
     observed_authority: &'a crate::deploy::ExistingAppAuthoritySnapshot,
     source_deployment_id: Uuid,
+    /// The TEE chip_id from the gate-verified quote (cap#379): the value the
+    /// transition pins or refreshes inside this commit's transaction. The
+    /// gate has already refused zero chip ids and pinned-chip mismatches;
+    /// the commit re-checks the zero guard at the write point (fail closed).
+    verified_chip_id: [u8; 64],
     requested: RequestedUnlockMode,
     receipt: &'a SignedReceiptResponse,
     transition_attestation: &'a TransitionReceiptAttestation,
@@ -642,6 +793,10 @@ struct UnlockModeCommitRequest<'a> {
     signing_service_pubkey_hex: Option<&'a str>,
     signed_required: bool,
     fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims,
+    /// Production passes the API client so supersession can stamp a
+    /// generation whose StatefulSet write already landed. Tests pass None;
+    /// they have no live cluster and do not exercise that crash window.
+    kube_client: Option<&'a kube::Client>,
 }
 
 #[derive(Debug)]
@@ -854,11 +1009,20 @@ async fn commit_unlock_mode_transition(
                 request.api_signing_pubkey,
                 request.descriptor_platform_binding,
             )
-            .map_err(crate::routes::deployments::signing_error_response)?;
+            .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
+        // #424 admission: a group-bearing signed descriptor is refused before
+        // the first write of this transaction (the `UPDATE apps` further
+        // below), so a rejection leaves the database byte-identical. The
+        // transaction is already open: return the refusal and drop it.
+        crate::routes::platform::admit_pod_supplemental_groups(
+            artifacts.descriptor.pod_supplemental_groups.as_deref(),
+            crate::routes::platform::pod_supplemental_groups_supported(),
+        )
+        .map_err(|admission| admission.refusal())?;
         artifacts
             .validate_customer_authority_in_tx(&mut tx)
             .await
-            .map_err(crate::routes::deployments::signing_error_response)?;
+            .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
         // Policy artifacts are produced by the off-cluster signing service,
         // so its key is the acceptance authority (cap#118 note: the trustee
         // policy key is a separate in-TEE authority, not a /sign producer).
@@ -870,7 +1034,7 @@ async fn commit_unlock_mode_transition(
         ))?;
         artifacts
             .validate_signed_artifact(signed_policy_artifact, policy_authority_pubkey_hex)
-            .map_err(crate::routes::deployments::signing_error_response)?;
+            .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
 
         let locked_profile = locked_primary
             .workload_security_profile
@@ -887,6 +1051,7 @@ async fn commit_unlock_mode_transition(
                         crate::signing_service::SigningServiceError::Mismatch(
                             "workload_security_profile".to_string(),
                         ),
+                        None,
                     )
                 })?;
         if signed_profile != locked_profile {
@@ -894,6 +1059,7 @@ async fn commit_unlock_mode_transition(
                 crate::signing_service::SigningServiceError::Mismatch(
                     "workload_security_profile".to_string(),
                 ),
+                None,
             ));
         }
     }
@@ -977,14 +1143,14 @@ async fn commit_unlock_mode_transition(
         app_spec.generated_agent_policy = Some(
             artifacts
                 .generated_agent_policy(signed_policy_artifact)
-                .map_err(crate::routes::deployments::signing_error_response)?,
+                .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?,
         );
         // Accept either the modern render (with the log_encryption_json claim)
         // or, for artifacts signed before the claim existed, the legacy render
         // without it; a legacy match pins the app to the legacy byte layout.
         artifacts
             .validate_and_pin_cc_init_data_render(&mut app_spec)
-            .map_err(crate::routes::deployments::signing_error_response)?;
+            .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
     }
 
     let primary = containers
@@ -1022,6 +1188,37 @@ async fn commit_unlock_mode_transition(
         "setup_state": crate::deployment_jobs::DEPLOYMENT_SETUP_ACCEPTED,
     });
 
+    if let Some(client) = request.kube_client {
+        crate::deploy::recover_unpublished_workload_spec(
+            pool,
+            client,
+            locked_app.id,
+            &locked_app.namespace,
+            &locked_app.name,
+            crate::deploy::PublicationRecoveryMode::BeforeSupersession,
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                app_id = %locked_app.id,
+                error = %error,
+                "refusing unlock supersession until workload publication can be classified"
+            );
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": "live workload publication could not be verified; retry"
+                })),
+            )
+        })?;
+    } else if !cfg!(test) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "live workload publication could not be verified; retry"
+            })),
+        ));
+    }
     crate::deploy::supersede_incomplete_deployments(&mut tx, locked_app.id)
         .await
         .map_err(|error| match error {
@@ -1130,9 +1327,155 @@ async fn commit_unlock_mode_transition(
     .await
     .map_err(|_| unlock_database_error())?;
 
+    // TEE chip pin (cap#379): pin or refresh inside the same transaction as
+    // the transition. The gate already refused zero chip ids and (against
+    // the pre-transaction pin) changed chips; the write re-checks the zero
+    // guard at the write point and re-reads the pin under the app lane, so
+    // a pin written by a concurrent transition refuses here instead of
+    // being silently overwritten.
+    if request.verified_chip_id == [0u8; 64] {
+        return Err(quote_gate_error_response(TransitionQuoteError::ZeroChipId));
+    }
+    let existing_pin: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT chip_id FROM app_tee_chip_pins WHERE app_id = $1")
+            .bind(locked_app.id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| unlock_database_error())?;
+    if let Some(existing) = existing_pin.as_deref() {
+        if existing != request.verified_chip_id {
+            return Err(app_chip_pin_mismatch_response());
+        }
+        sqlx::query("UPDATE app_tee_chip_pins SET last_seen_at = now() WHERE app_id = $1")
+            .bind(locked_app.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| unlock_database_error())?;
+    } else {
+        sqlx::query("INSERT INTO app_tee_chip_pins (app_id, chip_id) VALUES ($1, $2)")
+            .bind(locked_app.id)
+            .bind(request.verified_chip_id.as_slice())
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| unlock_database_error())?;
+    }
+
     tx.commit().await.map_err(|_| unlock_database_error())?;
 
     Ok(CommittedUnlockModeTransition { app: updated_app })
+}
+
+/// DELETE /apps/{name}/tee-chip-pin — the owner re-pin path (cap#379): clears
+/// the app's pinned TEE chip so the NEXT attested unlock-mode transition
+/// re-pins (the owner authorizes the re-pin; they never source a chip_id).
+/// Owner-scoped, same authz family as `update_unlock_mode`.
+pub async fn clear_tee_chip_pin(
+    auth: AuthContext,
+    State(state): State<AppState>,
+    Path(app_name): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    scopes::require_owner(&auth)?;
+    scopes::require_scope(&auth, "apps:write")?;
+    crate::routes::apps::ensure_management_write_allowed(&state, &auth).await?;
+
+    let app: App = sqlx::query_as("SELECT * FROM apps WHERE org_id = $1 AND name = $2")
+        .bind(auth.org_id)
+        .bind(&app_name)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "database error"})),
+            )
+        })?
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "app not found"})),
+        ))?;
+
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| unlock_database_error())?;
+    // Match every hosted authority writer's global lock order (the
+    // commit_unlock_mode_transition family): org entitlement lane, org
+    // signing authority lane, THEN the membership row, THEN the app lane.
+    // Taking the membership row before the org lanes would invert against
+    // the signer rotation family, which holds the app lane while waiting
+    // for the membership row — PostgreSQL would abort one of the two
+    // transactions as a deadlock.
+    crate::entitlements::lock_org_entitlement_lane(&mut tx, app.org_id)
+        .await
+        .map_err(|_| unlock_database_error())?;
+    crate::signing_service::lock_org_signing_authority_lane(&mut tx, app.org_id)
+        .await
+        .map_err(|_| unlock_database_error())?;
+    // Re-check the owner role inside the delete transaction (the commit
+    // family's pattern): a membership removal that lands after the request
+    // authenticated must not be able to clear the pin with a cached role.
+    let current_role = crate::auth::scopes::lock_and_read_active_membership_role_in_tx(
+        &mut tx,
+        app.org_id,
+        auth.user_id,
+    )
+    .await?;
+    crate::auth::scopes::require_owner_role(current_role)?;
+    crate::deploy::lock_app_deployment_lane(&mut tx, app.id)
+        .await
+        .map_err(|_| unlock_database_error())?;
+    let cleared = clear_tee_chip_pin_core(&mut tx, app.id, app.org_id, auth.user_id).await?;
+    if cleared.is_none() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": "app has no pinned TEE chip",
+                "reason": "the app pins on its next attested unlock-mode transition",
+            })),
+        ));
+    };
+    tx.commit().await.map_err(|_| unlock_database_error())?;
+
+    Ok(Json(serde_json::json!({
+        "app_name": app.name,
+        "cleared": true,
+    })))
+}
+
+/// The pin-clear core (cap#379): delete the pin row and record the audit
+/// row inside the caller's transaction. Returns the cleared chip_id (hex
+/// in the audit detail) or `None` when the app had no pin.
+async fn clear_tee_chip_pin_core(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    app_id: Uuid,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<Vec<u8>>, UnlockModeError> {
+    let cleared: Option<Vec<u8>> =
+        sqlx::query_scalar("DELETE FROM app_tee_chip_pins WHERE app_id = $1 RETURNING chip_id")
+            .bind(app_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| unlock_database_error())?;
+    let Some(cleared) = cleared else {
+        return Ok(None);
+    };
+    // Audit is part of acceptance, not best effort.
+    sqlx::query(
+        "INSERT INTO audit_log (org_id, app_id, user_id, action, detail)
+         VALUES ($1, $2, $3, 'app.tee_chip_pin.clear', $4)",
+    )
+    .bind(org_id)
+    .bind(app_id)
+    .bind(user_id)
+    .bind(serde_json::json!({
+        "cleared_chip_id": hex::encode(&cleared),
+    }))
+    .execute(&mut **tx)
+    .await
+    .map_err(|_| unlock_database_error())?;
+    Ok(Some(cleared))
 }
 
 /// GET /apps/{name}/unlock/status -- ownership state (queried from TEE).
@@ -1173,6 +1516,9 @@ pub async fn unlock_status(
             .attestation
             .as_ref()
             .and_then(|config| config.amd_kds_base_url.as_deref()),
+        // A read, not a decommission: the published-policy admission rules
+        // (a withdrawn signer stays inadmissible here).
+        crate::tee_attestation::TeeAdmission::Current,
     )
     .await
     {
@@ -1246,6 +1592,20 @@ pub struct UnlockEndpointResponse {
     pub tee_url: String,
     pub unlock_endpoint: String,
     pub claim_endpoint: String,
+    /// The org's current owner-signed keyring. `None` before the org has
+    /// uploaded one.
+    pub org_keyring: Option<crate::tee_attestation::SignedOrgKeyring>,
+    /// The signed deployments this app's TEE may currently be running. The
+    /// client verifies the keyring against its pinned org owner key and each
+    /// descriptor against a deploy-authorized member of that keyring, then
+    /// sends an ownership secret only to a TEE whose attested launch identity
+    /// matches one. CAP is not trusted for this: both are evidence, not a
+    /// verdict.
+    pub signed_deployments: Vec<crate::tee_attestation::SignedDeployment>,
+    /// True when the two fields above could not be loaded. They are then
+    /// empty for a platform fault, not because the organization signed
+    /// nothing, and the client says so instead of advising a redeploy.
+    pub signed_evidence_unavailable: bool,
 }
 
 /// GET /apps/{name}/unlock/endpoint -- returns TEE URLs for direct unlock/claim.
@@ -1275,11 +1635,48 @@ pub async fn unlock_endpoint(
     let domain = app.tee_domain.as_deref().unwrap_or(&app.domain);
     let base = format!("https://{domain}/.well-known/confidential");
 
-    Ok(Json(UnlockEndpointResponse {
-        tee_url: base.clone(),
+    // A storage failure keeps the URLs: readiness polling reads them and
+    // never consumes the evidence. It is flagged, so a client that does need
+    // the evidence reports a platform fault instead of "your organization
+    // signed nothing" and a redeploy that would not help.
+    let evidence = async {
+        let signed_deployments =
+            crate::tee_attestation::load_admissible_signed_deployments(&state.db, &app).await?;
+        let org_keyring =
+            crate::tee_attestation::load_current_signed_org_keyring(&state.db, app.org_id).await?;
+        Ok::<_, crate::tee_attestation::TeeAttestError>((org_keyring, signed_deployments))
+    };
+    let evidence = evidence.await.map_err(|error| {
+        tracing::warn!(
+            app_id = %app.id,
+            category = error.category(),
+            reason = error.reason(),
+            code = "unlock_endpoint_signed_evidence",
+            "unlock endpoint could not load signed evidence"
+        );
+    });
+    Ok(Json(unlock_endpoint_response(&base, evidence.ok())))
+}
+
+/// The endpoint answer for a TEE base URL. `evidence` is `None` when it
+/// could not be loaded: the URLs are still returned and the fault is flagged.
+fn unlock_endpoint_response(
+    base: &str,
+    evidence: Option<(
+        Option<crate::tee_attestation::SignedOrgKeyring>,
+        Vec<crate::tee_attestation::SignedDeployment>,
+    )>,
+) -> UnlockEndpointResponse {
+    let signed_evidence_unavailable = evidence.is_none();
+    let (org_keyring, signed_deployments) = evidence.unwrap_or_default();
+    UnlockEndpointResponse {
+        tee_url: base.to_string(),
         unlock_endpoint: format!("{base}/unlock"),
         claim_endpoint: format!("{base}/bootstrap/claim"),
-    }))
+        org_keyring,
+        signed_deployments,
+        signed_evidence_unavailable,
+    }
 }
 
 /// PUT /apps/{name}/unlock/mode -- update CAP-owned unlock mode and re-apply manifests.
@@ -1362,6 +1759,21 @@ pub async fn update_unlock_mode(
                 })),
             )
         })?;
+    // Server-side freshness window: without it, captured quote/receipt
+    // pairs can be replayed once (monotonicity and the unique receipt
+    // index only block reuse after the first consumption). Checked before
+    // the SNP quote gate so a stale replay fails on a timestamp comparison
+    // instead of burning the RSA chain + CRL walk first (#192).
+    if !transition_receipt_is_fresh(verified_receipt.receipt_timestamp, Utc::now()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid transition_receipt",
+                "field": "transition_receipt.payload.timestamp",
+                "reason": "transition receipt outside freshness window",
+            })),
+        ));
+    }
     let transition_attestation = body.transition_attestation.as_ref().ok_or((
         StatusCode::BAD_REQUEST,
         Json(serde_json::json!({
@@ -1379,40 +1791,69 @@ pub async fn update_unlock_mode(
             )
         },
     )?;
-    verify_transition_snp_quote(transition_attestation, receipt, quote_verification_now())
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": "invalid transition_attestation",
-                    "field": "transition_attestation.quote",
-                    "reason": error.reason(),
-                })),
-            )
-        })?;
-    // Server-side freshness window: without it, captured quote/receipt
-    // pairs can be replayed once (monotonicity and the unique receipt
-    // index only block reuse after the first consumption).
-    if !transition_receipt_is_fresh(verified_receipt.receipt_timestamp, Utc::now()) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "invalid transition_receipt",
-                "field": "transition_receipt.payload.timestamp",
-                "reason": "transition receipt outside freshness window",
-            })),
+    // Bind the transition quote to the app's recorded TEE instance identity
+    // (#192): the report must match one of the launch identities the app's
+    // admitted workload artifacts record — the same authority every
+    // SNP-attested channel binds to (`tee_attestation`). This is what makes
+    // the quote evidence about THIS app's instance instead of any genuine
+    // production-policy AMD machine.
+    let recorded_identities =
+        crate::tee_attestation::load_admissible_launch_identities(&state.db, &app)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    app = %app.id,
+                    category = error.category(),
+                    reason = error.reason(),
+                    "recorded TEE launch identities unavailable for unlock-mode transition"
+                );
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "error": "launch identity unavailable" })),
+                )
+            })?;
+    // Fail fast before the RSA chain + CRL walk when nothing could match:
+    // the empty set is known here without any of the quote's expensive work
+    // (the same posture `attest_teardown_channel` takes before connecting).
+    if recorded_identities.is_empty() {
+        return Err(quote_gate_error_response(
+            TransitionQuoteError::NoRecordedIdentity,
         ));
     }
+    // The app's pinned TEE chip (cap#379): loaded alongside the identities —
+    // a read error fails the transition closed instead of pinning blind.
+    let pinned_chip = load_app_tee_chip_pin(&state.db, app.id).await?;
+    let verified_chip_id = verify_transition_snp_quote(
+        transition_attestation,
+        receipt,
+        &recorded_identities,
+        pinned_chip.as_ref(),
+        quote_verification_now(),
+    )
+    .map_err(|error| match error {
+        TransitionQuoteError::ChipChanged => app_chip_pin_mismatch_response(),
+        other => quote_gate_error_response(other),
+    })?;
 
     let signing_artifacts = crate::signing_service::decode_optional_blobs(
         body.customer_descriptor_blob.clone(),
         body.org_keyring_blob.clone(),
     )
-    .map_err(crate::routes::deployments::signing_error_response)?;
+    .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
     if body.signed_policy_artifact.is_some() && signing_artifacts.is_none() {
         return Err(crate::routes::deployments::signing_error_response(
             crate::signing_service::SigningServiceError::ArtifactWithoutBlobs,
+            None,
         ));
+    }
+    if let Some(artifacts) = signing_artifacts.as_ref() {
+        // cap#447 review thread 4729741686: refuse storage destinations at
+        // or under the reserved /state/.enclava subtree here too — the
+        // unlock reapply path rebuilds the workload from this descriptor,
+        // so the same fail-closed rule must hold before any state is
+        // rebuilt. Same carrier: deployment_validation_error + detail.
+        crate::deploy::validate_descriptor_storage_destinations(&artifacts.descriptor)
+            .map_err(crate::routes::deployments::descriptor_validation_error_response)?;
     }
     let signed_required = crate::routes::deployments::customer_signed_deploy_required(
         state.attestation.as_ref(),
@@ -1543,9 +1984,9 @@ pub async fn update_unlock_mode(
                     &state,
                     &observed_resources.memory_limit,
                 )
-                .map_err(crate::routes::deployments::signing_error_response)?,
+                .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?,
             )
-            .map_err(crate::routes::deployments::signing_error_response)?;
+            .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
         let workload_command = artifacts.descriptor.oci_runtime_spec.args.clone();
         signed_workload_command = crate::deploy::serialize_workload_command(&workload_command)
             .map_err(|_| {
@@ -1591,12 +2032,13 @@ pub async fn update_unlock_mode(
             body.signed_policy_artifact.clone(),
             signing_service_pubkey_hex,
             log_encryption.clone(),
+            None,
         )
         .await?;
         app_spec.generated_agent_policy = Some(
             artifacts
                 .generated_agent_policy(&signed)
-                .map_err(crate::routes::deployments::signing_error_response)?,
+                .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?,
         );
         crate::routes::deployments::select_local_signed_artifact_delivery(
             &mut app_spec.attestation,
@@ -1606,7 +2048,7 @@ pub async fn update_unlock_mode(
         // without it; a legacy match pins the app to the legacy byte layout.
         artifacts
             .validate_and_pin_cc_init_data_render(&mut app_spec)
-            .map_err(crate::routes::deployments::signing_error_response)?;
+            .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
         signed_policy_artifact = Some(signed);
     }
 
@@ -1614,7 +2056,7 @@ pub async fn update_unlock_mode(
         &state,
         &observed_resources.memory_limit,
     )
-    .map_err(crate::routes::deployments::signing_error_response)?;
+    .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
     let receipt_json = serde_json::to_value(receipt).map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1647,6 +2089,7 @@ pub async fn update_unlock_mode(
             app_name: &app_name,
             observed_authority: &observed_authority,
             source_deployment_id,
+            verified_chip_id,
             requested,
             receipt,
             transition_attestation,
@@ -1670,6 +2113,7 @@ pub async fn update_unlock_mode(
                 .and_then(|config| config.signing_service_pubkey_hex.as_deref()),
             signed_required,
             fresh_volume_claims,
+            kube_client: Some(&state.kube_client),
         },
     )
     .await?;
@@ -1702,10 +2146,10 @@ mod tests {
         crate::signing_service::DescriptorPlatformBinding::EMPTY;
 
     use super::{
-        BUILTIN_AMD_ARK_SHA256_PINS, ReceiptEnvelope, ReceiptPayloadView, RequestedUnlockMode,
-        SignedReceiptResponse, TransitionQuoteError, TransitionReceiptAttestation,
-        TransitionSnpQuote, UnlockModeCommitRequest, auto_unlock_disabled_error,
-        commit_unlock_mode_transition, snp_guest_policy_allows_debug,
+        BUILTIN_AMD_ARK_SHA256_PINS, LaunchIdentity, ReceiptEnvelope, ReceiptPayloadView,
+        RequestedUnlockMode, SignedReceiptResponse, TransitionQuoteError,
+        TransitionReceiptAttestation, TransitionSnpQuote, UnlockModeCommitRequest,
+        auto_unlock_disabled_error, commit_unlock_mode_transition, snp_guest_policy_allows_debug,
         tee_ownership_state_from_value, transition_receipt_is_fresh, unlock_status,
         validate_transition, verify_transition_attestation, verify_transition_receipt,
         verify_transition_snp_quote,
@@ -2021,6 +2465,36 @@ mod tests {
         }
     }
 
+    /// #424 T5/T3: a stable per-app snapshot of every table an unlock-mode
+    /// transition writes, so a refused admission is provably
+    /// byte-identical (rows are aggregated deterministically by id).
+    async fn unlock_transition_row_snapshot(
+        pool: &sqlx::PgPool,
+        app_id: Uuid,
+    ) -> serde_json::Value {
+        let snapshot: sqlx::types::Json<serde_json::Value> = sqlx::query_scalar(
+            "SELECT jsonb_build_object(
+                'unlock_mode', (SELECT unlock_mode::text FROM apps WHERE id = $1),
+                'app_containers', (SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.id), '[]'::jsonb)
+                                     FROM app_containers c WHERE c.app_id = $1),
+                'app_resources', (SELECT to_jsonb(r) FROM app_resources r WHERE r.app_id = $1),
+                'deployments', (SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY d.id), '[]'::jsonb)
+                                  FROM deployments d WHERE d.app_id = $1),
+                'receipts', (SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]'::jsonb)
+                               FROM unlock_transition_receipts t WHERE t.app_id = $1),
+                'audit', (SELECT coalesce(jsonb_agg(to_jsonb(a) ORDER BY a.id), '[]'::jsonb)
+                            FROM audit_log a WHERE a.app_id = $1),
+                'jobs', (SELECT coalesce(jsonb_agg(to_jsonb(j) ORDER BY j.deployment_id, j.generation), '[]'::jsonb)
+                           FROM deployment_apply_jobs j WHERE j.app_id = $1)
+            )",
+        )
+        .bind(app_id)
+        .fetch_one(pool)
+        .await
+        .expect("snapshot unlock transition rows");
+        snapshot.0
+    }
+
     async fn delete_unlock_test_org(pool: &sqlx::PgPool, org_id: Uuid) {
         sqlx::query("DELETE FROM audit_log WHERE org_id = $1")
             .bind(org_id)
@@ -2043,7 +2517,36 @@ mod tests {
         crate::signing_service::DeploymentSigningArtifacts,
         crate::signing_service::SignedPolicyArtifact,
     ) {
+        test_signing_artifacts_with_pod_groups(
+            app,
+            deploy_id,
+            image_digest,
+            api_signing_pubkey,
+            None,
+            "auto",
+        )
+    }
+
+    /// #424 fixture variant: the signed descriptor carries
+    /// `pod_supplemental_groups` (the contract-v1 shape), so the admission
+    /// decision has something to refuse when the capability is off. The
+    /// unlock mode is the REQUESTED one (validate_deployment_inputs compares
+    /// the descriptor against the post-transition app shape).
+    #[allow(clippy::type_complexity)]
+    fn test_signing_artifacts_with_pod_groups(
+        app: &App,
+        deploy_id: Uuid,
+        image_digest: &str,
+        api_signing_pubkey: &str,
+        pod_supplemental_groups: Option<Vec<i64>>,
+        unlock_mode: &str,
+    ) -> (
+        crate::signing_service::DeploymentSigningArtifacts,
+        crate::signing_service::SignedPolicyArtifact,
+    ) {
         let descriptor = serde_json::json!({
+            "pod_supplemental_groups": pod_supplemental_groups,
+            "independent_verification": true,
             "schema_version": "v1",
             "org_id": app.org_id,
             "org_slug": app.tenant_id,
@@ -2091,7 +2594,7 @@ mod tests {
                 "default/{}-{}-owner/seed-encrypted",
                 app.namespace, app.name
             ),
-            "unlock_mode": "auto",
+            "unlock_mode": unlock_mode,
             "policy_template_id": "enclava-kbs-policy-v1",
             "policy_template_sha256": "04".repeat(32),
             "platform_release_version": "cap-test",
@@ -2179,6 +2682,444 @@ mod tests {
         }))
         .expect("decode test signed policy artifact");
         (artifacts, signed)
+    }
+
+    /// The transition route's identity loader must include the ROLLBACK's
+    /// source generation: while a replacement publication is unconfirmed,
+    /// the app's live TEE is still the OLDER workload, so
+    /// `load_admissible_launch_identities` must return that generation's
+    /// identity and not only the newest publication's (cap#380 review
+    /// round 1: the transition coverage gap).
+    #[test]
+    fn unlock_endpoint_keeps_its_urls_and_flags_unavailable_evidence() {
+        let base = "https://tee.example.test/.well-known/confidential";
+        let keyring = crate::tee_attestation::SignedOrgKeyring {
+            keyring_payload: serde_json::json!({"version": 3}),
+            signature: "aa".to_string(),
+        };
+        let deployment = crate::tee_attestation::SignedDeployment {
+            descriptor_payload: serde_json::json!({"app_name": "demo"}),
+            descriptor_signature: "bb".to_string(),
+            descriptor_signing_key_id: "cli:test".to_string(),
+        };
+
+        // Loaded evidence is relayed as stored.
+        let loaded = serde_json::to_value(super::unlock_endpoint_response(
+            base,
+            Some((Some(keyring), vec![deployment])),
+        ))
+        .unwrap();
+        assert_eq!(
+            loaded,
+            serde_json::json!({
+                "tee_url": base,
+                "unlock_endpoint": format!("{base}/unlock"),
+                "claim_endpoint": format!("{base}/bootstrap/claim"),
+                "org_keyring": {"keyring_payload": {"version": 3}, "signature": "aa"},
+                "signed_deployments": [{
+                    "descriptor_payload": {"app_name": "demo"},
+                    "descriptor_signature": "bb",
+                    "descriptor_signing_key_id": "cli:test",
+                }],
+                "signed_evidence_unavailable": false,
+            })
+        );
+
+        // An org that signed nothing is not a fault.
+        let empty =
+            serde_json::to_value(super::unlock_endpoint_response(base, Some((None, vec![]))))
+                .unwrap();
+        assert_eq!(empty["signed_evidence_unavailable"], false);
+        assert_eq!(empty["org_keyring"], serde_json::Value::Null);
+
+        // A storage fault still answers with the URLs readiness polling
+        // needs, and says the evidence is missing for the platform's reasons.
+        let faulted = serde_json::to_value(super::unlock_endpoint_response(base, None)).unwrap();
+        assert_eq!(
+            faulted,
+            serde_json::json!({
+                "tee_url": base,
+                "unlock_endpoint": format!("{base}/unlock"),
+                "claim_endpoint": format!("{base}/bootstrap/claim"),
+                "org_keyring": null,
+                "signed_deployments": [],
+                "signed_evidence_unavailable": true,
+            })
+        );
+    }
+
+    /// cap#474: after a signer rotation without a redeploy, a deleting app
+    /// still has exactly ONE admissible identity for its own teardown
+    /// channel (the serving deployment's launch identity), while every
+    /// current-mode consumer — the unlock transition / config-token loader,
+    /// tenant-side signed-deployment verification, and the `unlock_status`
+    /// read's channel — keeps seeing an empty set and failing closed with
+    /// the exact live-502 reason.
+    #[tokio::test]
+    async fn teardown_admission_keeps_a_rotated_deleting_app_attestable() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap474_attest_admission").await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        let app = &fixture.app;
+
+        // The deleting stamp (the workload teardown the rotation stranded).
+        sqlx::query(
+            "UPDATE apps
+                SET status = 'deleting'::app_status_enum,
+                    workload_teardown_required = true
+              WHERE id = $1",
+        )
+        .bind(app.id)
+        .execute(&pool)
+        .await
+        .expect("stamp the deleting teardown");
+
+        // The serving generation: healthy deployment, real descriptor.
+        let deploy_id = Uuid::new_v4();
+        crate::kbs::tests::insert_test_deployment(
+            &pool,
+            app.org_id,
+            app.id,
+            deploy_id,
+            "healthy",
+            Utc::now(),
+        )
+        .await;
+        crate::kbs::tests::set_test_setup_state(&pool, deploy_id, "accepted").await;
+        let (artifacts, signed) = test_signing_artifacts(app, deploy_id, "sha256:test-image", "");
+        let descriptor_payload =
+            serde_json::to_value(&artifacts.descriptor).expect("descriptor payload serializes");
+        sqlx::query(
+            "INSERT INTO workload_artifacts (
+                 descriptor_core_hash, app_id, deploy_id, descriptor_payload,
+                 descriptor_signature, descriptor_signing_key_id,
+                 org_keyring_payload, org_keyring_signature,
+                 signed_policy_artifact
+             ) VALUES ($1, $2, $3, $4, $5, 'test-key',
+                       '{}'::jsonb, $6, $7)",
+        )
+        .bind(artifacts.descriptor_core_hash.to_vec())
+        .bind(app.id)
+        .bind(deploy_id)
+        .bind(&descriptor_payload)
+        .bind(vec![1_u8; 64])
+        .bind(vec![2_u8; 64])
+        .bind(serde_json::to_value(&signed).expect("signed policy serializes"))
+        .execute(&pool)
+        .await
+        .expect("insert the serving workload artifact");
+        crate::kbs::tests::insert_test_keyring_version(
+            &pool,
+            app.org_id,
+            1,
+            &[&hex::encode(artifacts.descriptor_signing_pubkey)],
+        )
+        .await;
+        crate::kbs::tests::insert_test_job(
+            &pool,
+            app.org_id,
+            app.id,
+            deploy_id,
+            deploy_id,
+            Some((deploy_id, &signed)),
+        )
+        .await;
+
+        // The rotation's withdrawal (0067's one-way trigger).
+        sqlx::query(
+            "INSERT INTO withdrawn_signer_artifacts (descriptor_core_hash, app_id)
+             VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(artifacts.descriptor_core_hash.to_vec())
+        .bind(app.id)
+        .execute(&pool)
+        .await
+        .expect("withdraw the serving artifact");
+
+        // RED: every current-mode consumer sees nothing (D3.6).
+        assert!(
+            crate::tee_attestation::load_admissible_launch_identities(&pool, app)
+                .await
+                .expect("current-mode identities")
+                .is_empty(),
+            "unlock transitions and config tokens keep the current rules"
+        );
+        assert!(
+            crate::tee_attestation::load_admissible_signed_deployments(&pool, app)
+                .await
+                .expect("current-mode signed deployments")
+                .is_empty(),
+            "tenant-side verification keeps the current rules"
+        );
+        // The live 502, in-process: `unlock_status`'s current-mode channel
+        // refuses with the exact reason, before any kube I/O.
+        {
+            use axum::http::Request;
+            use kube::client::Body;
+            use tower::service_fn;
+            let never_touched = kube::Client::new(
+                service_fn(|_request: Request<Body>| async move {
+                    Err::<axum::http::Response<Body>, std::io::Error>(std::io::Error::other(
+                        "the empty admission set must fail before any kube I/O",
+                    ))
+                }),
+                "default",
+            );
+            let error = crate::tee_attestation::attested_tee_channel(
+                app,
+                &pool,
+                &never_touched,
+                None,
+                crate::tee_attestation::TeeAdmission::Current,
+            )
+            .await
+            .expect_err("current mode must fail closed on a rotated deleting app");
+            assert_eq!(
+                error.reason(),
+                "no signed deployment identity to bind TEE evidence"
+            );
+        }
+
+        // GREEN: teardown mode returns exactly the serving identity.
+        let identities = crate::tee_attestation::load_admissible_launch_identities_for_admission(
+            &pool,
+            app,
+            crate::tee_attestation::TeeAdmission::Teardown,
+        )
+        .await
+        .expect("teardown-mode identities");
+        assert_eq!(
+            identities,
+            vec![artifacts.descriptor.launch_identity()],
+            "the teardown channel binds exactly the serving deployment's identity"
+        );
+    }
+
+    #[tokio::test]
+    async fn transition_identity_loader_includes_the_older_live_generation() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap192_transition_loader").await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        let app = &fixture.app;
+
+        // The older generation: the app's live, healthy workload. Its TEE is
+        // the one a rollback transitions FROM.
+        let older_deploy = Uuid::new_v4();
+        crate::kbs::tests::insert_test_deployment(
+            &pool,
+            app.org_id,
+            app.id,
+            older_deploy,
+            "healthy",
+            Utc::now(),
+        )
+        .await;
+        crate::kbs::tests::set_test_setup_state(&pool, older_deploy, "accepted").await;
+
+        // The newer generation: an unconfirmed publication (failed
+        // deployment, workload published) — required teardown authority
+        // until it is superseded, exactly like the pinned-intermediate
+        // kbs fixtures.
+        let newer_deploy = Uuid::new_v4();
+        crate::kbs::tests::insert_test_deployment(
+            &pool,
+            app.org_id,
+            app.id,
+            newer_deploy,
+            "failed",
+            Utc::now() + chrono::Duration::seconds(1),
+        )
+        .await;
+        crate::kbs::tests::set_test_setup_state(&pool, newer_deploy, "accepted").await;
+        crate::kbs::tests::mark_test_workload_published(&pool, newer_deploy).await;
+
+        let mut expected_identities = Vec::new();
+        for (deploy_id, cc_init_data) in
+            [(older_deploy, [0x06_u8; 32]), (newer_deploy, [0x16_u8; 32])]
+        {
+            let (mut artifacts, signed) =
+                test_signing_artifacts(app, deploy_id, "sha256:test-image", "");
+            artifacts.descriptor.expected_cc_init_data_hash = cc_init_data;
+            let descriptor_payload =
+                serde_json::to_value(&artifacts.descriptor).expect("descriptor payload serializes");
+            sqlx::query(
+                "INSERT INTO workload_artifacts (
+                     descriptor_core_hash, app_id, deploy_id, descriptor_payload,
+                     descriptor_signature, descriptor_signing_key_id,
+                     org_keyring_payload, org_keyring_signature,
+                     signed_policy_artifact
+                 ) VALUES ($1, $2, $3, $4, $5, 'test-key',
+                           '{}'::jsonb, $6, $7)",
+            )
+            .bind(artifacts.descriptor_core_hash.to_vec())
+            .bind(app.id)
+            .bind(deploy_id)
+            .bind(&descriptor_payload)
+            .bind(vec![1_u8; 64])
+            .bind(vec![2_u8; 64])
+            .bind(serde_json::to_value(&signed).expect("signed artifact serializes"))
+            .execute(&pool)
+            .await
+            .expect("insert transition loader workload artifact");
+
+            // The candidate eligibility mirrors the verifier's deploy
+            // authority: the artifact's signing key must be a member of the
+            // org's latest keyring. Both generations sign with the same
+            // deterministic test deployer key, so one version covers both.
+            if expected_identities.is_empty() {
+                crate::kbs::tests::insert_test_keyring_version(
+                    &pool,
+                    app.org_id,
+                    1,
+                    &[&hex::encode(artifacts.descriptor_signing_pubkey)],
+                )
+                .await;
+            }
+            crate::kbs::tests::insert_test_job(
+                &pool,
+                app.org_id,
+                app.id,
+                deploy_id,
+                deploy_id,
+                Some((deploy_id, &signed)),
+            )
+            .await;
+            expected_identities.push(artifacts.descriptor.launch_identity());
+        }
+
+        let identities = crate::tee_attestation::load_admissible_launch_identities(&pool, app)
+            .await
+            .expect("load the app's admissible launch identities");
+        assert_eq!(
+            identities,
+            vec![expected_identities[0].clone()],
+            "the running app's newest operation is the healthy live workload: the loader              must return exactly the identity the live TEE (and any mode-transition              rollback source) attests"
+        );
+
+        // A newer generation, first as an ACTIVE handoff ('applying': the
+        // replacement is published but unconfirmed — both generations can
+        // still be serving), then as a failed publication. Pin the loader's
+        // answer in BOTH states so the semantics cannot drift silently: the
+        // transition route's quote binding follows the workload(s) the
+        // Service can actually still hit.
+        let newer_deploy = Uuid::new_v4();
+        crate::kbs::tests::insert_test_deployment(
+            &pool,
+            app.org_id,
+            app.id,
+            newer_deploy,
+            "failed",
+            Utc::now() + chrono::Duration::seconds(1),
+        )
+        .await;
+        crate::kbs::tests::set_test_setup_state(&pool, newer_deploy, "accepted").await;
+        crate::kbs::tests::mark_test_workload_published(&pool, newer_deploy).await;
+        let (mut newer_artifacts, newer_signed) =
+            test_signing_artifacts(app, newer_deploy, "sha256:test-image-2", "");
+        newer_artifacts.descriptor.expected_cc_init_data_hash = [0x16_u8; 32];
+        let newer_payload = serde_json::to_value(&newer_artifacts.descriptor)
+            .expect("newer descriptor payload serializes");
+        sqlx::query(
+            "INSERT INTO workload_artifacts (
+                 descriptor_core_hash, app_id, deploy_id, descriptor_payload,
+                 descriptor_signature, descriptor_signing_key_id,
+                 org_keyring_payload, org_keyring_signature,
+                 signed_policy_artifact
+             ) VALUES ($1, $2, $3, $4, $5, 'test-key',
+                       '{}'::jsonb, $6, $7)",
+        )
+        .bind(newer_artifacts.descriptor_core_hash.to_vec())
+        .bind(app.id)
+        .bind(newer_deploy)
+        .bind(&newer_payload)
+        .bind(vec![1_u8; 64])
+        .bind(vec![2_u8; 64])
+        .bind(serde_json::to_value(&newer_signed).expect("signed artifact serializes"))
+        .execute(&pool)
+        .await
+        .expect("insert the failed publication's workload artifact");
+        crate::kbs::tests::insert_failed_apply_job(
+            &pool,
+            app.org_id,
+            app.id,
+            newer_deploy,
+            &newer_signed,
+            6,
+        )
+        .await;
+        // Active handoff: the newer generation is nonterminal with a LIVE
+        // apply job (the nonterminal-status guard requires a job in
+        // setup_pending/setting_up/pending/running). The rank-1 operation
+        // is the replacement itself. Pin what the loader returns while
+        // BOTH generations can still be serving.
+        sqlx::query(
+            "UPDATE deployment_apply_jobs \
+                 SET state = 'running', lock_token = gen_random_uuid(), \
+                     locked_until = clock_timestamp() + interval '1 minute', \
+                     last_error_code = NULL \
+               WHERE deployment_id = $1",
+        )
+        .bind(newer_deploy)
+        .execute(&pool)
+        .await
+        .expect("make the newer job live");
+        sqlx::query("UPDATE deployments SET status = 'applying'::deploy_status_enum WHERE id = $1")
+            .bind(newer_deploy)
+            .execute(&pool)
+            .await
+            .expect("activate the newer deployment");
+        let newer_identity = newer_artifacts.descriptor.launch_identity();
+        let identities_during_handoff =
+            crate::tee_attestation::load_admissible_launch_identities(&pool, app)
+                .await
+                .expect("load identities during the active handoff");
+        assert_eq!(
+            identities_during_handoff.len(),
+            2,
+            "during an active handoff both generations can still be serving, so BOTH \
+             identities must be admissible: {identities_during_handoff:?}"
+        );
+        assert!(
+            identities_during_handoff.contains(&expected_identities[0]),
+            "the older live workload's identity stays admissible during the handoff"
+        );
+        assert!(
+            identities_during_handoff.contains(&newer_identity),
+            "the applying replacement's identity is admissible during the handoff"
+        );
+
+        // The handoff resolves as a failed publication: flip the newer
+        // deployment to failed (and its job out of the live states) and
+        // re-load.
+        sqlx::query("UPDATE deployments SET status = 'failed'::deploy_status_enum WHERE id = $1")
+            .bind(newer_deploy)
+            .execute(&pool)
+            .await
+            .expect("fail the newer deployment");
+        sqlx::query(
+            "UPDATE deployment_apply_jobs \
+                 SET state = 'failed', lock_token = NULL, locked_until = NULL, \
+                     last_error_code = 'deployment_apply_failed' \
+               WHERE deployment_id = $1",
+        )
+        .bind(newer_deploy)
+        .execute(&pool)
+        .await
+        .expect("settle the newer job");
+
+        let identities_after_failure =
+            crate::tee_attestation::load_admissible_launch_identities(&pool, app)
+                .await
+                .expect("reload the app's admissible launch identities");
+        assert_eq!(
+            identities_after_failure,
+            vec![expected_identities[0].clone()],
+            "the newest operation failed, but the app still runs the older workload: the \
+             loader keeps returning that live TEE's identity — the transition route (and a \
+             mode rollback) still binds its quote to the source generation"
+        );
+
+        delete_unlock_test_org(&pool, app.org_id).await;
     }
 
     #[test]
@@ -2410,6 +3351,20 @@ mod tests {
         }
     }
 
+    /// A recorded launch identity exactly matching the live fixture's
+    /// report: the app's TEE instance as its signed descriptor records it
+    /// (HOST_DATA = the cc_init_data hash, plus the full launch measurement).
+    fn live_quote_identity(fixture: &LiveQuoteFixture) -> LaunchIdentity {
+        let report =
+            enclava_verifier::parse_snp_report(&fixture.report).expect("fixture SNP report parses");
+        LaunchIdentity {
+            expected_cc_init_data_hash: report.host_data,
+            expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
+                report.measurement,
+            ),
+        }
+    }
+
     /// Trusted time for the prove-it-live fixture: the capture time
     /// recorded by `enclava-verifier`'s `live_bundle.rs` (2026-08-04
     /// 12:00:00 UTC), inside the bundle CRL's this/nextUpdate window.
@@ -2420,8 +3375,117 @@ mod tests {
         let fixture = live_quote_fixture();
         let attestation = live_quote_attestation(&fixture);
         let receipt = live_quote_receipt(&fixture);
-        verify_transition_snp_quote(&attestation, &receipt, LIVE_QUOTE_TRUSTED_TIME_UNIX)
-            .expect("live VCEK-signed SNP quote with matching binding verifies");
+        verify_transition_snp_quote(
+            &attestation,
+            &receipt,
+            &[live_quote_identity(&fixture)],
+            None,
+            LIVE_QUOTE_TRUSTED_TIME_UNIX,
+        )
+        .expect("live VCEK-signed SNP quote with matching binding verifies");
+    }
+
+    /// Regression (#192): a genuine VCEK-signed quote whose HOST_DATA /
+    /// launch measurement belong to a DIFFERENT launch must be rejected.
+    /// Without the recorded-identity gate the report_data binding is
+    /// satisfied by any production-policy EPYC machine whose guest repeats
+    /// the caller-observable binding inputs.
+    #[test]
+    fn rejects_transition_snp_quote_that_matches_no_recorded_identity() {
+        let fixture = live_quote_fixture();
+        let attestation = live_quote_attestation(&fixture);
+        let receipt = live_quote_receipt(&fixture);
+        // A recorded identity from a different launch: same platform
+        // firmware measurement, but a different cc_init_data (HOST_DATA).
+        let foreign = LaunchIdentity {
+            expected_cc_init_data_hash: [0x77; 32],
+            expected_firmware_measurement: live_quote_identity(&fixture)
+                .expected_firmware_measurement,
+        };
+        assert_eq!(
+            verify_transition_snp_quote(
+                &attestation,
+                &receipt,
+                &[foreign],
+                None,
+                LIVE_QUOTE_TRUSTED_TIME_UNIX,
+            )
+            .unwrap_err(),
+            TransitionQuoteError::IdentityMismatch
+        );
+    }
+
+    /// Multi-generation apps carry several admissible identities (the
+    /// latest admitted operation plus the prior healthy workload while a
+    /// replacement is unconfirmed): the quote must match ANY one of them,
+    /// not just the first.
+    #[test]
+    fn verifies_transition_snp_quote_matching_a_non_first_recorded_identity() {
+        let fixture = live_quote_fixture();
+        let attestation = live_quote_attestation(&fixture);
+        let receipt = live_quote_receipt(&fixture);
+        let foreign = LaunchIdentity {
+            expected_cc_init_data_hash: [0x77; 32],
+            expected_firmware_measurement: live_quote_identity(&fixture)
+                .expected_firmware_measurement,
+        };
+        verify_transition_snp_quote(
+            &attestation,
+            &receipt,
+            &[foreign, live_quote_identity(&fixture)],
+            None,
+            LIVE_QUOTE_TRUSTED_TIME_UNIX,
+        )
+        .expect("quote matching any recorded identity verifies");
+    }
+
+    /// Regression (#192): HOST_DATA alone is not enough — the launch
+    /// measurement must match the same recorded identity, so a genuine
+    /// report from a VM launched with this app's cc_init_data under
+    /// non-platform firmware is rejected.
+    #[test]
+    fn rejects_transition_snp_quote_when_launch_measurement_differs_from_record() {
+        let fixture = live_quote_fixture();
+        let attestation = live_quote_attestation(&fixture);
+        let receipt = live_quote_receipt(&fixture);
+        let identity = LaunchIdentity {
+            expected_cc_init_data_hash: live_quote_identity(&fixture).expected_cc_init_data_hash,
+            expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
+                [0x22; 48],
+            ),
+        };
+        assert_eq!(
+            verify_transition_snp_quote(
+                &attestation,
+                &receipt,
+                &[identity],
+                None,
+                LIVE_QUOTE_TRUSTED_TIME_UNIX,
+            )
+            .unwrap_err(),
+            TransitionQuoteError::IdentityMismatch
+        );
+    }
+
+    /// Regression (#192): an app with no recorded TEE instance identity
+    /// has nothing to bind the quote to and must fail closed — accepting
+    /// it would recreate the unforgeable-by-software gap.
+    #[test]
+    fn rejects_transition_snp_quote_when_app_has_no_recorded_identity() {
+        let fixture = live_quote_fixture();
+        let attestation = live_quote_attestation(&fixture);
+        let receipt = live_quote_receipt(&fixture);
+        assert_eq!(
+            verify_transition_snp_quote(
+                &attestation,
+                &receipt,
+                &[],
+                None,
+                LIVE_QUOTE_TRUSTED_TIME_UNIX
+            )
+            .unwrap_err(),
+            TransitionQuoteError::NoRecordedIdentity
+        );
     }
 
     /// Combined check against a fully valid signed receipt: the route's
@@ -2454,8 +3518,14 @@ mod tests {
         )
         .expect("receipt passes every signature/payload check on its own");
         assert_eq!(
-            verify_transition_snp_quote(&attestation, &receipt, LIVE_QUOTE_TRUSTED_TIME_UNIX)
-                .unwrap_err(),
+            verify_transition_snp_quote(
+                &attestation,
+                &receipt,
+                &[live_quote_identity(&fixture)],
+                None,
+                LIVE_QUOTE_TRUSTED_TIME_UNIX,
+            )
+            .unwrap_err(),
             TransitionQuoteError::InvalidEvidence
         );
     }
@@ -2472,8 +3542,14 @@ mod tests {
         receipt.payload.attestation_quote_sha256 = Some(foreign_hash.clone());
         attestation.attestation_evidence_sha256 = foreign_hash;
         assert_eq!(
-            verify_transition_snp_quote(&attestation, &receipt, LIVE_QUOTE_TRUSTED_TIME_UNIX)
-                .unwrap_err(),
+            verify_transition_snp_quote(
+                &attestation,
+                &receipt,
+                &[live_quote_identity(&fixture)],
+                None,
+                LIVE_QUOTE_TRUSTED_TIME_UNIX,
+            )
+            .unwrap_err(),
             TransitionQuoteError::EvidenceMismatch
         );
     }
@@ -2507,8 +3583,14 @@ mod tests {
         receipt.payload.attestation_quote_sha256 = Some(tampered_hash.clone());
         attestation.attestation_evidence_sha256 = tampered_hash;
         assert_eq!(
-            verify_transition_snp_quote(&attestation, &receipt, LIVE_QUOTE_TRUSTED_TIME_UNIX)
-                .unwrap_err(),
+            verify_transition_snp_quote(
+                &attestation,
+                &receipt,
+                &[live_quote_identity(&fixture)],
+                None,
+                LIVE_QUOTE_TRUSTED_TIME_UNIX,
+            )
+            .unwrap_err(),
             TransitionQuoteError::DebugPolicy
         );
     }
@@ -2557,8 +3639,14 @@ mod tests {
         receipt.payload.attestation_quote_sha256 = Some(tampered_hash.clone());
         attestation.attestation_evidence_sha256 = tampered_hash;
         assert_eq!(
-            verify_transition_snp_quote(&attestation, &receipt, LIVE_QUOTE_TRUSTED_TIME_UNIX)
-                .unwrap_err(),
+            verify_transition_snp_quote(
+                &attestation,
+                &receipt,
+                &[live_quote_identity(&fixture)],
+                None,
+                LIVE_QUOTE_TRUSTED_TIME_UNIX,
+            )
+            .unwrap_err(),
             TransitionQuoteError::InvalidEvidence
         );
     }
@@ -2570,8 +3658,14 @@ mod tests {
         let receipt = live_quote_receipt(&fixture);
         attestation.tee_domain = "attacker.example".to_string();
         assert_eq!(
-            verify_transition_snp_quote(&attestation, &receipt, LIVE_QUOTE_TRUSTED_TIME_UNIX)
-                .unwrap_err(),
+            verify_transition_snp_quote(
+                &attestation,
+                &receipt,
+                &[live_quote_identity(&fixture)],
+                None,
+                LIVE_QUOTE_TRUSTED_TIME_UNIX,
+            )
+            .unwrap_err(),
             TransitionQuoteError::InvalidEvidence
         );
     }
@@ -2589,8 +3683,14 @@ mod tests {
             ..attestation.quote.clone().expect("quote present")
         });
         assert_eq!(
-            verify_transition_snp_quote(&attestation, &receipt, LIVE_QUOTE_TRUSTED_TIME_UNIX)
-                .unwrap_err(),
+            verify_transition_snp_quote(
+                &attestation,
+                &receipt,
+                &[live_quote_identity(&fixture)],
+                None,
+                LIVE_QUOTE_TRUSTED_TIME_UNIX,
+            )
+            .unwrap_err(),
             TransitionQuoteError::InvalidEvidence
         );
     }
@@ -2602,8 +3702,14 @@ mod tests {
         let receipt = live_quote_receipt(&fixture);
         attestation.quote = None;
         assert_eq!(
-            verify_transition_snp_quote(&attestation, &receipt, LIVE_QUOTE_TRUSTED_TIME_UNIX)
-                .unwrap_err(),
+            verify_transition_snp_quote(
+                &attestation,
+                &receipt,
+                &[live_quote_identity(&fixture)],
+                None,
+                LIVE_QUOTE_TRUSTED_TIME_UNIX,
+            )
+            .unwrap_err(),
             TransitionQuoteError::Missing
         );
     }
@@ -2621,8 +3727,14 @@ mod tests {
             ..attestation.quote.clone().expect("quote present")
         });
         assert_eq!(
-            verify_transition_snp_quote(&attestation, &receipt, LIVE_QUOTE_TRUSTED_TIME_UNIX)
-                .unwrap_err(),
+            verify_transition_snp_quote(
+                &attestation,
+                &receipt,
+                &[live_quote_identity(&fixture)],
+                None,
+                LIVE_QUOTE_TRUSTED_TIME_UNIX,
+            )
+            .unwrap_err(),
             TransitionQuoteError::Malformed
         );
     }
@@ -2637,7 +3749,14 @@ mod tests {
         // expired. 2027-01-01T00:00:00Z.
         const PAST_NEXT_UPDATE: u64 = 1_792_761_600;
         assert_eq!(
-            verify_transition_snp_quote(&attestation, &receipt, PAST_NEXT_UPDATE).unwrap_err(),
+            verify_transition_snp_quote(
+                &attestation,
+                &receipt,
+                &[live_quote_identity(&fixture)],
+                None,
+                PAST_NEXT_UPDATE,
+            )
+            .unwrap_err(),
             TransitionQuoteError::RevocationRejected
         );
     }
@@ -2678,8 +3797,14 @@ mod tests {
             let mut attestation = live_quote_attestation(&fixture);
             attestation.quote = Some(oversized);
             assert_eq!(
-                verify_transition_snp_quote(&attestation, &receipt, LIVE_QUOTE_TRUSTED_TIME_UNIX)
-                    .unwrap_err(),
+                verify_transition_snp_quote(
+                    &attestation,
+                    &receipt,
+                    &[live_quote_identity(&fixture)],
+                    None,
+                    LIVE_QUOTE_TRUSTED_TIME_UNIX,
+                )
+                .unwrap_err(),
                 TransitionQuoteError::Malformed
             );
         }
@@ -2700,8 +3825,14 @@ mod tests {
             ..attestation.quote.clone().expect("quote present")
         });
         assert_eq!(
-            verify_transition_snp_quote(&attestation, &receipt, LIVE_QUOTE_TRUSTED_TIME_UNIX)
-                .unwrap_err(),
+            verify_transition_snp_quote(
+                &attestation,
+                &receipt,
+                &[live_quote_identity(&fixture)],
+                None,
+                LIVE_QUOTE_TRUSTED_TIME_UNIX,
+            )
+            .unwrap_err(),
             TransitionQuoteError::RevocationRejected
         );
     }
@@ -2831,6 +3962,7 @@ mod tests {
                 app_name: &app.name,
                 observed_authority: &authority,
                 source_deployment_id,
+                verified_chip_id: [0x11; 64],
                 requested: RequestedUnlockMode::Password,
                 receipt: &receipt,
                 transition_attestation: &attestation,
@@ -2851,6 +3983,7 @@ mod tests {
                 signing_service_pubkey_hex: None,
                 signed_required: false,
                 fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+                kube_client: None,
             },
         )
         .await;
@@ -2969,6 +4102,7 @@ mod tests {
                 app_name: &app.name,
                 observed_authority: &authority,
                 source_deployment_id,
+                verified_chip_id: [0x11; 64],
                 requested: RequestedUnlockMode::Password,
                 receipt: &receipt,
                 transition_attestation: &attestation,
@@ -2989,6 +4123,7 @@ mod tests {
                 signing_service_pubkey_hex: None,
                 signed_required: false,
                 fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+                kube_client: None,
             },
         )
         .await;
@@ -3089,6 +4224,7 @@ mod tests {
                 app_name: &app.name,
                 observed_authority: &authority,
                 source_deployment_id,
+                verified_chip_id: [0x11; 64],
                 requested: RequestedUnlockMode::Password,
                 receipt: &receipt,
                 transition_attestation: &attestation,
@@ -3109,6 +4245,7 @@ mod tests {
                 signing_service_pubkey_hex: None,
                 signed_required: false,
                 fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+                kube_client: None,
             },
         )
         .await;
@@ -3167,6 +4304,224 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_bearing_signed_descriptor_rejects_transition_before_persistence() {
+        // T5 (#424): with the capability off (the default — the variable is
+        // unset in this process), a group-bearing signed descriptor on the
+        // unlock-mode transition is refused with the admission code BEFORE
+        // this transaction's first write, leaving the database
+        // byte-identical.
+        let _gate_lock = crate::test_support::POD_SUPPLEMENTAL_GROUPS_GATE_LOCK
+            .lock()
+            .await;
+        let pool = database_test_pool().await;
+        let UnlockTestFixture {
+            app,
+            user_id,
+            source_deployment_id,
+            authority,
+        } = insert_unlock_test_app(&pool).await;
+        let signing_key = SigningKey::from_bytes(&[21; 32]);
+        let quote_hash = "bf".repeat(32);
+        let receipt = signed_transition_receipt_for_app(
+            app.id,
+            "2026-07-17T10:45:00Z",
+            "auto",
+            "password",
+            &quote_hash,
+            &signing_key,
+        );
+        let verified_receipt = verify_transition_receipt(
+            &receipt,
+            &app,
+            RequestedUnlockMode::Auto,
+            RequestedUnlockMode::Password,
+        )
+        .expect("verify group-bearing transition receipt");
+        let attestation = transition_attestation_for_domain(
+            app.tee_domain.as_deref().expect("test TEE domain"),
+            &signing_key,
+            &quote_hash,
+        );
+        let receipt_json = serde_json::to_value(&receipt).expect("serialize receipt");
+        let deploy_id = Uuid::new_v4();
+        let image_digest =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let api_signing_pubkey = "test-api-signing-key";
+        let (artifacts, signed) = test_signing_artifacts_with_pod_groups(
+            &app,
+            deploy_id,
+            image_digest,
+            api_signing_pubkey,
+            Some(vec![0, 6]),
+            "password",
+        );
+
+        let before = unlock_transition_row_snapshot(&pool, app.id).await;
+        let result = commit_unlock_mode_transition(
+            &pool,
+            UnlockModeCommitRequest {
+                org_id: app.org_id,
+                user_id,
+                app_name: &app.name,
+                observed_authority: &authority,
+                source_deployment_id,
+                verified_chip_id: [0x11; 64],
+                requested: RequestedUnlockMode::Password,
+                receipt: &receipt,
+                transition_attestation: &attestation,
+                verified_receipt: &verified_receipt,
+                receipt_json: &receipt_json,
+                deploy_id,
+                image_digest: Some(image_digest),
+                signed_workload_command: None,
+                signed_container_port: None,
+                signed_storage_paths: None,
+                signing_artifacts: Some(&artifacts),
+                signed_policy_artifact: Some(&signed),
+                descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                log_encryption: None,
+                api_signing_pubkey,
+                api_url: "https://api.example.test",
+                attestation_config: None,
+                signing_service_pubkey_hex: None,
+                signed_required: false,
+                fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+                kube_client: None,
+            },
+        )
+        .await;
+        let (status, Json(body)) =
+            result.expect_err("group-bearing descriptor must refuse the transition");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["code"], "pod_supplemental_groups_not_supported",
+            "the refusal body carries the admission code"
+        );
+        let after = unlock_transition_row_snapshot(&pool, app.id).await;
+        assert_eq!(
+            before, after,
+            "a refused transition must leave every row byte-identical"
+        );
+        delete_unlock_test_org(&pool, app.org_id).await;
+    }
+
+    #[tokio::test]
+    async fn group_bearing_signed_descriptor_is_admitted_when_the_gate_is_on() {
+        // T3, unlock control (#424): with the capability on, the same
+        // transition passes the admission and fails for its own later
+        // reason (this fixture's artifact authority, as before the
+        // admission existed) — never with the admission code.
+        let _gate_lock = crate::test_support::POD_SUPPLEMENTAL_GROUPS_GATE_LOCK
+            .lock()
+            .await;
+        let _gate = crate::test_support::PodSupplementalGroupsGateGuard::enable();
+        let pool = database_test_pool().await;
+        let UnlockTestFixture {
+            app,
+            user_id,
+            source_deployment_id,
+            authority,
+        } = insert_unlock_test_app(&pool).await;
+        let signing_key = SigningKey::from_bytes(&[21; 32]);
+        let quote_hash = "c0".repeat(32);
+        let receipt = signed_transition_receipt_for_app(
+            app.id,
+            "2026-07-17T10:45:00Z",
+            "auto",
+            "password",
+            &quote_hash,
+            &signing_key,
+        );
+        let verified_receipt = verify_transition_receipt(
+            &receipt,
+            &app,
+            RequestedUnlockMode::Auto,
+            RequestedUnlockMode::Password,
+        )
+        .expect("verify cap424-on transition receipt");
+        let attestation = transition_attestation_for_domain(
+            app.tee_domain.as_deref().expect("test TEE domain"),
+            &signing_key,
+            &quote_hash,
+        );
+        let receipt_json = serde_json::to_value(&receipt).expect("serialize receipt");
+        let deploy_id = Uuid::new_v4();
+        let image_digest =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let api_signing_pubkey = "test-api-signing-key";
+        let (artifacts, signed) = test_signing_artifacts_with_pod_groups(
+            &app,
+            deploy_id,
+            image_digest,
+            api_signing_pubkey,
+            Some(vec![0, 6]),
+            "password",
+        );
+        let result = commit_unlock_mode_transition(
+            &pool,
+            UnlockModeCommitRequest {
+                org_id: app.org_id,
+                user_id,
+                app_name: &app.name,
+                observed_authority: &authority,
+                source_deployment_id,
+                verified_chip_id: [0x11; 64],
+                requested: RequestedUnlockMode::Password,
+                receipt: &receipt,
+                transition_attestation: &attestation,
+                verified_receipt: &verified_receipt,
+                receipt_json: &receipt_json,
+                deploy_id,
+                image_digest: Some(image_digest),
+                signed_workload_command: None,
+                signed_container_port: None,
+                signed_storage_paths: None,
+                signing_artifacts: Some(&artifacts),
+                signed_policy_artifact: Some(&signed),
+                descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                log_encryption: None,
+                api_signing_pubkey,
+                api_url: "https://api.example.test",
+                attestation_config: None,
+                signing_service_pubkey_hex: None,
+                signed_required: false,
+                fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+                kube_client: None,
+            },
+        )
+        .await;
+        // The control must PROVE admission passed: with the gate on, this
+        // fixture fails at the KNOWN post-admission stage — the signed
+        // artifact authority (the same signing-error class the
+        // invalid_artifact_authority test pins: this fixture's keyring
+        // members have no DB rows) or the missing platform signing-service
+        // pubkey (503) — both strictly after the admission point. Pin the
+        // accepted post-admission failure classes exactly; anything else
+        // (including a 4xx admission refusal) fails the control.
+        match result {
+            Ok(_) => panic!("the fixture's post-admission stages must refuse this transition"),
+            Err((status, Json(body))) => {
+                assert!(
+                    matches!(
+                        status,
+                        StatusCode::BAD_REQUEST | StatusCode::SERVICE_UNAVAILABLE
+                    ),
+                    "gate on: the known post-admission failure class, got {status}"
+                );
+                assert_ne!(
+                    body["code"], "pod_supplemental_groups_not_supported",
+                    "gate on: the admission must pass"
+                );
+                assert!(
+                    body["error"].as_str().is_none_or(|error| error != "the signed descriptor declares pod supplemental groups, which this API deployment has not enabled (ENCLAVA_POD_SUPPLEMENTAL_GROUPS_SUPPORTED); enable the capability or use a descriptor without them"),
+                    "gate on: the admission refusal text must not appear"
+                );
+            }
+        }
+        delete_unlock_test_org(&pool, app.org_id).await;
+    }
+
+    #[tokio::test]
     async fn invalid_artifact_authority_rejects_unlock_atomically() {
         let pool = database_test_pool().await;
         let UnlockTestFixture {
@@ -3213,6 +4568,7 @@ mod tests {
                 app_name: &app.name,
                 observed_authority: &authority,
                 source_deployment_id,
+                verified_chip_id: [0x11; 64],
                 requested: RequestedUnlockMode::Password,
                 receipt: &receipt,
                 transition_attestation: &attestation,
@@ -3233,6 +4589,7 @@ mod tests {
                 signing_service_pubkey_hex: None,
                 signed_required: false,
                 fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+                kube_client: None,
             },
         )
         .await;
@@ -3329,6 +4686,7 @@ mod tests {
                 app_name: &app.name,
                 observed_authority: &authority,
                 source_deployment_id,
+                verified_chip_id: [0x11; 64],
                 requested: RequestedUnlockMode::Password,
                 receipt: &receipt,
                 transition_attestation: &attestation,
@@ -3349,6 +4707,7 @@ mod tests {
                 signing_service_pubkey_hex: None,
                 signed_required: false,
                 fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+                kube_client: None,
             },
         );
         let second = commit_unlock_mode_transition(
@@ -3359,6 +4718,7 @@ mod tests {
                 app_name: &app.name,
                 observed_authority: &authority,
                 source_deployment_id,
+                verified_chip_id: [0x11; 64],
                 requested: RequestedUnlockMode::Password,
                 receipt: &receipt,
                 transition_attestation: &attestation,
@@ -3379,6 +4739,7 @@ mod tests {
                 signing_service_pubkey_hex: None,
                 signed_required: false,
                 fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+                kube_client: None,
             },
         );
 
@@ -3514,6 +4875,7 @@ mod tests {
                 app_name: &app_name,
                 observed_authority: &authority,
                 source_deployment_id,
+                verified_chip_id: [0x11; 64],
                 requested: RequestedUnlockMode::Password,
                 receipt: &receipt,
                 transition_attestation: &attestation,
@@ -3534,6 +4896,7 @@ mod tests {
                 signing_service_pubkey_hex: None,
                 signed_required: false,
                 fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+                kube_client: None,
             },
         )
         .await
@@ -3562,6 +4925,7 @@ mod tests {
                 app_name: &app_name,
                 observed_authority: &authority,
                 source_deployment_id,
+                verified_chip_id: [0x11; 64],
                 requested: RequestedUnlockMode::Password,
                 receipt: &receipt,
                 transition_attestation: &attestation,
@@ -3582,6 +4946,7 @@ mod tests {
                 signing_service_pubkey_hex: None,
                 signed_required: false,
                 fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+                kube_client: None,
             },
         )
         .await
@@ -3632,6 +4997,7 @@ mod tests {
                 app_name: &app.name,
                 observed_authority: &authority,
                 source_deployment_id,
+                verified_chip_id: [0x11; 64],
                 requested: RequestedUnlockMode::Auto,
                 receipt: &receipt,
                 transition_attestation: &attestation,
@@ -3652,6 +5018,7 @@ mod tests {
                 signing_service_pubkey_hex: None,
                 signed_required: false,
                 fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+                kube_client: None,
             },
         )
         .await
@@ -3814,5 +5181,416 @@ mod tests {
         assert!(body.tee_url.ends_with("/.well-known/confidential"));
 
         delete_unlock_test_org(&pool, fixture.app.org_id).await;
+    }
+    // ---- TEE chip pin (cap#379 hybrid) ----
+
+    use super::{
+        CommittedUnlockModeTransition, UnlockModeError, app_chip_pin_mismatch_response,
+        check_pinned_chip, clear_tee_chip_pin_core,
+    };
+    use chrono::DateTime;
+
+    /// Build a minimal commit request for the pin tests: the same shape the
+    /// existing commit tests use, with the chip id as the only variable.
+    async fn pin_test_commit(
+        pool: &sqlx::PgPool,
+        fixture: &UnlockTestFixture,
+        chip: [u8; 64],
+        receipt_timestamp: &str,
+    ) -> Result<CommittedUnlockModeTransition, UnlockModeError> {
+        // A prior committed transition advances the app's authority
+        // snapshot; re-read it so the commit's own authority check does not
+        // refuse with a stale-snapshot retry before the pin logic runs.
+        let authority = refresh_pin_test_authority(pool, &fixture.app).await;
+        let signing_key = SigningKey::from_bytes(&[17; 32]);
+        let quote_hash = "ab".repeat(32);
+        let receipt = signed_transition_receipt_for_app(
+            fixture.app.id,
+            receipt_timestamp,
+            "auto",
+            "password",
+            &quote_hash,
+            &signing_key,
+        );
+        let verified_receipt = verify_transition_receipt(
+            &receipt,
+            &fixture.app,
+            RequestedUnlockMode::Auto,
+            RequestedUnlockMode::Password,
+        )
+        .expect("verify pin test transition receipt");
+        let attestation = transition_attestation_for_domain(
+            fixture.app.tee_domain.as_deref().expect("test TEE domain"),
+            &signing_key,
+            &quote_hash,
+        );
+        let receipt_json = serde_json::to_value(&receipt).expect("serialize receipt");
+        commit_unlock_mode_transition(
+            pool,
+            UnlockModeCommitRequest {
+                org_id: fixture.app.org_id,
+                user_id: fixture.user_id,
+                app_name: &fixture.app.name,
+                observed_authority: &authority,
+                source_deployment_id: fixture.source_deployment_id,
+                verified_chip_id: chip,
+                requested: RequestedUnlockMode::Password,
+                receipt: &receipt,
+                transition_attestation: &attestation,
+                verified_receipt: &verified_receipt,
+                receipt_json: &receipt_json,
+                deploy_id: Uuid::new_v4(),
+                image_digest: Some(
+                    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+                signed_workload_command: Some("[\"/bin/new\"]"),
+                signed_container_port: Some(9090),
+                signed_storage_paths: Some(&vec!["/new-data".to_string()]),
+                signing_artifacts: None,
+                signed_policy_artifact: None,
+                descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                log_encryption: None,
+                api_signing_pubkey: "unused-without-signing-artifacts",
+                api_url: "https://api.example.test",
+                attestation_config: None,
+                signing_service_pubkey_hex: None,
+                signed_required: false,
+                fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+                kube_client: None,
+            },
+        )
+        .await
+    }
+
+    /// Re-read the app's authority snapshot after a committed transition
+    /// (the commit advances `apps.updated_at`, so a stale snapshot would be
+    /// refused by the commit's own authority check before any pin logic).
+    async fn refresh_pin_test_authority(
+        pool: &sqlx::PgPool,
+        app: &App,
+    ) -> crate::deploy::ExistingAppAuthoritySnapshot {
+        let containers: Vec<crate::models::AppContainer> =
+            sqlx::query_as("SELECT * FROM app_containers WHERE app_id = $1")
+                .bind(app.id)
+                .fetch_all(pool)
+                .await
+                .expect("refresh containers");
+        let resources: crate::models::AppResources =
+            sqlx::query_as("SELECT * FROM app_resources WHERE app_id = $1")
+                .bind(app.id)
+                .fetch_one(pool)
+                .await
+                .expect("refresh resources");
+        let refreshed: App = sqlx::query_as("SELECT * FROM apps WHERE id = $1")
+            .bind(app.id)
+            .fetch_one(pool)
+            .await
+            .expect("refresh app");
+        crate::deploy::ExistingAppAuthoritySnapshot::new(
+            refreshed.updated_at,
+            containers,
+            resources,
+        )
+    }
+
+    /// Seed the pin state directly (test-owned SQL): production pins via
+    /// the first attested transition; a test that models a LATER state
+    /// (existing pin, cleared pin) seeds the row the same way the commit
+    /// wrote it. Unlock-mode transitions are one-way in production
+    /// (auto->password, the auto target is hard-disabled), so every commit
+    /// in these tests is the app's single attested transition — the exact
+    /// production shape.
+    async fn seed_pin_row(pool: &sqlx::PgPool, app_id: Uuid, chip: [u8; 64]) {
+        sqlx::query("INSERT INTO app_tee_chip_pins (app_id, chip_id) VALUES ($1, $2)")
+            .bind(app_id)
+            .bind(chip.as_slice())
+            .execute(pool)
+            .await
+            .expect("seed pin row");
+    }
+
+    async fn pinned_chip_row(pool: &sqlx::PgPool, app_id: Uuid) -> Option<Vec<u8>> {
+        sqlx::query_scalar("SELECT chip_id FROM app_tee_chip_pins WHERE app_id = $1")
+            .bind(app_id)
+            .fetch_optional(pool)
+            .await
+            .expect("read pin row")
+    }
+
+    #[tokio::test]
+    async fn pin_is_written_on_first_attested_contact() {
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+
+        // TOFU: no pin row exists, the first attested transition creates it.
+        assert_eq!(pinned_chip_row(&pool, fixture.app.id).await, None);
+        pin_test_commit(&pool, &fixture, [0x11; 64], "2026-07-17T10:00:00Z")
+            .await
+            .expect("first attested transition commits and pins");
+        let (chip, pinned_at, last_seen): (Vec<u8>, DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+            "SELECT chip_id, pinned_at, last_seen_at FROM app_tee_chip_pins WHERE app_id = $1",
+        )
+        .bind(fixture.app.id)
+        .fetch_one(&pool)
+        .await
+        .expect("pin row after first attested contact");
+        assert_eq!(chip, vec![0x11; 64]);
+        assert!(pinned_at <= last_seen, "both timestamps are set");
+
+        // The same-chip refresh (the commit's equal branch): a pinned app
+        // whose attested quote reports the SAME chip passes the write point
+        // and refreshes last_seen_at instead of re-inserting. Modeled with a
+        // seeded pin and the app's single attested transition — the
+        // production shape, since transitions are one-way.
+        let fixture = insert_unlock_test_app(&pool).await;
+        seed_pin_row(&pool, fixture.app.id, [0x11; 64]).await;
+        let before: DateTime<Utc> =
+            sqlx::query_scalar("SELECT last_seen_at FROM app_tee_chip_pins WHERE app_id = $1")
+                .bind(fixture.app.id)
+                .fetch_one(&pool)
+                .await
+                .expect("last_seen_at before");
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        pin_test_commit(&pool, &fixture, [0x11; 64], "2026-07-17T10:00:00Z")
+            .await
+            .expect("same-chip quote passes the write point");
+        let (chip, after): (Vec<u8>, DateTime<Utc>) =
+            sqlx::query_as("SELECT chip_id, last_seen_at FROM app_tee_chip_pins WHERE app_id = $1")
+                .bind(fixture.app.id)
+                .fetch_one(&pool)
+                .await
+                .expect("pin row after same-chip contact");
+        assert_eq!(chip, vec![0x11; 64], "one row per app (the PK)");
+        assert!(after > before, "last_seen_at refreshes on the same chip");
+    }
+
+    #[tokio::test]
+    async fn chip_change_is_refused_until_owner_repin() {
+        // Gate level: a genuine quote from a different chip than the pin is
+        // refused as ChipChanged (the fixture's real chip vs an arbitrary
+        // pinned value).
+        let fixture = live_quote_fixture();
+        let attestation = live_quote_attestation(&fixture);
+        let receipt = live_quote_receipt(&fixture);
+        let real_chip = verify_transition_snp_quote(
+            &attestation,
+            &receipt,
+            &[live_quote_identity(&fixture)],
+            None,
+            LIVE_QUOTE_TRUSTED_TIME_UNIX,
+        )
+        .expect("fixture quote verifies and yields its chip id");
+        assert_ne!(real_chip, [0xAA; 64]);
+        // Availability invariant: the SAME chip's quote passes against its
+        // own pin (never a false refusal).
+        assert_eq!(
+            verify_transition_snp_quote(
+                &attestation,
+                &receipt,
+                &[live_quote_identity(&fixture)],
+                Some(&real_chip),
+                LIVE_QUOTE_TRUSTED_TIME_UNIX,
+            )
+            .expect("same-chip quote passes against its pin"),
+            real_chip
+        );
+        assert_eq!(
+            verify_transition_snp_quote(
+                &attestation,
+                &receipt,
+                &[live_quote_identity(&fixture)],
+                Some(&[0xAA; 64]),
+                LIVE_QUOTE_TRUSTED_TIME_UNIX,
+            )
+            .unwrap_err(),
+            TransitionQuoteError::ChipChanged
+        );
+
+        // Response surface: the deliberate 409 with its own body, not the
+        // generic quote-gate 400.
+        let (status, body) = app_chip_pin_mismatch_response();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "app_chip_pin_mismatch");
+        assert_eq!(
+            body["reason"],
+            "the app's pinned TEE chip changed; clear the pin to re-pin on the next attested transition"
+        );
+
+        // Commit level: an existing pin refuses a different chip and never
+        // re-pins (the row is unchanged). The pin is seeded the way the
+        // first attested contact wrote it; the app's single attested
+        // transition then reports a different chip.
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        seed_pin_row(&pool, fixture.app.id, [0x11; 64]).await;
+        let (status, body) = pin_test_commit(&pool, &fixture, [0x22; 64], "2026-07-17T10:00:00Z")
+            .await
+            .expect_err("changed chip is refused at the write point");
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body["error"], "app_chip_pin_mismatch",
+            "the refusal must be the pin, not an unrelated conflict: {body:#?}"
+        );
+        assert_eq!(
+            pinned_chip_row(&pool, fixture.app.id).await,
+            Some(vec![0x11; 64]),
+            "a refused quote never re-pins"
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_clear_then_next_transition_repins() {
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        seed_pin_row(&pool, fixture.app.id, [0x11; 64]).await;
+
+        // The changed chip is refused while the pin holds (the app's single
+        // attested transition, reporting a different chip than the seeded
+        // pin).
+        let (status, body) = pin_test_commit(&pool, &fixture, [0x22; 64], "2026-07-17T10:00:00Z")
+            .await
+            .expect_err("changed chip refused before the clear");
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body["error"], "app_chip_pin_mismatch",
+            "the refusal must be the pin, not an unrelated conflict: {body:#?}"
+        );
+
+        // The owner clears the pin (the clear core: row deleted + audit).
+        let mut tx = pool.begin().await.expect("begin clear tx");
+        let cleared =
+            clear_tee_chip_pin_core(&mut tx, fixture.app.id, fixture.app.org_id, fixture.user_id)
+                .await
+                .expect("clear pin core");
+        assert_eq!(cleared, Some(vec![0x11; 64]));
+        tx.commit().await.expect("commit clear");
+        assert_eq!(pinned_chip_row(&pool, fixture.app.id).await, None);
+        let audit: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE app_id = $1 AND action = 'app.tee_chip_pin.clear'",
+        )
+        .bind(fixture.app.id)
+        .fetch_one(&pool)
+        .await
+        .expect("audit count");
+        assert_eq!(audit, 1, "the clear records an app-level audit row");
+
+        // The next (previously refused) transition now passes and re-pins
+        // the new chip — modeled as the app's single attested transition
+        // with the pin now cleared (transitions are one-way in production,
+        // so each app gets one).
+        pin_test_commit(&pool, &fixture, [0x22; 64], "2026-07-17T10:05:00Z")
+            .await
+            .expect("next attested transition after the clear re-pins");
+        assert_eq!(
+            pinned_chip_row(&pool, fixture.app.id).await,
+            Some(vec![0x22; 64])
+        );
+
+        // Clearing again: this time there IS a pin (the re-pin) to clear.
+        let mut tx = pool.begin().await.expect("begin second clear tx");
+        let cleared =
+            clear_tee_chip_pin_core(&mut tx, fixture.app.id, fixture.app.org_id, fixture.user_id)
+                .await
+                .expect("second clear");
+        tx.commit().await.expect("commit second clear");
+        assert_eq!(cleared, Some(vec![0x22; 64]));
+    }
+
+    #[test]
+    fn zero_chip_id_never_pins() {
+        // The extracted pin arms: an all-zero chip id is refused before the
+        // pin comparison — it never pins and never matches, even against a
+        // zero pin (defense in depth on top of the VCEK binding).
+        assert_eq!(
+            check_pinned_chip(&[0u8; 64], None).unwrap_err(),
+            TransitionQuoteError::ZeroChipId
+        );
+        assert_eq!(
+            check_pinned_chip(&[0u8; 64], Some(&[0u8; 64])).unwrap_err(),
+            TransitionQuoteError::ZeroChipId
+        );
+        // Sanity of the arms: a real chip with no pin passes; a matching pin
+        // passes; a different pin is ChipChanged.
+        assert_eq!(check_pinned_chip(&[1u8; 64], None).unwrap(), ());
+        assert_eq!(check_pinned_chip(&[1u8; 64], Some(&[1u8; 64])).unwrap(), ());
+        assert_eq!(
+            check_pinned_chip(&[1u8; 64], Some(&[2u8; 64])).unwrap_err(),
+            TransitionQuoteError::ChipChanged
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_chip_id_never_writes_a_pin_row() {
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        let (status, body) = pin_test_commit(&pool, &fixture, [0u8; 64], "2026-07-17T10:00:00Z")
+            .await
+            .expect_err("zero chip id fails closed at the write point");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["reason"],
+            "transition_attestation.quote reports an all-zero chip_id; refusing to pin"
+        );
+        assert_eq!(
+            pinned_chip_row(&pool, fixture.app.id).await,
+            None,
+            "a zero chip id never writes a pin row, even when the pin is NULL"
+        );
+    }
+
+    #[test]
+    fn identity_mismatch_still_refuses_before_the_pin() {
+        // Ordering contract: a wrong-identity quote with a DIFFERENT chip is
+        // IdentityMismatch, never ChipChanged — a wrong-identity quote must
+        // not pin or re-pin anything.
+        let fixture = live_quote_fixture();
+        let attestation = live_quote_attestation(&fixture);
+        let receipt = live_quote_receipt(&fixture);
+        let foreign = LaunchIdentity {
+            expected_cc_init_data_hash: [0x77; 32],
+            expected_firmware_measurement: live_quote_identity(&fixture)
+                .expected_firmware_measurement,
+        };
+        assert_eq!(
+            verify_transition_snp_quote(
+                &attestation,
+                &receipt,
+                &[foreign],
+                Some(&[0xAA; 64]),
+                LIVE_QUOTE_TRUSTED_TIME_UNIX,
+            )
+            .unwrap_err(),
+            TransitionQuoteError::IdentityMismatch
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_0094_app_tee_chip_pins_shape() {
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        // The CHECK enforces exactly 64 bytes.
+        sqlx::query("INSERT INTO app_tee_chip_pins (app_id, chip_id) VALUES ($1, $2)")
+            .bind(fixture.app.id)
+            .bind(vec![7u8; 63])
+            .execute(&pool)
+            .await
+            .expect_err("63-byte chip id violates the length CHECK");
+        sqlx::query("INSERT INTO app_tee_chip_pins (app_id, chip_id) VALUES ($1, $2)")
+            .bind(fixture.app.id)
+            .bind(vec![7u8; 64])
+            .execute(&pool)
+            .await
+            .expect("64-byte chip id inserts");
+        // Deleting the app cascades the pin away with it.
+        sqlx::query("DELETE FROM apps WHERE id = $1")
+            .bind(fixture.app.id)
+            .execute(&pool)
+            .await
+            .expect("delete app");
+        assert_eq!(
+            pinned_chip_row(&pool, fixture.app.id).await,
+            None,
+            "the pin row follows its app (ON DELETE CASCADE)"
+        );
     }
 }

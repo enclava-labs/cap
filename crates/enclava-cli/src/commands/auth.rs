@@ -177,9 +177,12 @@ fn build_nip98_login_event(
     api_url: &str,
     created_at: nostr::Timestamp,
 ) -> Result<nostr::Event, String> {
-    use rand::RngCore;
+    use rand::TryRng;
+    use rand::rngs::SysRng;
     let mut nonce = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    SysRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|err| format!("nonce entropy unavailable: {err}"))?;
 
     nostr::EventBuilder::new(nostr::Kind::HttpAuth, "")
         .tag(
@@ -770,6 +773,7 @@ mod tests {
             status: 404,
             code: None,
             message: "HTTP 404".to_string(),
+            idempotency_disposition: None,
         }))
         .unwrap();
         assert!(discovery.is_none());
@@ -778,6 +782,7 @@ mod tests {
             status: 405,
             code: None,
             message: "HTTP 405".to_string(),
+            idempotency_disposition: None,
         }))
         .unwrap();
         assert!(discovery.is_none());
@@ -790,6 +795,7 @@ mod tests {
                 status: 500,
                 code: None,
                 message: "HTTP 500".to_string(),
+                idempotency_disposition: None,
             }))
             .is_err()
         );
