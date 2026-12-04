@@ -96,7 +96,11 @@ async fn release_mutation(
 /// finish_in_tx fail inside it, so the release runs in its own
 /// transaction). This closes every post-claim error path with a SETTLED
 /// outcome: a stranded lease reported `idempotency_request_in_progress`
-/// until `reclaim_after` on dev.
+/// until `reclaim_after` on dev. cap#427 D1'' D2' doc: the edge write
+/// timeout (ProviderWriteTimeout) is the THIRD quarantined shape, not a
+/// settled one — a dead client deadline says nothing about the server's
+/// write — so that arm does not release here either; see the quarantine
+/// helper below for all three.
 async fn release_mutation_and_rollback_lane(
     state: &AppState,
     mutation: &mut crate::mutation_leases::AppMutationLease,
@@ -116,8 +120,9 @@ async fn release_mutation_and_rollback_lane(
 /// that window, so the fences are deliberately NOT released: the business
 /// lane is rolled back (no staged write survives) and the leases stay
 /// quarantined until reclaim, which frees them only after the quarantine
-/// bound. Used only on the guard's renewal-loss arms; provider failures
-/// that RETURNED (settled) release normally.
+/// bound. Used on the guard's renewal-loss arms and, since cap#427 D1'',
+/// on the route-removal write timeout; provider failures that RETURNED
+/// settled release normally.
 async fn quarantine_mutation_and_rollback_lane(
     // The mutation is accepted for call-site symmetry with the releasing
     // variant and deliberately untouched: every claimed row, the shared
@@ -1497,10 +1502,14 @@ pub async fn remove_custom_domain(
     for outgoing in &swap_outgoing {
         route_pairs.push((app_backend.clone(), outgoing.clone()));
     }
-    // cap#427 D1' site 3: the route removal is a SHARED edge write — the
-    // renewal-loss arm keeps EVERY claimed row quarantined (the
-    // cap#422 edge-write arm), while a provider-RETURNED failure
-    // (settled) releases every row.
+    // cap#427 D1' site 3 (D1'' rework): the route removal is a SHARED
+    // edge write — the renewal-loss arm keeps EVERY claimed row
+    // quarantined (the cap#422 edge-write arm), and so does the write
+    // TIMEOUT: bounded_kube_write maps the 30 s client deadline to
+    // ProviderWriteTimeout, an INDETERMINATE outcome (the server may
+    // still apply the replacement), so an indeterminate write is
+    // quarantined like a renewal loss. A confirmed rejection — every
+    // other provider-RETURNED failure, settled — releases every row.
     let edge_removal = match mutation
         .guard_provider(crate::edge::remove_haproxy_routes(
             &state.kube_client,
@@ -1520,12 +1529,31 @@ pub async fn remove_custom_domain(
             return Err(internal_error());
         }
     };
-    if edge_removal.is_err() {
-        release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({"error": "edge route reconciliation failed"})),
-        ));
+    if let Err(err) = &edge_removal {
+        match err {
+            crate::edge::EdgeRouteError::ProviderWriteTimeout => {
+                // D1''(b): the Kubernetes write exceeded its client
+                // deadline, so its outcome is indeterminate — the server
+                // may still apply the replacement. Quarantine every
+                // claimed row, the shared edge_config fence included,
+                // exactly like a renewal loss, with the same 502 the
+                // settled arm returns.
+                quarantine_mutation_and_rollback_lane(&mutation, app_lane).await?;
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({"error": "edge route reconciliation failed"})),
+                ));
+            }
+            _ => {
+                // D1''(c): the provider RETURNED a settled failure —
+                // release, with the same 502 (as built).
+                release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({"error": "edge route reconciliation failed"})),
+                ));
+            }
+        }
     }
 
     if sqlx::query("UPDATE apps SET custom_domain = NULL, updated_at = now() WHERE id = $1 AND custom_domain = $2")
@@ -4467,6 +4495,99 @@ mod tests {
 
         // EVERY claimed fence stays quarantined until reclaim_after — the
         // shared edge write is exactly what the full quarantine guards.
+        for (scope, key) in [
+            ("dns_hostname", domain.to_string()),
+            ("edge_route", domain.to_string()),
+            ("edge_config", "global".to_string()),
+        ] {
+            let owner = fence_owner(&pool, scope, &key).await;
+            assert!(owner.is_some(), "{scope}/{key} must stay quarantined");
+        }
+    }
+
+    /// T8 (cap#427 D1'' rework): the Kubernetes write exceeds its CLIENT
+    /// deadline with the lease renewal HEALTHY — bounded_kube_write maps
+    /// the 30 s deadline to ProviderWriteTimeout, an INDETERMINATE
+    /// outcome (the server may still apply the replacement) — so the
+    /// remove returns the SAME 502 body as the settled arm and EVERY
+    /// claimed fence, the shared edge_config fence included, stays
+    /// quarantined: an indeterminate write is quarantined like a renewal
+    /// loss, never released. The write is the fake's Hang shape (never
+    /// answered), so the write's own 30 s deadline is what fires — no
+    /// renewal blocker is taken and the lease renewal keeps succeeding
+    /// throughout.
+    #[sqlx::test]
+    async fn remove_edge_write_timeout_quarantines_every_fence(pool: sqlx::PgPool) {
+        let domain = "t8-remove.example-test.com";
+        let (auth, app_name, _namespace) = remove_test_fixture(&pool, domain).await;
+        let app_id: Uuid = sqlx::query_scalar("SELECT id FROM apps WHERE name = $1")
+            .bind(&app_name)
+            .fetch_one(&pool)
+            .await
+            .expect("read the fixture app id");
+        let org_slug: String =
+            sqlx::query_scalar("SELECT cust_slug FROM organizations WHERE id = (SELECT org_id FROM apps WHERE id = $1)")
+                .bind(app_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the org slug");
+        let app_backend =
+            crate::edge::backend_name_for(&org_slug, &app_name, crate::edge::BackendTag::App)
+                .expect("derive the app backend name");
+        // The served edge config carries the route being removed, so the
+        // removal actually writes (and hangs mid-write past the client
+        // deadline).
+        let route_line = format!("use_backend {app_backend} if {{ req.ssl_sni -i {domain} }}");
+        let (kube, _kube_task, writes_in_flight) =
+            hanging_ingress_kube(&app_name, &route_line, FakeKubeWrite::Hang).await;
+
+        let mut state = crate::test_support::lazy_state();
+        state.side_effect_admission = crate::state::side_effect_admission_for_pool(&pool);
+        state.db = pool.clone();
+        state.kube_client = kube;
+
+        let task = tokio::spawn(async move {
+            remove_custom_domain(auth, State(state), Path((app_name, domain.to_string()))).await
+        });
+
+        // The write must be IN FLIGHT (the client deadline is running), and
+        // no renewal blocker is ever taken: the heartbeat renewal succeeds
+        // on its own schedule while the write hangs.
+        let write_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while writes_in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < write_deadline,
+                "the edge route removal write never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // 30 s + margin: the write's own 30 s client deadline fires
+        // (bounded_kube_write -> ProviderWriteTimeout) while the renewal
+        // stays healthy.
+        let response = tokio::time::timeout(std::time::Duration::from_secs(40), task)
+            .await
+            .expect("the remove must settle within the test deadline")
+            .expect("the remove task must join")
+            .expect_err("the write timeout must fail the remove");
+        assert_eq!(response.0, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            serde_json::to_string(&*response.1).expect("serialize the 502 body"),
+            r#"{"error":"edge route reconciliation failed"}"#
+        );
+
+        // The lane rolled back.
+        let custom: Option<String> =
+            sqlx::query_scalar("SELECT custom_domain FROM apps WHERE id = $1")
+                .bind(app_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the app row");
+        assert_eq!(custom.as_deref(), Some(domain));
+
+        // EVERY claimed fence stays quarantined until reclaim_after — the
+        // write's outcome is indeterminate, so nothing is released, the
+        // shared edge_config fence included.
         for (scope, key) in [
             ("dns_hostname", domain.to_string()),
             ("edge_route", domain.to_string()),
