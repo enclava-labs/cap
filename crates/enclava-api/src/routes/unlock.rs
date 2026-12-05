@@ -766,6 +766,10 @@ struct UnlockModeCommitRequest<'a> {
     org_id: Uuid,
     user_id: Uuid,
     app_name: &'a str,
+    /// The namespace of the route's pre-transaction app read — the
+    /// pre-transaction publication probe's app identity (cap#385-1 D1),
+    /// re-verified inside the transaction by the locked app re-read.
+    app_namespace: &'a str,
     observed_authority: &'a crate::deploy::ExistingAppAuthoritySnapshot,
     source_deployment_id: Uuid,
     /// The TEE chip_id from the gate-verified quote (cap#379): the value the
@@ -817,6 +821,59 @@ async fn commit_unlock_mode_transition(
     if request.requested == RequestedUnlockMode::Auto {
         return Err(auto_unlock_disabled_error());
     }
+    // #402 (cap#385-1, D1): with no kube client the transition refuses
+    // BEFORE taking any lock — the old behavior, kept byte-identical, only
+    // earlier (the old refusal sat inside the transaction, after every lane
+    // and the locked app re-read).
+    let probed_publication = match request.kube_client {
+        Some(client) => {
+            // Classify workload publication BEFORE the authority
+            // transaction opens: the probe's kube GET is bounded by
+            // WORKLOAD_PUBLICATION_PROBE_TIMEOUT (10 s), and under the old
+            // order it held the org signing-authority lane, the membership
+            // role lock and the app deployment lane for that whole window
+            // on the pool's second connection. The app identity comes from
+            // the route's pre-transaction app read; the transaction's
+            // locked re-read (lock_and_verify_existing_app_authority plus
+            // the locked_app org/name match below) refuses any mismatch
+            // with the existing retry mapping. The probe's error mapping is
+            // byte-identical to the old in-tx probe's.
+            Some(
+                crate::deploy::recover_unpublished_workload_spec_for_supersession(
+                    pool,
+                    client,
+                    request.observed_authority.app_id(),
+                    request.app_namespace,
+                    request.app_name,
+                )
+                .await
+                .map_err(|error| {
+                    tracing::warn!(
+                        app_id = %request.observed_authority.app_id(),
+                        error = %error,
+                        "refusing unlock supersession until workload publication can be classified"
+                    );
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({
+                            "error": "live workload publication could not be verified; retry"
+                        })),
+                    )
+                })?,
+            )
+        }
+        None if !cfg!(test) => {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": "live workload publication could not be verified; retry"
+                })),
+            ));
+        }
+        // The old cfg(test) escape: route tests without a kube client skip
+        // the probe (and, with no probe, the re-check) entirely.
+        None => None,
+    };
     let mut tx = pool.begin().await.map_err(|_| unlock_database_error())?;
 
     // Match every hosted authority writer's global lock order. The caller's
@@ -1188,36 +1245,29 @@ async fn commit_unlock_mode_transition(
         "setup_state": crate::deployment_jobs::DEPLOYMENT_SETUP_ACCEPTED,
     });
 
-    if let Some(client) = request.kube_client {
-        crate::deploy::recover_unpublished_workload_spec(
-            pool,
-            client,
-            locked_app.id,
-            &locked_app.namespace,
-            &locked_app.name,
-            crate::deploy::PublicationRecoveryMode::BeforeSupersession,
-        )
-        .await
-        .map_err(|error| {
-            tracing::warn!(
-                app_id = %locked_app.id,
-                error = %error,
-                "refusing unlock supersession until workload publication can be classified"
-            );
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "error": "live workload publication could not be verified; retry"
-                })),
-            )
-        })?;
-    } else if !cfg!(test) {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "error": "live workload publication could not be verified; retry"
-            })),
-        ));
+    // #402 (cap#385-1, D2): the probe now runs before the transaction, so
+    // restore the original invariant at the supersession point: a
+    // generation that entered its StatefulSet step after the probe would be
+    // terminalized unstamped (supersede's own guard only covers live
+    // leases). Refuse with the probe's own 503 mapping, superseding nothing.
+    // The replay-receipt check stays under the lane (a replayed request may
+    // run one short-circuited probe before it is rejected — accepted).
+    if let Some(probed) = &probed_publication {
+        crate::deploy::refuse_unprobed_publication(&mut *tx, locked_app.id, probed)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    app_id = %locked_app.id,
+                    error = %error,
+                    "refusing unlock supersession until workload publication can be classified"
+                );
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "error": "live workload publication could not be verified; retry"
+                    })),
+                )
+            })?;
     }
     crate::deploy::supersede_incomplete_deployments(&mut tx, locked_app.id)
         .await
@@ -2087,6 +2137,7 @@ pub async fn update_unlock_mode(
             org_id: auth.org_id,
             user_id: auth.user_id,
             app_name: &app_name,
+            app_namespace: &app.namespace,
             observed_authority: &observed_authority,
             source_deployment_id,
             verified_chip_id,
@@ -3960,6 +4011,7 @@ mod tests {
                 org_id: app.org_id,
                 user_id,
                 app_name: &app.name,
+                app_namespace: &app.name,
                 observed_authority: &authority,
                 source_deployment_id,
                 verified_chip_id: [0x11; 64],
@@ -4100,6 +4152,7 @@ mod tests {
                 org_id: app.org_id,
                 user_id,
                 app_name: &app.name,
+                app_namespace: &app.name,
                 observed_authority: &authority,
                 source_deployment_id,
                 verified_chip_id: [0x11; 64],
@@ -4222,6 +4275,7 @@ mod tests {
                 org_id: app.org_id,
                 user_id,
                 app_name: &app.name,
+                app_namespace: &app.name,
                 observed_authority: &authority,
                 source_deployment_id,
                 verified_chip_id: [0x11; 64],
@@ -4363,6 +4417,7 @@ mod tests {
                 org_id: app.org_id,
                 user_id,
                 app_name: &app.name,
+                app_namespace: &app.name,
                 observed_authority: &authority,
                 source_deployment_id,
                 verified_chip_id: [0x11; 64],
@@ -4463,6 +4518,7 @@ mod tests {
                 org_id: app.org_id,
                 user_id,
                 app_name: &app.name,
+                app_namespace: &app.name,
                 observed_authority: &authority,
                 source_deployment_id,
                 verified_chip_id: [0x11; 64],
@@ -4566,6 +4622,7 @@ mod tests {
                 org_id: app.org_id,
                 user_id,
                 app_name: &app.name,
+                app_namespace: &app.name,
                 observed_authority: &authority,
                 source_deployment_id,
                 verified_chip_id: [0x11; 64],
@@ -4684,6 +4741,7 @@ mod tests {
                 org_id: app.org_id,
                 user_id,
                 app_name: &app.name,
+                app_namespace: &app.name,
                 observed_authority: &authority,
                 source_deployment_id,
                 verified_chip_id: [0x11; 64],
@@ -4716,6 +4774,7 @@ mod tests {
                 org_id: app.org_id,
                 user_id,
                 app_name: &app.name,
+                app_namespace: &app.name,
                 observed_authority: &authority,
                 source_deployment_id,
                 verified_chip_id: [0x11; 64],
@@ -4873,6 +4932,7 @@ mod tests {
                 org_id,
                 user_id,
                 app_name: &app_name,
+                app_namespace: &app.namespace,
                 observed_authority: &authority,
                 source_deployment_id,
                 verified_chip_id: [0x11; 64],
@@ -4923,6 +4983,7 @@ mod tests {
                 org_id,
                 user_id,
                 app_name: &app_name,
+                app_namespace: &app.namespace,
                 observed_authority: &authority,
                 source_deployment_id,
                 verified_chip_id: [0x11; 64],
@@ -4995,6 +5056,7 @@ mod tests {
                 org_id: app.org_id,
                 user_id,
                 app_name: &app.name,
+                app_namespace: &app.name,
                 observed_authority: &authority,
                 source_deployment_id,
                 verified_chip_id: [0x11; 64],
@@ -5231,6 +5293,7 @@ mod tests {
                 org_id: fixture.app.org_id,
                 user_id: fixture.user_id,
                 app_name: &fixture.app.name,
+                app_namespace: &fixture.app.name,
                 observed_authority: &authority,
                 source_deployment_id: fixture.source_deployment_id,
                 verified_chip_id: chip,
