@@ -7734,10 +7734,13 @@ impl PublicationRecoveryRow {
     }
 }
 
-async fn load_publication_recovery_rows(
-    pool: &PgPool,
+async fn load_publication_recovery_rows<'e, E>(
+    executor: E,
     app_id: Uuid,
-) -> Result<Vec<PublicationRecoveryRow>, DeployError> {
+) -> Result<Vec<PublicationRecoveryRow>, DeployError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     let rows = sqlx::query_as(
         "SELECT id,
                 manifest_hash,
@@ -7754,7 +7757,7 @@ async fn load_publication_recovery_rows(
           WHERE app_id = $1",
     )
     .bind(app_id)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await?;
     Ok(rows)
 }
@@ -7762,11 +7765,89 @@ async fn load_publication_recovery_rows(
 fn recovery_must_classify(rows: &[PublicationRecoveryRow], mode: PublicationRecoveryMode) -> bool {
     match mode {
         PublicationRecoveryMode::BestEffort => false,
-        PublicationRecoveryMode::BeforeSupersession => rows
-            .iter()
-            .any(|row| !row.published && row.in_flight && row.entered_statefulset),
+        PublicationRecoveryMode::BeforeSupersession => {
+            rows.iter().any(before_supersession_candidate)
+        }
         PublicationRecoveryMode::BeforeTeardownSelection => rows.iter().any(|row| !row.published),
     }
+}
+
+/// One predicate (cap#385-1 D2): a deployment row that BeforeSupersession
+/// must classify — in-flight, StatefulSet-entered, and still unstamped.
+/// `recovery_must_classify`, the pre-transaction candidate set and the
+/// in-transaction re-check all read this one definition.
+fn before_supersession_candidate(row: &PublicationRecoveryRow) -> bool {
+    !row.published && row.in_flight && row.entered_statefulset
+}
+
+/// The deployment ids a BeforeSupersession probe must classify, from either
+/// a pool connection or a transaction connection (generic executor so both
+/// read the SAME row loader and the SAME predicate).
+pub(crate) async fn unclassified_entered_deployments<'e, E>(
+    executor: E,
+    app_id: Uuid,
+) -> Result<Vec<Uuid>, DeployError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let rows = load_publication_recovery_rows(executor, app_id).await?;
+    Ok(rows
+        .iter()
+        .filter(|row| before_supersession_candidate(row))
+        .map(|row| row.id)
+        .collect())
+}
+
+/// cap#385-1 D2's in-transaction re-check: after the app deployment lane is
+/// acquired and immediately before `supersede_incomplete_deployments`,
+/// re-evaluate the candidate predicate on the transaction connection. A
+/// generation that entered its StatefulSet step between the pre-transaction
+/// probe and the supersession point (a worker that died after its
+/// StatefulSet write whose lease lapsed inside the window — supersede's own
+/// active-mutation guard only covers live leases) would otherwise be
+/// terminalized unstamped and never classified. Refuses with
+/// `DeployError::PublicationUnclassified` when any candidate exists now
+/// that was not in the probed set; a candidate the probe evaluated and
+/// classified NotWritten legitimately stays unstamped, stays in both sets
+/// and proceeds.
+pub(crate) async fn refuse_unprobed_publication(
+    tx: &mut sqlx::PgConnection,
+    app_id: Uuid,
+    probed: &[Uuid],
+) -> Result<(), DeployError> {
+    let current = unclassified_entered_deployments(&mut *tx, app_id).await?;
+    if current.iter().any(|id| !probed.contains(id)) {
+        return Err(DeployError::PublicationUnclassified);
+    }
+    Ok(())
+}
+
+/// The pre-transaction classification step for the three supersession
+/// sites (cap#385-1 D1): run the publication recovery (plan + autocommit
+/// stamp, BeforeSupersession) OUTSIDE the authority transaction, and return
+/// the set of deployment ids evaluated at probe time as in-flight,
+/// StatefulSet-entered, unstamped — the set `refuse_unprobed_publication`
+/// re-checks under the lane before superseding. The candidate set is read
+/// BEFORE the stamp so the row this probe classifies and stamps itself
+/// never counts as new at the re-check.
+pub(crate) async fn recover_unpublished_workload_spec_for_supersession(
+    pool: &PgPool,
+    client: &kube::Client,
+    app_id: Uuid,
+    namespace: &str,
+    workload_name: &str,
+) -> Result<Vec<Uuid>, DeployError> {
+    let probed = unclassified_entered_deployments(pool, app_id).await?;
+    recover_unpublished_workload_spec(
+        pool,
+        client,
+        app_id,
+        namespace,
+        workload_name,
+        PublicationRecoveryMode::BeforeSupersession,
+    )
+    .await?;
+    Ok(probed)
 }
 
 /// Decide which deployment `recover_unpublished_workload_spec` would stamp
