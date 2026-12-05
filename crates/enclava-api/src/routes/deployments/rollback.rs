@@ -599,7 +599,7 @@ pub(crate) async fn rollback_with_operation_id(
     // generation that entered its StatefulSet step after the probe would be
     // terminalized unstamped (supersede's own guard only covers live
     // leases). Refuse with the probe's own 503 mapping, superseding nothing.
-    crate::deploy::refuse_unprobed_publication(&mut *tx, app.id, &probed_publication)
+    crate::deploy::refuse_unprobed_publication(&mut tx, app.id, &probed_publication)
         .await
         .map_err(|error| {
             tracing::warn!(
