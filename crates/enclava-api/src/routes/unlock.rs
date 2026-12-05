@@ -5496,6 +5496,268 @@ mod tests {
         assert_eq!(cleared, Some(vec![0x22; 64]));
     }
 
+    /// cap#468 F2, the cross-module interleave harness (tests-only
+    /// follow-up): the tee-chip-pin clear vs the signer-rotate lane order,
+    /// at private-fn level — `clear_tee_chip_pin_core` driven through the
+    /// production lane order, racing
+    /// `crate::routes::apps::rotate_signer_commit` (the rotate family
+    /// lives in apps.rs; that is the cross-module side).
+    ///
+    /// Design sentences each assertion maps to:
+    /// - the clear route's own lane-order comment (this file): "Match
+    ///   every hosted authority writer's global lock order ... org
+    ///   entitlement lane, org signing authority lane, THEN the
+    ///   membership row, THEN the app lane. Taking the membership row
+    ///   before the org lanes would invert against the signer rotation
+    ///   family, which holds the app lane while waiting for the
+    ///   membership row — PostgreSQL would abort one of the two
+    ///   transactions as a deadlock."
+    /// - the cap#468 review: "every hosted authority writer takes the
+    ///   entitlement lane FIRST — that lane serializes the family, so the
+    ///   clear's membership->app order vs rotate's app->membership order
+    ///   cannot interleave (both must hold E before diverging)."
+    /// - the design contract: "a clear after a committed pin leaves no
+    ///   pin row and one audit row" and "a rotate racing a clear never
+    ///   resurrects a cleared pin."
+    #[tokio::test]
+    async fn pin_clear_and_signer_rotation_cannot_interleave_in_either_order() {
+        let pool = database_test_pool().await;
+        let rotation_pool = rotation_pool_with_application_name().await;
+
+        // Arm 1 — the clear's lanes first, the rotation racing it: the
+        // rotation is spawned once the membership row is held, measurably
+        // parks on the held lanes (pg_stat_activity), and completes only
+        // after the clear's transaction commits.
+        {
+            let fixture = insert_unlock_test_app(&pool).await;
+            seed_pin_row(&pool, fixture.app.id, [0x33; 64]).await;
+
+            let mut tx = pool.begin().await.expect("arm 1: begin clear tx");
+            // The production clear lane order (this route's own order):
+            // org entitlement lane, org signing authority lane, THEN the
+            // membership row, THEN the app lane. The order in this driver
+            // IS the assertion surface — the signer rotation family holds
+            // the app lane while waiting for the membership row.
+            crate::entitlements::lock_org_entitlement_lane(&mut tx, fixture.app.org_id)
+                .await
+                .expect("arm 1: org entitlement lane");
+            crate::signing_service::lock_org_signing_authority_lane(&mut tx, fixture.app.org_id)
+                .await
+                .expect("arm 1: org signing authority lane");
+            let current_role = crate::auth::scopes::lock_and_read_active_membership_role_in_tx(
+                &mut tx,
+                fixture.app.org_id,
+                fixture.user_id,
+            )
+            .await
+            .expect("arm 1: membership row");
+            crate::auth::scopes::require_owner_role(current_role).expect("arm 1: owner role");
+            let rotation = spawn_signer_rotation(&rotation_pool, &fixture).await;
+            wait_until_rotation_is_parked(&pool).await;
+            crate::deploy::lock_app_deployment_lane(&mut tx, fixture.app.id)
+                .await
+                .expect("arm 1: app lane");
+            let cleared = clear_tee_chip_pin_core(
+                &mut tx,
+                fixture.app.id,
+                fixture.app.org_id,
+                fixture.user_id,
+            )
+            .await
+            .expect("arm 1: clear the pin core");
+            tx.commit().await.expect("arm 1: commit the clear");
+            let _generation = rotation
+                .await
+                .expect("arm 1: the rotation task must not panic")
+                .expect("arm 1: the rotation commits after the clear releases the lanes");
+            assert_eq!(cleared, Some(vec![0x33; 64]));
+            assert_interleave_final_state(&pool, &fixture).await;
+            delete_unlock_test_org(&pool, fixture.app.org_id).await;
+        }
+
+        // Arm 2 — the rotation first: the harness holds ONLY the
+        // membership row; the rotation takes its own lanes
+        // (entitlement, signing authority, app) and measurably parks on
+        // the held membership row, completes once it is released, and
+        // only then does the clear run in the production lane order.
+        {
+            let fixture = insert_unlock_test_app(&pool).await;
+            seed_pin_row(&pool, fixture.app.id, [0x44; 64]).await;
+
+            let rotation = spawn_signer_rotation(&rotation_pool, &fixture).await;
+            let mut hold = pool.begin().await.expect("arm 2: begin membership hold");
+            let current_role = crate::auth::scopes::lock_and_read_active_membership_role_in_tx(
+                &mut hold,
+                fixture.app.org_id,
+                fixture.user_id,
+            )
+            .await
+            .expect("arm 2: hold the membership row");
+            crate::auth::scopes::require_owner_role(current_role).expect("arm 2: owner role");
+            wait_until_rotation_is_parked(&pool).await;
+            drop(hold);
+            let _generation = rotation
+                .await
+                .expect("arm 2: the rotation task must not panic")
+                .expect("arm 2: the rotation commits once the membership row is released");
+
+            let mut tx = pool.begin().await.expect("arm 2: begin clear tx");
+            crate::entitlements::lock_org_entitlement_lane(&mut tx, fixture.app.org_id)
+                .await
+                .expect("arm 2: org entitlement lane");
+            crate::signing_service::lock_org_signing_authority_lane(&mut tx, fixture.app.org_id)
+                .await
+                .expect("arm 2: org signing authority lane");
+            let current_role = crate::auth::scopes::lock_and_read_active_membership_role_in_tx(
+                &mut tx,
+                fixture.app.org_id,
+                fixture.user_id,
+            )
+            .await
+            .expect("arm 2: membership row");
+            crate::auth::scopes::require_owner_role(current_role).expect("arm 2: owner role");
+            crate::deploy::lock_app_deployment_lane(&mut tx, fixture.app.id)
+                .await
+                .expect("arm 2: app lane");
+            let cleared = clear_tee_chip_pin_core(
+                &mut tx,
+                fixture.app.id,
+                fixture.app.org_id,
+                fixture.user_id,
+            )
+            .await
+            .expect("arm 2: clear the pin core");
+            tx.commit().await.expect("arm 2: commit the clear");
+            assert_eq!(cleared, Some(vec![0x44; 64]));
+            assert_interleave_final_state(&pool, &fixture).await;
+            delete_unlock_test_org(&pool, fixture.app.org_id).await;
+        }
+    }
+
+    /// The rotation's own pool, with a distinct application_name so the
+    /// harness can pick its backend out of pg_stat_activity.
+    async fn rotation_pool_with_application_name() -> sqlx::PgPool {
+        let base = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://test:test@localhost:5432/test".to_string());
+        let separator = if base.contains('?') { '&' } else { '?' };
+        let url = format!("{base}{separator}application_name=cap468_f2_rotation");
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect the rotation pool")
+    }
+
+    /// The racing rotation: the signer-rotate family's commit function
+    /// from apps.rs (the cross-module side), driven as an initial signer
+    /// set — the fixture app has no signer identity, so no email
+    /// confirmation token is owed.
+    async fn spawn_signer_rotation(
+        rotation_pool: &sqlx::PgPool,
+        fixture: &UnlockTestFixture,
+    ) -> tokio::task::JoinHandle<Result<i64, (StatusCode, Json<serde_json::Value>)>> {
+        let rotate_pool = rotation_pool.clone();
+        let org_id = fixture.app.org_id;
+        let user_id = fixture.user_id;
+        let app_name = fixture.app.name.clone();
+        let subject = "https://f2.example.test".to_string();
+        let issuer = "https://issuer.example.test".to_string();
+        tokio::spawn(async move {
+            let mut state = crate::test_support::lazy_state();
+            state.db = rotate_pool;
+            let auth = crate::auth::middleware::AuthContext {
+                user_id,
+                org_id,
+                org_name: "cap468-f2-interleave".to_string(),
+                role: crate::models::Role::Owner,
+                api_key: None,
+                management_origin: crate::auth::middleware::ManagementOrigin::Public,
+            };
+            crate::routes::apps::rotate_signer_commit(
+                auth,
+                &state,
+                &app_name,
+                crate::routes::apps::RotateSignerRequest {
+                    subject,
+                    issuer,
+                    email_confirmation_token: None,
+                },
+            )
+            .await
+            .map(|(_response, generation)| generation)
+        })
+    }
+
+    /// Wait until the racing rotation's backend has measurably reached a
+    /// lock wait (pg_stat_activity: wait_event_type = 'Lock' for the
+    /// rotation's application_name) — the proof the two writers genuinely
+    /// overlap instead of running one after the other.
+    async fn wait_until_rotation_is_parked(pool: &sqlx::PgPool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            // Count the waiters, not any single row: the rotation pool
+            // can also hold idle connections under the same
+            // application_name, and a one-row read may keep returning
+            // those instead of the blocked backend.
+            let parked: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity
+                  WHERE application_name = 'cap468_f2_rotation'
+                    AND datname = current_database()
+                    AND pid <> pg_backend_pid()
+                    AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("read pg_stat_activity");
+            if parked >= 1 {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the racing rotation never reached a lock wait"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The design contract's end state, identical for both orders: no pin
+    /// row left ("a clear after a committed pin leaves no pin row, and a
+    /// rotate racing a clear never resurrects a cleared pin"), exactly
+    /// one clear audit row ("one audit row"), and the rotation committed
+    /// its identity change.
+    async fn assert_interleave_final_state(pool: &sqlx::PgPool, fixture: &UnlockTestFixture) {
+        assert_eq!(
+            pinned_chip_row(pool, fixture.app.id).await,
+            None,
+            "a clear after a committed pin leaves no pin row, and the racing rotation never resurrects it"
+        );
+        let audit: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE app_id = $1 AND action = 'app.tee_chip_pin.clear'",
+        )
+        .bind(fixture.app.id)
+        .fetch_one(pool)
+        .await
+        .expect("interleave audit count");
+        assert_eq!(audit, 1, "the clear records exactly one audit row");
+        let (subject, issuer): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT signer_identity_subject, signer_identity_issuer FROM apps WHERE id = $1",
+        )
+        .bind(fixture.app.id)
+        .fetch_one(pool)
+        .await
+        .expect("read the rotated signer identity");
+        assert_eq!(
+            subject.as_deref(),
+            Some("https://f2.example.test"),
+            "the racing rotation committed its identity change"
+        );
+        assert_eq!(
+            issuer.as_deref(),
+            Some("https://issuer.example.test"),
+            "the racing rotation committed its identity change"
+        );
+    }
+
     #[test]
     fn zero_chip_id_never_pins() {
         // The extracted pin arms: an all-zero chip id is refused before the
