@@ -575,7 +575,14 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
 
     // Phase 1: Deploy
     pb.set_message("Submitting deployment...");
-    let resp = api.deploy(&app_name, &req).await?;
+    let resp = api
+        .deploy(
+            &app_name,
+            &req,
+            enclava_cli::api_client::DEPLOY_SETTLE_RETRY_WINDOW,
+            enclava_cli::api_client::DEPLOY_SETTLE_RETRY_INTERVAL,
+        )
+        .await?;
     // Bind the app to the org this machine deployed it under the moment the
     // platform accepted the signed request (also on the 202 still-settling
     // arm below), arming the `/users/me` agreement check (cap#465 gap 1).

@@ -48,10 +48,29 @@ pub enum ApiError {
 /// platform's CAP observation (observed live to exceed a 60-second span
 /// on the dev custom-domain certificate redeploy), not the deployment
 /// job itself, so this stays far below the deploy health timeout.
-const DEPLOY_SETTLE_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
+/// Passed by the production call site (the deploy command, a separate
+/// crate from this lib, so the constant is `pub`); tests inject their own
+/// values through `ApiClient::deploy`'s parameters.
+pub const DEPLOY_SETTLE_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
 /// Poll spacing between settle replays; each replay is an idempotent
-/// hosted-operation lookup, not a new deployment.
-const DEPLOY_SETTLE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+/// hosted-operation lookup, not a new deployment. Passed by the production
+/// call site; tests inject their own values.
+pub const DEPLOY_SETTLE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+/// How many consecutive transport errors the settle-replay loop tolerates
+/// on RETRIES of the same request (never the first request) before handing
+/// back the last accepted response, so the command ends on the same
+/// durable-operation guidance as the window expiry instead of a raw
+/// transport error while the operation is still settling.
+const DEPLOY_SETTLE_TRANSPORT_RETRY_CAP: u32 = 3;
+
+/// A transport-category wire failure (connection reset, connect failure,
+/// timeout, or a request/body-stream error): the only errors the
+/// settle-replay tolerance matches. A decode failure of a 2xx body
+/// (`ApiError::Decode`) and every non-2xx answer (`ApiError::Api`) are
+/// different categories and never match this predicate.
+fn is_settle_transport_error(error: &reqwest::Error) -> bool {
+    error.is_connect() || error.is_request() || error.is_timeout() || error.is_body()
+}
 
 impl ApiClient {
     /// Create a new API client.
@@ -368,6 +387,8 @@ impl ApiClient {
         &self,
         app_name: &str,
         req: &DeployRequest,
+        settle_window: std::time::Duration,
+        settle_interval: std::time::Duration,
     ) -> Result<DeployResponse, ApiError> {
         // A hosted platform answers a deploy whose CAP observation is still
         // settling with HTTP 202 and an accepted body that has no
@@ -376,18 +397,73 @@ impl ApiClient {
         // so re-POST the same body until it settles or the retry window
         // expires, then return the (possibly still-unsettled) response for
         // the command layer to handle.
-        let deadline = std::time::Instant::now() + DEPLOY_SETTLE_RETRY_WINDOW;
+        //
+        // Transport-error tolerance, replay path only (cap#445 F3): a
+        // transient mid-loop transport failure (connection reset or timeout
+        // while polling the settle) used to abort the command although the
+        // durable operation was still settling and an identical retry
+        // replays the settled outcome. A transport-category error on a
+        // RETRY of the same request is tolerated, at most
+        // DEPLOY_SETTLE_TRANSPORT_RETRY_CAP times at the existing poll
+        // spacing: never the first request, never a non-2xx answer (a
+        // settled failure arrives non-2xx and must surface verbatim, as
+        // today), and never a decode failure of a 2xx body (a different
+        // error category, never matched here). When the cap is exhausted
+        // the last accepted body is returned so the command ends on the
+        // same durable-operation guidance as the window expiry.
+        let deadline = std::time::Instant::now() + settle_window;
+        let mut transport_retries: u32 = 0;
+        let mut completed_attempts: u32 = 0;
+        let mut last_accepted: Option<DeployResponse> = None;
         loop {
-            let resp = self
-                .http
-                .post(self.url(&format!("/apps/{app_name}/deploy")))
-                .headers(self.auth_headers()?)
-                .json(req)
-                .send()
-                .await?;
-            let accepted = resp.status() == reqwest::StatusCode::ACCEPTED;
-            let resp = self.check_response(resp).await?;
-            let decoded: DeployResponse = read_bounded_json(resp).await?;
+            let attempt: Result<(bool, DeployResponse), ApiError> = async {
+                let resp = self
+                    .http
+                    .post(self.url(&format!("/apps/{app_name}/deploy")))
+                    .headers(self.auth_headers()?)
+                    .json(req)
+                    .send()
+                    .await?;
+                let accepted = resp.status() == reqwest::StatusCode::ACCEPTED;
+                let resp = self.check_response(resp).await?;
+                let decoded: DeployResponse = read_bounded_json(resp).await?;
+                Ok((accepted, decoded))
+            }
+            .await;
+            let (accepted, decoded) =
+                match attempt {
+                    Ok(attempt) => attempt,
+                    Err(ApiError::Http(error))
+                        if completed_attempts > 0 && is_settle_transport_error(&error) =>
+                    {
+                        if transport_retries >= DEPLOY_SETTLE_TRANSPORT_RETRY_CAP {
+                            // The cap is exhausted: the durable operation is
+                            // still settling, so hand back the last accepted
+                            // body - the surface the window expiry returns -
+                            // instead of a raw transport error. A retry always
+                            // follows an accepted decode, so it is in hand.
+                            return Ok(last_accepted
+                                .expect("a transport retry follows an accepted decode"));
+                        }
+                        transport_retries += 1;
+                        // Same deadline discipline as a normal replay: never
+                        // sleep once the window has passed, and re-check after
+                        // sleeping so a slow sleep cannot launch a late retry
+                        // either.
+                        if std::time::Instant::now() >= deadline {
+                            return Ok(last_accepted
+                                .expect("a transport retry follows an accepted decode"));
+                        }
+                        tokio::time::sleep(settle_interval).await;
+                        if std::time::Instant::now() >= deadline {
+                            return Ok(last_accepted
+                                .expect("a transport retry follows an accepted decode"));
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+            completed_attempts += 1;
             if !accepted || decoded.deployment_id.is_some() {
                 return Ok(decoded);
             }
@@ -398,10 +474,11 @@ impl ApiClient {
             if std::time::Instant::now() >= deadline {
                 return Ok(decoded);
             }
-            tokio::time::sleep(DEPLOY_SETTLE_RETRY_INTERVAL).await;
+            tokio::time::sleep(settle_interval).await;
             if std::time::Instant::now() >= deadline {
                 return Ok(decoded);
             }
+            last_accepted = Some(decoded);
         }
     }
 
