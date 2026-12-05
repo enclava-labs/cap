@@ -95,7 +95,9 @@ ARK/ASK/VCEK certificate `notAfter` values, and `thisUpdate` plus the policy's r
 age — and `expected` is the verification instant plus that same maximum age, so `observed <=
 expected` on every `PASS`. On `FAIL` both fields are null and `reason_code` names the rejection.
 Clients bound any cache of the verdict by `min(configured_ttl, observed - now - skew)` and refuse
-to cache below their own skew allowance. The TLS-leaf binding is key-binding (SPKI), not a
+to cache below their own skew allowance; when the client's clock reads later than the verifier's
+(`observed - now` would go negative), the subtraction saturates at zero and the same
+refuse-to-cache rule applies — it is never a negative TTL. The TLS-leaf binding is key-binding (SPKI), not a
 validity-window check.
 
 Machine-readable appraiser/result schemas are in `schema/`; stable codes are listed in
