@@ -741,7 +741,21 @@ pub async fn export_mnemonic(args: ExportMnemonicArgs) -> Result<(), Box<dyn std
     let tee =
         TeeClient::new_for_ownership_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
-    require_org_signed_launch(&tee, &deployments, high_water.as_ref())?;
+    require_org_signed_launch(
+        &tee,
+        &deployments,
+        high_water.as_ref(),
+        Some(&LaunchBinding {
+            paths: &paths,
+            org_id: &org_id,
+            app_name: &app_name,
+            // export_mnemonic exposes no --accept-deployment: the re-export
+            // of a lost mnemonic never overrides the high-water gate, so an
+            // old org-signed deployment still refuses, exactly as a claim
+            // without the flag does.
+            accept_deployment: None,
+        }),
+    )?;
 
     export_mnemonic_over_launch_bound_tee(
         &tee,
