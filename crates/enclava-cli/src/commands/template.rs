@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 #[cfg(test)]
 use enclava_cli::api_types::DeploymentEntry;
 use enclava_cli::{
-    api_client::{ApiClient, ApiError, read_bounded_body},
+    api_client::{ApiClient, ApiError, hosted_mutation_idempotency_key, read_bounded_body},
     api_types::{
         AppResponse, ConfigTokenResponse, CreateAppRequest, CreateTemplateInstanceRequest,
         HostedTemplate, HostedTemplateConfigKey, ServiceSpec, SshCommandResponse,
@@ -3882,11 +3882,16 @@ async fn refresh_template_config_token_with_retry(
     deadline: Option<Instant>,
 ) -> Result<enclava_cli::api_types::ConfigTokenResponse, Box<dyn std::error::Error>> {
     let mut attempt = 0usize;
+    // One Idempotency-Key per logical token refresh: every bounded retry
+    // below reuses it, so a deferred (checkpointed) issuance is reclaimed
+    // under the same lease instead of restarted -- CAP's config-token
+    // preflight and receipt fallback both look the request up by key.
+    let idempotency_key = hosted_mutation_idempotency_key("config-token");
     loop {
         attempt += 1;
         // The deadline bounds the in-flight token request too, so a
         // stalled response cannot run past the phase budget.
-        let token = api.get_config_token(instance_name);
+        let token = api.get_config_token_with_idempotency_key(instance_name, &idempotency_key);
         let response = match deadline {
             Some(deadline) => {
                 match tokio::time::timeout(
