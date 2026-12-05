@@ -74,7 +74,8 @@ jiff = "0.2"
 oci-client = { version = "0.17", default-features = false, features = ["rustls-tls"] }
 hickory-resolver = { version = "0.26.1", default-features = false, features = ["tokio", "system-config"] }
 zeroize = { version = "1", features = ["derive"] }
-rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+# prefer-post-quantum puts the X25519MLKEM768 hybrid first in the default key-exchange order; classical-only peers pay one HelloRetryRequest round trip.
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12", "prefer-post-quantum"] }
 tokio-rustls = "0.26"
 x509-cert = "0.2"
 url = "2"
