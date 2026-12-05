@@ -2,6 +2,7 @@
 
 use axum::{Json, extract::State, http::StatusCode};
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::auth::{middleware::AuthContext, scopes};
 use crate::platform_release::PlatformReleaseEnvelope;
@@ -40,6 +41,29 @@ pub struct DeploymentContextResponse {
     pub current_platform_release_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform_release_envelope: Option<PlatformReleaseEnvelope>,
+    /// Live custom-domain swap markers for the caller's organization
+    /// (cap#436 follow-up, dual-host window): for each app with a pending
+    /// swap settlement, the retiring (outgoing) domain. The signer
+    /// installs its own app's retiring hosts into the app model before
+    /// hashing so both producers of `expected_cc_init_data_hash` (this
+    /// API's marker-sourced render and the CLI's context-sourced render)
+    /// render identical bytes — the same published-value pattern as
+    /// `tls_certificate_trust_anchors_pem`. Listed per app in
+    /// `outgoing_domain` order so the CLI renders the same sequence the
+    /// API's join produces. Empty (field omitted) when no swap is in
+    /// flight, keeping older CLIs and marker-free apps on unchanged
+    /// renders. Deployment-context JSON tolerates unknown fields, so
+    /// older CLIs ignore the list entirely.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_domain_swaps: Vec<CustomDomainSwapEntry>,
+}
+
+/// One live custom-domain swap marker as published to signers: the app
+/// (by name, unique within the organization) and its retiring domain.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct CustomDomainSwapEntry {
+    pub app_name: String,
+    pub outgoing_domain: String,
 }
 
 /// GET /platform/deployment-context -- runtime values needed for descriptor signing.
@@ -49,7 +73,43 @@ pub async fn deployment_context(
 ) -> Result<Json<DeploymentContextResponse>, (StatusCode, Json<serde_json::Value>)> {
     scopes::require_app_write(&auth)?;
 
-    Ok(Json(deployment_context_response(&state)))
+    // The marker listing is an additive signing hint: a transient listing
+    // failure must not take the whole endpoint (and with it every deploy's
+    // signing context) down — degrade to the pre-change empty list. A
+    // mid-swap signer then fails admission with the ordinary hash-mismatch
+    // diagnostic instead of getting context at all, which is the same
+    // failure class an older CLI produces.
+    let custom_domain_swaps = match custom_domain_swap_entries(&state.db, auth.org_id).await {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::error!(
+                org_id = %auth.org_id,
+                error = %error,
+                "deployment-context custom-domain swap listing failed"
+            );
+            Vec::new()
+        }
+    };
+
+    Ok(Json(deployment_context_response(&state, custom_domain_swaps)))
+}
+
+/// The caller's live swap markers, joined to app names, ordered by app name
+/// then outgoing domain (a stable sequence for both hash producers).
+pub(crate) async fn custom_domain_swap_entries(
+    db: &sqlx::PgPool,
+    org_id: Uuid,
+) -> Result<Vec<CustomDomainSwapEntry>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.name AS app_name, s.outgoing_domain
+           FROM custom_domain_swaps AS s
+           JOIN apps AS a ON a.id = s.app_id
+          WHERE a.org_id = $1
+          ORDER BY a.name, s.outgoing_domain",
+    )
+    .bind(org_id)
+    .fetch_all(db)
+    .await
 }
 
 /// Contract v1 (policy-templates#23): whether THIS API deployment may
@@ -139,7 +199,10 @@ impl PodSupplementalGroupsAdmission {
     }
 }
 
-pub(crate) fn deployment_context_response(state: &AppState) -> DeploymentContextResponse {
+pub(crate) fn deployment_context_response(
+    state: &AppState,
+    custom_domain_swaps: Vec<CustomDomainSwapEntry>,
+) -> DeploymentContextResponse {
     DeploymentContextResponse {
         api_signing_pubkey: crate::auth::jwt::public_key_base64(&state.signing_key),
         tls_certificate_broker_url: state
@@ -158,6 +221,7 @@ pub(crate) fn deployment_context_response(state: &AppState) -> DeploymentContext
             .as_ref()
             .map(|envelope| envelope.payload.platform_release_version.clone()),
         platform_release_envelope: state.platform_release_envelope.clone(),
+        custom_domain_swaps,
     }
 }
 

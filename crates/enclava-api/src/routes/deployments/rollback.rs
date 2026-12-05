@@ -698,6 +698,11 @@ pub(crate) async fn rollback_with_operation_id(
             &state.api_url,
             &apply_payload.snapshot.containers,
             &apply_payload.snapshot.resources,
+            crate::deploy::retiring_hosts_for_app(&state.db, apply_payload.app.id)
+                .await
+                .map_err(|_| {
+                    json_error(StatusCode::CONFLICT, "rollback target workload runtime is invalid")
+                })?,
         )
         .map_err(|_| {
             json_error(
@@ -1263,6 +1268,7 @@ mod exact_snapshot_tests {
             &payload.api_url,
             &payload.snapshot.containers,
             &payload.snapshot.resources,
+            Vec::new(),
         )
         .expect("build cap424 signed fixture runtime");
         app_spec.workload_artifact_binding = Some(WorkloadArtifactBinding {

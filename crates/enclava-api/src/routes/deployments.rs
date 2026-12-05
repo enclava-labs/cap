@@ -1611,6 +1611,16 @@ async fn deploy_app_candidate(
             &state.api_url,
             &candidate_containers,
             &candidate_resources,
+            crate::deploy::retiring_hosts_for_app(&state.db, app.id)
+                .await
+                .map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({
+                            "error": "custom domain swap state could not be read"
+                        })),
+                    )
+                })?,
         )
         .map_err(|e| {
             (

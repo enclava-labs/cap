@@ -3768,7 +3768,14 @@ async fn validate_apply_artifacts(
         return Err(DeploymentJobError::Artifact);
     }
     let mut binding = loaded.binding.clone();
-    validate_signed_render(job, payload, &loaded, &mut binding)?;
+    // cap#436 follow-up (dual-host window): the worker re-renders the app's
+    // spec from the same marker join the admission used, so the job-time
+    // render (and its cc_init_data hash check) stays on the bytes the
+    // descriptor was signed over.
+    let retiring_hosts = crate::deploy::retiring_hosts_for_app(&state.db, payload.app.id)
+        .await
+        .map_err(|_| DeploymentJobError::Artifact)?;
+    validate_signed_render(job, payload, &loaded, &mut binding, retiring_hosts)?;
     Ok(ValidatedApplyArtifacts {
         workload_artifact_binding: Some(binding),
         signed_policy_artifact: Some(loaded.signed_policy_artifact),
@@ -3879,6 +3886,7 @@ fn validate_signed_render(
     payload: &DeploymentApplyJobPayload,
     loaded: &crate::signing_service::LoadedWorkloadArtifacts,
     binding: &mut enclava_engine::types::WorkloadArtifactBinding,
+    retiring_hosts: Vec<String>,
 ) -> Result<(), DeploymentJobError> {
     let attestation = payload
         .attestation_config
@@ -3892,6 +3900,7 @@ fn validate_signed_render(
         &payload.api_url,
         &payload.snapshot.containers,
         &payload.snapshot.resources,
+        retiring_hosts,
     )
     .map_err(|_| DeploymentJobError::Artifact)?;
     app_spec.workload_artifact_binding = Some(loaded.binding.clone());
@@ -5598,6 +5607,7 @@ pub(crate) mod tests {
             &payload.api_url,
             &payload.snapshot.containers,
             &payload.snapshot.resources,
+            Vec::new(),
         )
         .expect("build signed fixture runtime");
         app_spec.workload_artifact_binding = Some(WorkloadArtifactBinding {

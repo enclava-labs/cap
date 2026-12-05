@@ -47,6 +47,22 @@ struct CaddyfileSpec {
 
 impl CaddyfileSpec {
     fn from_app(app: &ConfidentialApp) -> Result<Self, IngressRenderError> {
+        Self::from_app_with_retiring_hosts(app, &[])
+    }
+
+    /// Dual-host render entry (cap#436 follow-up): `extra_retiring_hosts`
+    /// are caller-supplied retiring domains joined onto the app model's own
+    /// marker-sourced list. The custom-domain verify path passes the
+    /// in-flight swap's outgoing domain here — its marker is inserted only
+    /// after the re-apply, in the same request's transaction, so the model
+    /// cannot carry it yet. Every host, model-sourced or extra, runs the
+    /// same validate_fqdn as platform/custom and is deduped against the
+    /// already-collected hosts; the list is never empty (platform always
+    /// qualifies).
+    fn from_app_with_retiring_hosts(
+        app: &ConfidentialApp,
+        extra_retiring_hosts: &[String],
+    ) -> Result<Self, IngressRenderError> {
         let mut hosts: Vec<String> = Vec::new();
         let primary = app.domain.platform_domain.as_str();
         if !primary.is_empty() {
@@ -66,6 +82,15 @@ impl CaddyfileSpec {
             let domain = app.primary_domain().to_string();
             validate_fqdn(&domain)?;
             hosts.push(domain);
+        }
+        for retiring in app.domain.retiring_hosts.iter().chain(extra_retiring_hosts) {
+            if retiring.is_empty()
+                || hosts.iter().any(|h| h.as_str() == retiring.as_str())
+            {
+                continue;
+            }
+            validate_fqdn(retiring)?;
+            hosts.push(retiring.clone());
         }
         let app_port = app.primary_container().and_then(|c| c.port).unwrap_or(8080);
         let acme_ca = app.attestation.acme_ca_url.trim().to_string();
@@ -151,12 +176,24 @@ fn validate_email(s: &str) -> Result<(), IngressRenderError> {
 
 /// Generate the tenant-ingress ConfigMap with the rendered Caddyfile.
 pub fn generate_ingress_configmap(app: &ConfidentialApp) -> ConfigMap {
+    generate_ingress_configmap_with_retiring_hosts(app, &[])
+}
+
+/// Dual-host ConfigMap entry (cap#436 follow-up): the tenant-ingress
+/// ConfigMap with the Caddyfile rendered from the app model's retiring
+/// domains plus caller-supplied extras (the custom-domain verify path's
+/// in-flight outgoing domain — its marker is inserted only after this
+/// re-apply). See [`CaddyfileSpec::from_app_with_retiring_hosts`].
+pub fn generate_ingress_configmap_with_retiring_hosts(
+    app: &ConfidentialApp,
+    extra_retiring_hosts: &[String],
+) -> ConfigMap {
     // We expose the infallible name in keeping with the rest of the manifest
     // builders. Validation failures here mean the app object never should
     // have been built — they indicate a bug, not a user error — so we panic
     // with a clear message that's always caught in tests.
-    let caddyfile =
-        render_caddyfile(app).expect("Caddyfile inputs must validate before manifest generation");
+    let caddyfile = render_caddyfile_with_retiring_hosts(app, extra_retiring_hosts)
+        .expect("Caddyfile inputs must validate before manifest generation");
 
     let mut labels = BTreeMap::new();
     labels.insert(
@@ -185,6 +222,17 @@ pub fn generate_ingress_configmap(app: &ConfidentialApp) -> ConfigMap {
 /// Only validated inputs reach the writer; constants are inlined.
 pub fn render_caddyfile(app: &ConfidentialApp) -> Result<String, IngressRenderError> {
     let spec = CaddyfileSpec::from_app(app)?;
+    Ok(render_caddyfile_from_spec(&spec))
+}
+
+/// Dual-host render entry (cap#436 follow-up): render the Caddyfile with
+/// the app model's retiring domains plus caller-supplied extras. See
+/// [`CaddyfileSpec::from_app_with_retiring_hosts`].
+pub fn render_caddyfile_with_retiring_hosts(
+    app: &ConfidentialApp,
+    extra_retiring_hosts: &[String],
+) -> Result<String, IngressRenderError> {
+    let spec = CaddyfileSpec::from_app_with_retiring_hosts(app, extra_retiring_hosts)?;
     Ok(render_caddyfile_from_spec(&spec))
 }
 

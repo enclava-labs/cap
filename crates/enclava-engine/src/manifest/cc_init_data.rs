@@ -771,6 +771,19 @@ fn tls_certificate_hostnames(app: &ConfidentialApp) -> Vec<String> {
     {
         hosts.push(custom.clone());
     }
+    // cap#436 follow-up (dual-host window): the retiring domains ride the
+    // same hostname list so the signed cc_init_data (and the CSR list the
+    // enclava-init ConfigMap renders from) keeps provisioning the
+    // outgoing domain's certificate while a swap marker is live. Duplicated
+    // against platform/custom; the fill sites (the CAP marker join and the
+    // CLI's deployment-context install) validate every host with the same
+    // validate_fqdn before it reaches this model, and the ingress renderer
+    // re-validates on its own error surface.
+    for retiring in &app.domain.retiring_hosts {
+        if !retiring.is_empty() && !hosts.iter().any(|host| host == retiring) {
+            hosts.push(retiring.clone());
+        }
+    }
     hosts
 }
 

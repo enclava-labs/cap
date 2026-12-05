@@ -1741,6 +1741,53 @@ hkdf-info = "tls-state-luks-key"
     }
 
     #[test]
+    fn dual_host_window_csr_requests_every_configured_san() {
+        // cap#436 follow-up (dual-host window): while a custom-domain swap
+        // marker is live the enclava-init config carries platform, the
+        // incoming domain AND the retiring (outgoing) domain; the CSR the
+        // broker flow builds must request every configured hostname so the
+        // outgoing domain's certificate keeps being provisioned through
+        // the window.
+        let dir = tempdir().unwrap();
+        let key = load_or_generate_key(&key_path(dir.path())).unwrap();
+        let hosts = vec![
+            "test-app.abcd1234.enclava.dev".to_string(),
+            "new.example.com".to_string(),
+            "old.example.com".to_string(),
+        ];
+        let csr_der = build_csr_der(&hosts, &key).unwrap();
+        use x509_parser::certification_request::X509CertificationRequest;
+        use x509_parser::extensions::{GeneralName, ParsedExtension};
+        use x509_parser::prelude::FromDer;
+        let (_, csr) =
+            X509CertificationRequest::from_der(&csr_der).expect("parsing the window CSR");
+        let mut requested: Vec<String> = csr
+            .requested_extensions()
+            .into_iter()
+            .flatten()
+            .filter_map(|extension| match extension {
+                ParsedExtension::SubjectAlternativeName(san) => Some(san),
+                _ => None,
+            })
+            .flat_map(|san| san.general_names.iter())
+            .filter_map(|name| match name {
+                GeneralName::DNSName(dns) => Some(dns.to_string()),
+                _ => None,
+            })
+            .collect();
+        requested.sort();
+        assert_eq!(
+            requested,
+            vec![
+                "new.example.com".to_string(),
+                "old.example.com".to_string(),
+                "test-app.abcd1234.enclava.dev".to_string(),
+            ],
+            "the dual-host window CSR must request all three configured SANs"
+        );
+    }
+
+    #[test]
     fn local_cc_init_data_hash_reads_signed_runtime_toml() {
         let dir = tempdir().unwrap();
         let cc_path = dir.path().join("cc-init-data.toml");

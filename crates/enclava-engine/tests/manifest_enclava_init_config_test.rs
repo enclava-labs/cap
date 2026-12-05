@@ -418,3 +418,52 @@ fn legacy_collapsed_trustee_pin_renders_the_signing_key_consistently() {
     let toml_text = cm.data.as_ref().unwrap().get("config.toml").unwrap();
     assert!(toml_text.contains(&format!("platform-trustee-policy-pubkey-hex = \"{split}\"")));
 }
+
+// --- cap#436 follow-up: the dual-host swap window (retiring hosts) ---
+
+#[test]
+fn config_toml_tls_certificate_hostnames_carry_retiring_hosts() {
+    // The enclava-init ConfigMap's CSR hostname list and the embedded
+    // signed cc-init-data claim both stay dual-host while a swap marker is
+    // live: the broker keeps provisioning the outgoing domain's certificate
+    // through the window.
+    let mut app = sample_app();
+    app.attestation.trustee_policy_read_available = true;
+    app.attestation.workload_artifacts_url =
+        Some("http://cap-api.cap.svc.cluster.local/api/v1/workload/artifacts".to_string());
+    app.attestation.tls_certificate_broker_url = Some(
+        "http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate".to_string(),
+    );
+    app.attestation.trustee_policy_url =
+        Some("http://kbs.trustee.svc/resource-policy/default/body".to_string());
+    app.attestation.platform_trustee_policy_pubkey_hex = Some("11".repeat(32));
+    app.attestation.signing_service_pubkey_hex = Some("11".repeat(32));
+    app.domain.custom_domain = Some("new.example.com".to_string());
+    app.domain.retiring_hosts = vec!["old.example.com".to_string()];
+
+    let cm = generate_enclava_init_configmap(&app);
+    let data = cm.data.as_ref().unwrap();
+    let toml_text = data.get("config.toml").unwrap();
+    assert!(toml_text.contains(
+        "tls-certificate-hostnames = [\"test-app.abcd1234.enclava.dev\", \"new.example.com\", \"old.example.com\"]"
+    ));
+    let cc_toml = data.get("cc-init-data.toml").unwrap();
+    assert!(cc_toml.contains("old.example.com"));
+    assert_eq!(cc_toml, &cc_init_data::build_toml(&app));
+
+    let parsed: toml::Value = toml::from_str(toml_text).expect("config.toml must parse");
+    let root = parsed.as_table().expect("config.toml root must be a table");
+    assert_eq!(
+        root.get("tls-certificate-hostnames")
+            .and_then(toml::Value::as_array)
+            .map(|hosts| hosts
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .collect::<Vec<_>>()),
+        Some(vec![
+            "test-app.abcd1234.enclava.dev",
+            "new.example.com",
+            "old.example.com"
+        ])
+    );
+}

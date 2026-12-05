@@ -107,6 +107,7 @@ fn stored_auto_unlock_app_cannot_build_a_workload() {
         "https://api.enclava.dev",
         &snapshot.containers,
         &snapshot.resources,
+        Vec::new(),
     )
     .expect_err("stored-auto app must not build a workload");
     match error {
@@ -138,6 +139,7 @@ async fn queued_apply_renders_its_captured_rows_after_later_state_changes() {
             "https://api.enclava.dev",
             &first_snapshot.containers,
             &first_snapshot.resources,
+            Vec::new(),
         )
         .expect("captured apply snapshot")
     });
@@ -151,6 +153,7 @@ async fn queued_apply_renders_its_captured_rows_after_later_state_changes() {
         "https://api.enclava.dev",
         &later_snapshot.containers,
         &later_snapshot.resources,
+        Vec::new(),
     )
     .expect("later apply snapshot");
     gate.add_permits(1);
@@ -178,6 +181,7 @@ fn tagged_rows_render_the_digest_pinned_name() {
         "https://api.enclava.dev",
         &snapshot.containers,
         &snapshot.resources,
+        Vec::new(),
     )
     .expect("render");
     // A stored tag must not leak into the rendered name: the signed
@@ -1176,6 +1180,7 @@ fn descriptor_runtime_overrides_stale_primary_container_fields() {
                 platform_domain: descriptor.app_domain.clone(),
                 tee_domain: descriptor.tee_domain.clone(),
                 custom_domain: None,
+                retiring_hosts: Vec::new(),
             },
             api_signing_pubkey: String::new(),
             api_url: String::new(),
@@ -1262,6 +1267,7 @@ fn signed_descriptor_without_subpath_mounts_clears_stale_storage_paths() {
                 platform_domain: descriptor.app_domain.clone(),
                 tee_domain: descriptor.tee_domain.clone(),
                 custom_domain: None,
+                retiring_hosts: Vec::new(),
             },
             api_signing_pubkey: String::new(),
             api_url: String::new(),

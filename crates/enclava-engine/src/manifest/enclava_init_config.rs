@@ -326,6 +326,17 @@ fn tls_certificate_hostnames(app: &ConfidentialApp) -> Vec<String> {
     {
         hosts.push(custom.clone());
     }
+    // cap#436 follow-up (dual-host window): mirror the cc_init_data list
+    // exactly — this is the CSR hostname list the TEE's broker flow
+    // requests certificates for, so while a swap marker is live the
+    // outgoing domain's certificate keeps being provisioned. Duplicated
+    // against platform/custom; the fill sites validate with validate_fqdn
+    // (the CAP marker join and the CLI's context install).
+    for retiring in &app.domain.retiring_hosts {
+        if !retiring.is_empty() && !hosts.iter().any(|host| host == retiring) {
+            hosts.push(retiring.clone());
+        }
+    }
     hosts
 }
 

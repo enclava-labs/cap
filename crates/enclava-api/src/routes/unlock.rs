@@ -1132,6 +1132,9 @@ async fn commit_unlock_mode_transition(
             request.api_url,
             &containers,
             &resources,
+            crate::deploy::retiring_hosts_for_app(pool, updated_app.id)
+                .await
+                .map_err(|_| unlock_transition_conflict("stored workload runtime is invalid"))?,
         )
         .map_err(|_| unlock_transition_conflict("stored workload runtime is invalid"))?;
         crate::deploy::set_primary_descriptor_runtime(&mut app_spec, &artifacts.descriptor);

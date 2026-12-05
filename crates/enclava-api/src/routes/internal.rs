@@ -357,8 +357,64 @@ impl FromRequestParts<AppState> for InternalAuth {
 pub async fn paas_deployment_context(
     _auth: InternalAuth,
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Json<DeploymentContextResponse> {
-    Json(deployment_context_response(&state))
+    // cap#436 follow-up (dual-host window): the PaaS-proxied signer needs
+    // the same live swap markers the direct /platform/deployment-context
+    // response publishes, or a mid-swap signed deploy would hash a
+    // marker-less render and fail admission against the API's
+    // marker-sourced render. The PaaS proxy always sends the caller's
+    // PaaS user id; resolve it to the mapped cap user's organization and
+    // scope the listing to it. A missing or unmapped caller keeps the
+    // pre-change (empty) list — the hash-mismatch diagnostic is the
+    // safety net, exactly as for an older CLI.
+    let custom_domain_swaps = match actor_paas_user_id(&headers) {
+        Ok(paas_user_id) => match paas_org_for_deployment_context(&state.db, &paas_user_id).await {
+            Ok(Some(org_id)) => {
+                match crate::routes::platform::custom_domain_swap_entries(&state.db, org_id).await {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        tracing::error!(
+                            %paas_user_id,
+                            %error,
+                            "internal deployment-context custom-domain swap listing failed"
+                        );
+                        Vec::new()
+                    }
+                }
+            }
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                tracing::error!(
+                    %paas_user_id,
+                    %error,
+                    "internal deployment-context user mapping lookup failed"
+                );
+                Vec::new()
+            }
+        },
+        Err(_) => Vec::new(),
+    };
+    Json(deployment_context_response(&state, custom_domain_swaps))
+}
+
+/// The cap organization of the mapped PaaS user, for scoping the internal
+/// deployment-context's swap listing. `Ok(None)` means the user is not
+/// mapped (kept on the pre-change empty list).
+async fn paas_org_for_deployment_context(
+    db: &sqlx::PgPool,
+    paas_user_id: &str,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT u.org_id
+           FROM paas_external_mappings AS m
+           JOIN users AS u ON u.id = m.cap_id
+          WHERE m.resource_type = 'user'
+            AND m.paas_external_id = $1",
+    )
+    .bind(paas_user_id)
+    .fetch_optional(db)
+    .await
 }
 
 #[derive(Debug, Deserialize)]

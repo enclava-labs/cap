@@ -6337,6 +6337,35 @@ pub(crate) fn set_primary_descriptor_runtime(
     }
 }
 
+/// The app's live custom-domain swap markers (cap#436 follow-up, dual-host
+/// window): the retiring domains that must keep being served (and keep
+/// being provisioned certificates) while a swap settlement is pending.
+/// Ordered by `outgoing_domain` so both hash producers of the cc_init_data
+/// render (this join and the CLI's deployment-context install, which lists
+/// the same rows in the same order) render identical bytes.
+///
+/// The join is CAP-side state feeding the CAP-side render: the engine never
+/// reads a database. Every fetched host is re-validated with the same
+/// `validate_fqdn` the renderer uses — markers are written only from
+/// verified custom domains, so a failure here is corruption, and it fails
+/// closed instead of reaching a renderer.
+pub(crate) async fn retiring_hosts_for_app(pool: &PgPool, app_id: Uuid) -> Result<Vec<String>, DeployError> {
+    let hosts: Vec<String> = sqlx::query_scalar(
+        "SELECT outgoing_domain FROM custom_domain_swaps WHERE app_id = $1 ORDER BY outgoing_domain",
+    )
+    .bind(app_id)
+    .fetch_all(pool)
+    .await?;
+    for host in &hosts {
+        enclava_common::validate::validate_fqdn(host).map_err(|e| {
+            DeployError::Validation(format!(
+                "custom_domain_swaps marker {host} is not a valid hostname: {e}"
+            ))
+        })?;
+    }
+    Ok(hosts)
+}
+
 /// Build a ConfidentialApp spec from database state.
 /// This is the bridge between the API's data model and the engine's input type.
 pub async fn build_confidential_app(
@@ -6362,6 +6391,7 @@ pub async fn build_confidential_app(
         .fetch_one(pool)
         .await?;
 
+    let retiring_hosts = retiring_hosts_for_app(pool, app.id).await?;
     build_confidential_app_from_rows(
         app,
         deployment_id,
@@ -6370,13 +6400,19 @@ pub async fn build_confidential_app(
         api_url,
         &containers_rows,
         &resources,
+        retiring_hosts,
     )
 }
 
 /// Build a `ConfidentialApp` from an immutable snapshot of database rows.
 ///
 /// Deployment request validation uses this helper to render a candidate spec
-/// before any requested app or container changes are persisted.
+/// before any requested app or container changes are persisted. The
+/// retiring hosts (cap#436 follow-up: the app's live custom-domain swap
+/// markers) are a caller-fetched parameter so this pure row-snapshot builder
+/// stays synchronous — every async caller performs the same marker join via
+/// [`retiring_hosts_for_app`], keeping every producer of the render (and of
+/// `expected_cc_init_data_hash`) on identical bytes.
 pub(crate) fn build_confidential_app_from_rows(
     app: &App,
     deployment_id: Uuid,
@@ -6385,6 +6421,7 @@ pub(crate) fn build_confidential_app_from_rows(
     api_url: &str,
     containers_rows: &[AppContainer],
     resources: &AppResources,
+    retiring_hosts: Vec<String>,
 ) -> Result<ConfidentialApp, DeployError> {
     if containers_rows.is_empty() {
         return Err(DeployError::NoContainers);
@@ -6484,6 +6521,17 @@ pub(crate) fn build_confidential_app_from_rows(
             platform_domain: app.domain.clone(),
             tee_domain: app.tee_domain.clone().unwrap_or_else(|| app.domain.clone()),
             custom_domain: app.custom_domain.clone(),
+            // cap#436 follow-up (dual-host window): the live swap markers —
+            // while a marker exists, every render from this spec (Caddyfile
+            // site list, signed cc_init_data hostname list, enclava-init
+            // CSR list) keeps provisioning the outgoing domain's
+            // certificate, so the swap window never opens a zero-domain
+            // serving gap on the TEE side. The join is CAP-side state
+            // feeding the CAP-side render (the engine never reads a
+            // database); markers are written only from verified custom
+            // domains, and a corrupt marker fails the build closed here
+            // instead of reaching a renderer.
+            retiring_hosts,
         },
         api_signing_pubkey: api_signing_pubkey.to_string(),
         api_url: api_url.to_string(),
@@ -7101,6 +7149,14 @@ pub async fn ingress_restart_verdict(
 /// it does not re-check initialization, and the rollout wait below assumes
 /// the restart only re-opens already-initialized volumes.
 ///
+/// `in_flight_retiring_hosts` (cap#436 follow-up, dual-host window) are the
+/// outgoing domains of a swap being opened by THIS request — the custom-domain
+/// verify passes `previous_custom` here because the request's marker rows are
+/// inserted only after this re-apply (same transaction as the row swap), so
+/// the app model's marker-sourced list cannot carry them yet. Rendering them
+/// keeps the TEE serving the outgoing domain through the verify restart,
+/// closing the zero-domain window at its source.
+///
 /// Returns `DeployError::NotDeployed` when the app has no live StatefulSet yet.
 #[allow(clippy::too_many_arguments)]
 pub async fn reapply_tenant_ingress(
@@ -7112,6 +7168,7 @@ pub async fn reapply_tenant_ingress(
     api_url: &str,
     mutation: &crate::mutation_leases::AppMutationLease,
     kubernetes_mutation_generation: i64,
+    in_flight_retiring_hosts: &[String],
 ) -> Result<(), DeployError> {
     let Some(attestation_config) = attestation_config else {
         return Err(DeployError::MissingAttestationConfig);
@@ -7130,7 +7187,10 @@ pub async fn reapply_tenant_ingress(
     enclava_engine::validate::validate_app(&app_spec)
         .map_err(|e| DeployError::Validation(e.to_string()))?;
 
-    let cm = enclava_engine::manifest::ingress::generate_ingress_configmap(&app_spec);
+    let cm = enclava_engine::manifest::ingress::generate_ingress_configmap_with_retiring_hosts(
+        &app_spec,
+        in_flight_retiring_hosts,
+    );
 
     let ledger = crate::deployment_failure_cleanup::load_creation_ledger(pool, app.id).await?;
     let engine =
@@ -8222,6 +8282,7 @@ pub async fn apply_deployment_manifests(
         &api_url,
         &snapshot.containers,
         &snapshot.resources,
+        retiring_hosts_for_app(&pool, app.id).await?,
     )?;
     app_spec.workload_artifact_binding = workload_artifact_binding;
     app_spec.log_encryption = log_encryption;

@@ -1,4 +1,7 @@
-use enclava_engine::manifest::ingress::generate_ingress_configmap;
+use enclava_engine::manifest::ingress::{
+    IngressRenderError, generate_ingress_configmap, generate_ingress_configmap_with_retiring_hosts,
+    render_caddyfile, render_caddyfile_with_retiring_hosts,
+};
 use enclava_engine::testutil::sample_app;
 use enclava_engine::types::CaddyTlsMode;
 
@@ -190,4 +193,103 @@ fn custom_domain_keeps_platform_domain_in_site_block() {
     assert!(caddyfile.contains("test-app.abcd1234.enclava.dev"));
     assert!(caddyfile.contains("app.example.com"));
     assert!(caddyfile.contains("test-app.abcd1234.enclava.dev:10443, app.example.com:10443"));
+}
+
+// --- cap#436 follow-up: the dual-host swap window (retiring hosts) ---
+
+#[test]
+fn retiring_host_joins_the_site_block() {
+    // While a swap marker is live, the model-sourced retiring domain rides
+    // the Caddyfile site block so the outgoing domain keeps being served
+    // through the window.
+    let mut app = sample_app();
+    app.domain.custom_domain = Some("new.example.com".to_string());
+    app.domain.retiring_hosts = vec!["old.example.com".to_string()];
+    let cm = generate_ingress_configmap(&app);
+    let caddyfile = cm.data.as_ref().unwrap().get("Caddyfile").unwrap();
+    assert!(caddyfile.contains("test-app.abcd1234.enclava.dev"));
+    assert!(caddyfile.contains("new.example.com"));
+    assert!(caddyfile.contains("old.example.com"));
+    assert!(caddyfile.contains(
+        "test-app.abcd1234.enclava.dev:10443, new.example.com:10443, old.example.com:10443"
+    ));
+}
+
+#[test]
+fn with_retiring_hosts_entry_adds_the_in_flight_outgoing() {
+    // The verify path passes the swap's outgoing domain explicitly (its
+    // marker is inserted only after the re-apply) via the explicit-param
+    // render entry.
+    let mut app = sample_app();
+    app.domain.custom_domain = Some("new.example.com".to_string());
+    let cm = generate_ingress_configmap_with_retiring_hosts(
+        &app,
+        &["old.example.com".to_string()],
+    );
+    let caddyfile = cm.data.as_ref().unwrap().get("Caddyfile").unwrap();
+    assert!(caddyfile.contains("new.example.com"));
+    assert!(caddyfile.contains("old.example.com"));
+    assert!(caddyfile.contains(
+        "test-app.abcd1234.enclava.dev:10443, new.example.com:10443, old.example.com:10443"
+    ));
+}
+
+#[test]
+fn retiring_hosts_dedupe_against_platform_and_custom() {
+    // A marker equal to the platform host or the incoming custom domain
+    // (a flip-back, or a stray marker) renders no duplicate site.
+    let mut app = sample_app();
+    app.domain.custom_domain = Some("new.example.com".to_string());
+    app.domain.retiring_hosts = vec![
+        "test-app.abcd1234.enclava.dev".to_string(),
+        "new.example.com".to_string(),
+        "old.example.com".to_string(),
+        "old.example.com".to_string(),
+    ];
+    let extra = vec![
+        "old.example.com".to_string(),
+        "new.example.com".to_string(),
+        String::new(),
+    ];
+    let caddyfile =
+        render_caddyfile_with_retiring_hosts(&app, &extra).expect("valid hosts render");
+    assert!(caddyfile.matches("old.example.com").count() == 1);
+    assert!(caddyfile.contains(
+        "test-app.abcd1234.enclava.dev:10443, new.example.com:10443, old.example.com:10443"
+    ));
+}
+
+#[test]
+fn invalid_retiring_host_is_rejected() {
+    // A corrupt marker (never an empty string, a URL, or shell metachar
+    // payload) fails the render closed instead of reaching the Caddyfile.
+    let mut app = sample_app();
+    app.domain.retiring_hosts = vec!["old example.com".to_string()];
+    let err = render_caddyfile(&app).expect_err("invalid host must be rejected");
+    assert!(matches!(err, IngressRenderError::InvalidHostname(_)));
+
+    let mut app = sample_app();
+    let err = render_caddyfile_with_retiring_hosts(
+        &app,
+        &["https://evil.example.com/;rm".to_string()],
+    )
+    .expect_err("invalid extra host must be rejected");
+    assert!(matches!(err, IngressRenderError::InvalidHostname(_)));
+}
+
+#[test]
+fn empty_retiring_hosts_render_is_byte_identical() {
+    // The marker-retired (or never-marked) render is byte-identical to the
+    // pre-change layout: the retiring list adds bytes only while a marker
+    // is live.
+    let mut app = sample_app();
+    app.domain.custom_domain = Some("new.example.com".to_string());
+    let baseline = render_caddyfile(&app).expect("baseline renders");
+    let via_entry = render_caddyfile_with_retiring_hosts(&app, &[]).expect("entry renders");
+    assert_eq!(baseline, via_entry);
+    assert!(!baseline.contains("old.example.com"));
+
+    app.domain.retiring_hosts = vec!["old.example.com".to_string()];
+    let window = render_caddyfile(&app).expect("window renders");
+    assert_ne!(baseline, window);
 }
