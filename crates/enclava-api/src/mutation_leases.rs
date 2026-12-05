@@ -2757,32 +2757,16 @@ pub(crate) mod tests {
         (format!("http://{address}"), state, server)
     }
 
-    async fn database_test_pool(max_connections: u32) -> PgPool {
-        let database_url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgresql://test:test@localhost:5432/test".to_string());
-        let pool = PgPoolOptions::new()
-            .max_connections(max_connections)
-            .connect(&database_url)
-            .await
-            .expect("connect mutation lease test database");
-        crate::db::pool::run_migrations(&pool)
-            .await
-            .expect("migrate mutation lease test database");
-        pool
-    }
-
-    /// These tests share one database, while the fence reconcilers scan
-    /// whole tables and return how many fences they released or bounded —
-    /// including rows left behind by other tests or earlier runs on an
-    /// accumulated database (CI never sees that: every job runs against a
-    /// fresh postgres service). The count assertions in this module are
-    /// therefore scoped to each test's own fixture keys, which keeps the
-    /// same semantics on any database state and stays correct under the
-    /// default parallel test runner: a delete-first cleanup would instead
-    /// race concurrent tests' fixtures, and the reconcilers' global return
-    /// counts can never be deterministic once the table carries foreign
-    /// rows. Release sets `owner_token` to NULL; bounding keeps the row
-    /// owned but gives `reclaim_after` a finite deadline.
+    /// The fence reconcilers scan whole tables and return how many fences
+    /// they released or bounded. Each test now runs against its own
+    /// per-test database (cap#391, `test_support::database_test_pool`), but
+    /// the count assertions in this module stay scoped to each test's own
+    /// fixture keys, so they keep the same semantics on any database state:
+    /// a delete-first cleanup would race other fixtures, and the
+    /// reconcilers' global return counts are never deterministic once the
+    /// table carries foreign rows (an accumulated or shared database).
+    /// Release sets `owner_token` to NULL; bounding keeps the row owned but
+    /// gives `reclaim_after` a finite deadline.
     async fn owned_fence_count(pool: &PgPool, resource_scope: &str, keys: &[&str]) -> i64 {
         sqlx::query_scalar(
             "SELECT COUNT(*) FROM external_resource_mutation_leases
@@ -2980,7 +2964,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn cancelled_dns_arm_guard_bounds_the_infinity_fence() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let hostname = format!("cancel-guard-{}.example.test", Uuid::new_v4().simple());
         let (_, app_id) = insert_app(&pool, &hostname).await;
         let state = Arc::new(state_with_pool(pool.clone()));
@@ -3020,7 +3004,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn disarmed_dns_arm_guard_keeps_the_infinity_fence() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let hostname = format!("disarm-guard-{}.example.test", Uuid::new_v4().simple());
         let (_, app_id) = insert_app(&pool, &hostname).await;
         let state = Arc::new(state_with_pool(pool.clone()));
@@ -3056,7 +3040,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stranded_dns_fence_reconciler_releases_deleting_app_after_dns_delete() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let (_, app_id) = insert_app(&pool, "stranded-deleting.example.test").await;
         sqlx::query("UPDATE apps SET status = 'deleting' WHERE id = $1")
             .bind(app_id)
@@ -3089,7 +3073,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stranded_dns_fence_reconciler_never_deletes_a_replacement_apps_records() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let hostname = format!(
             "stranded-replacement-{}.example.test",
             Uuid::new_v4().simple()
@@ -3135,7 +3119,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stranded_dns_fence_reconciler_releases_vanished_app() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let hostname = "stranded-vanished.example.test";
         let (_, vanished_id) = insert_app(&pool, hostname).await;
         poison_app_delete_dns_fence(&pool, hostname, vanished_id).await;
@@ -3156,7 +3140,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stranded_dns_fence_reconciler_never_touches_live_app() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         // Unique per run: the live-app path intentionally leaves its infinity
         // fence behind, so a fixed hostname would make a second run against the
         // same database fail claim() with Busy.
@@ -3183,7 +3167,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stranded_dns_fence_reconciler_retains_on_dns_delete_error() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         // Unique per run: the retain path leaves its infinity fence behind by
         // design, so a fixed hostname would make a second run fail claim().
         let hostname = format!("stranded-error-{}.example.test", Uuid::new_v4().simple());
@@ -3216,7 +3200,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn pool_two_waiter_holds_no_connection_and_owner_can_renew() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::provision_test_database(2).await;
         let (_, app_one) = insert_app(&pool, "pool-one.example.test").await;
         let (_, app_two) = insert_app(&pool, "pool-two.example.test").await;
         let state = std::sync::Arc::new(state_with_pool(pool.clone()));
@@ -3280,7 +3264,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn hung_renew_cancels_provider_and_retains_reclaim_quarantine() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::provision_test_database(2).await;
         let hostname = format!("hung-renew-{}.example.test", Uuid::new_v4().simple());
         let (_, app_id) = insert_app(&pool, &hostname).await;
         let state = state_with_pool(pool.clone());
@@ -3388,7 +3372,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn prearmed_dns_rejects_reuse_after_detached_provider_outlives_caller() {
-        let pool = database_test_pool(4).await;
+        let (_test_db, pool) = crate::test_support::provision_test_database(4).await;
         let hostname = format!("detached-{}.example.test", Uuid::new_v4().simple());
         let (org_id, app_id) = insert_app(&pool, &hostname).await;
         let state = state_with_pool(pool.clone());
@@ -3619,7 +3603,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn prearmed_kubernetes_namespace_survives_process_loss_and_rejects_reclaim() {
-        let pool = database_test_pool(4).await;
+        let (_test_db, pool) = crate::test_support::provision_test_database(4).await;
         let namespace = format!("detached-kube-{}", Uuid::new_v4().simple());
         let hostname = format!("{namespace}.example.test");
         let (org_id, app_id) = insert_app(&pool, &hostname).await;
@@ -3720,7 +3704,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn successful_publication_clears_prearmed_kubernetes_namespace_atomically() {
-        let pool = database_test_pool(4).await;
+        let (_test_db, pool) = crate::test_support::provision_test_database(4).await;
         let namespace = format!("finished-kube-{}", Uuid::new_v4().simple());
         let hostname = format!("{namespace}.example.test");
         let (org_id, app_id) = insert_app(&pool, &hostname).await;
@@ -3776,7 +3760,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn terminal_release_preserves_bounded_provider_quarantine() {
-        let pool = database_test_pool(4).await;
+        let (_test_db, pool) = crate::test_support::provision_test_database(4).await;
         let namespace = format!("failed-kube-{}", Uuid::new_v4().simple());
         let hostname = format!("{namespace}.example.test");
         let (org_id, app_id) = insert_app(&pool, &hostname).await;
@@ -3891,7 +3875,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn reclaim_quarantine_rejects_late_owner_then_allows_new_generation() {
-        let pool = database_test_pool(4).await;
+        let (_test_db, pool) = crate::test_support::provision_test_database(4).await;
         let hostname = format!("reclaim-{}.example.test", Uuid::new_v4().simple());
         let (_, app_id) = insert_app(&pool, &hostname).await;
         let state = state_with_pool(pool.clone());
@@ -3983,7 +3967,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn provider_tombstone_survives_app_delete_and_hostname_reuse() {
-        let pool = database_test_pool(4).await;
+        let (_test_db, pool) = crate::test_support::provision_test_database(4).await;
         let (old_org, old_app) = insert_app(&pool, "reuse.example.test").await;
         let state = state_with_pool(pool.clone());
         let mut old = claim(
@@ -4049,7 +4033,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn desired_state_fence_scopes_to_desired_state_leases() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::provision_test_database(2).await;
         let (_, app_id) = insert_app(&pool, "desired-state-fence.example.test").await;
         async fn hold_lease(pool: &PgPool, app_id: Uuid, operation_kind: &str) {
             sqlx::query(
@@ -4495,7 +4479,7 @@ pub(crate) mod tests {
     /// The same fence held by a still-current owner is never selected.
     #[tokio::test]
     async fn app_delete_namespace_fence_releases_after_observed_deletion() {
-        let pool = database_test_pool(4).await;
+        let (_test_db, pool) = crate::test_support::provision_test_database(4).await;
         let state = state_with_pool(pool.clone());
 
         // Expired fence, all other provider fences of its token already
@@ -4637,7 +4621,7 @@ pub(crate) mod tests {
     /// the Kubernetes GET is never released by the stale snapshot.
     #[tokio::test]
     async fn app_delete_namespace_fence_preserves_current_and_raced_owners() {
-        let pool = database_test_pool(4).await;
+        let (_test_db, pool) = crate::test_support::provision_test_database(4).await;
         // The race fixture's GET bumps its fence generation in the mock
         // server, injecting the SELECT-then-UPDATE race the CAS must lose.
         let (org_race, app_race, _, namespace_race) =
@@ -4720,7 +4704,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn unledgered_compensation_marker_survives_terminal_cleanup() {
-        let pool = database_test_pool(4).await;
+        let (_test_db, pool) = crate::test_support::provision_test_database(4).await;
         let namespace = format!("unledgered-compensation-{}", Uuid::new_v4().simple());
         let (org_id, app_id) = insert_app(&pool, &format!("{namespace}.example.test")).await;
         sqlx::query("UPDATE apps SET namespace = $1 WHERE id = $2")
@@ -4887,7 +4871,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn retained_namespace_fence_releases_after_observed_deletion() {
-        let pool = database_test_pool(4).await;
+        let (_test_db, pool) = crate::test_support::provision_test_database(4).await;
         let state = state_with_pool(pool.clone());
 
         // Primary fixture: the namespace fence plus a sibling edge fence
@@ -5094,7 +5078,7 @@ pub(crate) mod tests {
     /// infinite (fail closed).
     #[tokio::test]
     async fn settled_foreign_namespace_marker_bounds_instead_of_stranding() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::provision_test_database(2).await;
         let (_, _, _, namespace) = stage_retained_namespace_fixture(&pool, Vec::new()).await;
         let (server_url, _mode, server) =
             mock_namespace_api_server(None, Arc::new(std::sync::atomic::AtomicI64::new(0))).await;
@@ -5178,7 +5162,7 @@ pub(crate) mod tests {
     /// never deleted.
     #[tokio::test]
     async fn retained_namespace_fence_retries_pinned_delete_for_live_owned_namespace() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::provision_test_database(2).await;
 
         // Cycle one: exactly one retained fence, served as a live namespace
         // carrying that fence generation's ownership annotations with CAP
@@ -5362,7 +5346,7 @@ pub(crate) mod tests {
     }
 
     async fn check_retained_fence_provenance(incomplete: bool, rewritten: bool, observing: bool) {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::provision_test_database(2).await;
 
         // Fixture one mirrors the exhaustion shape: the attempts claimed
         // generation 1 (recorded in the deployment's provenance set), the
@@ -5560,7 +5544,7 @@ pub(crate) mod tests {
         // must bound the fence to the ordinary reclaim quarantine so the
         // next mutation can proceed — this is also the repair for apps
         // wedged by the pre-fix behavior.
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let (_org_id, app_id) = insert_app(&pool, "fence-reconcile.example.test").await;
         let state = std::sync::Arc::new(state_with_pool(pool.clone()));
         let operation_id = Uuid::new_v4();
@@ -5632,7 +5616,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn custom_domain_fence_reconciler_leaves_live_leases_and_other_kinds_alone() {
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let (_org_id, app_id) = insert_app(&pool, "fence-live.example.test").await;
         let state = std::sync::Arc::new(state_with_pool(pool.clone()));
         let operation_id = Uuid::new_v4();
@@ -5724,7 +5708,7 @@ pub(crate) mod tests {
         // while its lease is live, is bounded on the first tick after
         // expiry, and a second app's real claim() on the same hostname
         // succeeds only after the quarantine elapses.
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let hostname = format!(
             "create-strand-{}.example.test",
             uuid::Uuid::new_v4().simple()
@@ -5842,7 +5826,7 @@ pub(crate) mod tests {
         // exactly as the job runners claim them — are both bounded by the
         // one loop. The retry-consumer halves live in the
         // deployment_jobs tests.
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         for (kind, label) in [
             ("deployment_setup", "setup"),
             ("deployment_cleanup", "cleanup"),
@@ -5900,7 +5884,7 @@ pub(crate) mod tests {
         // clocks lapse, the loop bounds it and the retried mutation's real
         // claim() proceeds — the same DB shape at all three sites (the
         // sites' code paths are deliberately unchanged).
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let hostname = format!(
             "retain-strand-{}.example.test",
             uuid::Uuid::new_v4().simple()
@@ -5994,7 +5978,7 @@ pub(crate) mod tests {
         // expired owner, exactly #438's stranded shape) stays infinite
         // after THIS loop runs — the delete kind is #440's provider-level
         // sweep's alone.
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let hostname = format!(
             "delete-boundary-{}.example.test",
             uuid::Uuid::new_v4().simple()
@@ -6022,7 +6006,7 @@ pub(crate) mod tests {
         // the hostname; the failed app's later delete must not remove the
         // replacement's records — delete_managed_dns_record_by_hostname
         // refuses with HostnameInUse while another app owns the name.
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let hostname = format!("reuse-{}.example.test", uuid::Uuid::new_v4().simple());
         let (_org_failed, app_failed) = insert_app(&pool, &hostname).await;
         let (_org_replacement, app_replacement) =
@@ -6069,7 +6053,7 @@ pub(crate) mod tests {
         // never bounded. The discriminating shape: the FENCE row's clock
         // has lapsed (stale) while the owner's app lease is still live —
         // only the NOT EXISTS guard keeps the loop away.
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let hostname = format!("live-owner-{}.example.test", uuid::Uuid::new_v4().simple());
         let (_org_id, app_id) = insert_app(&pool, &hostname).await;
         let state = std::sync::Arc::new(state_with_pool(pool.clone()));
@@ -6143,7 +6127,7 @@ pub(crate) mod tests {
         // fence, so an owner-token JOIN would lose the orphan forever.
         // Selection is by the fence row's own expired clock; a live owner
         // is excluded explicitly.
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let (_org_id, app_id) = insert_app(&pool, "fence-replaced.example.test").await;
         let state = std::sync::Arc::new(state_with_pool(pool.clone()));
         let fence_key = format!("cap-testing-fence-{}", uuid::Uuid::new_v4().simple());
@@ -6227,7 +6211,7 @@ pub(crate) mod tests {
         // the reconciler from bounding a live operation's fence (which
         // would admit a concurrent same-scope mutation mid-operation).
         // Mixed clocks — ONLY the fence row's clock is expired.
-        let pool = database_test_pool(2).await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let (_org_id, app_id) = insert_app(&pool, "fence-mixed-clock.example.test").await;
         let state = std::sync::Arc::new(state_with_pool(pool.clone()));
         let fence_key = format!("cap-testing-fence-{}", uuid::Uuid::new_v4().simple());

@@ -2269,18 +2269,6 @@ mod tests {
         }
     }
 
-    async fn database_test_pool() -> sqlx::PgPool {
-        let database_url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgresql://test:test@localhost:5432/test".to_string());
-        let pool = sqlx::PgPool::connect(&database_url)
-            .await
-            .expect("connect unlock regression database");
-        crate::db::pool::run_migrations(&pool)
-            .await
-            .expect("migrate unlock regression database");
-        pool
-    }
-
     struct UnlockTestFixture {
         app: App,
         user_id: Uuid,
@@ -3892,7 +3880,7 @@ mod tests {
 
     #[tokio::test]
     async fn audit_failure_rolls_back_unlock_mode_runtime_receipt_and_deployment() {
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let UnlockTestFixture {
             app,
             user_id,
@@ -4048,7 +4036,7 @@ mod tests {
 
     #[tokio::test]
     async fn deployment_insert_failure_rolls_back_unlock_mode_and_receipt() {
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let UnlockTestFixture {
             app,
             user_id,
@@ -4158,7 +4146,7 @@ mod tests {
 
     #[tokio::test]
     async fn durable_job_insert_failure_rolls_back_entire_unlock_transition() {
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let UnlockTestFixture {
             app,
             user_id,
@@ -4313,7 +4301,7 @@ mod tests {
         let _gate_lock = crate::test_support::POD_SUPPLEMENTAL_GROUPS_GATE_LOCK
             .lock()
             .await;
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let UnlockTestFixture {
             app,
             user_id,
@@ -4415,7 +4403,7 @@ mod tests {
             .lock()
             .await;
         let _gate = crate::test_support::PodSupplementalGroupsGateGuard::enable();
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let UnlockTestFixture {
             app,
             user_id,
@@ -4523,7 +4511,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_artifact_authority_rejects_unlock_atomically() {
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let UnlockTestFixture {
             app,
             user_id,
@@ -4644,7 +4632,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_duplicate_transition_receipt_commits_exactly_once() {
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let UnlockTestFixture {
             app,
             user_id,
@@ -4804,7 +4792,7 @@ mod tests {
 
     #[tokio::test]
     async fn unlock_mode_transition_rejects_while_app_mutation_lease_is_live() {
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let UnlockTestFixture {
             app,
             user_id,
@@ -4957,7 +4945,7 @@ mod tests {
 
     #[tokio::test]
     async fn commit_authority_rejects_auto_target_before_any_persistence() {
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let UnlockTestFixture {
             app,
             user_id,
@@ -5141,7 +5129,7 @@ mod tests {
             }
         });
 
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let fixture = insert_unlock_test_app(&pool).await;
         let app_name = fixture.app.name.clone();
         let tee_domain = fixture.app.tee_domain.clone().expect("fixture tee_domain");
@@ -5319,7 +5307,7 @@ mod tests {
 
     #[tokio::test]
     async fn pin_is_written_on_first_attested_contact() {
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let fixture = insert_unlock_test_app(&pool).await;
 
         // TOFU: no pin row exists, the first attested transition creates it.
@@ -5420,7 +5408,7 @@ mod tests {
         // re-pins (the row is unchanged). The pin is seeded the way the
         // first attested contact wrote it; the app's single attested
         // transition then reports a different chip.
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let fixture = insert_unlock_test_app(&pool).await;
         seed_pin_row(&pool, fixture.app.id, [0x11; 64]).await;
         let (status, body) = pin_test_commit(&pool, &fixture, [0x22; 64], "2026-07-17T10:00:00Z")
@@ -5440,7 +5428,7 @@ mod tests {
 
     #[tokio::test]
     async fn owner_clear_then_next_transition_repins() {
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let fixture = insert_unlock_test_app(&pool).await;
         seed_pin_row(&pool, fixture.app.id, [0x11; 64]).await;
 
@@ -5521,7 +5509,7 @@ mod tests {
 
     #[tokio::test]
     async fn zero_chip_id_never_writes_a_pin_row() {
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let fixture = insert_unlock_test_app(&pool).await;
         let (status, body) = pin_test_commit(&pool, &fixture, [0u8; 64], "2026-07-17T10:00:00Z")
             .await
@@ -5566,7 +5554,7 @@ mod tests {
 
     #[tokio::test]
     async fn migration_0094_app_tee_chip_pins_shape() {
-        let pool = database_test_pool().await;
+        let (_test_db, pool) = crate::test_support::database_test_pool().await;
         let fixture = insert_unlock_test_app(&pool).await;
         // The CHECK enforces exactly 64 bytes.
         sqlx::query("INSERT INTO app_tee_chip_pins (app_id, chip_id) VALUES ($1, $2)")
