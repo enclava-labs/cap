@@ -7431,7 +7431,7 @@ impl DeploymentRollout {
                 // nonterminal observation so the worker frees its slot.
                 return DeploymentRolloutOutcome {
                     deploy_status: "watching",
-                    app_status: app_status_label(previous_app_status),
+                    app_status: previous_app_status.as_str(),
                     error_code: None,
                     terminal: false,
                     manifest_hash: self.manifest_hash,
@@ -7451,16 +7451,6 @@ impl DeploymentRollout {
             terminal: outcome.terminal,
             manifest_hash: self.manifest_hash,
         }
-    }
-}
-
-fn app_status_label(status: AppStatus) -> &'static str {
-    match status {
-        AppStatus::Creating => "creating",
-        AppStatus::Running => "running",
-        AppStatus::Stopped => "stopped",
-        AppStatus::Failed => "failed",
-        AppStatus::Deleting => "deleting",
     }
 }
 

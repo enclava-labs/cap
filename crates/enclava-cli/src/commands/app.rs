@@ -2288,11 +2288,12 @@ async fn wait_for_deployment_apply_start(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let mut history = DeploymentHistoryProbe::new();
+    let mut last_observed = String::from("no deployment record observed");
     loop {
         if start.elapsed() > max_wait {
             pb.abandon_with_message("Deployment apply timed out");
             return Err(format!(
-                "deployment {deployment_id} for app {app_name} did not start applying within {}; run `enclava status --app {app_name}` for the latest state",
+                "deployment {deployment_id} for app {app_name} did not start applying within {} (last deployment status: {last_observed}); run `enclava status --app {app_name}` for the latest state",
                 format_duration(max_wait)
             )
             .into());
@@ -2301,7 +2302,7 @@ async fn wait_for_deployment_apply_start(
         match find_deployment_entry(api, app_name, deployment_id, start + max_wait, &mut history)
             .await
         {
-            Ok(Some(deployment)) => match deployment.status.as_str() {
+            Ok(Some(deployment)) => match remember_status(&mut last_observed, &deployment.status) {
                 "pending" => pb.set_message(timed_progress(
                     "Applying deployment: pending",
                     start.elapsed(),
@@ -2355,6 +2356,21 @@ async fn wait_for_deployment_apply_start(
     }
 }
 
+/// Records the status a wait loop last saw, so a timeout can report it.
+fn remember_status<'a>(last_observed: &mut String, status: &'a str) -> &'a str {
+    last_observed.clear();
+    last_observed.push_str(status);
+    status
+}
+
+/// Timeout text for the unlock waits: names the state the wait stopped in and
+/// the command that shows the current one.
+pub(crate) fn unlock_wait_timeout_message(app_name: &str, last_state: &str) -> String {
+    format!(
+        "timed out waiting for unlock completion (last TEE storage state: {last_state}); run `enclava status --app {app_name}` for the current state, then `enclava unlock --app {app_name}` if it reports locked"
+    )
+}
+
 async fn wait_for_deployment_completion(
     api: &ApiClient,
     app_name: &str,
@@ -2367,11 +2383,12 @@ async fn wait_for_deployment_completion(
     let start = Instant::now();
     let mut terminal_probe_at: Option<Instant> = None;
     let mut history = DeploymentHistoryProbe::new();
+    let mut last_observed = String::from("no deployment record observed");
     loop {
         if start.elapsed() > max_wait {
             pb.abandon_with_message("Workload health timed out");
             return Err(format!(
-                "deployment {deployment_id} for app {app_name} did not become healthy within {}; run `enclava status --app {app_name}` for the latest state",
+                "deployment {deployment_id} for app {app_name} did not become healthy within {} (last deployment status: {last_observed}); run `enclava status --app {app_name}` for the latest state",
                 format_duration(max_wait)
             )
             .into());
@@ -2396,7 +2413,7 @@ async fn wait_for_deployment_completion(
         match find_deployment_entry(api, app_name, deployment_id, start + max_wait, &mut history)
             .await
         {
-            Ok(Some(deployment)) => match deployment.status.as_str() {
+            Ok(Some(deployment)) => match remember_status(&mut last_observed, &deployment.status) {
                 "healthy" => {
                     // The final "Deployed and healthy" exit must be
                     // authorized by a current deployment-state observation
@@ -2429,6 +2446,14 @@ async fn wait_for_deployment_completion(
                         .as_deref()
                         .unwrap_or("deployment failed");
                     return Err(format!("deployment {deployment_id} failed: {detail}").into());
+                }
+                // Terminal on the server (DeployStatus::RolledBack): it will
+                // never turn healthy, so do not poll to the deadline.
+                "rolled_back" => {
+                    return Err(format!(
+                        "deployment {deployment_id} for app {app_name} was rolled back; run `enclava status --app {app_name}` for the current deployment"
+                    )
+                    .into());
                 }
                 "pending" | "applying" | "watching" => {
                     pb.set_message(timed_progress(
@@ -2585,7 +2610,7 @@ async fn wait_for_deploy_unlock_completion(
             Ok(status) => status,
             Err(error) => {
                 if Instant::now() >= deadline {
-                    return Err("timed out waiting for unlock completion".into());
+                    return Err(unlock_wait_timeout_message(app_name, "status unreadable").into());
                 }
                 return Err(error.into());
             }
@@ -2623,7 +2648,7 @@ async fn wait_for_deploy_unlock_completion(
             _ => {}
         }
         if Instant::now() >= deadline {
-            return Err("timed out waiting for unlock completion".into());
+            return Err(unlock_wait_timeout_message(app_name, tee_unlock_state(&status)).into());
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -3093,10 +3118,10 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
         "running" | "ready" | "healthy" => status.status.green().to_string(),
         // `locked` is attention, not failure: the owner can fix it with one
         // command.
-        "creating" | "deploying" | "applying" | "pending" | "locked" => {
+        "creating" | "deploying" | "applying" | "pending" | "locked" | "partial" | "deleting" => {
             status.status.yellow().to_string()
         }
-        "failed" | "stopped" => status.status.red().to_string(),
+        "failed" | "stopped" | "unavailable" => status.status.red().to_string(),
         _ => status.status.clone(),
     };
 
