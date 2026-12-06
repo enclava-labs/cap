@@ -119,6 +119,17 @@ pub(super) async fn compensate_created_object<K>(
         // generation, and recording the requested value would make the
         // reconciler mistake the unchanged object for a later adoption.
         mutation_generation: observed_generation(created, generation),
+        // D7: keep the requested generation and the POST response's
+        // resourceVersion beside it. When the served generation exceeds the
+        // requested one, the reconciler deletes only on the proof that the
+        // live object is still the unchanged failed create - its
+        // resourceVersion equal to this one.
+        requested_generation: generation.get(),
+        created_resource_version: created
+            .meta()
+            .resource_version
+            .clone()
+            .filter(|version| !version.is_empty()),
     };
     let mut accepted = false;
     for attempt in 0..3 {

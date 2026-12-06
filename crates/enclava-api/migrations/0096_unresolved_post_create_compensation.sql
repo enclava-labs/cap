@@ -10,6 +10,19 @@
 -- precondition and orphan propagation. A same-named replacement or a
 -- pre-existing adopted object is never deleted by name. Rows are not deletion
 -- authority for anything except that UID.
+--
+-- D7 (same-generation adoption, tom-h 2026-12-06): the row carries THREE
+-- facts from the failed create. mutation_generation is the SERVED generation
+-- (the POST response's own annotation - an admission rewrite can raise it
+-- above the requested generation); requested_generation is the generation the
+-- failed apply's lease acquired; created_resource_version is the POST
+-- response's resourceVersion. When the served generation exceeds the
+-- requested one, a live object at exactly the served generation is deleted
+-- ONLY when its live resourceVersion still equals created_resource_version -
+-- the proof it is the unchanged failed create and not a later apply the
+-- webhook stamped. Otherwise the row stays unresolved with
+-- 'adoption_ambiguous_same_generation' in last_error: fail-closed, never a
+-- delete on generation alone.
 -- No foreign key: dropping an app or deployment row must not drop the
 -- obligation while the object may still exist. UIDs are cluster-unique.
 CREATE TABLE unresolved_post_create_compensations (
@@ -21,6 +34,8 @@ CREATE TABLE unresolved_post_create_compensations (
     name TEXT NOT NULL,
     uid TEXT NOT NULL,
     mutation_generation BIGINT NOT NULL,
+    requested_generation BIGINT NOT NULL,
+    created_resource_version TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     resolved_at TIMESTAMPTZ,
     resolve_reason TEXT,

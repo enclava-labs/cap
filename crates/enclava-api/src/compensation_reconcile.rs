@@ -118,8 +118,9 @@ pub(crate) async fn persist_unresolved_compensation(
     }
     sqlx::query(
         "INSERT INTO unresolved_post_create_compensations
-            (app_id, deployment_id, kind, namespace, name, uid, mutation_generation)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+            (app_id, deployment_id, kind, namespace, name, uid, mutation_generation,
+             requested_generation, created_resource_version)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (uid) DO UPDATE SET
             app_id = EXCLUDED.app_id,
             deployment_id = EXCLUDED.deployment_id,
@@ -127,6 +128,8 @@ pub(crate) async fn persist_unresolved_compensation(
             namespace = EXCLUDED.namespace,
             name = EXCLUDED.name,
             mutation_generation = EXCLUDED.mutation_generation,
+            requested_generation = EXCLUDED.requested_generation,
+            created_resource_version = EXCLUDED.created_resource_version,
             resolved_at = NULL,
             resolve_reason = NULL,
             last_error = NULL,
@@ -144,6 +147,8 @@ pub(crate) async fn persist_unresolved_compensation(
     .bind(&record.name)
     .bind(&record.uid)
     .bind(record.mutation_generation)
+    .bind(record.requested_generation)
+    .bind(&record.created_resource_version)
     .execute(pool)
     .await?;
     Ok(())
@@ -228,7 +233,12 @@ struct CompensationRow {
     namespace: Option<String>,
     name: String,
     uid: String,
+    /// The SERVED generation recorded from the POST response.
     mutation_generation: i64,
+    /// The REQUESTED generation the failed apply's lease acquired (D7).
+    requested_generation: i64,
+    /// The POST response's resourceVersion (D7's unchanged-create proof).
+    created_resource_version: Option<String>,
     attempt_count: i32,
 }
 
@@ -259,7 +269,8 @@ async fn claim_next_due_compensation(
            FROM candidate
           WHERE row.id = candidate.id
          RETURNING row.id, row.kind, row.namespace, row.name, row.uid,
-                   row.mutation_generation, row.attempt_count",
+                   row.mutation_generation, row.requested_generation,
+                   row.created_resource_version, row.attempt_count",
     )
     .bind(lease_secs)
     .fetch_optional(pool)
@@ -323,6 +334,11 @@ enum LiveView {
     DifferentUid,
     /// A later apply wrote this same UID. It is no longer the failed create.
     LaterGeneration,
+    /// D7(c): the live object sits at the recorded SERVED generation, the
+    /// served generation exceeds the requested one (an admission rewrite
+    /// raised the stamp), and the live object is not provably the unchanged
+    /// failed create. Never deleted on generation alone.
+    AdoptionAmbiguous,
     Owned(OwnedVersion),
     Unreadable(&'static str),
 }
@@ -336,7 +352,13 @@ fn live_mutation_generation(live: &DynamicObject) -> Option<i64> {
         .filter(|generation| *generation > 0)
 }
 
-fn classify_live(live: &DynamicObject, expected_uid: &str, recorded_generation: i64) -> LiveView {
+fn classify_live(
+    live: &DynamicObject,
+    expected_uid: &str,
+    served_generation: i64,
+    requested_generation: i64,
+    created_resource_version: Option<&str>,
+) -> LiveView {
     match live.meta().uid.as_deref() {
         Some(uid) if uid != expected_uid => LiveView::DifferentUid,
         Some(_) => {
@@ -344,9 +366,28 @@ fn classify_live(live: &DynamicObject, expected_uid: &str, recorded_generation: 
             // adopted this UID after the failed create. Deleting it now would
             // destroy the live object, including tenant volumes.
             if live_mutation_generation(live)
-                .is_some_and(|generation| generation > recorded_generation)
+                .is_some_and(|generation| generation > served_generation)
             {
                 return LiveView::LaterGeneration;
+            }
+            // D7(c): the live object sits at EXACTLY the recorded served
+            // generation while admission raised that stamp above the
+            // requested one. A legitimate later apply always carries a
+            // strictly greater lease generation (mutation_leases increments
+            // the counter per acquisition), so equality here could be the
+            // unchanged failed create OR a later apply whose own stamp the
+            // webhook raised to this same value. Delete only on the proof of
+            // the unchanged create: the live resourceVersion still equals the
+            // POST response's. Anything else - a different version, or no
+            // recorded version to compare - is ambiguous, and ambiguity never
+            // deletes.
+            if live_mutation_generation(live) == Some(served_generation)
+                && served_generation > requested_generation
+                && !created_resource_version.is_some_and(|recorded| {
+                    live.meta().resource_version.as_deref() == Some(recorded)
+                })
+            {
+                return LiveView::AdoptionAmbiguous;
             }
             match live
                 .meta()
@@ -362,16 +403,16 @@ fn classify_live(live: &DynamicObject, expected_uid: &str, recorded_generation: 
     }
 }
 
-async fn read_live(
-    api: &Api<DynamicObject>,
-    name: &str,
-    expected_uid: &str,
-    recorded_generation: i64,
-    timeout: Duration,
-) -> LiveView {
-    match tokio::time::timeout(timeout, api.get_opt(name)).await {
+async fn read_live(api: &Api<DynamicObject>, row: &CompensationRow, timeout: Duration) -> LiveView {
+    match tokio::time::timeout(timeout, api.get_opt(&row.name)).await {
         Ok(Ok(None)) => LiveView::Absent,
-        Ok(Ok(Some(live))) => classify_live(&live, expected_uid, recorded_generation),
+        Ok(Ok(Some(live))) => classify_live(
+            &live,
+            &row.uid,
+            row.mutation_generation,
+            row.requested_generation,
+            row.created_resource_version.as_deref(),
+        ),
         Ok(Err(kube::Error::Api(error))) if error.code == 404 => LiveView::Absent,
         Ok(Err(_)) => LiveView::Unreadable("get_error"),
         Err(_) => LiveView::Unreadable("get_timeout"),
@@ -427,15 +468,7 @@ async fn reconcile_one(
         Api::namespaced_with(client.clone(), namespace, &resource)
     };
 
-    match read_live(
-        &api,
-        &row.name,
-        &row.uid,
-        row.mutation_generation,
-        limits.request_timeout,
-    )
-    .await
-    {
+    match read_live(&api, row, limits.request_timeout).await {
         LiveView::Absent => resolve_or_keep(pool, row, "absent").await,
         LiveView::DifferentUid => {
             tracing::info!(
@@ -455,6 +488,20 @@ async fn reconcile_one(
                 "later apply adopted this UID; refusing the compensating delete"
             );
             resolve_or_keep(pool, row, "later_generation").await
+        }
+        LiveView::AdoptionAmbiguous => {
+            // D7(c): ONE error line, not one per read - the reason is also
+            // durable in last_error, visible on every read of the row.
+            tracing::error!(
+                kind = %row.kind,
+                name = %row.name,
+                uid = %row.uid,
+                served_generation = row.mutation_generation,
+                requested_generation = row.requested_generation,
+                error_code = "adoption_ambiguous_same_generation",
+                "live object sits at the admission-raised served generation and is not provably the unchanged failed create; refusing to delete on generation alone — manual review or a strictly later generation resolves this row"
+            );
+            leave_adoption_ambiguous(pool, row).await
         }
         LiveView::Unreadable(code) => leave_unresolved(pool, row, code).await,
         LiveView::Owned(owned) => {
@@ -534,18 +581,11 @@ async fn reclassify_after_conflict(
     limits: CompensationReconcileLimits,
     lease_secs: i64,
 ) -> Result<bool, sqlx::Error> {
-    match read_live(
-        api,
-        &row.name,
-        &row.uid,
-        row.mutation_generation,
-        limits.request_timeout,
-    )
-    .await
-    {
+    match read_live(api, row, limits.request_timeout).await {
         LiveView::Absent => resolve_or_keep(pool, row, "absent").await,
         LiveView::DifferentUid => resolve_or_keep(pool, row, "stale_replacement").await,
         LiveView::LaterGeneration => resolve_or_keep(pool, row, "later_generation").await,
+        LiveView::AdoptionAmbiguous => leave_adoption_ambiguous(pool, row).await,
         LiveView::Unreadable(code) => leave_unresolved(pool, row, code).await,
         LiveView::Owned(owned) => {
             if !renew_claim_for_delete(pool, row, lease_secs).await {
@@ -582,19 +622,17 @@ async fn confirm_pinned_delete(
         if !limits.confirm_interval.is_zero() {
             tokio::time::sleep(limits.confirm_interval).await;
         }
-        match read_live(
-            api,
-            &row.name,
-            &row.uid,
-            row.mutation_generation,
-            limits.request_timeout,
-        )
-        .await
-        {
+        match read_live(api, row, limits.request_timeout).await {
             LiveView::Absent => return resolve_or_keep(pool, row, "deleted").await,
             LiveView::DifferentUid => return resolve_or_keep(pool, row, "stale_replacement").await,
             LiveView::LaterGeneration => {
                 return resolve_or_keep(pool, row, "later_generation").await;
+            }
+            // The accepted delete did not take and the surviving object is
+            // not provably the failed create: stop issuing deletes from this
+            // pass and leave the named reason (D7(c), fail-closed).
+            LiveView::AdoptionAmbiguous => {
+                return leave_adoption_ambiguous(pool, row).await;
             }
             LiveView::Owned(_) => continue,
             LiveView::Unreadable(code) => return leave_unresolved(pool, row, code).await,
@@ -655,6 +693,32 @@ async fn leave_unresolved(
     code: &str,
 ) -> Result<bool, sqlx::Error> {
     note_compensation_retry(pool, row.id, row.attempt_count, code).await?;
+    Ok(false)
+}
+
+/// D7(c): record the ambiguity and bound the retry pressure at the ONE HOUR
+/// no-new-information interval the design already uses for database-failure
+/// passes - not the 5 s backoff ladder (nothing can change the answer between
+/// ticks, so read pressure would be waste), and not a terminal state (the
+/// ambiguity clears itself the moment a strictly later generation lands on
+/// the object, or the object is removed; the normal paths then resolve the
+/// row). Fail closed: no delete is ever issued from this state.
+async fn leave_adoption_ambiguous(
+    pool: &PgPool,
+    row: &CompensationRow,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE unresolved_post_create_compensations
+            SET last_error = 'adoption_ambiguous_same_generation',
+                next_attempt_at = clock_timestamp() + interval '3600 seconds'
+          WHERE id = $1
+            AND attempt_count = $2
+            AND resolved_at IS NULL",
+    )
+    .bind(row.id)
+    .bind(row.attempt_count)
+    .execute(pool)
+    .await?;
     Ok(false)
 }
 
@@ -831,14 +895,31 @@ mod tests {
     }
 
     async fn insert_restart_row(pool: &PgPool, uid: &str) {
+        insert_row(pool, uid, 7, 7, Some("3")).await;
+    }
+
+    /// D7-shaped row: served generation, requested generation, and the POST
+    /// response's resourceVersion. The mock cluster serves live objects at
+    /// resourceVersion "3" by default.
+    async fn insert_row(
+        pool: &PgPool,
+        uid: &str,
+        served_generation: i64,
+        requested_generation: i64,
+        created_resource_version: Option<&str>,
+    ) {
         sqlx::query(
             "INSERT INTO unresolved_post_create_compensations
-                (app_id, deployment_id, kind, namespace, name, uid, mutation_generation)
-             VALUES ($1, $2, 'Secret', 'tenant-ns', 'pull-secret', $3, 7)",
+                (app_id, deployment_id, kind, namespace, name, uid, mutation_generation,
+                 requested_generation, created_resource_version)
+             VALUES ($1, $2, 'Secret', 'tenant-ns', 'pull-secret', $3, $4, $5, $6)",
         )
         .bind(Uuid::nil())
         .bind(Uuid::nil())
         .bind(uid)
+        .bind(served_generation)
+        .bind(requested_generation)
+        .bind(created_resource_version)
         .execute(pool)
         .await
         .unwrap();
@@ -950,6 +1031,121 @@ mod tests {
             "an adopted object must not be deleted: {:?}",
             cluster.deletes
         );
+    }
+
+    /// T10 (D7, review comment 4817919849): admission raised the failed
+    /// create's stamp to 8 while the apply requested 7; a later apply at
+    /// exactly 8 patched the same UID and succeeded - so the live object sits
+    /// at the recorded served generation but is NOT the unchanged failed
+    /// create (its resourceVersion moved past the POST response's). The
+    /// reconciler must issue ZERO deletes and leave the row with the named
+    /// reason. Oracle (sabotage: drop the ambiguity guard in classify_live):
+    /// the live object is deleted and this fails.
+    #[tokio::test]
+    async fn same_generation_adoption_is_not_deleted_but_left_ambiguous() {
+        let (_guard, _cleanup, pool) = isolated().await;
+        insert_row(&pool, "uid-t10", 8, 7, Some("3")).await;
+        // Live at generation 8 (== served, > requested) with a resourceVersion
+        // the later apply bumped to 9: not provably the unchanged create.
+        let state = cluster(
+            Some("uid-t10"),
+            json!({ MUTATION_GENERATION_ANNOTATION: "8" }),
+            DeleteMode::Gone,
+        );
+        state.lock().expect("cluster").resource_version = "9".to_string();
+        reconcile_unresolved_post_create_compensations(
+            &pool,
+            &client(Arc::clone(&state)),
+            limits(),
+        )
+        .await
+        .unwrap();
+        let (resolve_reason, last_error) = reason(&pool, "uid-t10").await;
+        assert_eq!(
+            resolve_reason, None,
+            "the row stays unresolved, fail-closed"
+        );
+        assert_eq!(
+            last_error.as_deref(),
+            Some("adoption_ambiguous_same_generation"),
+            "the named reason is visible on every read"
+        );
+        assert!(
+            state.lock().expect("cluster").deletes.is_empty(),
+            "an ambiguous same-generation adoption must not be deleted"
+        );
+        // Bounded retry pressure: the one-hour no-new-information interval,
+        // not the 5 s backoff ladder.
+        let next_attempt_in: f64 = sqlx::query_scalar(
+            "SELECT extract(epoch from next_attempt_at - clock_timestamp())::float8
+               FROM unresolved_post_create_compensations WHERE uid = $1",
+        )
+        .bind("uid-t10")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            next_attempt_in > 3000.0,
+            "the retry must be bounded at ~1 h, got {next_attempt_in}s"
+        );
+    }
+
+    /// D7(c) positive: the admission-raised row whose live object IS
+    /// provably the unchanged failed create - the live resourceVersion still
+    /// equals the POST response's - is deleted through the normal pinned
+    /// path. The discriminator must open the door, not jam it shut.
+    #[tokio::test]
+    async fn admission_raised_row_deletes_when_provably_the_unchanged_create() {
+        let (_guard, _cleanup, pool) = isolated().await;
+        insert_row(&pool, "uid-c-pos", 8, 7, Some("3")).await;
+        let state = cluster(
+            Some("uid-c-pos"),
+            json!({ MUTATION_GENERATION_ANNOTATION: "8" }),
+            DeleteMode::Gone,
+        );
+        reconcile_unresolved_post_create_compensations(
+            &pool,
+            &client(Arc::clone(&state)),
+            limits(),
+        )
+        .await
+        .unwrap();
+        let (resolve_reason, last_error) = reason(&pool, "uid-c-pos").await;
+        assert_eq!(
+            resolve_reason.as_deref(),
+            Some("deleted"),
+            "the provably-unchanged create is still deleted"
+        );
+        assert_eq!(last_error, None);
+        assert_eq!(state.lock().expect("cluster").deletes.len(), 1);
+    }
+
+    /// D7(b) positive control: served == requested (no admission rewrite) at
+    /// the failed create's own generation. The lease counter may have
+    /// advanced past 7 through later acquisitions elsewhere, but a
+    /// LEGITIMATE later apply of THIS object would stamp a strictly greater
+    /// generation (mutation_leases increments per acquisition); the live
+    /// stamp is still 7, so this is the unchanged failed create and the
+    /// pinned delete still runs.
+    #[tokio::test]
+    async fn same_generation_owned_row_is_still_deleted() {
+        let (_guard, _cleanup, pool) = isolated().await;
+        insert_row(&pool, "uid-b-pos", 7, 7, Some("3")).await;
+        let state = cluster(
+            Some("uid-b-pos"),
+            json!({ MUTATION_GENERATION_ANNOTATION: "7" }),
+            DeleteMode::Gone,
+        );
+        reconcile_unresolved_post_create_compensations(
+            &pool,
+            &client(Arc::clone(&state)),
+            limits(),
+        )
+        .await
+        .unwrap();
+        let (resolve_reason, _) = reason(&pool, "uid-b-pos").await;
+        assert_eq!(resolve_reason.as_deref(), Some("deleted"));
+        assert_eq!(state.lock().expect("cluster").deletes.len(), 1);
     }
 
     #[tokio::test]
@@ -1098,6 +1294,8 @@ mod tests {
             name: "pull-secret".to_string(),
             uid: "uid-t3".to_string(),
             mutation_generation: 7,
+            requested_generation: 7,
+            created_resource_version: Some("3".to_string()),
         };
         persist_unresolved_compensation(&pool, app_id, deployment_id, &record)
             .await
@@ -1163,12 +1361,24 @@ mod tests {
             name: "pull-secret".to_string(),
             uid: "post-uid-identity".to_string(),
             mutation_generation: 9,
+            requested_generation: 9,
+            created_resource_version: Some("12".to_string()),
         };
         persist_unresolved_compensation(&pool, app_id, deployment_id, &record)
             .await
             .unwrap();
-        let row: (Uuid, Uuid, String, Option<String>, String, i64) = sqlx::query_as(
-            "SELECT app_id, deployment_id, kind, namespace, name, mutation_generation
+        let row: (
+            Uuid,
+            Uuid,
+            String,
+            Option<String>,
+            String,
+            i64,
+            i64,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT app_id, deployment_id, kind, namespace, name, mutation_generation,
+                        requested_generation, created_resource_version
                FROM unresolved_post_create_compensations WHERE uid = $1",
         )
         .bind(&record.uid)
@@ -1184,6 +1394,8 @@ mod tests {
                 Some("tenant-ns".to_string()),
                 "pull-secret".to_string(),
                 9,
+                9,
+                Some("12".to_string()),
             )
         );
     }
@@ -1231,6 +1443,28 @@ mod tests {
         assert_eq!(
             partial, 1,
             "the due index is partial on resolved_at IS NULL"
+        );
+        let d7_columns: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM information_schema.columns
+              WHERE table_name = 'unresolved_post_create_compensations'
+                AND column_name IN ('requested_generation', 'created_resource_version')
+                AND is_nullable = ANY('{NO,YES}')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(d7_columns, 2, "the D7 columns are present");
+        let requested_nullable: String = sqlx::query_scalar(
+            "SELECT is_nullable FROM information_schema.columns
+              WHERE table_name = 'unresolved_post_create_compensations'
+                AND column_name = 'requested_generation'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            requested_nullable, "NO",
+            "requested_generation is NOT NULL: every row records the apply's ask"
         );
     }
 

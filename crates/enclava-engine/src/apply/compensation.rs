@@ -22,7 +22,18 @@ pub struct UnresolvedCompensationRecord {
     pub namespace: Option<String>,
     pub name: String,
     pub uid: String,
+    /// The SERVED generation: the POST response's own mutation-generation
+    /// annotation. An admission rewrite can raise it above the requested
+    /// generation.
     pub mutation_generation: i64,
+    /// The REQUESTED generation: the lease generation this failed apply
+    /// acquired. Served > requested marks an admission-raised stamp; for
+    /// that row the reconciler refuses to delete on generation alone (D7).
+    pub requested_generation: i64,
+    /// The POST response's resourceVersion: the proof that a live object at
+    /// the served generation is still the unchanged failed create. `None`
+    /// when the response carried none - treated as unprovable.
+    pub created_resource_version: Option<String>,
 }
 
 /// Control-plane hook that makes an unresolved compensation durable.
@@ -489,6 +500,12 @@ mod tests {
         assert_eq!(
             records[0].mutation_generation, 99,
             "the response's own annotation, not the requested generation 7"
+        );
+        assert_eq!(records[0].requested_generation, 7);
+        assert_eq!(
+            records[0].created_resource_version.as_deref(),
+            Some("1"),
+            "the POST response's resourceVersion rides along for the D7 proof"
         );
     }
 
