@@ -88,7 +88,7 @@ pub(super) async fn compensate_created_object<K>(
     created: &K,
     generation: MutationGeneration,
 ) where
-    K: Resource + Clone + Debug + DeserializeOwned,
+    K: Resource + Clone + Debug + Serialize + DeserializeOwned,
 {
     // grok (minor): a missing UID would leave the precondition unpinned —
     // never issue a name-only DELETE that could hit a same-named
@@ -107,11 +107,18 @@ pub(super) async fn compensate_created_object<K>(
             .compensation_budget_override()
             .unwrap_or(COMPENSATE_TOTAL_TIMEOUT);
     let record = UnresolvedCompensationRecord {
-        kind: kind::<K>(),
+        // The served kind (TypeMeta), not the Rust type name: custom
+        // resources are applied through Api<DynamicObject>, whose type name
+        // would never resolve in the reconciler's kind map.
+        kind: observed_kind(created),
         namespace: api.namespace().map(str::to_string),
         name: name.to_string(),
         uid: uid.clone(),
-        mutation_generation: generation.get(),
+        // The POST response's own generation annotation is the object's
+        // truth: an admission rewrite can raise it above the requested
+        // generation, and recording the requested value would make the
+        // reconciler mistake the unchanged object for a later adoption.
+        mutation_generation: observed_generation(created, generation),
     };
     let mut accepted = false;
     for attempt in 0..3 {
@@ -135,7 +142,7 @@ pub(super) async fn compensate_created_object<K>(
                 // devin 🔴: budget exhausted while the API server stalls.
                 // Stop hammering it: the fence hold is the cost, and the
                 // object is unresolved either way.
-                let persisted = persist_unresolved_compensation(engine, &record, deadline).await;
+                let persisted = persist_unresolved_compensation(engine, &record).await;
                 note_unpersisted(persisted, &record);
                 tracing::error!(
                     kind = kind::<K>(),
@@ -155,7 +162,15 @@ pub(super) async fn compensate_created_object<K>(
                 // a later apply owns the object now and it must not be
                 // deleted by this compensation. Never fall back to a
                 // name-only DELETE.
-                match refresh_compensation_target(deadline, api, name, &uid, generation).await {
+                match refresh_compensation_target(
+                    deadline,
+                    api,
+                    name,
+                    &uid,
+                    record.mutation_generation,
+                )
+                .await
+                {
                     CompensationRefresh::Gone => return,
                     CompensationRefresh::Refused(code) => {
                         tracing::error!(
@@ -199,7 +214,7 @@ pub(super) async fn compensate_created_object<K>(
         }
     }
     if !accepted {
-        let persisted = persist_unresolved_compensation(engine, &record, deadline).await;
+        let persisted = persist_unresolved_compensation(engine, &record).await;
         note_unpersisted(persisted, &record);
         tracing::error!(
             kind = kind::<K>(),
@@ -212,9 +227,17 @@ pub(super) async fn compensate_created_object<K>(
     // grok (minor): an accepted DELETE can sit on a finalizer, and the
     // failed-apply cleanup will never remove this object afterwards (it
     // fails the creation-evidence gate). Confirm actual absence before
-    // returning; a stuck object needs manual removal, so say so loudly.
+    // returning; a stuck object needs the durable UID, so say so loudly.
+    // Every exit that did not confirm absence — the finalizer case, the
+    // budget cutoff before the last read, or a transport failure that leaves
+    // the outcome undecidable — persists the record: the object may still be
+    // live, and the reconciler is its retry authority.
+    let mut unconfirmed = false;
     for wait in 0..5 {
         if tokio::time::Instant::now() + Duration::from_secs(2) >= deadline {
+            // The budget ran out before the last confirmation read: the
+            // delete was accepted but absence was never confirmed.
+            unconfirmed = true;
             break;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -222,21 +245,11 @@ pub(super) async fn compensate_created_object<K>(
             Ok(None) => return,
             Ok(Some(_)) => {
                 if wait == 4 {
-                    let persisted =
-                        persist_unresolved_compensation(engine, &record, deadline).await;
-                    note_unpersisted(persisted, &record);
-                    tracing::error!(
-                        kind = kind::<K>(),
-                        name,
-                        uid = %uid,
-                        persisted,
-                        error_code = "compensation_delete_unresolved",
-                        "compensating delete was accepted but the object is not gone (finalizer?); failed-apply cleanup will NOT remove it — manual removal required"
-                    );
+                    unconfirmed = true;
                 }
             }
             Err(CompensationError::Timeout) => {
-                let persisted = persist_unresolved_compensation(engine, &record, deadline).await;
+                let persisted = persist_unresolved_compensation(engine, &record).await;
                 note_unpersisted(persisted, &record);
                 tracing::error!(
                     kind = kind::<K>(),
@@ -251,16 +264,25 @@ pub(super) async fn compensate_created_object<K>(
             Err(CompensationError::Gone) | Err(CompensationError::Kube(_)) => {
                 // Gone cannot occur on get_opt; a transport failure on the
                 // confirming read leaves the outcome undecidable within the
-                // budget — report it and stop (the earlier log lines carry
-                // the reconciliation evidence).
-                tracing::warn!(
-                    kind = kind::<K>(),
-                    name,
-                    "could not confirm compensating delete removed the object"
-                );
-                return;
+                // budget. The object may still be live: persist the record
+                // and stop (the earlier log lines carry the reconciliation
+                // evidence).
+                unconfirmed = true;
+                break;
             }
         }
+    }
+    if unconfirmed {
+        let persisted = persist_unresolved_compensation(engine, &record).await;
+        note_unpersisted(persisted, &record);
+        tracing::error!(
+            kind = kind::<K>(),
+            name,
+            uid = %uid,
+            persisted,
+            error_code = "compensation_delete_unresolved",
+            "compensating delete was accepted but the object's absence was not confirmed (finalizer? budget cutoff? transport failure?); failed-apply cleanup will NOT remove it — manual removal required"
+        );
     }
 }
 
@@ -308,24 +330,31 @@ where
     }
 }
 
-/// Make one unresolved compensation durable (cap#254). The write is bounded
-/// by BOTH the remaining compensation budget and the same per-request cap
-/// as every other compensation request (`timeout_at(min(deadline,
-/// now + COMPENSATE_REQUEST_TIMEOUT))`), so a stalled query cannot hold the
-/// mutation lease past the budget. A single attempt, not a retry loop: the
-/// sink is idempotent, and the UID-pinned DELETE must still run while the
-/// UID is in hand. `false` means the record is not durable — the caller must
-/// not treat the compensation as recorded.
+/// Make one unresolved compensation durable (cap#254). The write gets its
+/// own bounded window (the per-request cap, or the test-scaled budget), so a
+/// stalled query cannot hold the mutation lease unbounded — and so the write
+/// still has time when the Kubernetes budget is already exhausted, which is
+/// exactly when it runs. A single attempt, not a retry loop: the sink is
+/// idempotent, and the UID-pinned DELETE must still run while the UID is in
+/// hand. `false` means the record is not durable — the caller must not treat
+/// the compensation as recorded.
 async fn persist_unresolved_compensation(
     engine: &ApplyEngine,
     record: &UnresolvedCompensationRecord,
-    deadline: tokio::time::Instant,
 ) -> bool {
     let Some(sink) = engine.compensation_sink() else {
         return false;
     };
-    let per_request = tokio::time::Instant::now() + COMPENSATE_REQUEST_TIMEOUT;
-    match tokio::time::timeout_at(deadline.min(per_request), sink.persist(record)).await {
+    // A fresh window, not the (possibly exhausted) Kubernetes budget: this
+    // write runs exactly when the budget is spent, and it is the retry
+    // authority for the abandoned UID. The window is capped at the
+    // per-request cap, so the whole compensation — 90 s of Kubernetes work
+    // plus at most 30 s of durability write — still releases the 180 s
+    // mutation lease well before reclaim.
+    let cap = engine
+        .compensation_budget_override()
+        .unwrap_or(COMPENSATE_REQUEST_TIMEOUT);
+    match tokio::time::timeout(cap, sink.persist(record)).await {
         Ok(Ok(())) => true,
         Ok(Err(error)) => {
             tracing::warn!(
@@ -383,14 +412,14 @@ async fn refresh_compensation_target<K>(
     api: &Api<K>,
     name: &str,
     uid: &str,
-    generation: MutationGeneration,
+    recorded_generation: i64,
 ) -> CompensationRefresh
 where
     K: Resource + Clone + Debug + DeserializeOwned,
 {
     match bounded_compensation(deadline, api.get_opt(name)).await {
         Ok(None) | Err(CompensationError::Gone) => CompensationRefresh::Gone,
-        Ok(Some(live)) => classify_compensation_refresh(&live, uid, generation),
+        Ok(Some(live)) => classify_compensation_refresh(&live, uid, recorded_generation),
         Err(CompensationError::Timeout) | Err(CompensationError::Kube(_)) => {
             CompensationRefresh::Unreadable
         }
@@ -400,7 +429,7 @@ where
 fn classify_compensation_refresh<K>(
     live: &K,
     uid: &str,
-    generation: MutationGeneration,
+    recorded_generation: i64,
 ) -> CompensationRefresh
 where
     K: Resource,
@@ -417,11 +446,53 @@ where
         .as_ref()
         .and_then(|annotations| annotations.get(MUTATION_GENERATION_ANNOTATION))
         .and_then(|raw| raw.parse::<i64>().ok())
-        .is_some_and(|actual| actual > generation.get())
+        .is_some_and(|actual| actual > recorded_generation)
     {
         return CompensationRefresh::Refused("compensation_later_generation");
     }
     CompensationRefresh::Retry
+}
+
+/// The kind the API server served on the create POST response, read from the
+/// object's TypeMeta. Custom resources are applied through
+/// `Api<DynamicObject>`, so the Rust type name would record
+/// "DynamicObject" — a kind the reconciler's map cannot resolve, leaving the
+/// row unclaimed forever. Falls back to the Rust type name when the response
+/// carries no kind.
+fn observed_kind<K>(created: &K) -> String
+where
+    K: Resource + Serialize,
+{
+    serde_json::to_value(created)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or_else(|| kind::<K>())
+}
+
+/// The generation of the object the create actually produced: the POST
+/// response's own mutation-generation annotation when it carries one, else
+/// the apply's requested generation. An admission rewrite can raise the
+/// annotation above the requested value; recording the requested value
+/// would make the reconciler (and the 409 re-check) mistake the unchanged
+/// object for one a later apply adopted.
+fn observed_generation<K>(created: &K, requested: MutationGeneration) -> i64
+where
+    K: Resource,
+{
+    created
+        .meta()
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get(MUTATION_GENERATION_ANNOTATION))
+        .and_then(|raw| raw.parse::<i64>().ok())
+        .filter(|generation| *generation > 0)
+        .unwrap_or_else(|| requested.get())
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
