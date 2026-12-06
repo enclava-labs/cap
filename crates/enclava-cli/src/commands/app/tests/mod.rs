@@ -1304,7 +1304,7 @@ async fn destroy_removes_the_orgs_deploy_binding_record_after_a_confirmed_destro
     .await
     .expect_err("the platform refused this destroy");
     assert_eq!(
-        enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+        enforce_org_binding(&paths, "demo", &org_id, false).unwrap(),
         Some(high_water),
         "a refused destroy must not remove the deploy record"
     );
@@ -1321,7 +1321,7 @@ async fn destroy_removes_the_orgs_deploy_binding_record_after_a_confirmed_destro
     .await
     .expect("the platform destroyed the app");
     assert_eq!(
-        enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+        enforce_org_binding(&paths, "demo", &org_id, false).unwrap(),
         None,
         "a confirmed destroy must remove the deploy record"
     );
@@ -6873,7 +6873,7 @@ async fn rollback_clears_the_deploy_high_water_and_keeps_the_org_binding() {
     .await
     .expect_err("the platform refused this rollback");
     assert_eq!(
-        enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+        enforce_org_binding(&paths, "demo", &org_id, false).unwrap(),
         Some(high_water),
         "a refused rollback must not clear the mark"
     );
@@ -6888,13 +6888,13 @@ async fn rollback_clears_the_deploy_high_water_and_keeps_the_org_binding() {
     .await
     .expect("the platform accepted this rollback");
     assert_eq!(
-        enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+        enforce_org_binding(&paths, "demo", &org_id, false).unwrap(),
         None,
         "an accepted rollback must clear the mark"
     );
     // The org binding is kept: another org reported by /users/me is still
     // refused for this app.
-    let refusal = enforce_org_binding(&paths, "demo", &other_org)
+    let refusal = enforce_org_binding(&paths, "demo", &other_org, false)
         .expect_err("the org binding must survive the rollback");
     assert!(
         refusal.contains(&org_id.to_string()) && refusal.contains(&other_org.to_string()),

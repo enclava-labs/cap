@@ -204,33 +204,45 @@ fn write_binding(path: &std::path::Path, stored: StoredAppDeployBinding) -> Resu
 /// explicit recovery path — never silent acceptance (the secret would go to
 /// the other org's trust state), never a silent hard pin (a legitimate org
 /// move must stay recoverable).
+///
+/// cap#489: `org_selected` is the command-level `--org` confirmation (the
+/// flag already had to agree with the organization `/users/me` reports
+/// before this runs). Records under more than one org WITHOUT that
+/// confirmation are an ambiguity this machine cannot resolve on its own —
+/// the same app name deployed from two orgs would otherwise pass the check
+/// for either org's trust state — so the gate refuses and lists every org
+/// that holds a record. With the flag (or a single record) the behavior is
+/// unchanged; commands that expose no flag (the deploy-time secret path,
+/// export_mnemonic, auto-unlock disable) pass `false` and share the refusal.
 pub(crate) fn enforce_org_binding(
     paths: &CliPaths,
     app_name: &str,
     current_org: &Uuid,
+    org_selected: bool,
 ) -> Result<Option<DeployHighWater>, String> {
     let own = read_binding(&binding_path(paths, current_org, app_name)?)?;
+    let foreign = foreign_org_records(paths, app_name, current_org)?;
     if let Some(binding) = own {
-        return Ok(binding.deploy_high_water);
-    }
-    // No record under the active org. Look for one under any other org: the
-    // platform cannot be allowed to silently redirect the org this machine
-    // pinned at deploy time.
-    let mut foreign: Vec<(Uuid, PathBuf)> = Vec::new();
-    let state_root = paths.root.join("state");
-    if let Ok(entries) = std::fs::read_dir(&state_root) {
-        for entry in entries.flatten() {
-            let Ok(org_id) = entry.file_name().to_string_lossy().parse::<Uuid>() else {
-                continue;
-            };
-            if org_id == *current_org {
-                continue;
-            }
-            let path = app_binding_path(&state_root, &org_id, app_name)?;
-            if path.exists() && read_binding(&path)?.is_some() {
-                foreign.push((org_id, path));
-            }
+        if !org_selected && !foreign.is_empty() {
+            // cap#489: the ambiguity refusal. List every org that holds a
+            // record for the app name, with the one /users/me reports first.
+            let mut orgs = vec![*current_org];
+            orgs.extend(foreign.iter().map(|(org, _)| *org));
+            let listed = orgs
+                .iter()
+                .map(Uuid::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "the app {app_name} has local deploy records under more than one organization \
+                 from this machine ({listed}), so the org check alone cannot tell which trust \
+                 state a secret belongs to; nothing was sent to the TEE. Pass --org <org-id> on \
+                 the command to confirm the organization (it must match the organization \
+                 /users/me reports), or remove the record(s) you know are stale under {}",
+                paths.root.join("state").display()
+            ));
         }
+        return Ok(binding.deploy_high_water);
     }
     let Some((recorded_org, path)) = foreign.first() else {
         return Ok(None);
@@ -249,6 +261,33 @@ pub(crate) fn enforce_org_binding(
             String::new()
         }
     ))
+}
+
+/// Every org OTHER than `current_org` that holds a deploy record for
+/// `app_name` on this machine (cap#489 hoisted the scan so the ambiguity
+/// refusal and the foreign-org refusal read the same records).
+fn foreign_org_records(
+    paths: &CliPaths,
+    app_name: &str,
+    current_org: &Uuid,
+) -> Result<Vec<(Uuid, PathBuf)>, String> {
+    let mut foreign: Vec<(Uuid, PathBuf)> = Vec::new();
+    let state_root = paths.root.join("state");
+    if let Ok(entries) = std::fs::read_dir(&state_root) {
+        for entry in entries.flatten() {
+            let Ok(org_id) = entry.file_name().to_string_lossy().parse::<Uuid>() else {
+                continue;
+            };
+            if org_id == *current_org {
+                continue;
+            }
+            let path = app_binding_path(&state_root, &org_id, app_name)?;
+            if path.exists() && read_binding(&path)?.is_some() {
+                foreign.push((org_id, path));
+            }
+        }
+    }
+    Ok(foreign)
 }
 
 /// cap#488: the record's path, shared by the deploy-time write, the
@@ -331,6 +370,71 @@ mod tests {
     use super::*;
     use crate::commands::app::tests::isolated_state_env;
 
+    /// cap#489: the same app name deployed from two orgs off this machine
+    /// must not pass the org check for either org's trust state on the
+    /// org check alone. Without the command-level --org confirmation the
+    /// gate refuses and LISTS every org that holds a record (the one
+    /// /users/me reports first); with the confirmation (already reconciled
+    /// against /users/me at the command level) the active org's record
+    /// wins, exactly as today.
+    #[test]
+    fn two_org_records_refuse_without_the_org_flag_and_list_both() {
+        let _env = isolated_state_env("http://127.0.0.1:1", false);
+        let paths = CliPaths::resolve().unwrap();
+        let org_a = Uuid::new_v4();
+        let org_b = Uuid::new_v4();
+        record_org_binding(&paths, &org_a, "demo").unwrap();
+        record_org_binding(&paths, &org_b, "demo").unwrap();
+        let high_water = DeployHighWater {
+            deploy_id: "22222222-2222-2222-2222-222222222222".to_string(),
+            created_at: chrono::Utc::now(),
+        };
+        advance_deploy_high_water(&paths, &org_b, "demo", &high_water).unwrap();
+
+        // No flag: the ambiguity refusal lists BOTH orgs (either order of
+        // reporting org) and names the --org remedy.
+        for active_org in [org_a, org_b] {
+            let refusal = enforce_org_binding(&paths, "demo", &active_org, false)
+                .expect_err("two org records without --org must refuse");
+            assert!(
+                refusal.contains(&org_a.to_string()) && refusal.contains(&org_b.to_string()),
+                "the ambiguity refusal lists every org holding a record: {refusal}"
+            );
+            assert!(
+                refusal.contains("--org"),
+                "the refusal tells the user to pass --org: {refusal}"
+            );
+            assert!(
+                refusal.contains("more than one organization"),
+                "the refusal names the ambiguity: {refusal}"
+            );
+        }
+
+        // With the flag (reconciled at the command level): today's
+        // behavior — the active org's own record governs.
+        assert_eq!(
+            enforce_org_binding(&paths, "demo", &org_a, true).unwrap(),
+            None,
+            "org A's record has no high-water"
+        );
+        assert_eq!(
+            enforce_org_binding(&paths, "demo", &org_b, true).unwrap(),
+            Some(high_water),
+            "org B's record keeps its high-water"
+        );
+
+        // A single record under one org: unchanged, with or without a flag.
+        let org_c = Uuid::new_v4();
+        record_org_binding(&paths, &org_c, "solo").unwrap();
+        assert!(enforce_org_binding(&paths, "solo", &org_c, false).is_ok());
+        assert!(enforce_org_binding(&paths, "solo", &org_c, true).is_ok());
+        // And zero records: the gate stays off, with or without a flag.
+        assert_eq!(
+            enforce_org_binding(&paths, "ghost", &org_c, false).unwrap(),
+            None
+        );
+    }
+
     /// A damaged record is refused, naming the file and the way out, both
     /// under the active org and when found under another org: it is never
     /// quietly treated as absent (that would switch the checks off).
@@ -344,7 +448,7 @@ mod tests {
         std::fs::write(&path, "{ not json").unwrap();
 
         for active_org in [recorded_org, Uuid::new_v4()] {
-            let refusal = enforce_org_binding(&paths, "demo", &active_org)
+            let refusal = enforce_org_binding(&paths, "demo", &active_org, false)
                 .expect_err("a damaged record must not read as absent");
             assert!(
                 refusal.contains(&path.display().to_string())
