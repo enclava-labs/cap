@@ -99,12 +99,12 @@
         rejected.checks.some(check => check.reason_code === 'SNP_MEASUREMENT_REJECTED');
     }
     const fixtureHash = ({
-      measurement: '63f02a375ad811f5c520d294720f49ee14a951ae01b34bd616101db6e5fe331b',
-      snp_report: '5a0027525995ca9741194fc2c3ca439bef21d7838e1176447cd66ccf26c80c2a',
-      sigstore_material: 'ce329c730ed95af1a3bade7239958c0f4ebb790a800e72c7d0afde8dfbfb85d4',
-      provenance_oci_material: '66b43fa8721a02bfc17481b386d1362da9549a86c3ba1b04ec1b48d28282f9a9'
+      measurement: '237db3c80fba0247300bd3f1c7a0c8dcb5eab466abed7f4ef77ac3d800a57171',
+      snp_report: '126aebf601addab6ba59042e0af6876d620a8fe45712409cbea4a8c5c719aec2',
+      sigstore_material: 'acd3c866d7a105219321e411c4659fed864489591f14e990c5b2e325995de019',
+      provenance_oci_material: 'c274cb36a5a1a500e4663379e4f3c582afd48a0db42bac0486b66fb61af17a2a'
     })[params.get('mutate') || params.get('reject')] ||
-      'a4cd78a56031360e6a17bd7aa4433f92cca9a5011ab3d7cfc1c09d08aa8a1b18';
+      'fe3c90979a1997c7488fb4276f1c86d6840060683e3fb3cec436cb79dbec44dc';
     const fixtureHashMatches = target || hash === fixtureHash;
     document.querySelector('#result').textContent =
       expectedResult && fixtureHashMatches

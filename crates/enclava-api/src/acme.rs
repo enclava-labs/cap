@@ -15,7 +15,7 @@ use hickory_resolver::config::{CLOUDFLARE, ResolverConfig, ResolverOpts};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::op::ResponseCode;
-use hickory_resolver::proto::rr::RData;
+use hickory_resolver::proto::rr::{RData, RecordType};
 use http::header::RETRY_AFTER;
 use http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
@@ -49,6 +49,8 @@ pub enum AcmeError {
     OrderStatus(OrderStatus),
     #[error("DNS challenge TXT did not propagate for {record_name}")]
     DnsPropagation { record_name: String },
+    #[error("ACME DNS delegation missing")]
+    DelegationMissing,
     #[error("account credential persistence failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("account credential serialization failed: {0}")]
@@ -73,6 +75,11 @@ pub enum IssuanceFailureCode {
     /// The terminal ACME API problem type was exactly
     /// `urn:ietf:params:acme:error:rateLimited`.
     RateLimited,
+    /// A requested hostname outside the managed DNS zone had no usable
+    /// CNAME delegation (`_acme-challenge.<hostname>` did not resolve,
+    /// through CNAME hops only, to `<hostname>.acme.<zone>`). Refused at
+    /// pre-flight, before any ACME or DNS provider write.
+    DelegationMissing,
     /// Every other terminal issuance failure: transport errors, DNS
     /// failures, unexpected statuses, and non-rate-limited or untyped ACME
     /// problems.
@@ -83,6 +90,7 @@ impl IssuanceFailureCode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RateLimited => "acme_rate_limited",
+            Self::DelegationMissing => "acme_delegation_missing",
             Self::Failed => "acme_certificate_issuance_failed",
         }
     }
@@ -114,6 +122,7 @@ impl IssuanceFailure {
             {
                 IssuanceFailureCode::RateLimited
             }
+            AcmeError::DelegationMissing => IssuanceFailureCode::DelegationMissing,
             _ => IssuanceFailureCode::Failed,
         };
         Self {
@@ -268,6 +277,238 @@ impl instant_acme::HttpClient for IssuanceHttpClient {
     }
 }
 
+/// Maximum CNAME hops the delegation check follows from
+/// `_acme-challenge.<hostname>` before refusing. Eight is the classic
+/// resolver bound (RFC 1034 resolver algorithm); a longer chain is a loop
+/// or a misconfiguration, and every hop must itself be a CNAME.
+const DELEGATION_MAX_HOPS: usize = 8;
+
+/// Total attempts (first try plus one retry) before the delegation check
+/// refuses. The retry rides transient resolver flakes only: DNS
+/// propagation is not waited for here, and the refusal is total either
+/// way.
+const DELEGATION_ATTEMPTS: u32 = 2;
+
+/// Pause between delegation attempts.
+const DELEGATION_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// The CNAME record a tenant must publish for an out-of-zone `hostname`,
+/// and the in-zone target it must point at:
+/// `_acme-challenge.<hostname>` -> `<hostname>.acme.<zone>`.
+pub(crate) fn expected_acme_cname_pair(hostname: &str, zone: &str) -> (String, String) {
+    // A configured zone name may carry leading (or trailing) dots that
+    // zone-membership checks tolerate; the derived target must be a
+    // publishable DNS name, so the dots are stripped here just as
+    // `manages_hostname` strips them.
+    let zone = zone.trim_matches('.');
+    (
+        format!("_acme-challenge.{hostname}"),
+        format!("{hostname}.acme.{zone}"),
+    )
+}
+
+/// Case-insensitive, trailing-dot-insensitive comparison form for DNS
+/// names on both sides of the delegation check.
+fn normalize_dns_name(name: &str) -> String {
+    name.trim_end_matches('.').to_lowercase()
+}
+
+/// Follow the CNAME chain for `_acme-challenge.<hostname>` and decide
+/// whether it terminates at exactly the delegated target.
+///
+/// `cname_of` answers one CNAME query: `Ok(None)` is a definitive "no
+/// CNAME here" (including NXDOMAIN/NODATA), `Err` any lookup failure, and
+/// `Ok(Some(target))` a CNAME record whose target is returned verbatim.
+/// Every hop must be a CNAME, the chain may not exceed
+/// [`DELEGATION_MAX_HOPS`] hops, and the terminal target must equal
+/// `<hostname>.acme.<zone>` after normalization. Anything else -- no
+/// CNAME, a wrong target, a chain that ends early, an over-long chain, or
+/// a lookup error mid-chain -- is a refusal.
+async fn delegation_chain_valid_with<F, Fut>(hostname: &str, zone: &str, mut cname_of: F) -> bool
+where
+    F: FnMut(&str) -> Fut,
+    Fut: Future<Output = Result<Option<String>, DnsLookupError>>,
+{
+    let (start, target) = expected_acme_cname_pair(hostname, zone);
+    let target = normalize_dns_name(&target);
+    let mut current = normalize_dns_name(&start);
+    for _ in 0..DELEGATION_MAX_HOPS {
+        match cname_of(&current).await {
+            Ok(Some(next)) => {
+                let next = normalize_dns_name(&next);
+                if next == target {
+                    return true;
+                }
+                current = next;
+            }
+            Ok(None) => return false,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Injectable CNAME lookup: tests drive the delegation check without a
+/// real resolver; production uses [`lookup_cname`].
+pub(crate) type CnameLookupFn = std::sync::Arc<
+    dyn Fn(&str) -> Pin<Box<dyn Future<Output = Result<Option<String>, DnsLookupError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Build the live CNAME lookup honouring the ACME resolver policy when
+/// one is configured (preferred resolver order and per-lookup timeout,
+/// the same knobs `lookup_txt` honours). Without a config (the domains
+/// verify route on a deployment without the broker) external-first with
+/// the resolver family's own default timeouts applies.
+pub(crate) fn live_cname_lookup(config: Option<&AcmeConfig>) -> CnameLookupFn {
+    let config = config.cloned();
+    std::sync::Arc::new(move |name: &str| {
+        let name = name.to_string();
+        let config = config.clone();
+        Box::pin(async move { lookup_cname(&name, config.as_ref()).await })
+    })
+}
+
+/// Prove the CNAME delegation for one out-of-zone hostname, retrying once
+/// on resolver flakes. The refusal is total: `Err(AcmeError::DelegationMissing)`
+/// carries no hostname and no provider text.
+pub(crate) async fn verify_acme_delegation(
+    hostname: &str,
+    zone: &str,
+    lookup: &CnameLookupFn,
+) -> Result<(), AcmeError> {
+    for attempt in 0..DELEGATION_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(DELEGATION_RETRY_DELAY).await;
+        }
+        if delegation_chain_valid_with(hostname, zone, |name| lookup(name)).await {
+            return Ok(());
+        }
+    }
+    Err(AcmeError::DelegationMissing)
+}
+
+fn first_cname(lookup: hickory_resolver::lookup::Lookup) -> Option<String> {
+    lookup
+        .answers()
+        .iter()
+        .find_map(|record| match &record.data {
+            RData::CNAME(cname) => Some(cname.0.to_string()),
+            _ => None,
+        })
+}
+
+/// Query the CNAME (if any) at `name`, external-first with a system
+/// fallback (or the configured order), each attempt bounded by the
+/// configured lookup timeout when one is set. A successful
+/// no-such-record answer is `Ok(None)`, not an error: the refusal total
+/// does not depend on which resolver answered.
+/// One bounded resolver attempt: a timeout becomes this resolver's error
+/// answer (so the caller's fallback loop still runs) rather than ending
+/// the whole lookup.
+async fn bounded_cname_attempt<F>(
+    attempt: F,
+    timeout: Option<Duration>,
+) -> Result<Option<String>, DnsLookupError>
+where
+    F: Future<Output = Result<Option<String>, DnsLookupError>>,
+{
+    match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, attempt)
+            .await
+            .unwrap_or_else(|_| {
+                Err(DnsLookupError {
+                    message: "DNS CNAME lookup timed out".to_string(),
+                    category: DnsErrorCategory::Timeout,
+                })
+            }),
+        None => attempt.await,
+    }
+}
+
+async fn lookup_cname(
+    name: &str,
+    config: Option<&AcmeConfig>,
+) -> Result<Option<String>, DnsLookupError> {
+    lookup_cname_with_resolvers(config, |system| async move {
+        if system {
+            lookup_cname_system(name).await
+        } else {
+            lookup_cname_external(name).await
+        }
+    })
+    .await
+}
+
+/// The CNAME order loop, mirroring `lookup_txt_with_resolvers`' injection
+/// seam so the fallback behaviour is testable without live DNS: the
+/// preferred resolver runs first, its failure (including a configured
+/// timeout, which is that resolver's answer -- never the lookup's end)
+/// falls through to the other resolver with its own full budget, and a
+/// code-only warn marks the fallback so a stalled preferred resolver is
+/// visible in logs (diagnostics policy: no hostname, no provider text).
+async fn lookup_cname_with_resolvers<F>(
+    config: Option<&AcmeConfig>,
+    mut lookup: impl FnMut(bool) -> F,
+) -> Result<Option<String>, DnsLookupError>
+where
+    F: Future<Output = Result<Option<String>, DnsLookupError>>,
+{
+    let prefer_system = config.map(|c| c.dns_lookup_prefer_system).unwrap_or(false);
+    let mut last = None;
+    for system in [prefer_system, !prefer_system] {
+        let result =
+            bounded_cname_attempt(lookup(system), config.and_then(|c| c.dns_lookup_timeout)).await;
+        match result {
+            Ok(value) => return Ok(value),
+            Err(error) => last = Some(error),
+        }
+        if system == prefer_system {
+            tracing::warn!(
+                "{}; falling back to the other DNS resolver for the ACME CNAME check",
+                if system {
+                    "system DNS CNAME lookup failed"
+                } else {
+                    "external DNS CNAME lookup failed"
+                }
+            );
+        }
+    }
+    Err(last.unwrap_or_else(|| DnsLookupError {
+        message: "no DNS resolver available".to_string(),
+        category: DnsErrorCategory::Other,
+    }))
+}
+
+async fn lookup_cname_external(name: &str) -> Result<Option<String>, DnsLookupError> {
+    let resolver = TokioResolver::builder_with_config(
+        ResolverConfig::udp_and_tcp(&CLOUDFLARE),
+        TokioRuntimeProvider::default(),
+    )
+    .with_options(ResolverOpts::default())
+    .build()
+    .map_err(DnsLookupError::from)?;
+    cname_query_result(resolver.lookup(name, RecordType::CNAME).await)
+}
+
+async fn lookup_cname_system(name: &str) -> Result<Option<String>, DnsLookupError> {
+    let resolver = TokioResolver::builder_tokio()
+        .and_then(|builder| builder.build())
+        .map_err(DnsLookupError::from)?;
+    cname_query_result(resolver.lookup(name, RecordType::CNAME).await)
+}
+
+fn cname_query_result(
+    result: Result<hickory_resolver::lookup::Lookup, NetError>,
+) -> Result<Option<String>, DnsLookupError> {
+    match result {
+        Ok(lookup) => Ok(first_cname(lookup)),
+        Err(NetError::Dns(DnsError::NoRecordsFound(_))) => Ok(None),
+        Err(error) => Err(DnsLookupError::from(error)),
+    }
+}
+
 pub async fn issue_dns01_certificate(
     http_client: &reqwest::Client,
     dns_config: &DnsConfig,
@@ -310,11 +551,16 @@ pub(crate) async fn issue_dns01_certificate_timed(
         hostnames,
         csr_der,
         timing,
+        live_cname_lookup(Some(acme_config)),
     )
     .await
     .map_err(|error| IssuanceFailure::diagnose(&error, &failures))
 }
 
+// Eight arguments, all distinct concerns the issuance attempt owns; the
+// alternative (a params struct) would churn PR #367's overlapping diff
+// further for no behavioural gain.
+#[allow(clippy::too_many_arguments)]
 async fn issue_dns01_certificate_attempt(
     http_client: &reqwest::Client,
     acme_http: Box<dyn instant_acme::HttpClient>,
@@ -323,7 +569,24 @@ async fn issue_dns01_certificate_attempt(
     hostnames: &[String],
     csr_der: &[u8],
     timing: RequestTiming,
+    delegation_lookup: CnameLookupFn,
 ) -> Result<String, AcmeError> {
+    // Delegation pre-flight: refuse the WHOLE request before any ACME
+    // account, order, or DNS provider write when an out-of-zone hostname
+    // lacks its `_acme-challenge.<hostname>` CNAME delegation into the
+    // managed zone. In-zone hostnames write their TXT records directly and
+    // are not checked here.
+    for hostname in hostnames {
+        if !dns_config.manages_hostname(hostname) {
+            verify_acme_delegation(
+                hostname,
+                &dns_config.cloudflare_zone_name,
+                &delegation_lookup,
+            )
+            .await?;
+        }
+    }
+
     let account = timing
         .measure(
             Phase::AcmeAccount,
@@ -341,68 +604,261 @@ async fn issue_dns01_certificate_attempt(
         )
         .await?;
 
-    let mut challenge_records = Vec::new();
-    {
-        let mut authorizations = order.authorizations();
-        loop {
-            let mut authorization = timing.start(Phase::AcmeAuthorization);
-            let result = authorizations.next().await;
-            authorization.finish(result.as_ref().is_none_or(Result::is_ok));
-            drop(authorization);
-            let Some(result) = result else {
-                break;
-            };
-            let mut authz = result?;
-            match authz.status {
-                AuthorizationStatus::Pending => {}
-                AuthorizationStatus::Valid => continue,
-                other => return Err(AcmeError::AuthorizationStatus(other)),
-            }
-            let mut challenge = authz.challenge(ChallengeType::Dns01).ok_or_else(|| {
-                AcmeError::AccountLoad("ACME order has no DNS-01 challenge".into())
-            })?;
-            let hostname = challenge.identifier().to_string();
-            let record_name = format!("_acme-challenge.{hostname}");
-            let record_value = challenge.key_authorization().dns_value();
-            let record = timing
-                .measure(
-                    Phase::DnsCreate,
-                    dns::create_txt_record(http_client, dns_config, &record_name, &record_value),
+    // One cleanup guard over the whole post-create body: every exit after
+    // the first TXT record is created -- a later create, the propagation
+    // wait, set_ready, poll_ready, finalize, or poll_certificate -- runs
+    // the same cleanup over the records created so far, as does success.
+    let challenges = ChallengeCleanup::arm(http_client.clone(), dns_config.clone());
+    let outcome = async {
+        {
+            let mut authorizations = order.authorizations();
+            loop {
+                let mut authorization = timing.start(Phase::AcmeAuthorization);
+                let result = authorizations.next().await;
+                authorization.finish(result.as_ref().is_none_or(Result::is_ok));
+                drop(authorization);
+                let Some(result) = result else {
+                    break;
+                };
+                let mut authz = result?;
+                match authz.status {
+                    AuthorizationStatus::Pending => {}
+                    AuthorizationStatus::Valid => continue,
+                    other => return Err(AcmeError::AuthorizationStatus(other)),
+                }
+                let mut challenge = authz.challenge(ChallengeType::Dns01).ok_or_else(|| {
+                    AcmeError::AccountLoad("ACME order has no DNS-01 challenge".into())
+                })?;
+                let hostname = challenge.identifier().to_string();
+                // Out-of-zone hostnames write their challenge TXT at the
+                // delegated in-zone target (`<hostname>.acme.<zone>`, proven by
+                // the pre-flight above); in-zone hostnames keep the direct
+                // `_acme-challenge.<hostname>` name. Either way the record is
+                // in-zone by construction and dns::create_txt_record is
+                // unchanged. The propagation wait polls the same name it wrote.
+                let record_name = if dns_config.manages_hostname(&hostname) {
+                    format!("_acme-challenge.{hostname}")
+                } else {
+                    let (_, target) =
+                        expected_acme_cname_pair(&hostname, &dns_config.cloudflare_zone_name);
+                    target
+                };
+                let record_value = challenge.key_authorization().dns_value();
+                let record = timing
+                    .measure(
+                        Phase::DnsCreate,
+                        dns::create_txt_record(
+                            http_client,
+                            dns_config,
+                            &record_name,
+                            &record_value,
+                        ),
+                    )
+                    .await?;
+                challenges.push(record.clone());
+                await_propagation_then_ready(
+                    wait_for_txt_record(
+                        &record_name,
+                        &record_value,
+                        acme_config,
+                        timing,
+                        http_client,
+                        dns_config,
+                        &record,
+                    ),
+                    || async { challenge.set_ready().await },
+                    || async { challenges.cleanup(timing).await },
+                    timing,
                 )
                 .await?;
-            challenge_records.push(record);
-            await_propagation_then_ready(
-                wait_for_txt_record(&record_name, &record_value, acme_config, timing),
-                || async { challenge.set_ready().await },
-                || cleanup_challenges(http_client, dns_config, &challenge_records, timing),
-                timing,
+            }
+        }
+
+        let status = timing
+            .measure(
+                Phase::AcmeOrderReady,
+                order.poll_ready(&RetryPolicy::default()),
             )
             .await?;
+        if status != OrderStatus::Ready {
+            return Err(AcmeError::OrderStatus(status));
+        }
+
+        timing
+            .measure(Phase::AcmeFinalize, order.finalize_csr(csr_der))
+            .await?;
+        let cert_chain = timing
+            .measure(
+                Phase::AcmeCertificate,
+                order.poll_certificate(&RetryPolicy::default()),
+            )
+            .await?;
+        Ok(cert_chain)
+    }
+    .await;
+    challenges.cleanup(timing).await;
+    outcome
+}
+
+/// The single ACME DNS-01 cleanup guard: armed before the first TXT record
+/// is created, it deletes every record created so far (draining them, so a
+/// cleanup triggered by an inner error path cannot double-delete) whenever
+/// it is called -- and [`issue_dns01_certificate_attempt`] calls it on
+/// every exit, error or success.
+struct ChallengeCleanup {
+    http_client: reqwest::Client,
+    dns_config: DnsConfig,
+    records: std::sync::Mutex<Vec<dns::DnsRecordHandle>>,
+}
+
+impl ChallengeCleanup {
+    fn arm(http_client: reqwest::Client, dns_config: DnsConfig) -> Self {
+        Self {
+            http_client,
+            dns_config,
+            records: std::sync::Mutex::new(Vec::new()),
         }
     }
 
-    let status = timing
-        .measure(
-            Phase::AcmeOrderReady,
-            order.poll_ready(&RetryPolicy::default()),
-        )
-        .await?;
-    if status != OrderStatus::Ready {
-        cleanup_challenges(http_client, dns_config, &challenge_records, timing).await;
-        return Err(AcmeError::OrderStatus(status));
+    fn push(&self, record: dns::DnsRecordHandle) {
+        if let Ok(mut records) = self.records.lock() {
+            records.push(record);
+        }
     }
 
-    timing
-        .measure(Phase::AcmeFinalize, order.finalize_csr(csr_der))
-        .await?;
-    let cert_chain = timing
-        .measure(
-            Phase::AcmeCertificate,
-            order.poll_certificate(&RetryPolicy::default()),
-        )
-        .await?;
-    cleanup_challenges(http_client, dns_config, &challenge_records, timing).await;
-    Ok(cert_chain)
+    async fn cleanup(&self, timing: RequestTiming) {
+        let records = match self.records.lock() {
+            Ok(mut records) => std::mem::take(&mut *records),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
+        // The taken handles live in this guard for the await. Cancelling
+        // the handler here drops the guard, which still deletes them.
+        InflightChallengeDeletes::new(self.http_client.clone(), self.dns_config.clone(), records)
+            .finish(timing)
+            .await;
+    }
+}
+
+impl Drop for ChallengeCleanup {
+    fn drop(&mut self) {
+        let records = match self.records.lock() {
+            Ok(mut records) => std::mem::take(&mut *records),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
+        spawn_challenge_deletes(self.http_client.clone(), self.dns_config.clone(), records);
+    }
+}
+
+/// Deletes held TXT handles, including when the enclosing future is
+/// cancelled mid-request.
+struct InflightChallengeDeletes {
+    http_client: reqwest::Client,
+    dns_config: DnsConfig,
+    records: Vec<dns::DnsRecordHandle>,
+}
+
+impl InflightChallengeDeletes {
+    fn new(
+        http_client: reqwest::Client,
+        dns_config: DnsConfig,
+        records: Vec<dns::DnsRecordHandle>,
+    ) -> Self {
+        Self {
+            http_client,
+            dns_config,
+            records,
+        }
+    }
+
+    async fn finish(mut self, timing: RequestTiming) {
+        cleanup_challenges(&self.http_client, &self.dns_config, &self.records, timing).await;
+        // Clear only after the delete finishes. A cancel during the await
+        // drops `self` while it still holds the handles, so Drop deletes them.
+        self.records.clear();
+    }
+}
+
+impl Drop for InflightChallengeDeletes {
+    fn drop(&mut self) {
+        spawn_challenge_deletes(
+            self.http_client.clone(),
+            self.dns_config.clone(),
+            std::mem::take(&mut self.records),
+        );
+    }
+}
+
+fn spawn_challenge_deletes(
+    http_client: reqwest::Client,
+    dns_config: DnsConfig,
+    records: Vec<dns::DnsRecordHandle>,
+) {
+    if records.is_empty() {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        cleanup_challenges(&http_client, &dns_config, &records, RequestTiming::new()).await;
+    });
+}
+
+async fn cleanup_challenges(
+    http_client: &reqwest::Client,
+    dns_config: &DnsConfig,
+    records: &[dns::DnsRecordHandle],
+    timing: RequestTiming,
+) {
+    for record in records {
+        if timing
+            .measure(
+                Phase::DnsCleanup,
+                dns::delete_txt_record(http_client, dns_config, record),
+            )
+            .await
+            .is_err()
+        {
+            // DNS provider error details and challenge record names stay out
+            // of broker diagnostics.
+            tracing::warn!("failed to clean up ACME DNS-01 TXT record");
+        }
+    }
+}
+
+/// After the Cloudflare API shows the TXT row this issuance created, wait
+/// before telling the CA to validate. An API read is not a public DNS
+/// view. Let's Encrypt checks authoritative servers from multiple vantage
+/// points and does not retry a failed authorization. 30s is longer than
+/// certbot's Cloudflare default (10s) and fits in the production 180s
+/// budget. The unset-env default budget is also 30s, and the confirming
+/// read follows the recursive lookups, so that settle is allowed to finish
+/// up to one settle past the budget. It is not added on top of a budget
+/// that already covers it.
+const PROVIDER_CONFIRM_SETTLE: Duration = Duration::from_secs(30);
+const PROPAGATION_POLL: Duration = Duration::from_secs(5);
+
+fn provider_confirm_settle(budget: Duration) -> Duration {
+    PROVIDER_CONFIRM_SETTLE.min(budget)
+}
+
+/// Finish a live provider settle that started after t=0.
+///
+/// `confirmed_at + settle` falls after a budget equal to the settle (the
+/// 30s default). Allow that finish, but never wait more than one settle
+/// past the propagation budget: a slow lookup must not stretch the wait
+/// without a bound.
+fn confirmed_settle_deadline(
+    propagation_deadline: tokio::time::Instant,
+    confirmed_at: Option<tokio::time::Instant>,
+    settle: Duration,
+) -> tokio::time::Instant {
+    match confirmed_at {
+        Some(seen) => propagation_deadline
+            .max(seen + settle)
+            .min(propagation_deadline + settle),
+        None => propagation_deadline,
+    }
 }
 
 async fn wait_for_txt_record(
@@ -410,25 +866,237 @@ async fn wait_for_txt_record(
     expected_value: &str,
     config: &AcmeConfig,
     timing: RequestTiming,
+    http_client: &reqwest::Client,
+    dns_config: &DnsConfig,
+    created: &dns::DnsRecordHandle,
 ) -> Result<(), AcmeError> {
+    // Zero is an explicit skip of the propagation wait (tests and an
+    // operator opt-out). It does not mean an API read counted as
+    // fulfillment. Production sets this to 180s.
     if config.dns_propagation_wait.is_zero() {
         return Ok(());
     }
 
+    wait_for_challenge_visibility(
+        record_name,
+        expected_value,
+        config,
+        timing,
+        &mut |system| async move {
+            if system {
+                lookup_txt_system(record_name).await
+            } else {
+                lookup_txt_external(record_name).await
+            }
+        },
+        &mut || dns::read_created_txt(http_client, dns_config, created, expected_value),
+    )
+    .await
+}
+
+/// Wait until a recursive resolver serves `expected_value`, or until a
+/// bounded settle has elapsed after the provider row matched.
+///
+/// A recursive hit is fulfillment: some resolver was served the current
+/// challenge, so `set_ready` may proceed. A provider match is not. It
+/// means a recursive denial is not absence (the deletion cache is not
+/// hiding a missing row). This still waits [`provider_confirm_settle`]
+/// before returning, and never on the same turn as the confirming read.
+/// A later mismatch, including a provider 404, clears that confirmation.
+/// An unreadable read (transport, non-404 HTTP, parse) does not: a blip
+/// must not restart the settle or look like absence.
+///
+/// A successful non-matching TXT is a previous challenge, not a denial.
+/// Its TTL is [`dns::ACME_TXT_TTL_SECONDS`]. The settle must not override
+/// that answer: the CA can consult the same cache and does not retry a
+/// failed check. The provider fallback applies only while both resolvers
+/// are negative or in error. While a stale positive is observed, the
+/// original propagation deadline still applies — a short budget fails
+/// closed instead of calling `set_ready`.
+async fn wait_for_challenge_visibility<F, Fut, P, PFut>(
+    record_name: &str,
+    expected_value: &str,
+    config: &AcmeConfig,
+    timing: RequestTiming,
+    recursive: &mut F,
+    provider: &mut P,
+) -> Result<(), AcmeError>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: Future<Output = Result<Vec<String>, DnsLookupError>>,
+    P: FnMut() -> PFut,
+    PFut: Future<Output = dns::CreatedTxtRead>,
+{
     let deadline = tokio::time::Instant::now() + config.dns_propagation_wait;
+    let settle = provider_confirm_settle(config.dns_propagation_wait);
+    let mut confirmed_at: Option<tokio::time::Instant> = None;
+
     loop {
-        match lookup_txt(record_name, config, timing).await {
-            Ok(values) if values.iter().any(|value| value == expected_value) => return Ok(()),
-            Ok(_) => tracing::info!("waiting for ACME DNS-01 TXT propagation"),
-            Err(_) => tracing::info!("waiting for ACME DNS-01 TXT lookup"),
+        // Recursive resolvers first. A hit is fulfillment and does not
+        // start the provider read. A successful non-matching answer is a
+        // previous challenge; NODATA/NXDOMAIN is a lookup error. Only the
+        // latter is a cached deletion the provider read can outrank.
+        let observed = challenge_txt_visible(config, timing, recursive, expected_value).await;
+        if observed == RecursiveTxt::Current {
+            return Ok(());
         }
 
-        if tokio::time::Instant::now() >= deadline {
+        let read = provider().await;
+        match read {
+            dns::CreatedTxtRead::Match => {
+                confirmed_at.get_or_insert_with(tokio::time::Instant::now);
+            }
+            dns::CreatedTxtRead::Absent => {
+                confirmed_at = None;
+            }
+            dns::CreatedTxtRead::Unreadable(_) => {}
+        }
+        // Elapsed is zero on the confirming turn. Do not treat the API
+        // row as permission to call set_ready. A stale positive is not a
+        // denial: keep waiting for that answer to expire.
+        let settle_allowed = observed != RecursiveTxt::Stale;
+        if settle_allowed
+            && confirmed_at.is_some_and(|seen| {
+                tokio::time::Instant::now().saturating_duration_since(seen) >= settle
+            })
+        {
+            return Ok(());
+        }
+        let now = tokio::time::Instant::now();
+        let give_up = if settle_allowed {
+            confirmed_settle_deadline(deadline, confirmed_at, settle)
+        } else {
+            deadline
+        };
+        if now >= give_up {
             return Err(AcmeError::DnsPropagation {
                 record_name: record_name.to_string(),
             });
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        let provider_label = match read {
+            dns::CreatedTxtRead::Match => "settling",
+            dns::CreatedTxtRead::Absent => "absent",
+            dns::CreatedTxtRead::Unreadable(category) => category,
+        };
+        tracing::info!(
+            provider = provider_label,
+            recursive = recursive_txt_label(observed),
+            "waiting for ACME DNS-01 TXT propagation"
+        );
+        let settle_clock = if settle_allowed { confirmed_at } else { None };
+        tokio::time::sleep(propagation_sleep(now, give_up, settle_clock, settle)).await;
+    }
+}
+
+fn propagation_sleep(
+    now: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+    confirmed_at: Option<tokio::time::Instant>,
+    settle: Duration,
+) -> Duration {
+    let until_deadline = deadline.saturating_duration_since(now);
+    let mut delay = PROPAGATION_POLL.min(until_deadline);
+    if let Some(seen) = confirmed_at {
+        let until_settle = settle.saturating_sub(now.saturating_duration_since(seen));
+        if !until_settle.is_zero() {
+            delay = delay.min(until_settle);
+        }
+    }
+    if delay.is_zero() {
+        // The deadline and settle checks above should have returned.
+        // A 1ms floor avoids a busy loop if they did not.
+        Duration::from_millis(1)
+    } else {
+        delay
+    }
+}
+
+/// What the configured recursive resolvers returned for this challenge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecursiveTxt {
+    /// A resolver returned the current challenge.
+    Current,
+    /// A resolver returned TXT data, and none of it was the current
+    /// challenge. That is a cached previous challenge, not absence. Its TTL
+    /// is [`dns::ACME_TXT_TTL_SECONDS`].
+    Stale,
+    /// Both resolvers missed: error, timeout, NODATA, or an empty answer.
+    Miss,
+}
+
+fn recursive_txt_label(observed: RecursiveTxt) -> &'static str {
+    match observed {
+        RecursiveTxt::Current => "current",
+        RecursiveTxt::Stale => "stale",
+        RecursiveTxt::Miss => "miss",
+    }
+}
+
+/// How the configured recursive resolvers answered `expected_value`.
+///
+/// Unlike [`lookup_txt_with_resolvers`], a successful but non-matching
+/// answer does not stop the search: that answer is a previous challenge's
+/// TXT, not evidence the current value is absent. A lookup error still
+/// continues to the other resolver. NODATA on both is [`RecursiveTxt::Miss`]
+/// — the caller then reads the provider row. That read is not fulfillment.
+/// A non-matching TXT on either resolver is [`RecursiveTxt::Stale`] even
+/// when the other resolver errors: the provider settle must not override it.
+async fn challenge_txt_visible<F, Fut>(
+    config: &AcmeConfig,
+    timing: RequestTiming,
+    lookup: &mut F,
+    expected_value: &str,
+) -> RecursiveTxt
+where
+    F: FnMut(bool) -> Fut,
+    Fut: Future<Output = Result<Vec<String>, DnsLookupError>>,
+{
+    let mut saw_stale = false;
+    for system in [
+        config.dns_lookup_prefer_system,
+        !config.dns_lookup_prefer_system,
+    ] {
+        let phase = if system {
+            Phase::DnsSystemLookup
+        } else {
+            Phase::DnsExternalLookup
+        };
+        let result = {
+            let mut stage = timing.start(phase);
+            let result = async {
+                let work = lookup(system);
+                match config.dns_lookup_timeout {
+                    Some(timeout) => {
+                        tokio::time::timeout(timeout, work)
+                            .await
+                            .map_err(|_| DnsLookupError {
+                                message: "DNS TXT lookup timed out".to_string(),
+                                category: DnsErrorCategory::Timeout,
+                            })?
+                    }
+                    None => work.await,
+                }
+            }
+            .await;
+            match &result {
+                Ok(_) => stage.finish(true),
+                Err(error) => stage.finish_dns_error(error.category),
+            }
+            result
+        };
+        if let Ok(values) = result {
+            if values.iter().any(|value| value == expected_value) {
+                return RecursiveTxt::Current;
+            }
+            if !values.is_empty() {
+                saw_stale = true;
+            }
+        }
+    }
+    if saw_stale {
+        RecursiveTxt::Stale
+    } else {
+        RecursiveTxt::Miss
     }
 }
 
@@ -455,23 +1123,11 @@ where
         .map_err(Into::into)
 }
 
-async fn lookup_txt(
-    name: &str,
-    config: &AcmeConfig,
-    timing: RequestTiming,
-) -> Result<Vec<String>, String> {
-    lookup_txt_with_resolvers(config, timing, |system| async move {
-        if system {
-            lookup_txt_system(name).await
-        } else {
-            lookup_txt_external(name).await
-        }
-    })
-    .await
-}
-
 #[derive(Clone, Debug)]
-struct DnsLookupError {
+pub(crate) struct DnsLookupError {
+    /// Asserted by resolver tests. Production classifies by `category` only
+    /// and does not render this string (provider/resolver text stays out of
+    /// broker diagnostics).
     message: String,
     category: DnsErrorCategory,
 }
@@ -498,6 +1154,21 @@ impl From<NetError> for DnsLookupError {
     }
 }
 
+impl DnsLookupError {
+    /// The resolver answered and the name has no such record (NXDOMAIN or
+    /// NODATA) -- as opposed to a lookup that failed to produce an answer.
+    pub(crate) fn is_record_absent(&self) -> bool {
+        matches!(
+            self.category,
+            DnsErrorCategory::NxDomain | DnsErrorCategory::NoData
+        )
+    }
+
+    pub(crate) fn into_message(self) -> String {
+        self.message
+    }
+}
+
 impl From<String> for DnsLookupError {
     fn from(message: String) -> Self {
         Self {
@@ -514,6 +1185,10 @@ impl From<&str> for DnsLookupError {
     }
 }
 
+/// Resolver-contract helper kept for the #104 tests: a successful answer,
+/// including a negative or non-matching one, does not fall back. Propagation
+/// visibility is [`challenge_txt_visible`], which must keep searching.
+#[cfg(test)]
 async fn lookup_txt_with_resolvers<
     F: std::future::Future<Output = Result<Vec<String>, DnsLookupError>>,
 >(
@@ -615,28 +1290,6 @@ fn collect_txt_values(response: hickory_resolver::lookup::Lookup) -> Result<Vec<
         }
     }
     Ok(out)
-}
-
-async fn cleanup_challenges(
-    http_client: &reqwest::Client,
-    dns_config: &DnsConfig,
-    records: &[dns::DnsRecordHandle],
-    timing: RequestTiming,
-) {
-    for record in records {
-        if timing
-            .measure(
-                Phase::DnsCleanup,
-                dns::delete_txt_record(http_client, dns_config, record),
-            )
-            .await
-            .is_err()
-        {
-            // DNS provider error details and challenge record names stay out
-            // of broker diagnostics.
-            tracing::warn!("failed to clean up ACME DNS-01 TXT record");
-        }
-    }
 }
 
 /// Process-wide single-flight for ACME account registration. Let's Encrypt
@@ -997,6 +1650,595 @@ mod tests {
                 assert_eq!(calls, vec![system]);
             }
         }
+    }
+
+    /// cap#345: a reused hostname's preferred resolver can still answer with
+    /// the previous challenge's TXT. That is a successful non-matching
+    /// answer, which the #104 helper does not fall back from. Propagation
+    /// must keep looking.
+    #[tokio::test]
+    async fn stale_preferred_answer_does_not_hide_challenge_on_the_other_resolver() {
+        for prefer_system in [false, true] {
+            let mut calls = Vec::new();
+            let visible = challenge_txt_visible(
+                &config(prefer_system, None),
+                RequestTiming::new(),
+                &mut |system| {
+                    calls.push(system);
+                    let values = if system == prefer_system {
+                        vec!["previous-challenge".to_string()]
+                    } else {
+                        vec!["current-challenge".to_string()]
+                    };
+                    std::future::ready(Ok(values))
+                },
+                "current-challenge",
+            )
+            .await;
+            assert_eq!(
+                visible,
+                RecursiveTxt::Current,
+                "prefer_system={prefer_system}"
+            );
+            assert_eq!(calls, vec![prefer_system, !prefer_system]);
+        }
+    }
+
+    fn config_waiting(wait: Duration) -> AcmeConfig {
+        let mut cfg = config(true, Some(Duration::from_secs(2)));
+        cfg.dns_propagation_wait = wait;
+        cfg
+    }
+
+    fn recursive_miss() -> Result<Vec<String>, DnsLookupError> {
+        Err(DnsLookupError {
+            message: "nodata".into(),
+            category: DnsErrorCategory::NoData,
+        })
+    }
+
+    /// cap#345: a Cloudflare API match on the confirming turn is not
+    /// fulfillment. Let's Encrypt validates from public DNS and does not
+    /// retry a failed multi-perspective check. `set_ready` waits out the
+    /// settle, and does not wait out the whole propagation budget.
+    #[tokio::test(start_paused = true)]
+    async fn provider_match_does_not_fulfill_on_the_confirming_turn() {
+        let cfg = config_waiting(Duration::from_secs(180));
+        let handle = tokio::spawn(async move {
+            wait_for_challenge_visibility(
+                "_acme-challenge.app.enclava.dev",
+                "current-challenge",
+                &cfg,
+                RequestTiming::new(),
+                &mut |_| std::future::ready(recursive_miss()),
+                &mut || std::future::ready(dns::CreatedTxtRead::Match),
+            )
+            .await
+        });
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(
+            !handle.is_finished(),
+            "API match must not set_ready on the confirming turn"
+        );
+        tokio::time::advance(PROVIDER_CONFIRM_SETTLE - Duration::from_secs(1)).await;
+        assert!(
+            !handle.is_finished(),
+            "settle is not finished one second early"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            handle.await.expect("settle task").is_ok(),
+            "set_ready after the settle, still inside the 180s budget"
+        );
+    }
+
+    /// A recursive hit is fulfillment. It must not wait for the provider
+    /// settle, and it must not start the provider read.
+    #[tokio::test(start_paused = true)]
+    async fn recursive_hit_fulfills_without_provider_settle() {
+        let cfg = config_waiting(Duration::from_secs(180));
+        let provider_calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let calls = provider_calls.clone();
+        let handle = tokio::spawn(async move {
+            wait_for_challenge_visibility(
+                "_acme-challenge.app.enclava.dev",
+                "current-challenge",
+                &cfg,
+                RequestTiming::new(),
+                &mut |_| std::future::ready(Ok(vec!["current-challenge".to_string()])),
+                &mut || {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::future::ready(dns::CreatedTxtRead::Absent)
+                },
+            )
+            .await
+        });
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(handle.await.expect("recursive task").is_ok());
+        assert_eq!(
+            provider_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a recursive hit must not start the provider read"
+        );
+    }
+
+    /// No provider match and no recursive hit still fails at the budget.
+    /// The settle must not turn absence into success.
+    #[tokio::test(start_paused = true)]
+    async fn provider_absence_still_fails_at_the_propagation_budget() {
+        let cfg = config_waiting(Duration::from_secs(10));
+        let handle = tokio::spawn(async move {
+            wait_for_challenge_visibility(
+                "_acme-challenge.app.enclava.dev",
+                "current-challenge",
+                &cfg,
+                RequestTiming::new(),
+                &mut |_| std::future::ready(recursive_miss()),
+                &mut || std::future::ready(dns::CreatedTxtRead::Absent),
+            )
+            .await
+        });
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!handle.is_finished());
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let error = handle.await.expect("deadline task").expect_err("absent");
+        assert!(matches!(error, AcmeError::DnsPropagation { .. }));
+    }
+
+    /// A mismatch after a match is not the challenge. A provider 404 is
+    /// that mismatch (`CreatedTxtRead::Absent`). An unreadable blip does
+    /// not clear a confirmation or count as one.
+    #[tokio::test(start_paused = true)]
+    async fn provider_mismatch_clears_confirmation_and_blip_does_not() {
+        let cfg = config_waiting(Duration::from_secs(180));
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let mismatch = tokio::spawn(async move {
+            let calls = &calls;
+            wait_for_challenge_visibility(
+                "_acme-challenge.app.enclava.dev",
+                "current-challenge",
+                &cfg,
+                RequestTiming::new(),
+                &mut |_| std::future::ready(recursive_miss()),
+                &mut || {
+                    let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::future::ready(if n == 0 {
+                        dns::CreatedTxtRead::Match
+                    } else {
+                        dns::CreatedTxtRead::Absent
+                    })
+                },
+            )
+            .await
+        });
+        tokio::time::advance(PROVIDER_CONFIRM_SETTLE + Duration::from_secs(1)).await;
+        assert!(
+            !mismatch.is_finished(),
+            "a later mismatch must not set_ready at the settle"
+        );
+        mismatch.abort();
+
+        let cfg = config_waiting(Duration::from_secs(180));
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let blip = tokio::spawn(async move {
+            let calls = &calls;
+            wait_for_challenge_visibility(
+                "_acme-challenge.app.enclava.dev",
+                "current-challenge",
+                &cfg,
+                RequestTiming::new(),
+                &mut |_| std::future::ready(recursive_miss()),
+                &mut || {
+                    let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::future::ready(if n == 0 {
+                        dns::CreatedTxtRead::Match
+                    } else {
+                        dns::CreatedTxtRead::Unreadable("http")
+                    })
+                },
+            )
+            .await
+        });
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!blip.is_finished());
+        tokio::time::advance(PROVIDER_CONFIRM_SETTLE).await;
+        assert!(blip.await.expect("blip task").is_ok());
+    }
+
+    /// cap#345 review: the unset-env budget is 30s, equal to the settle.
+    /// The confirming read follows the recursive lookups, so it is not at
+    /// t=0. A persistent miss plus a provider match must still finish the
+    /// settle instead of failing at the original deadline.
+    #[tokio::test(start_paused = true)]
+    async fn default_budget_finishes_provider_settle_after_a_late_read() {
+        let cfg = config_waiting(Duration::from_secs(30));
+        let handle = tokio::spawn(async move {
+            let first_lookup = std::sync::atomic::AtomicBool::new(true);
+            wait_for_challenge_visibility(
+                "_acme-challenge.app.enclava.dev",
+                "current-challenge",
+                &cfg,
+                RequestTiming::new(),
+                &mut move |_| {
+                    let delay = first_lookup.swap(false, std::sync::atomic::Ordering::SeqCst);
+                    async move {
+                        if delay {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        recursive_miss()
+                    }
+                },
+                &mut || std::future::ready(dns::CreatedTxtRead::Match),
+            )
+            .await
+        });
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!handle.is_finished(), "first lookup is still in flight");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(
+            !handle.is_finished(),
+            "API match must not set_ready on the confirming turn"
+        );
+        tokio::time::advance(Duration::from_secs(28)).await;
+        assert!(
+            !handle.is_finished(),
+            "the original 30s deadline must not beat a live settle"
+        );
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(
+            handle.await.expect("default-budget task").is_ok(),
+            "set_ready after the settle, past the 30s default budget"
+        );
+    }
+
+    /// A resolver still serving the previous challenge is not a denial.
+    /// The 30s provider settle must not override that positive answer.
+    #[tokio::test(start_paused = true)]
+    async fn stale_positive_is_not_overridden_by_provider_settle() {
+        let cfg = config_waiting(Duration::from_secs(180));
+        let handle = tokio::spawn(async move {
+            wait_for_challenge_visibility(
+                "_acme-challenge.app.enclava.dev",
+                "current-challenge",
+                &cfg,
+                RequestTiming::new(),
+                &mut |_| std::future::ready(Ok(vec!["previous-challenge".to_string()])),
+                &mut || std::future::ready(dns::CreatedTxtRead::Match),
+            )
+            .await
+        });
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!handle.is_finished());
+        tokio::time::advance(PROVIDER_CONFIRM_SETTLE).await;
+        assert!(
+            !handle.is_finished(),
+            "a live stale TXT outranks the provider settle"
+        );
+        tokio::time::advance(Duration::from_secs(180)).await;
+        let error = handle.await.expect("stale task").expect_err("budget");
+        assert!(matches!(error, AcmeError::DnsPropagation { .. }));
+    }
+
+    /// Once the stale answer expires, the provider fallback applies. It
+    /// does not apply while the answer is still being served, and a short
+    /// budget must not extend in order to set_ready into that answer.
+    #[tokio::test(start_paused = true)]
+    async fn provider_settle_applies_once_the_stale_positive_expires() {
+        let cfg = config_waiting(Duration::from_secs(180));
+        let handle = tokio::spawn(async move {
+            let stale_until = tokio::time::Instant::now() + Duration::from_secs(45);
+            wait_for_challenge_visibility(
+                "_acme-challenge.app.enclava.dev",
+                "current-challenge",
+                &cfg,
+                RequestTiming::new(),
+                &mut move |_| {
+                    let stale = tokio::time::Instant::now() < stale_until;
+                    std::future::ready(if stale {
+                        Ok(vec!["previous-challenge".to_string()])
+                    } else {
+                        recursive_miss()
+                    })
+                },
+                &mut || std::future::ready(dns::CreatedTxtRead::Match),
+            )
+            .await
+        });
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!handle.is_finished());
+        tokio::time::advance(PROVIDER_CONFIRM_SETTLE).await;
+        assert!(
+            !handle.is_finished(),
+            "still serving the previous challenge at the settle"
+        );
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert!(
+            handle.await.expect("stale-expiry task").is_ok(),
+            "settle applies once resolvers stop serving the previous challenge"
+        );
+    }
+
+    /// The default 30s budget must not be extended into a set_ready while
+    /// resolvers are still serving the previous challenge.
+    #[tokio::test(start_paused = true)]
+    async fn stale_positive_fails_closed_inside_the_default_budget() {
+        let cfg = config_waiting(Duration::from_secs(30));
+        let handle = tokio::spawn(async move {
+            wait_for_challenge_visibility(
+                "_acme-challenge.app.enclava.dev",
+                "current-challenge",
+                &cfg,
+                RequestTiming::new(),
+                &mut |_| std::future::ready(Ok(vec!["previous-challenge".to_string()])),
+                &mut || std::future::ready(dns::CreatedTxtRead::Match),
+            )
+            .await
+        });
+        tokio::time::advance(Duration::from_millis(1)).await;
+        tokio::time::advance(Duration::from_secs(30) + PROVIDER_CONFIRM_SETTLE).await;
+        let error = handle
+            .await
+            .expect("default stale task")
+            .expect_err("stale must not set_ready");
+        assert!(matches!(error, AcmeError::DnsPropagation { .. }));
+    }
+
+    #[tokio::test]
+    async fn one_stale_resolver_is_not_a_miss() {
+        let observed = challenge_txt_visible(
+            &config(true, None),
+            RequestTiming::new(),
+            &mut |system| {
+                std::future::ready(if system {
+                    Ok(vec!["previous-challenge".to_string()])
+                } else {
+                    Err(DnsLookupError {
+                        message: "nodata".into(),
+                        category: DnsErrorCategory::NoData,
+                    })
+                })
+            },
+            "current-challenge",
+        )
+        .await;
+        assert_eq!(observed, RecursiveTxt::Stale);
+
+        let missed = challenge_txt_visible(
+            &config(true, None),
+            RequestTiming::new(),
+            &mut |_| std::future::ready(recursive_miss()),
+            "current-challenge",
+        )
+        .await;
+        assert_eq!(missed, RecursiveTxt::Miss);
+    }
+
+    /// The provider read is an HTTPS GET of the row this issuance created.
+    /// A match is the row's type, name, and content — including one pair of
+    /// Cloudflare TXT quotes — not permission to skip the settle.
+    #[tokio::test]
+    async fn provider_https_read_matches_the_created_txt_row() {
+        let name = "_acme-challenge.app.enclava.dev";
+        let app = axum::Router::new().route(
+            "/zones/{zone_id}/dns_records/{record_id}",
+            axum::routing::get(
+                move |axum::extract::Path((zone, id)): axum::extract::Path<(String, String)>,
+                      headers: axum::http::HeaderMap| {
+                    assert_eq!(zone, "zone-1");
+                    let authorization = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("");
+                    assert!(
+                        authorization.starts_with("Bearer "),
+                        "provider read must send the bearer"
+                    );
+                    let ok = |content: &str, record_type: &str, record_name: &str| {
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "success": true,
+                                "errors": [],
+                                "result": {
+                                    "type": record_type,
+                                    "name": record_name,
+                                    "content": content
+                                }
+                            })),
+                        )
+                    };
+                    async move {
+                        match id.as_str() {
+                            "rec-plain" => ok("current-challenge", "TXT", name),
+                            "rec-quoted" => ok("\"current-challenge\"", "TXT", name),
+                            "rec-dot" => ok("current-challenge", "txt", &format!("{name}.")),
+                            "rec-type" => ok("current-challenge", "A", name),
+                            "rec-name" => ok("current-challenge", "TXT", "other.enclava.dev"),
+                            "rec-rejected" => (
+                                axum::http::StatusCode::OK,
+                                axum::Json(serde_json::json!({
+                                    "success": false,
+                                    "errors": [{"code": 1000, "message": "nope"}],
+                                    "result": null
+                                })),
+                            ),
+                            "rec-http" => (
+                                axum::http::StatusCode::UNAUTHORIZED,
+                                axum::Json(serde_json::json!({"success": false, "errors": []})),
+                            ),
+                            "rec-parse" => (
+                                axum::http::StatusCode::OK,
+                                axum::Json(serde_json::json!({
+                                    "success": true,
+                                    "errors": [],
+                                    "result": "not-a-record"
+                                })),
+                            ),
+                            "rec-gone" => (
+                                axum::http::StatusCode::NOT_FOUND,
+                                axum::Json(serde_json::json!({"success": false, "errors": []})),
+                            ),
+                            _ => (
+                                axum::http::StatusCode::NOT_FOUND,
+                                axum::Json(serde_json::json!({"success": false, "errors": []})),
+                            ),
+                        }
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake dns");
+        let address = listener.local_addr().expect("fake dns address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve fake dns");
+        });
+        let dns = crate::dns::DnsConfig {
+            cloudflare_api_token: "token".to_string(),
+            cloudflare_api_base_url: format!("http://{address}"),
+            cloudflare_zone_id: Some("zone-1".to_string()),
+            cloudflare_zone_name: "enclava.dev".to_string(),
+            target: "192.0.2.1".to_string(),
+            required: true,
+        };
+        let client = reqwest::Client::new();
+        let read = |id: &str| {
+            let client = client.clone();
+            let dns = dns.clone();
+            let id = id.to_string();
+            async move {
+                dns::read_created_txt(
+                    &client,
+                    &dns,
+                    &crate::dns::DnsRecordHandle::for_test("zone-1", &id, name),
+                    "current-challenge",
+                )
+                .await
+            }
+        };
+        assert_eq!(read("rec-plain").await, dns::CreatedTxtRead::Match);
+        assert_eq!(
+            dns::read_created_txt(
+                &client,
+                &dns,
+                &crate::dns::DnsRecordHandle::for_test("zone-1", "rec-plain", name),
+                "other-challenge",
+            )
+            .await,
+            dns::CreatedTxtRead::Absent
+        );
+        assert_eq!(read("rec-quoted").await, dns::CreatedTxtRead::Match);
+        assert_eq!(read("rec-dot").await, dns::CreatedTxtRead::Match);
+        assert_eq!(read("rec-type").await, dns::CreatedTxtRead::Absent);
+        assert_eq!(read("rec-name").await, dns::CreatedTxtRead::Absent);
+        assert_eq!(
+            read("rec-rejected").await,
+            dns::CreatedTxtRead::Unreadable("rejected")
+        );
+        assert_eq!(
+            read("rec-http").await,
+            dns::CreatedTxtRead::Unreadable("http")
+        );
+        assert_eq!(
+            read("rec-parse").await,
+            dns::CreatedTxtRead::Unreadable("parse")
+        );
+        assert_eq!(read("rec-gone").await, dns::CreatedTxtRead::Absent);
+        let outside =
+            crate::dns::DnsRecordHandle::for_test("zone-1", "rec-plain", "app.example.com");
+        assert_eq!(
+            dns::read_created_txt(&client, &dns, &outside, "current-challenge").await,
+            dns::CreatedTxtRead::Absent
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn preferred_challenge_hit_does_not_consult_the_other_resolver() {
+        for prefer_system in [false, true] {
+            let mut calls = Vec::new();
+            let visible = challenge_txt_visible(
+                &config(prefer_system, None),
+                RequestTiming::new(),
+                &mut |system| {
+                    calls.push(system);
+                    std::future::ready(Ok(vec!["current-challenge".to_string()]))
+                },
+                "current-challenge",
+            )
+            .await;
+            assert_eq!(visible, RecursiveTxt::Current);
+            assert_eq!(calls, vec![prefer_system]);
+        }
+    }
+
+    #[tokio::test]
+    async fn challenge_is_not_visible_when_neither_resolver_has_the_value() {
+        let visible = challenge_txt_visible(
+            &config(true, None),
+            RequestTiming::new(),
+            &mut |_| std::future::ready(Ok(vec!["previous-challenge".to_string()])),
+            "current-challenge",
+        )
+        .await;
+        assert_eq!(visible, RecursiveTxt::Stale);
+    }
+
+    #[tokio::test]
+    async fn dropped_challenge_guard_deletes_the_txt_record() {
+        use std::sync::{Arc, Mutex};
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let deleted_route = deleted.clone();
+        let app = axum::Router::new().route(
+            "/zones/{zone_id}/dns_records/{record_id}",
+            axum::routing::delete(
+                move |axum::extract::Path((zone, id)): axum::extract::Path<(String, String)>| {
+                    let deleted_route = deleted_route.clone();
+                    async move {
+                        deleted_route.lock().unwrap().push((zone, id));
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({"success": true, "errors": []})),
+                        )
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake dns");
+        let address = listener.local_addr().expect("fake dns address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve fake dns");
+        });
+        let dns = crate::dns::DnsConfig {
+            cloudflare_api_token: "token".to_string(),
+            cloudflare_api_base_url: format!("http://{address}"),
+            cloudflare_zone_id: Some("zone-1".to_string()),
+            cloudflare_zone_name: "enclava.dev".to_string(),
+            target: "192.0.2.1".to_string(),
+            required: true,
+        };
+        let guard = ChallengeCleanup::arm(reqwest::Client::new(), dns);
+        guard.push(crate::dns::DnsRecordHandle::for_test(
+            "zone-1",
+            "rec-9",
+            "_acme-challenge.app.enclava.dev",
+        ));
+        drop(guard);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if !deleted.lock().unwrap().is_empty() || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            deleted.lock().unwrap().as_slice(),
+            [("zone-1".to_string(), "rec-9".to_string())]
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -1957,5 +3199,728 @@ mod tests {
             credentials_dir(std::path::Path::new("")),
             std::path::Path::new(".")
         );
+    }
+
+    // --- cap#412: ACME DNS-01 CNAME delegation ---
+
+    #[test]
+    fn delegation_pair_derivation() {
+        let (name, target) = expected_acme_cname_pair("app.example.com", "managed.test");
+        assert_eq!(name, "_acme-challenge.app.example.com");
+        assert_eq!(target, "app.example.com.acme.managed.test");
+        // Multi-label hostnames are delegated whole; every hostname maps to
+        // its own unique target.
+        let (other_name, other_target) =
+            expected_acme_cname_pair("a.b.example.com", "managed.test");
+        assert_eq!(other_name, "_acme-challenge.a.b.example.com");
+        assert_eq!(other_target, "a.b.example.com.acme.managed.test");
+        assert_ne!(target, other_target);
+    }
+
+    fn chain_lookup<'a>(
+        map: &'a [(&'a str, &'a str)],
+    ) -> impl FnMut(&str) -> std::future::Ready<Result<Option<String>, DnsLookupError>> + 'a {
+        move |query| {
+            std::future::ready(match map.iter().find(|(from, _)| *from == query) {
+                Some((_, to)) => Ok(Some(to.to_string())),
+                None => Ok(None),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn delegation_chain_accepts_direct_and_multi_hop_target_matches() {
+        let zone = "managed.test";
+        let ok = chain_lookup(&[(
+            "_acme-challenge.app.example.com",
+            "app.example.com.acme.managed.test",
+        )]);
+        assert!(delegation_chain_valid_with("app.example.com", zone, ok).await);
+
+        // Two and three correct hops (a tenant-side alias chain).
+        let two = chain_lookup(&[
+            ("_acme-challenge.app.example.com", "alias.customer.net"),
+            ("alias.customer.net", "app.example.com.acme.managed.test"),
+        ]);
+        assert!(delegation_chain_valid_with("app.example.com", zone, two).await);
+
+        let three = chain_lookup(&[
+            ("_acme-challenge.app.example.com", "one.customer.net"),
+            ("one.customer.net", "two.customer.net"),
+            ("two.customer.net", "APP.Example.COM.ACME.Managed.Test."),
+        ]);
+        assert!(delegation_chain_valid_with("app.example.com", zone, three).await);
+    }
+
+    #[tokio::test]
+    async fn delegation_chain_rejects_missing_wrong_and_overlong_chains() {
+        let zone = "managed.test";
+
+        // No CNAME at all.
+        let none = chain_lookup(&[]);
+        assert!(!delegation_chain_valid_with("app.example.com", zone, none).await);
+
+        // Wrong terminal target.
+        let wrong = chain_lookup(&[("_acme-challenge.app.example.com", "decoy.example.net")]);
+        assert!(!delegation_chain_valid_with("app.example.com", zone, wrong).await);
+
+        // Chain ends mid-way (no record at the last hop).
+        let truncated = chain_lookup(&[("_acme-challenge.app.example.com", "alias.customer.net")]);
+        assert!(!delegation_chain_valid_with("app.example.com", zone, truncated).await);
+
+        // A lookup error mid-chain (resolver failure, including NXDOMAIN at a
+        // hop that must be a CNAME) is a refusal.
+        let erroring = |_q: &str| {
+            std::future::ready::<Result<Option<String>, DnsLookupError>>(Err(DnsLookupError::from(
+                NetError::Timeout,
+            )))
+        };
+        assert!(!delegation_chain_valid_with("app.example.com", zone, erroring).await);
+
+        // A name whose record is a TXT (not a CNAME) answers as no-CNAME
+        // and is a refusal.
+        let txt_not_cname = chain_lookup(&[]);
+        assert!(!delegation_chain_valid_with("app.example.com", zone, txt_not_cname).await);
+
+        // More hops than the budget (the target only reachable past it) is
+        // covered by delegation_chain_allows_exactly_the_hop_budget.
+    }
+
+    #[tokio::test]
+    async fn delegation_chain_allows_exactly_the_hop_budget() {
+        let zone = "managed.test";
+        let target = "app.example.com.acme.managed.test";
+        // start -> h1 -> ... -> h7 -> target is exactly DELEGATION_MAX_HOPS
+        // (8) lookups and must pass; one more intermediate hop exceeds the
+        // budget and must fail.
+        fn refs(map: &[(String, String)]) -> Vec<(&str, &str)> {
+            map.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect()
+        }
+        fn chain(last: usize, target: &str) -> Vec<(String, String)> {
+            let mut map = vec![(
+                "_acme-challenge.app.example.com".to_string(),
+                "h1.example.net".to_string(),
+            )];
+            for i in 1..last {
+                map.push((
+                    format!("h{i}.example.net"),
+                    format!("h{}.example.net", i + 1),
+                ));
+            }
+            map.push((format!("h{last}.example.net"), target.to_string()));
+            map
+        }
+        let exact_chain = chain(DELEGATION_MAX_HOPS - 1, target);
+        let exact = refs(&exact_chain);
+        assert!(delegation_chain_valid_with("app.example.com", zone, chain_lookup(&exact)).await);
+
+        let over_chain = chain(DELEGATION_MAX_HOPS, target);
+        let over = refs(&over_chain);
+        assert!(!delegation_chain_valid_with("app.example.com", zone, chain_lookup(&over)).await);
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum DelegationMode {
+        Ok,
+        Missing,
+        WrongTarget,
+    }
+
+    fn mock_cname_lookup(mode: DelegationMode, zone: &'static str) -> CnameLookupFn {
+        std::sync::Arc::new(move |name: &str| {
+            let answer = match mode {
+                DelegationMode::Missing => Ok(None),
+                DelegationMode::WrongTarget => Ok(Some("decoy.example.net".to_string())),
+                DelegationMode::Ok => {
+                    let host = name.strip_prefix("_acme-challenge.").unwrap_or(name);
+                    Ok(Some(format!("{host}.acme.{zone}")))
+                }
+            };
+            Box::pin(async move { answer })
+        })
+    }
+
+    /// What the fake ACME/Cloudflare doubles observed.
+    #[derive(Default)]
+    struct IssuanceCalls {
+        chal_posts: std::sync::atomic::AtomicUsize,
+        finalize_posts: std::sync::atomic::AtomicUsize,
+        order_lookups: std::sync::atomic::AtomicUsize,
+        new_order_posts: std::sync::atomic::AtomicUsize,
+        cf_zone_lookups: std::sync::atomic::AtomicUsize,
+        cf_creates: std::sync::Mutex<Vec<(String, String)>>,
+        cf_deletes: std::sync::atomic::AtomicUsize,
+    }
+
+    macro_rules! bump {
+        ($calls:expr, $field:ident) => {
+            $calls
+                .$field
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        };
+    }
+
+    macro_rules! tally {
+        ($calls:expr, $field:ident) => {
+            $calls.$field.load(std::sync::atomic::Ordering::SeqCst)
+        };
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum FailPoint {
+        None,
+        CreateSecond,
+        SetReady,
+        Finalize,
+        CertFetch,
+    }
+
+    /// Loopback ACME CA + fake Cloudflare for one issuance attempt.
+    ///
+    /// The order covers two hostnames: `name1.managed.test` (in-zone) and
+    /// `app.example.com` (out-of-zone, delegated). `fail` selects the leg
+    /// that returns 500 to prove the cleanup guard.
+    async fn spawn_issuance_doubles(
+        fail: FailPoint,
+    ) -> (
+        DnsConfig,
+        AcmeConfig,
+        reqwest::Client,
+        std::sync::Arc<IssuanceCalls>,
+    ) {
+        use axum::extract::{Path, Query};
+        use axum::routing::{delete, get, post};
+        use std::collections::HashMap;
+
+        let calls = std::sync::Arc::new(IssuanceCalls::default());
+
+        // --- fake Cloudflare ---
+        let cf_calls = calls.clone();
+        let fail_here = fail;
+        let zones = move |_q: Query<HashMap<String, String>>| {
+            let calls = cf_calls.clone();
+            async move {
+                bump!(calls, cf_zone_lookups);
+                axum::Json(serde_json::json!({
+                    "success": true,
+                    "result": [{"id": "zone-1"}],
+                    "errors": []
+                }))
+            }
+        };
+        let cf_calls = calls.clone();
+        let create = move |payload: axum::Json<serde_json::Value>| {
+            let calls = cf_calls.clone();
+            async move {
+                let name = payload
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let content = payload
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mut created = calls.cf_creates.lock().unwrap();
+                if fail_here == FailPoint::CreateSecond && created.len() == 1 {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({
+                            "success": false,
+                            "result": null,
+                            "errors": [{"code": 500, "message": "synthetic provider failure"}]
+                        })),
+                    );
+                }
+                created.push((name, content));
+                let id = format!("record-{}", created.len());
+                (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "success": true,
+                        "result": {"id": id},
+                        "errors": []
+                    })),
+                )
+            }
+        };
+        let cf_calls = calls.clone();
+        let delete_record = move |_p: Path<(String, String)>| {
+            let calls = cf_calls.clone();
+            async move {
+                bump!(calls, cf_deletes);
+                (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "success": true,
+                        "result": {},
+                        "errors": []
+                    })),
+                )
+            }
+        };
+        let cf_app = axum::Router::new()
+            .route("/zones", get(zones))
+            .route("/zones/{zone_id}/dns_records", post(create))
+            .route(
+                "/zones/{zone_id}/dns_records/{record_id}",
+                delete(delete_record),
+            );
+        let cf_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake cloudflare");
+        let cf_addr = cf_listener.local_addr().expect("fake cloudflare addr");
+        tokio::spawn(async move {
+            axum::serve(cf_listener, cf_app)
+                .await
+                .expect("serve fake cloudflare");
+        });
+
+        let dns_config = DnsConfig {
+            cloudflare_api_token: "token".to_string(),
+            cloudflare_api_base_url: format!("http://{cf_addr}"),
+            cloudflare_zone_id: None,
+            cloudflare_zone_name: "managed.test".to_string(),
+            target: "192.0.2.10".to_string(),
+            required: true,
+        };
+
+        // --- loopback ACME CA ---
+        let acme_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake acme");
+        let acme_addr = acme_listener.local_addr().expect("fake acme addr");
+        let base = format!("http://{acme_addr}");
+        let cert_pem = {
+            let key = rcgen::KeyPair::generate().expect("test key");
+            let params = rcgen::CertificateParams::new(vec!["name1.managed.test".to_string()])
+                .expect("test params");
+            params.self_signed(&key).expect("test cert").pem()
+        };
+        let calls_state = calls.clone();
+        let directory = base.clone();
+        tokio::spawn(serve_test_acme_server(acme_listener, {
+            let calls = calls_state.clone();
+            let directory = directory.clone();
+            move |path: &str| {
+                let calls = calls.clone();
+                let base = directory.clone();
+                let cert_pem = cert_pem.clone();
+                let chal_json = |n: u8| {
+                    format!(
+                        r#"{{"type":"dns-01","url":"{base}/chal/{n}","token":"token-{n}","status":"valid","error":null}}"#
+                    )
+                };
+                let authz_json = |host: &str, n: u8| {
+                    format!(
+                        r#"{{"identifier":{{"type":"dns","value":"{host}"}}, "status":"pending", "challenges":[{}], "wildcard":false}}"#,
+                        chal_json(n)
+                    )
+                };
+                let order_body = |status: &str, certificate: Option<String>| {
+                    format!(
+                        r#"{{"status":"{status}","authorizations":["{base}/authz/1","{base}/authz/2"],"finalize":"{base}/finalize","certificate":{},"error":null}}"#,
+                        certificate
+                            .map(|url| format!(r#""{url}""#))
+                            .unwrap_or_else(|| "null".to_string())
+                    )
+                };
+                let reply = |status: u16, headers: HeaderMap, body: String| (status, headers, body);
+                match path {
+                    "/dir" => reply(
+                        200,
+                        HeaderMap::new(),
+                        format!(
+                            r#"{{"newNonce":"{base}/nonce","newAccount":"{base}/new-acct","newOrder":"{base}/new-order"}}"#
+                        ),
+                    ),
+                    "/nonce" => reply(200, header_map(&[("Replay-Nonce", "nonce")]), String::new()),
+                    "/new-acct" => {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(
+                            http::header::LOCATION,
+                            format!("{base}/accounts/1").parse().unwrap(),
+                        );
+                        reply(201, headers, String::new())
+                    }
+                    "/new-order" => {
+                        bump!(calls, new_order_posts);
+                        let mut headers = header_map(&[("Replay-Nonce", "nonce")]);
+                        headers.insert(
+                            http::header::LOCATION,
+                            format!("{base}/order/1").parse().unwrap(),
+                        );
+                        reply(201, headers, order_body("pending", None))
+                    }
+                    "/authz/1" => reply(200, HeaderMap::new(), authz_json("name1.managed.test", 1)),
+                    "/authz/2" => reply(200, HeaderMap::new(), authz_json("app.example.com", 2)),
+                    "/chal/1" | "/chal/2" => {
+                        bump!(calls, chal_posts);
+                        if fail == FailPoint::SetReady && tally!(calls, chal_posts) == 2 {
+                            return reply(
+                                    500,
+                                    HeaderMap::new(),
+                                    r#"{"type":"urn:ietf:params:acme:error:serverInternal","detail":"synthetic"}"#.to_string(),
+                                );
+                        }
+                        reply(200, HeaderMap::new(), chal_json(1))
+                    }
+                    "/order/1" => {
+                        bump!(calls, order_lookups);
+                        if tally!(calls, finalize_posts) > 0 {
+                            reply(
+                                200,
+                                HeaderMap::new(),
+                                order_body("valid", Some(format!("{base}/cert"))),
+                            )
+                        } else if tally!(calls, chal_posts) >= 2 {
+                            reply(200, HeaderMap::new(), order_body("ready", None))
+                        } else {
+                            reply(200, HeaderMap::new(), order_body("pending", None))
+                        }
+                    }
+                    "/finalize" => {
+                        bump!(calls, finalize_posts);
+                        if fail == FailPoint::Finalize {
+                            return reply(
+                                    500,
+                                    HeaderMap::new(),
+                                    r#"{"type":"urn:ietf:params:acme:error:serverInternal","detail":"synthetic"}"#.to_string(),
+                                );
+                        }
+                        reply(
+                            200,
+                            HeaderMap::new(),
+                            order_body("valid", Some(format!("{base}/cert"))),
+                        )
+                    }
+                    "/cert" => {
+                        if fail == FailPoint::CertFetch {
+                            return reply(500, HeaderMap::new(), String::new());
+                        }
+                        reply(200, HeaderMap::new(), cert_pem)
+                    }
+                    _ => reply(404, HeaderMap::new(), String::new()),
+                }
+            }
+        }));
+
+        let config = AcmeConfig {
+            directory_url: format!("http://{acme_addr}/dir"),
+            account_credentials_path: None,
+            dns_propagation_wait: Duration::ZERO,
+            dns_lookup_prefer_system: false,
+            dns_lookup_timeout: None,
+        };
+        let client = test_loopback_client();
+        (dns_config, config, client, calls)
+    }
+
+    fn issuance_hostnames() -> Vec<String> {
+        vec![
+            "name1.managed.test".to_string(),
+            "app.example.com".to_string(),
+        ]
+    }
+
+    async fn run_attempt(
+        dns_config: &DnsConfig,
+        config: &AcmeConfig,
+        client: &reqwest::Client,
+        hostnames: &[String],
+        delegation: DelegationMode,
+    ) -> Result<String, AcmeError> {
+        issue_dns01_certificate_attempt(
+            client,
+            Box::new(IssuanceHttpClient {
+                client: client.clone(),
+                failures: FailureHeaders::default(),
+            }),
+            dns_config,
+            config,
+            hostnames,
+            &[0u8; 16],
+            RequestTiming::new(),
+            mock_cname_lookup(delegation, "managed.test"),
+        )
+        .await
+    }
+
+    fn assert_cleanup(calls: &IssuanceCalls) {
+        let created = calls.cf_creates.lock().unwrap().clone();
+        assert_eq!(
+            tally!(calls, cf_deletes),
+            created.len(),
+            "every created TXT record must be cleaned up (created {created:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn delegated_issuance_writes_txt_at_target_and_cleans_up() {
+        let (dns_config, config, client, calls) = spawn_issuance_doubles(FailPoint::None).await;
+        let cert = run_attempt(
+            &dns_config,
+            &config,
+            &client,
+            &issuance_hostnames(),
+            DelegationMode::Ok,
+        )
+        .await
+        .expect("delegated issuance must succeed");
+        assert!(cert.starts_with("-----BEGIN CERTIFICATE-----"));
+
+        let created = calls.cf_creates.lock().unwrap().clone();
+        assert_eq!(created.len(), 2, "one TXT per hostname: {created:?}");
+        // The in-zone hostname writes its record directly...
+        assert!(
+            created
+                .iter()
+                .any(|(name, _)| name == "_acme-challenge.name1.managed.test")
+        );
+        // ...and the delegated hostname writes at the in-zone TARGET, not at
+        // _acme-challenge.<hostname>.
+        assert!(
+            created
+                .iter()
+                .any(|(name, _)| name == "app.example.com.acme.managed.test")
+        );
+        assert!(
+            !created
+                .iter()
+                .any(|(name, _)| name == "_acme-challenge.app.example.com")
+        );
+        for (_, value) in &created {
+            assert_eq!(value.len(), 43, "base64url key authorization: {value}");
+        }
+        assert_cleanup(&calls);
+    }
+
+    #[tokio::test]
+    async fn missing_delegation_fails_preflight_with_zero_provider_writes() {
+        let (dns_config, config, client, calls) = spawn_issuance_doubles(FailPoint::None).await;
+        let error = run_attempt(
+            &dns_config,
+            &config,
+            &client,
+            &issuance_hostnames(),
+            DelegationMode::Missing,
+        )
+        .await
+        .expect_err("missing delegation must refuse the whole request");
+        assert!(matches!(error, AcmeError::DelegationMissing));
+        assert_eq!(error.to_string(), "ACME DNS delegation missing");
+        assert_eq!(tally!(calls, new_order_posts), 0, "no ACME order");
+        assert!(calls.cf_creates.lock().unwrap().is_empty(), "no TXT writes");
+        assert_eq!(tally!(calls, cf_zone_lookups), 0, "not even a zone lookup");
+        assert_eq!(tally!(calls, cf_deletes), 0);
+
+        // The surfaced diagnostic for the refusal is the bounded code: no
+        // provider text, no retry deadline. (Asserted on diagnose() so this
+        // test never contacts a real resolver through the live lookup.)
+        let surfaced =
+            IssuanceFailure::diagnose(&AcmeError::DelegationMissing, &FailureHeaders::default());
+        assert_eq!(surfaced.code, IssuanceFailureCode::DelegationMissing);
+        assert_eq!(surfaced.code.as_str(), "acme_delegation_missing");
+        assert_eq!(surfaced.retry_after, None);
+    }
+
+    #[tokio::test]
+    async fn wrong_delegation_target_fails_preflight_with_zero_provider_writes() {
+        let (dns_config, config, client, calls) = spawn_issuance_doubles(FailPoint::None).await;
+        let error = run_attempt(
+            &dns_config,
+            &config,
+            &client,
+            &issuance_hostnames(),
+            DelegationMode::WrongTarget,
+        )
+        .await
+        .expect_err("wrong target must refuse");
+        assert!(matches!(error, AcmeError::DelegationMissing));
+        assert_eq!(tally!(calls, new_order_posts), 0);
+        assert!(calls.cf_creates.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn second_create_failure_cleans_up_the_first_record() {
+        let (dns_config, config, client, calls) =
+            spawn_issuance_doubles(FailPoint::CreateSecond).await;
+        let error = run_attempt(
+            &dns_config,
+            &config,
+            &client,
+            &issuance_hostnames(),
+            DelegationMode::Ok,
+        )
+        .await
+        .expect_err("second create failure must fail issuance");
+        assert!(matches!(error, AcmeError::Dns(_)));
+        let created = calls.cf_creates.lock().unwrap().clone();
+        assert_eq!(created.len(), 1, "only the in-zone record was created");
+        assert_eq!(created[0].0, "_acme-challenge.name1.managed.test");
+        assert_eq!(
+            tally!(calls, cf_deletes),
+            1,
+            "the created record is deleted"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_ready_failure_cleans_up_all_created_records() {
+        let (dns_config, config, client, calls) = spawn_issuance_doubles(FailPoint::SetReady).await;
+        let error = run_attempt(
+            &dns_config,
+            &config,
+            &client,
+            &issuance_hostnames(),
+            DelegationMode::Ok,
+        )
+        .await
+        .expect_err("set_ready failure must fail issuance");
+        assert!(matches!(error, AcmeError::Acme(_)));
+        assert_eq!(calls.cf_creates.lock().unwrap().len(), 2);
+        assert_cleanup(&calls);
+    }
+
+    #[tokio::test]
+    async fn finalize_failure_cleans_up_all_created_records() {
+        let (dns_config, config, client, calls) = spawn_issuance_doubles(FailPoint::Finalize).await;
+        let error = run_attempt(
+            &dns_config,
+            &config,
+            &client,
+            &issuance_hostnames(),
+            DelegationMode::Ok,
+        )
+        .await
+        .expect_err("finalize failure must fail issuance");
+        assert!(matches!(error, AcmeError::Acme(_)));
+        assert_eq!(calls.cf_creates.lock().unwrap().len(), 2);
+        assert_cleanup(&calls);
+    }
+
+    #[tokio::test]
+    async fn certificate_fetch_failure_cleans_up_all_created_records() {
+        let (dns_config, config, client, calls) =
+            spawn_issuance_doubles(FailPoint::CertFetch).await;
+        let error = tokio::time::timeout(
+            Duration::from_secs(120),
+            run_attempt(
+                &dns_config,
+                &config,
+                &client,
+                &issuance_hostnames(),
+                DelegationMode::Ok,
+            ),
+        )
+        .await
+        .expect("bounded despite retries")
+        .expect_err("certificate fetch failure must fail issuance");
+        assert!(matches!(error, AcmeError::Acme(_)));
+        assert_eq!(calls.cf_creates.lock().unwrap().len(), 2);
+        assert_cleanup(&calls);
+    }
+
+    #[tokio::test]
+    async fn cname_timeout_is_one_resolvers_answer_not_the_lookup_end() {
+        // A stalled preferred resolver yields a classified Timeout error
+        // from ONE attempt -- the value the fallback loop consumes --
+        // rather than ending the whole lookup.
+        let stalled = std::future::pending::<Result<Option<String>, DnsLookupError>>();
+        let timed_out = bounded_cname_attempt(stalled, Some(Duration::from_millis(10)))
+            .await
+            .unwrap_err();
+        assert!(matches!(timed_out.category, DnsErrorCategory::Timeout));
+        assert_eq!(timed_out.message, "DNS CNAME lookup timed out");
+
+        // The fallback's own budget is independent: a slow-but-successful
+        // answer within its window is returned, not punished for the
+        // preferred resolver's earlier stall.
+        let slow_ok = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok(Some("app.example.com.acme.managed.test".to_string()))
+        };
+        let answer = bounded_cname_attempt(slow_ok, Some(Duration::from_millis(200)))
+            .await
+            .unwrap();
+        assert_eq!(answer.as_deref(), Some("app.example.com.acme.managed.test"));
+
+        // No configured timeout preserves the native wait.
+        let native = async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok(None)
+        };
+        assert_eq!(bounded_cname_attempt(native, None).await.unwrap(), None);
+    }
+
+    fn cname_test_config(prefer_system: bool) -> Option<AcmeConfig> {
+        Some(AcmeConfig {
+            directory_url: "https://synthetic.invalid/dir".to_string(),
+            account_credentials_path: None,
+            dns_propagation_wait: Duration::from_secs(30),
+            dns_lookup_prefer_system: prefer_system,
+            dns_lookup_timeout: Some(Duration::from_millis(20)),
+        })
+    }
+
+    #[tokio::test]
+    async fn cname_timeout_on_preferred_falls_back_and_answers() {
+        // The regression b98ddf8d introduced and round 4 closes at the
+        // loop level: a timed-out PREFERRED resolver must not end the
+        // lookup; the other resolver answers within its own budget. The
+        // preferred slot is `system == prefer_system`, so the stall
+        // targets whichever resolver runs first for that configuration —
+        // answering on the preferred slot would pass trivially.
+        for prefer_system in [false, true] {
+            let config = cname_test_config(prefer_system);
+            let result = lookup_cname_with_resolvers(config.as_ref(), move |system| async move {
+                if system == prefer_system {
+                    std::future::pending().await
+                } else {
+                    Ok(Some("app.example.com.acme.managed.test".to_string()))
+                }
+            })
+            .await
+            .unwrap_or_else(|error| panic!("fallback must answer: {error:?}"));
+            assert_eq!(
+                result.as_deref(),
+                Some("app.example.com.acme.managed.test"),
+                "prefer_system={prefer_system}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cname_timeout_on_both_resolvers_is_a_classified_timeout() {
+        let config = cname_test_config(false);
+        let error = lookup_cname_with_resolvers(config.as_ref(), |_| {
+            std::future::pending::<Result<Option<String>, DnsLookupError>>()
+        })
+        .await
+        .expect_err("both resolvers stalled must fail");
+        assert!(matches!(error.category, DnsErrorCategory::Timeout));
+        assert_eq!(error.message, "DNS CNAME lookup timed out");
+    }
+
+    #[tokio::test]
+    async fn cname_resolver_order_honors_prefer_system() {
+        for prefer_system in [false, true] {
+            let config = cname_test_config(prefer_system);
+            let visits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let record = visits.clone();
+            lookup_cname_with_resolvers(config.as_ref(), move |system| {
+                let record = record.clone();
+                async move {
+                    record.lock().unwrap().push(system);
+                    // Answer on the preferred resolver so the fallback is
+                    // never tried: the visit order is the assertion.
+                    Ok(Some("app.example.com.acme.managed.test".to_string()))
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(*visits.lock().unwrap(), vec![prefer_system]);
+        }
     }
 }

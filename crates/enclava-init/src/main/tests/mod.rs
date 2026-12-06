@@ -34,6 +34,9 @@ impl FailureEnvGuard {
             ("ENCLAVA_INIT_TERMINATION_LOG", termination.clone()),
             ("ENCLAVA_INIT_STAGE_FILE", stage.clone()),
         ]);
+        // The in-run stage tracker is process-global; reset it so each
+        // failure-path test starts from a clean run (no stage recorded).
+        set_last_stage(None);
         Self {
             _dir: dir,
             _surface_overrides,
@@ -113,10 +116,10 @@ fn failure_surfaces_render_safe_json_and_stage_markers_stay_in_stage_file() {
     // adds around TLS provisioning.
     let deadline = chrono::Utc::now() + TimeDelta::hours(1);
     let error = anyhow::Error::new(TlsBrokerFailure {
-        diagnostic: SafeBootstrapDiagnostic {
-            code: SafeDiagnosticCode::AcmeRateLimited,
-            retry_after: Some(deadline),
-        },
+        diagnostic: SafeBootstrapDiagnostic::new(
+            SafeDiagnosticCode::AcmeRateLimited,
+            Some(deadline),
+        ),
     })
     .context("provisioning static TLS certificate")
     .context("chain detail SYNTHETIC-PROVIDER-SENTINEL at /supplied/raw-path");
@@ -126,6 +129,10 @@ fn failure_surfaces_render_safe_json_and_stage_markers_stay_in_stage_file() {
         "error": "acme_rate_limited",
         "terminal": true,
         "retry_after": deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "failed_step": serde_json::Value::Null,
+        "transport_attempts": serde_json::Value::Null,
+        "transport_elapsed_ms": serde_json::Value::Null,
+        "failed_stage": "provisioning static tls certificate",
     });
     let error_body = std::fs::read_to_string(&env.error).unwrap();
     let termination_body = std::fs::read_to_string(&env.termination).unwrap();
@@ -161,6 +168,7 @@ fn generic_bootstrap_failures_render_generic_safe_code() {
     let _env_lock = FAILURE_ENV_LOCK.lock().unwrap();
     let env = FailureEnvGuard::install();
 
+    record_stage("opening luks volumes").unwrap();
     let error =
         anyhow!("opening supplied device /supplied/raw-device failed: SYNTHETIC-IO-SENTINEL")
             .context("opening luks volumes");
@@ -173,6 +181,10 @@ fn generic_bootstrap_failures_render_generic_safe_code() {
             "error": "enclava_init_failed",
             "terminal": true,
             "retry_after": null,
+            "failed_step": serde_json::Value::Null,
+            "transport_attempts": serde_json::Value::Null,
+            "transport_elapsed_ms": serde_json::Value::Null,
+            "failed_stage": "opening luks volumes",
         }),
         "unknown failures must degrade to the generic safe code: {error_body}"
     );
@@ -181,6 +193,238 @@ fn generic_bootstrap_failures_render_generic_safe_code() {
     assert_eq!(
         std::fs::read_to_string(&env.termination).unwrap(),
         error_body
+    );
+}
+
+#[test]
+fn restart_boot_never_clobbers_the_latched_failure_stage() {
+    // cap#397: after a terminal failure, the next container instance's
+    // boot markers used to overwrite the stage file within seconds while
+    // the error file persisted — the surfaced pair then named a stage the
+    // failure never reached. While the failure is latched, the stage file
+    // must keep naming the latched failure's stage.
+    let _env_lock = FAILURE_ENV_LOCK.lock().unwrap();
+    let env = FailureEnvGuard::install();
+
+    // v1 runs through boot and dies at the bind-mount stage.
+    record_stage("binding workload mount namespaces").unwrap();
+    report_failure(&anyhow!("bind mounts failed"));
+    let latched_error = std::fs::read_to_string(&env.error).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&env.stage).unwrap(),
+        "binding workload mount namespaces\n"
+    );
+
+    // v2 restarts and re-records its early boot stages: the latched pair
+    // must stay put, not regress to v2's early progress.
+    for stage in [
+        "loading config",
+        "validating signed config",
+        "verifying trustee policy",
+        "waiting for owner seed",
+    ] {
+        record_stage(stage).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(&env.stage).unwrap(),
+        "binding workload mount namespaces\n",
+        "a restarted instance must not clobber the latched failure's stage"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&env.error).unwrap(),
+        latched_error,
+        "the latched error file must survive the restart's boot markers"
+    );
+
+    // Recovery past the owner-seed handoff clears the latch and live
+    // stage markers resume.
+    clear_error_file(&error_file_path());
+    record_stage("opening luks volumes").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&env.stage).unwrap(),
+        "opening luks volumes\n"
+    );
+}
+
+#[test]
+fn re_latched_failure_re_pairs_stage_and_error_files() {
+    // cap#397 class fix: a restarted instance that fails BEFORE the seed
+    // handoff (while the previous failure is still latched) must re-pair
+    // both surfaces to its own failure — the stage file names the stage
+    // this run actually failed at, not the frozen earlier one.
+    let _env_lock = FAILURE_ENV_LOCK.lock().unwrap();
+    let env = FailureEnvGuard::install();
+
+    record_stage("binding workload mount namespaces").unwrap();
+    report_failure(&anyhow!("bind mounts failed"));
+
+    // v2 restarts (frozen), then fails earlier than the frozen stage.
+    record_stage("loading config").unwrap();
+    record_stage("verifying trustee policy").unwrap();
+    report_failure(&anyhow!("trustee policy rejected"));
+
+    assert_eq!(
+        std::fs::read_to_string(&env.stage).unwrap(),
+        "verifying trustee policy\n",
+        "the latch must re-write the stage marker to the failing stage"
+    );
+    let error_body = std::fs::read_to_string(&env.error).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(error_body.trim()).unwrap(),
+        json!({
+            "error": "enclava_init_failed",
+            "terminal": true,
+            "retry_after": null,
+            "failed_step": serde_json::Value::Null,
+            "transport_attempts": serde_json::Value::Null,
+            "transport_elapsed_ms": serde_json::Value::Null,
+            "failed_stage": "verifying trustee policy",
+        }),
+        "the error payload must name the stage this failure occurred at: {error_body}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&env.termination).unwrap(),
+        error_body
+    );
+}
+
+#[test]
+fn stage_less_latch_drops_the_marker_instead_of_naming_a_stage_it_never_reached() {
+    // cap#397 class invariant: the stage file never names a stage other
+    // than the latched failure's. A failure latched without any recorded
+    // stage (defensive: pre-first-marker failure) must drop the marker —
+    // a stale one would name a stage this failure never reached.
+    let _env_lock = FAILURE_ENV_LOCK.lock().unwrap();
+    let env = FailureEnvGuard::install();
+
+    record_stage("binding workload mount namespaces").unwrap();
+    report_failure(&anyhow!("bind mounts failed"));
+    assert!(env.stage.exists());
+
+    set_last_stage(None);
+    report_failure(&anyhow!("failed before the first stage marker"));
+
+    assert!(
+        !env.stage.exists(),
+        "a stage-less failure must not leave a stale stage marker"
+    );
+    let error_body = std::fs::read_to_string(&env.error).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(error_body.trim()).unwrap(),
+        json!({
+            "error": "enclava_init_failed",
+            "terminal": true,
+            "retry_after": null,
+            "failed_step": serde_json::Value::Null,
+            "transport_attempts": serde_json::Value::Null,
+            "transport_elapsed_ms": serde_json::Value::Null,
+            "failed_stage": null,
+        }),
+        "an unrecorded stage renders as null: {error_body}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&env.termination).unwrap(),
+        error_body
+    );
+}
+
+#[test]
+fn crash_between_the_pair_writes_is_healed_at_the_next_boot() {
+    // cap#400 review (crash window): record_failure_file writes the stage
+    // file and the error file as two separate atomic writes. If the
+    // container dies between them, the stage file names the half-latched
+    // failure while the error file still carries the previous one — and
+    // the freeze alone would preserve that mismatched pair forever. The
+    // next boot must reconcile the pair back to the last durably-latched
+    // failure.
+    let _env_lock = FAILURE_ENV_LOCK.lock().unwrap();
+    let env = FailureEnvGuard::install();
+
+    // v1 dies at the bind-mount stage: the pair latches coherently.
+    record_stage("binding workload mount namespaces").unwrap();
+    report_failure(&anyhow!("bind mounts failed"));
+    let latched_error = std::fs::read_to_string(&env.error).unwrap();
+
+    // v2 restarts and fails at trustee policy, but the container dies
+    // after the stage write landed and before the error write did: the
+    // stage file moved on, the error file never got v2's payload.
+    std::fs::write(&env.stage, "verifying trustee policy\n").unwrap();
+
+    // v3 boots: engaging the freeze must repair the stage file back to
+    // the latched error's failed_stage and then keep it frozen.
+    record_stage("loading config").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&env.stage).unwrap(),
+        "binding workload mount namespaces\n",
+        "the next boot must heal the crash-window mismatch back to the latched failure's stage"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&env.error).unwrap(),
+        latched_error,
+        "the latched error file is the authority and must stay untouched"
+    );
+    record_stage("waiting for owner seed").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&env.stage).unwrap(),
+        "binding workload mount namespaces\n",
+        "the healed pair must stay frozen against later boot markers"
+    );
+
+    // The other half of the window — the stage write lost entirely —
+    // heals the same way: the latch re-pairs its own marker.
+    std::fs::remove_file(&env.stage).unwrap();
+    record_stage("validating signed config").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&env.stage).unwrap(),
+        "binding workload mount namespaces\n",
+        "a lost marker must be re-paired from the latched error's failed_stage"
+    );
+}
+
+#[test]
+fn freeze_reconciles_a_stray_marker_against_a_stage_less_latched_error() {
+    // cap#400 review (crash window): a stage-less re-latch clears the
+    // marker before writing the error file; a crash in between leaves a
+    // stray marker beside a `failed_stage: null` latch. The freeze must
+    // drop it — the latched failure never reached that stage.
+    let _env_lock = FAILURE_ENV_LOCK.lock().unwrap();
+    let env = FailureEnvGuard::install();
+
+    std::fs::write(
+        &env.error,
+        "{\"error\":\"enclava_init_failed\",\"terminal\":true,\"retry_after\":null,\"failed_stage\":null,\"transport_attempts\":null,\"transport_elapsed_ms\":null}\n",
+    )
+    .unwrap();
+    std::fs::write(&env.stage, "binding workload mount namespaces\n").unwrap();
+
+    record_stage("loading config").unwrap();
+    assert!(
+        !env.stage.exists(),
+        "a stray marker beside a stage-less latch must be dropped at the freeze"
+    );
+}
+
+#[test]
+fn freeze_leaves_the_marker_alone_for_a_legacy_latched_error() {
+    // Pre-#397 latches carry no failed_stage field; the freeze cannot
+    // know a better marker, so it must hold the existing one unchanged
+    // rather than guess or clear it.
+    let _env_lock = FAILURE_ENV_LOCK.lock().unwrap();
+    let env = FailureEnvGuard::install();
+
+    std::fs::write(
+        &env.error,
+        "{\"error\":\"enclava_init_failed\",\"terminal\":true,\"retry_after\":null,\"transport_attempts\":null,\"transport_elapsed_ms\":null}\n",
+    )
+    .unwrap();
+    std::fs::write(&env.stage, "opening luks volumes\n").unwrap();
+
+    record_stage("loading config").unwrap();
+    record_stage("waiting for owner seed").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&env.stage).unwrap(),
+        "opening luks volumes\n",
+        "a legacy latch without failed_stage must keep its marker frozen as-is"
     );
 }
 
@@ -219,13 +463,13 @@ fn termination_log_write_is_in_place_like_a_mounted_file() {
 
     write_termination_log_in_place(
         &termination,
-        b"{\"error\":\"enclava_init_failed\",\"retry_after\":null,\"terminal\":true}\n",
+        b"{\"error\":\"enclava_init_failed\",\"retry_after\":null,\"terminal\":true,\"transport_attempts\":null,\"transport_elapsed_ms\":null}\n",
     )
     .unwrap();
 
     assert_eq!(
         std::fs::read_to_string(&termination).unwrap(),
-        "{\"error\":\"enclava_init_failed\",\"retry_after\":null,\"terminal\":true}\n",
+        "{\"error\":\"enclava_init_failed\",\"retry_after\":null,\"terminal\":true,\"transport_attempts\":null,\"transport_elapsed_ms\":null}\n",
         "existing content must be fully replaced (truncated), not appended"
     );
     assert_eq!(
@@ -2023,4 +2267,114 @@ fn tls_unusable_marker_write_and_clear_roundtrip() {
     assert!(!marker.exists());
     // Clearing a missing marker is fine (boot-time stale-state cleanup).
     clear_tls_unusable(&marker);
+}
+
+// --- cap#428: the failing step rides the failed_step sibling field ---
+
+#[test]
+fn publish_public_tls_certificate_write_failure_reports_handoff_step() {
+    let _env_lock = FAILURE_ENV_LOCK.lock().unwrap();
+    if nix::unistd::Uid::effective().is_root() {
+        return;
+    }
+    enclava_init::safe_diagnostics::set_last_stage(None);
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("tls.crt");
+    std::fs::write(&source, b"certificate bytes").unwrap();
+    let destination_dir = dir.path().join("handoff");
+    std::fs::create_dir_all(&destination_dir).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(&destination_dir).unwrap().permissions();
+    perms.set_mode(0o555);
+    std::fs::set_permissions(&destination_dir, perms).unwrap();
+    let error = publish_public_tls_certificate(&source, &destination_dir.join("tls.crt"))
+        .expect_err("a read-only handoff directory must fail the publish");
+    let diagnostic = SafeBootstrapDiagnostic::diagnose(&error);
+    assert_eq!(diagnostic.code, SafeDiagnosticCode::EnclavaInitFailed);
+    assert_eq!(diagnostic.step(), Some(InitFailedStep::TlsHandoffFailed));
+    assert_eq!(
+        diagnostic.render_json(),
+        "{\"error\":\"enclava_init_failed\",\"failed_stage\":null,\"failed_step\":\"tls_handoff_failed\",\"retry_after\":null,\"terminal\":true,\"transport_attempts\":null,\"transport_elapsed_ms\":null}"
+    );
+}
+
+#[test]
+fn publish_public_tls_certificate_read_back_failure_reports_handoff_step() {
+    if nix::unistd::Uid::effective().is_root() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    // The source is a file with no read permission: the read-back inside
+    // the publish fails before any write.
+    let source = dir.path().join("tls.crt");
+    std::fs::write(&source, b"certificate bytes").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(&source).unwrap().permissions();
+    perms.set_mode(0o000);
+    std::fs::set_permissions(&source, perms).unwrap();
+    let error = publish_public_tls_certificate(&source, &dir.path().join("out.crt"))
+        .expect_err("an unreadable source must fail the read-back");
+    let diagnostic = SafeBootstrapDiagnostic::diagnose(&error);
+    assert_eq!(diagnostic.step(), Some(InitFailedStep::TlsHandoffFailed));
+}
+
+#[test]
+fn chown_failure_reports_write_step() {
+    if nix::unistd::Uid::effective().is_root() {
+        // Root may chown to any identity, so the failure cannot be forced.
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let mut cfg = unsigned_config();
+    cfg.tls_state.mount_path = dir.path().to_string_lossy().to_string();
+    let persistent = caddy_tls_bind_dir(Path::new(&cfg.tls_state.mount_path));
+    std::fs::create_dir_all(&persistent).unwrap();
+    writes::atomic_write(
+        &tls_certificate::cert_path(&persistent),
+        b"certificate bytes",
+        0o644,
+    )
+    .unwrap();
+    // Chowning to the caddy identity needs privileges a test process does
+    // not hold: the ownership handoff loop fails, carrying the write step.
+    let error = provision_static_tls_certificate_with(&cfg, |_| Ok(())).unwrap_err();
+    let diagnostic = SafeBootstrapDiagnostic::diagnose(&error);
+    assert_eq!(diagnostic.code, SafeDiagnosticCode::EnclavaInitFailed);
+    assert_eq!(diagnostic.step(), Some(InitFailedStep::TlsWriteFailed));
+}
+
+#[test]
+fn report_failure_carries_the_step_on_every_surface() {
+    let _env_lock = FAILURE_ENV_LOCK.lock().unwrap();
+    let env = FailureEnvGuard::install();
+    record_stage("binding workload mount namespaces").unwrap();
+    // The incident's own shape: a target-create failure whose chain
+    // carries paths and errno text, wrapped in the contextual layers the
+    // bind path adds. Only the typed step may surface.
+    let error = anyhow!("mkdir /data: Read-only file system (os error 30)")
+        .context(InitStepError(InitFailedStep::BindTargetCreateFailed))
+        .context("creating target /data");
+    report_failure(&error);
+    let expected = json!({
+        "error": "enclava_init_failed",
+        "terminal": true,
+        "retry_after": null,
+        "failed_stage": "binding workload mount namespaces",
+        "failed_step": "bind_target_create_failed",
+        "transport_attempts": serde_json::Value::Null,
+        "transport_elapsed_ms": serde_json::Value::Null,
+    });
+    let error_body = std::fs::read_to_string(&env.error).unwrap();
+    let termination_body = std::fs::read_to_string(&env.termination).unwrap();
+    assert_eq!(error_body, termination_body);
+    for body in [&error_body, &termination_body] {
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body.trim()).unwrap(),
+            expected,
+            "failure surfaces must carry the step: {body}"
+        );
+        assert!(!body.contains("/data"));
+        assert!(!body.contains("Read-only"));
+        assert!(!body.contains("os error"));
+    }
 }

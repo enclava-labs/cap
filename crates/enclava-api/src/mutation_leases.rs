@@ -32,8 +32,18 @@ const RECLAIM_QUARANTINE_SECONDS: i64 = 360;
 /// retaining case — so a live, non-deleting namespace then proves no
 /// deletion of ours is pending.
 const RETAINED_FENCE_SETTLE_SECONDS: i64 = 300;
+#[cfg(not(test))]
 const HEARTBEAT_SECONDS: u64 = 30;
+/// Tests drive renewal-loss arms deterministically: a fast heartbeat
+/// interval and a short renew timeout let a test block the renewal long
+/// enough to lose the lease in seconds instead of 30+10. Production
+/// keeps 30s/10s.
+#[cfg(test)]
+const HEARTBEAT_SECONDS: u64 = 1;
+#[cfg(not(test))]
 const RENEW_TIMEOUT_SECONDS: u64 = 10;
+#[cfg(test)]
+const RENEW_TIMEOUT_SECONDS: u64 = 2;
 
 /// Bound for each individual namespace-absence probe in
 /// `release_retained_deployment_namespace_fences`. Without it, one stalled
@@ -42,125 +52,16 @@ const RENEW_TIMEOUT_SECONDS: u64 = 10;
 /// fail-closed: the fence is retained and revisited next cycle.
 const RETAINED_NAMESPACE_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Worst-case sequential Kubernetes calls for one admitted retained
-/// fence: the initial GET, a pinned DELETE, and a confirmation GET.
-/// Admission cannot know which arm the GET will take, so it reserves
-/// all three. A later wave that only has one probe window left would
-/// otherwise spend it on the GET, then rotate the cursor without
-/// issuing the DELETE (cap#373 review).
-const RETAINED_FENCE_SEQUENCE_CALLS: u32 = 3;
-
-/// Work that sits outside a timed-out probe before the next wave is
-/// polled. The GET timeout starts after the cursor stamp, and
-/// `buffer_unordered` pulls the next fence only after that task clears
-/// its claim. A batch equal to one probe plus one sequence therefore
-/// rejects the second wave with nearly a full sequence left — the
-/// timeout fires at or after the probe, not before it (cap#373 review).
-/// Shorter than one probe, so it does not buy a third wave. A round
-/// trip slower than this fails closed and leaves the fence at the head
-/// of the next pass.
-const RETAINED_FENCE_WAVE_SLACK: Duration = Duration::from_secs(5);
-
-/// Overall budget for one reconciliation pass over expired retained
-/// namespace fences: one probe (when the second wave is polled), plus
-/// [`RETAINED_FENCE_SEQUENCE_CALLS`] probe windows for that wave, plus
-/// [`RETAINED_FENCE_WAVE_SLACK`]. A fence is started only when that
-/// sequence still fits; the rest keep their older probe cursor and are
-/// resumed next pass (cap#240, cap#373 review). The bound still stops
-/// one slow pass from running on without limit — it no longer does that
-/// by handing later fences an expired timeout, by admitting a fence
-/// whose follow-ups cannot finish, or by skipping a wave that a full
-/// probe timeout left nearly a sequence.
-const RETAINED_FENCE_BATCH_DEADLINE: Duration = Duration::from_secs(
-    RETAINED_NAMESPACE_PROBE_TIMEOUT.as_secs() * (RETAINED_FENCE_SEQUENCE_CALLS as u64 + 1)
-        + RETAINED_FENCE_WAVE_SLACK.as_secs(),
-);
+/// Overall budget for one reconciliation pass over every expired retained
+/// namespace fence. Entries the deadline cannot absorb keep their fence and
+/// are revisited next pass (the loop is periodic), so the bound can never
+/// strand a fence — it only stops one slow namespace from delaying the
+/// release of unrelated apps' fences.
+const RETAINED_FENCE_BATCH_DEADLINE: Duration = Duration::from_secs(120);
 
 /// Concurrent retained-fence reconciles per pass: enough parallelism that
 /// slow entries overlap, small enough not to monopolize the API pool.
 const RETAINED_FENCE_RECONCILE_CONCURRENCY: usize = 4;
-
-/// Shared deadline plus the full window one Kubernetes request needs.
-/// A fence is started only when [`RETAINED_FENCE_SEQUENCE_CALLS`] of
-/// those windows still fit before `batch_deadline` (cap#240, cap#373
-/// review). `captured_deadline` is taken after the cursor stamp, once
-/// that sequence budget is confirmed again, and with no further await
-/// before the first GET. Follow-up calls do not reuse that instant: a
-/// GET that consumed most of it would leave the pinned DELETE and the
-/// confirmation GET no time to finish, and a consistently slow API
-/// would never clear the fence (cap#373 review). Each later Kubernetes
-/// call takes its own probe window via
-/// [`ProbeWindow::follow_up_deadline`], still capped by `batch_deadline`.
-#[derive(Clone, Copy)]
-struct ProbeWindow {
-    batch_deadline: tokio::time::Instant,
-    probe_timeout: Duration,
-    captured_deadline: Option<tokio::time::Instant>,
-}
-
-impl ProbeWindow {
-    /// Deadline for the admitted probe. The captured instant is used when
-    /// set, so the first GET cannot start on a timeout an await after the
-    /// window check already expired.
-    fn request_deadline(&self) -> tokio::time::Instant {
-        self.captured_deadline
-            .unwrap_or_else(|| self.follow_up_deadline())
-    }
-
-    /// Fresh deadline for a Kubernetes call after the admitted GET (pinned
-    /// DELETE, absence confirmation, foreign-namespace bounding re-check).
-    /// Independent of [`Self::captured_deadline`]. Capped by the shared
-    /// batch deadline, so a call whose batch instant has already passed
-    /// fails closed instead of extending the pass.
-    fn follow_up_deadline(&self) -> tokio::time::Instant {
-        self.batch_deadline
-            .min(tokio::time::Instant::now() + self.probe_timeout)
-    }
-
-    /// True when a fence started now can run
-    /// [`RETAINED_FENCE_SEQUENCE_CALLS`] full probe timeouts without
-    /// crossing the batch deadline. One remaining probe window is not
-    /// enough: the GET would consume it and the pinned DELETE would see
-    /// an expired follow-up deadline.
-    fn has_sequence_budget(&self) -> bool {
-        let Some(sequence) = self
-            .probe_timeout
-            .checked_mul(RETAINED_FENCE_SEQUENCE_CALLS)
-        else {
-            return false;
-        };
-        match tokio::time::Instant::now().checked_add(sequence) {
-            Some(end) => end <= self.batch_deadline,
-            None => false,
-        }
-    }
-}
-
-/// Upper bound on fences one pass can start when every probe burns a full
-/// `probe_timeout`, at most `concurrency` run at once, and the first wave
-/// starts with the deadline still intact. Admission requires
-/// [`RETAINED_FENCE_SEQUENCE_CALLS`] probe windows. The next wave is
-/// polled after that timeout plus the stamp and the claim clear, so a
-/// batch equal to one probe plus one sequence counts a second wave here
-/// and then skips it (cap#373 review). [`RETAINED_FENCE_WAVE_SLACK`] is
-/// what makes the counted wave actually start.
-/// [`ProbeWindow::has_sequence_budget`] may start fewer if that overrun
-/// exceeds the slack, and a stamp that consumes the sequence is undone
-/// rather than counted as a probe (cap#240). This is not a guaranteed
-/// `ceil(n / fair_page)` bound.
-#[cfg(test)]
-fn retained_fence_fair_page(batch: Duration, probe: Duration, concurrency: usize) -> usize {
-    let probe_ms = probe.as_millis().max(1);
-    let sequence_ms = probe_ms.saturating_mul(u128::from(RETAINED_FENCE_SEQUENCE_CALLS));
-    let batch_ms = batch.as_millis();
-    if batch_ms < sequence_ms {
-        return 0;
-    }
-    // The next wave starts `probe` after the previous one burned its
-    // timeout. It is admitted only while a full sequence still fits.
-    let waves = usize::try_from((batch_ms - sequence_ms) / probe_ms + 1).unwrap_or(usize::MAX);
-    concurrency.saturating_mul(waves)
-}
 
 /// Marker written to `external_resource_mutation_leases.operation_kind` when a
 /// failed deployment apply intentionally retains its `kubernetes_namespace`
@@ -440,6 +341,96 @@ impl AppMutationLease {
         Ok(())
     }
 
+    /// Arm the `dns_hostname` pre-arm and hand back a cancellation guard
+    /// (cap#438). The delete flow must keep the fences infinite while the
+    /// Cloudflare call is genuinely in flight (there is no conditional
+    /// delete), but a request dropped mid-call runs no error path: without
+    /// this guard the infinity outlives the request forever and every retry
+    /// fails `claim()` with `Busy`. The guard only ever BOUNDS the exact
+    /// rows it armed -- to the ordinary reclaim quarantine -- and only while
+    /// they are still the caller's token+generation; it never releases them.
+    /// Callers disarm once they take explicit responsibility (released, or
+    /// deliberately retained for the reconciler).
+    pub async fn arm_dns_scope_cancel_safe(
+        &self,
+        resource_scope: &str,
+    ) -> Result<ArmedDnsFenceGuard, MutationLeaseError> {
+        let resources: Vec<ClaimedResource> = self
+            .resources
+            .iter()
+            .filter(|resource| resource.fence.scope == resource_scope)
+            .cloned()
+            .collect();
+        // Created before the commit so a future dropped inside the commit
+        // still leaves a bounded fallback: the guard's UPDATE matches only
+        // `reclaim_after='infinity'`, so it is a no-op if the arm never
+        // landed.
+        let guard = ArmedDnsFenceGuard {
+            pool: self.pool.clone(),
+            token: self.token,
+            resources,
+            runtime: tokio::runtime::Handle::current(),
+            disarmed: false,
+        };
+        let mut tx = self.pool.begin().await?;
+        let retained =
+            poison_resource_scope(&mut tx, self.token, &self.resources, resource_scope).await?;
+        if retained == 0 {
+            return Err(MutationLeaseError::Lost);
+        }
+        tx.commit().await?;
+        Ok(guard)
+    }
+
+    /// cap#422 R2 (review T1): on a renewal-loss arm the claimed rows stay
+    /// quarantined until `reclaim_after` by design -- but a CROSS-APP
+    /// fence (the global `edge_config`) blocks unrelated apps' deployment
+    /// apply for the whole quarantine bound, and on those arms no write of
+    /// THAT fence's own is in flight. Clear exactly the given fences' rows
+    /// by token and generation: `release_resource_in_tx`'s heartbeat-alive
+    /// guard does not apply (the loss is the reason we are here), and a
+    /// zero-row result means the reclaimer already took the fence -- which
+    /// is equally released. Everything not named keeps its reclaim
+    /// quarantine.
+    pub async fn release_fences_quarantined(
+        &self,
+        fences: &[ResourceFence],
+    ) -> Result<(), MutationLeaseError> {
+        let mut releases = Vec::new();
+        for fence in fences {
+            if let Some(resource) = self.resources.iter().find(|r| &r.fence == fence) {
+                releases.push(resource.clone());
+            }
+        }
+        if releases.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        for resource in &releases {
+            sqlx::query(
+                "UPDATE external_resource_mutation_leases
+                    SET owner_token = NULL,
+                        operation_kind = NULL,
+                        operation_id = NULL,
+                        locked_until = NULL,
+                        reclaim_after = NULL,
+                        updated_at = clock_timestamp()
+                  WHERE resource_scope = $1
+                    AND resource_key = $2
+                    AND owner_token = $3
+                    AND generation = $4",
+            )
+            .bind(&resource.fence.scope)
+            .bind(&resource.fence.key)
+            .bind(self.token)
+            .bind(resource.generation)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Fail closed after an external provider response is fundamentally
     /// unreconcilable (Cloudflare has no conditional mutation primitive).
     /// These rows require explicit/durable provider reconciliation before
@@ -676,6 +667,93 @@ impl Drop for AppMutationLease {
     }
 }
 
+/// Cancellation fallback for a committed `dns_hostname` infinity pre-arm
+/// (cap#438). Held by the app-delete flow from before the arm commits until
+/// the caller explicitly disarms it. A dropped request future runs no error
+/// path, so without this the fence stays infinite forever and every retry
+/// fails `claim()` with `Busy`. Drop bounds the exact rows this guard armed
+/// back to the ordinary reclaim quarantine -- never releases them -- and
+/// only while they are still the owner's token+generation.
+pub struct ArmedDnsFenceGuard {
+    pool: PgPool,
+    token: Uuid,
+    resources: Vec<ClaimedResource>,
+    runtime: tokio::runtime::Handle,
+    disarmed: bool,
+}
+
+impl ArmedDnsFenceGuard {
+    /// The caller has taken responsibility for these fences: released them,
+    /// or deliberately retained them for the reconciler. Do not bound.
+    pub fn disarm(mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for ArmedDnsFenceGuard {
+    fn drop(&mut self) {
+        if self.disarmed || self.resources.is_empty() {
+            return;
+        }
+        let pool = self.pool.clone();
+        let token = self.token;
+        let resources = std::mem::take(&mut self.resources);
+        // Captured when the guard was created (inside the request's runtime):
+        // Drop can run after the future's poll context is gone, and
+        // Handle::current() would panic there.
+        self.runtime.spawn(async move {
+            match bound_dns_fences_after_cancel(&pool, token, &resources).await {
+                Ok(bounded) if bounded > 0 => tracing::warn!(
+                    bounded,
+                    "cancelled app delete: bounded pre-armed DNS fences to the reclaim quarantine"
+                ),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(
+                    error = %error,
+                    error_code = "dns_fence_cancel_bound_failed",
+                    "cancelled app delete: could not bound pre-armed DNS fences; the reconciler must release them"
+                ),
+            }
+        });
+    }
+}
+
+/// Bound (never clear) the guard's fenced rows: a still-infinite row owned by
+/// this exact token+generation becomes claimable again after the ordinary
+/// quarantine, which is the same fail-closed outcome as an ordinary cancelled
+/// provider call.
+async fn bound_dns_fences_after_cancel(
+    pool: &PgPool,
+    token: Uuid,
+    resources: &[ClaimedResource],
+) -> Result<u64, MutationLeaseError> {
+    let mut tx = pool.begin().await?;
+    let mut bounded = 0_u64;
+    for resource in resources {
+        let result = sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET reclaim_after = clock_timestamp()
+                        + ($5::bigint * interval '1 second'),
+                    updated_at = clock_timestamp()
+              WHERE resource_scope = $1
+                AND resource_key = $2
+                AND owner_token = $3
+                AND generation = $4
+                AND reclaim_after = 'infinity'::timestamptz",
+        )
+        .bind(&resource.fence.scope)
+        .bind(&resource.fence.key)
+        .bind(token)
+        .bind(resource.generation)
+        .bind(RECLAIM_QUARANTINE_SECONDS)
+        .execute(&mut *tx)
+        .await?;
+        bounded += result.rows_affected();
+    }
+    tx.commit().await?;
+    Ok(bounded)
+}
+
 /// A provider-resource owner not tied to a live app row.  This is used by
 /// startup/periodic global reconciliation (for example an empty signed KBS
 /// deny-set after the last app was deleted) and contends with app mutations
@@ -851,6 +929,117 @@ pub async fn claim_resources(
         heartbeat_lost,
         _admission: admission,
     })
+}
+
+/// Minimum spacing between busy-claim WARN lines, process-wide. Waiters
+/// requeue every few seconds; one line per window is enough to name a holder.
+const BUSY_CLAIM_LOG_INTERVAL: Duration = Duration::from_secs(30);
+static BUSY_CLAIM_LOGGED_AT: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+/// One live or quarantined owner blocking a claim.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct BusyFenceHolder {
+    pub(crate) fence_scope: String,
+    pub(crate) fence_key: String,
+    pub(crate) operation_kind: Option<String>,
+    pub(crate) operation_id: Option<Uuid>,
+    pub(crate) generation: i64,
+    /// False once renewal stopped: the owner is gone (or lost its lease) and
+    /// only the reclaim quarantine still holds the row.
+    pub(crate) heartbeat_live: bool,
+    pub(crate) seconds_since_renewal: f64,
+    /// `None` for a fence retained until explicit reconciliation.
+    pub(crate) reclaimable_in_seconds: Option<f64>,
+}
+
+pub(crate) async fn busy_fence_holders(
+    pool: &PgPool,
+    app_id: Option<Uuid>,
+    resources: &[ResourceFence],
+) -> Result<Vec<BusyFenceHolder>, sqlx::Error> {
+    let scopes: Vec<&str> = resources.iter().map(|fence| fence.scope.as_str()).collect();
+    let keys: Vec<&str> = resources.iter().map(|fence| fence.key.as_str()).collect();
+    sqlx::query_as(
+        "SELECT resource_scope AS fence_scope,
+                resource_key AS fence_key,
+                operation_kind, operation_id, generation,
+                COALESCE(locked_until > clock_timestamp(), false) AS heartbeat_live,
+                EXTRACT(EPOCH FROM clock_timestamp() - updated_at)::float8
+                    AS seconds_since_renewal,
+                CASE WHEN reclaim_after = 'infinity'::timestamptz THEN NULL
+                     ELSE EXTRACT(EPOCH FROM reclaim_after - clock_timestamp())::float8
+                END AS reclaimable_in_seconds
+           FROM external_resource_mutation_leases
+          WHERE owner_token IS NOT NULL
+            AND reclaim_after > clock_timestamp()
+            AND (resource_scope, resource_key) IN (
+                SELECT * FROM UNNEST($1::text[], $2::text[])
+            )
+         UNION ALL
+         SELECT 'app' AS fence_scope,
+                app_id::text AS fence_key,
+                operation_kind, operation_id, generation,
+                COALESCE(locked_until > clock_timestamp(), false) AS heartbeat_live,
+                EXTRACT(EPOCH FROM clock_timestamp() - updated_at)::float8
+                    AS seconds_since_renewal,
+                CASE WHEN reclaim_after = 'infinity'::timestamptz THEN NULL
+                     ELSE EXTRACT(EPOCH FROM reclaim_after - clock_timestamp())::float8
+                END AS reclaimable_in_seconds
+           FROM app_mutation_leases
+          WHERE app_id = $3
+            AND owner_token IS NOT NULL
+            AND reclaim_after > clock_timestamp()",
+    )
+    .bind(scopes)
+    .bind(keys)
+    .bind(app_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Name the owners a `Busy` claim ran into, at WARN, at most once per
+/// [`BUSY_CLAIM_LOG_INTERVAL`]. Diagnostic only: a failed lookup is ignored
+/// and nothing here changes what the caller does with the `Busy` result.
+pub(crate) async fn warn_claim_busy(
+    pool: &PgPool,
+    waiter: &'static str,
+    waiting_operation_id: Uuid,
+    app_id: Option<Uuid>,
+    resources: &[ResourceFence],
+) {
+    let due = |logged_at: &Option<std::time::Instant>| {
+        logged_at.is_none_or(|at| at.elapsed() >= BUSY_CLAIM_LOG_INTERVAL)
+    };
+    if !BUSY_CLAIM_LOGGED_AT.lock().is_ok_and(|at| due(&at)) {
+        return;
+    }
+    let Ok(holders) = busy_fence_holders(pool, app_id, resources).await else {
+        return;
+    };
+    if holders.is_empty() {
+        return;
+    }
+    match BUSY_CLAIM_LOGGED_AT.lock() {
+        Ok(mut logged_at) if due(&logged_at) => *logged_at = Some(std::time::Instant::now()),
+        _ => return,
+    }
+    for holder in holders {
+        tracing::warn!(
+            waiter,
+            %waiting_operation_id,
+            fence_scope = %holder.fence_scope,
+            fence_key = %holder.fence_key,
+            holder_operation_kind = holder.operation_kind.as_deref().unwrap_or("unknown"),
+            holder_operation_id = ?holder.operation_id,
+            holder_generation = holder.generation,
+            holder_heartbeat_live = holder.heartbeat_live,
+            holder_seconds_since_renewal = holder.seconds_since_renewal,
+            reclaimable_in_seconds = ?holder.reclaimable_in_seconds,
+            error_code = "mutation_fence_busy",
+            "mutation claim is waiting on an owned fence; the waiter requeues until it is released or reclaimable"
+        );
+    }
 }
 
 /// Sweep snapshot of every `kubernetes_namespace` lease.
@@ -1306,6 +1495,255 @@ pub async fn reconcile_orphaned_deployment_apply_leases(
     Ok(resources.rows_affected())
 }
 
+/// The operation kind the custom-domain verify path claims; shared by the
+/// route, the reconciler, and tests so the literal cannot drift.
+pub(crate) const CUSTOM_DOMAIN_SET_OPERATION: &str = "custom_domain_set";
+
+/// Bound custom-domain namespace fences whose own renewal clock has
+/// lapsed. Selection is by the FENCE row's expired `locked_until`, not a
+/// join against the app lease: a later operation (deployment setup) can
+/// replace an expired app lease without claiming the namespace fence, and
+/// a join would then lose the orphan forever (Devin review on this PR).
+/// A fence whose owner lease is still live is excluded explicitly; the
+/// quarantine window runs from repair time (`GREATEST`), so a freshly
+/// orphaned fence gets the full ordinary quarantine rather than an
+/// already-past deadline.
+///
+/// A `custom_domain_set` verify that armed the infinite
+/// `kubernetes_namespace` fence (the pre-F-C code) and then lost its
+/// request — cancelled at the hosted proxy while the restarted pod sat
+/// locked in password mode — left the fence orphaned with no reclaim
+/// window: every later deploy, verify, or delete on that app answered
+/// `mutation_fence_busy` forever, because the deployment-apply repair loop
+/// joins on `operation_kind = 'deployment_apply'` and so never touched
+/// these rows. The domain-only reapply writes only generation-CAS'd,
+/// idempotent Kubernetes objects and never deletes the namespace, so
+/// elapsed lease expiry IS authority to re-bound the fence to the ordinary
+/// reclaim quarantine — the same reasoning the deployment loop applies to
+/// a crashed worker's pre-arm rows (the deliberately retained
+/// namespace-delete markers are labeled differently and stay infinite).
+///
+/// This is also the repair for apps wedged by the old behavior: once this
+/// ships, their expired fences are bounded on the next reconciler tick
+/// without manual database action.
+/// The non-delete `dns_hostname` operation kinds whose stranded fences
+/// [`reconcile_stranded_non_delete_dns_fences`] repairs: the app-create arm
+/// (`routes/apps.rs`), the deployment-setup arm, and the deployment-cleanup
+/// arm. Shared by the loop and its tests so the closed list cannot drift.
+/// `app_delete` is deliberately absent: a delete fence resolves only through
+/// #440's provider-level re-issue sweep (a late destructive DNS delete must
+/// never time-reclaim into a new owner's records). A future operation kind
+/// that arms a `dns_hostname` fence outside app delete must opt in here
+/// deliberately — and only if its provider call is an idempotent ensure
+/// like `ensure_dns_pair`, never a destructive delete.
+pub(crate) const DNS_HOSTNAME_RECLAIMABLE_OPERATION_KINDS: &[&str] =
+    &["app_create_dns", "deployment_setup", "deployment_cleanup"];
+
+/// Bound non-delete `dns_hostname` fences whose owner is gone (cap#442).
+///
+/// Three sites arm `dns_hostname` fences to `reclaim_after = 'infinity'`
+/// outside app delete: the create flow's pre-provider arm, the setup job's
+/// arm, and the cleanup job's arm. A dropped request or a dead worker
+/// leaves the row at infinity, and each site's deliberate fail-closed
+/// error path RETAINS to infinity too — while `claim()` only reclaims
+/// rows whose `reclaim_after` has elapsed, so an infinite row wedges the
+/// hostname (and the job's own retry loop) until manual database action.
+/// `#440`'s sweep covers only `app_delete` rows, and every other repair
+/// loop selects `kubernetes_namespace`.
+///
+/// This loop is the sibling of [`reconcile_orphaned_custom_domain_fences`]
+/// for those three kinds: it selects rows whose fence clock has lapsed and
+/// whose owner lease is not live (the same NOT EXISTS guard), and bounds
+/// `reclaim_after` to the ordinary reclaim quarantine — never clears the
+/// row: owner token, generation, and operation stay, so the next `claim()`
+/// takes over the generation CAS. The statement's own WHERE is the
+/// compare-and-swap: a row is selected once. The bound is authoritative
+/// because all three kinds only ever issue `ensure_dns_pair` — an
+/// idempotent, non-destructive ensure — so after the lease expiry plus
+/// the quarantine window no provider request of the dead owner is pending
+/// (the same margin the crate's quarantine gives a cancelled Kubernetes
+/// call and #440's cancel guard gives a cancelled delete).
+///
+/// Pure database work: it shares the `"orphan-lease-repair"` tick with the
+/// other two loops and never needs its own task.
+pub async fn reconcile_stranded_non_delete_dns_fences(
+    pool: &PgPool,
+) -> Result<u64, MutationLeaseError> {
+    let resources = sqlx::query(
+        "UPDATE external_resource_mutation_leases AS resource
+            SET reclaim_after = GREATEST(resource.locked_until, clock_timestamp())
+                    + ($1::bigint * interval '1 second'),
+                updated_at = clock_timestamp()
+          WHERE resource.resource_scope = 'dns_hostname'
+            AND resource.operation_kind = ANY($2::text[])
+            AND resource.reclaim_after = 'infinity'::timestamptz
+            AND resource.locked_until <= clock_timestamp()
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM app_mutation_leases AS app
+                 WHERE app.owner_token = resource.owner_token
+                   AND app.locked_until > clock_timestamp()
+            )",
+    )
+    .bind(RECLAIM_QUARANTINE_SECONDS)
+    .bind(DNS_HOSTNAME_RECLAIMABLE_OPERATION_KINDS.to_vec())
+    .execute(pool)
+    .await?;
+    Ok(resources.rows_affected())
+}
+
+pub async fn reconcile_orphaned_custom_domain_fences(
+    pool: &PgPool,
+) -> Result<u64, MutationLeaseError> {
+    let resources = sqlx::query(
+        "UPDATE external_resource_mutation_leases AS resource
+            SET reclaim_after = GREATEST(resource.locked_until, clock_timestamp())
+                    + ($1::bigint * interval '1 second'),
+                updated_at = clock_timestamp()
+          WHERE resource.resource_scope = 'kubernetes_namespace'
+            AND resource.operation_kind = $2
+            AND resource.reclaim_after = 'infinity'::timestamptz
+            AND resource.locked_until <= clock_timestamp()
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM app_mutation_leases AS app
+                 WHERE app.owner_token = resource.owner_token
+                   AND app.locked_until > clock_timestamp()
+            )",
+    )
+    .bind(RECLAIM_QUARANTINE_SECONDS)
+    .bind(CUSTOM_DOMAIN_SET_OPERATION)
+    .execute(pool)
+    .await?;
+    Ok(resources.rows_affected())
+}
+
+/// Periodic repair for stranded app-delete DNS fences (cap#438).
+///
+/// A delete request cancelled between the infinity pre-arm and the release
+/// leaves the app's `dns_hostname` fences owned with no reclaim deadline.
+/// Every later destroy then fails `claim()` with `Busy`, so no request can
+/// ever reach the release that would clear them. This sweep resolves the
+/// owning app by the fence's immutable `operation_id` (never by hostname: a
+/// replacement app can reuse the name after the original destroy finished)
+/// and re-issues the idempotent app-scoped DNS delete for an app that is
+/// still `deleting`, then CAS-releases the exact row. A vanished app row needs
+/// no provider work -- its records are unreachable and a same-name replacement
+/// is never touched. A live app is never touched either: its records are not
+/// ours to delete. The sweep re-issues only the app-scoped delete; provider
+/// records with no local `dns_records` row (a lost create response) are removed
+/// by the retried destroy's `delete_managed_dns_pair_by_hostname` call, which is
+/// also the only path that can complete the deletion this fence blocks. An
+/// app_delete fence is only selected once its owner's lease has expired; a live
+/// owner still renews `locked_until` and is left alone.
+pub async fn release_stranded_dns_delete_fences(
+    state: &AppState,
+) -> Result<u64, MutationLeaseError> {
+    let dns = state.dns.clone();
+    let db = state.db.clone();
+    let http_client = state.http_client.clone();
+    release_stranded_dns_delete_fences_with(&state.db, dns.is_some(), move |app_id| {
+        let db = db.clone();
+        let http_client = http_client.clone();
+        let dns = dns.clone();
+        async move {
+            crate::dns::delete_all_dns_records_for_app(&db, &http_client, dns.as_ref(), app_id)
+                .await
+        }
+    })
+    .await
+}
+
+async fn release_stranded_dns_delete_fences_with<F, Fut>(
+    pool: &PgPool,
+    dns_configured: bool,
+    delete_dns: F,
+) -> Result<u64, MutationLeaseError>
+where
+    F: Fn(Uuid) -> Fut,
+    Fut: Future<Output = Result<(), crate::dns::DnsError>>,
+{
+    if !dns_configured {
+        // The delete flow only arms this scope when DNS is configured. With
+        // no provider client there is no app-scoped delete to re-issue, so
+        // leave the fences for an operator rather than releasing a scope we
+        // cannot reconcile.
+        return Ok(0);
+    }
+    let stranded: Vec<(String, Uuid, i64, Uuid)> = sqlx::query_as(
+        "SELECT resource_key, owner_token, generation, operation_id
+           FROM external_resource_mutation_leases
+          WHERE resource_scope = 'dns_hostname'
+            AND reclaim_after = 'infinity'::timestamptz
+            AND owner_token IS NOT NULL
+            AND operation_kind = 'app_delete'
+            AND operation_id IS NOT NULL
+            AND locked_until <= clock_timestamp()
+          ORDER BY random()
+          LIMIT 20",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut released = 0_u64;
+    for (hostname, owner_token, generation, operation_id) in stranded {
+        // Resolve the app by the fence's immutable operation id, never by
+        // hostname: after the original destroy finished, a replacement app can
+        // claim the same name, and an app-scoped DNS delete against that
+        // replacement would remove records this fence never owned. A missing
+        // original row means the fence's owner is gone: release the fence
+        // without any provider work.
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status::text FROM apps WHERE id = $1")
+                .bind(operation_id)
+                .fetch_optional(pool)
+                .await?;
+        match status.as_deref() {
+            None => {}
+            Some("deleting") => {
+                if let Err(error) = delete_dns(operation_id).await {
+                    tracing::warn!(
+                        hostname = %hostname,
+                        error = %error,
+                        error_code = "stranded_dns_fence_delete_failed",
+                        "stranded DNS fence: app-scoped DNS delete failed; retaining the fence"
+                    );
+                    continue;
+                }
+            }
+            Some(_) => continue,
+        }
+        // Exactly-once CAS on the observed owner: a fence another request
+        // reclaimed first is not ours to touch.
+        let result = sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET owner_token = NULL,
+                    operation_kind = NULL,
+                    operation_id = NULL,
+                    locked_until = NULL,
+                    reclaim_after = NULL,
+                    updated_at = clock_timestamp()
+              WHERE resource_scope = 'dns_hostname'
+                AND resource_key = $1
+                AND owner_token = $2
+                AND generation = $3
+                AND reclaim_after = 'infinity'::timestamptz",
+        )
+        .bind(&hostname)
+        .bind(owner_token)
+        .bind(generation)
+        .execute(pool)
+        .await?;
+        if result.rows_affected() == 1 {
+            released += 1;
+            tracing::info!(
+                hostname = %hostname,
+                "released stranded dns_hostname delete fence after reconciliation"
+            );
+        }
+    }
+    Ok(released)
+}
+
 /// Release retained-namespace fences whose Kubernetes namespace has since
 /// been confirmed gone. A failed apply whose namespace delete was issued but
 /// not confirmed complete retains its `kubernetes_namespace` fence under
@@ -1316,12 +1754,8 @@ pub async fn reconcile_orphaned_deployment_apply_leases(
 /// name — redeploy or app delete — is rejected as `Busy` even after
 /// Kubernetes finishes the deletion.
 ///
-/// For each expired retained fence this pass can give a full
-/// reconciliation sequence (GET, pinned DELETE, confirmation),
-/// the Kubernetes API is asked whether the namespace still exists. Fences
-/// the deadline cannot cover keep their older `updated_at` cursor and are
-/// resumed at the head of the next pass (cap#240) — a pass does not ask
-/// about every expired fence. An observed 404 authorizes the release: the exact
+/// For every expired retained fence the Kubernetes API is asked whether the
+/// namespace still exists. An observed 404 authorizes the release: the exact
 /// owner/generation/marker row is cleared with a compare-and-swap that also
 /// requires the fence to still be expired, so a snapshot taken before the
 /// (potentially slow) GET cannot authorize the release. A GET error or a
@@ -1343,12 +1777,8 @@ pub async fn reconcile_orphaned_deployment_apply_leases(
 /// generation/expiry/no-remaining-resource guard the documented operator
 /// path uses, and only when a live app row still owns the namespace name,
 /// under that app's deployment-lane advisory lock (the same first lock
-/// `claim`/`finish` take). Multiple API replicas may run this concurrently.
-/// The release CAS makes a clear exactly-once. The probe-cursor stamp
-/// compare-and-swaps the `updated_at` that replica selected and parks the
-/// claim in the future for the batch budget, so two replicas that loaded
-/// the same snapshot do not both probe that prefix, and a replica that
-/// selects later does not re-probe an in-flight fence.
+/// `claim`/`finish` take). Multiple API replicas may run this concurrently —
+/// the CAS makes the release exactly-once and harmless to race.
 pub async fn release_retained_deployment_namespace_fences(
     pool: &PgPool,
     client: &kube::Client,
@@ -1360,177 +1790,31 @@ pub async fn release_retained_deployment_namespace_fences(
     release_retained_deployment_namespace_fences_with(pool, client.clone()).await
 }
 
-/// Expired retained namespace fences to probe this pass, oldest probe
-/// cursor first. `updated_at` is that cursor (cap#240): a pass stamps it
-/// only when it actually starts a probe, and restores the previous value
-/// if the stamp itself consumes the remaining sequence. The stamp claims the
-/// selected value with a compare-and-swap and parks it in the future for
-/// the batch budget, so a second replica holding this same snapshot skips
-/// that fence, and a replica that selects afterwards does not see it until
-/// the probe returns or the claim expires (cap#373 review). Fences that are
-/// not started stay older and are resumed next pass. A pass that still has
-/// a full reconciliation sequence when its first fence is polled starts
-/// that concurrent wave; scheduling delay may start fewer, so
-/// the bound is not `ceil(n / fair_page)`. `app_delete` fences are selected
-/// alongside the
-/// retained-apply marker (cap#336): the delete path arms the same infinite
-/// fence before its namespace DELETE and a provider error strands it
-/// identically.
+/// Expired retained namespace fences to probe this pass. `ORDER BY
+/// random()` ROTATES the candidate order between passes (Codex P2): with a
+/// bounded-concurrency batch under a shared deadline, a slow prefix
+/// returned in a stable order would starve every later fence of a real
+/// probe budget indefinitely (PostgreSQL is free to return the same slow
+/// rows first on every pass without an explicit order). `app_delete` fences
+/// are selected alongside the retained-apply marker (cap#336): the delete
+/// path arms the same infinite fence before its namespace DELETE and a
+/// provider error strands it identically.
 async fn select_expired_retained_namespace_fences(
     pool: &PgPool,
-) -> Result<
-    Vec<(
-        Uuid,
-        String,
-        Uuid,
-        i64,
-        String,
-        chrono::DateTime<chrono::Utc>,
-    )>,
-    MutationLeaseError,
-> {
-    Ok(sqlx::query_as(
+) -> Result<Vec<(Uuid, String, Uuid, i64, String)>, MutationLeaseError> {
+    Ok(sqlx::query_as::<_, (Uuid, String, Uuid, i64, String)>(
         "SELECT resource.owner_token, resource.resource_key, resource.operation_id, resource.generation,
-                resource.operation_kind, resource.updated_at
+                resource.operation_kind
            FROM external_resource_mutation_leases AS resource
           WHERE resource.resource_scope = 'kubernetes_namespace'
             AND resource.operation_kind IN ($1, 'app_delete')
             AND resource.reclaim_after = 'infinity'::timestamptz
             AND resource.locked_until <= clock_timestamp()
-            AND resource.updated_at <= clock_timestamp()
-          ORDER BY resource.updated_at ASC, resource.resource_key ASC",
+          ORDER BY random()",
     )
     .bind(RETAINED_DEPLOYMENT_NAMESPACE_OPERATION)
     .fetch_all(pool)
     .await?)
-}
-
-/// Move a fence we are about to probe behind fences this pass will not
-/// start, and hide it from other replicas until the claim expires.
-/// Returns the stamped `updated_at` so a stamp that consumes the
-/// reconciliation sequence can be undone, and so the caller can drop the
-/// claim when the probe returns. The compare-and-swap stays on the expired retained row
-/// and on the `updated_at` this replica selected, so a release, a renew,
-/// or another replica that already claimed this cursor is left alone and
-/// the caller skips the probe. The new cursor is in the future by
-/// `claim_secs` (the batch budget). Selection ignores a future cursor, so
-/// a replica that loads its snapshot after this stamp does not re-probe
-/// the fence while the claim is in flight (cap#373 review). `locked_until`
-/// is not touched: the settle margin that bounds a foreign namespace reads it.
-#[allow(clippy::too_many_arguments)]
-async fn stamp_retained_fence_probe(
-    pool: &PgPool,
-    namespace: &str,
-    owner_token: Uuid,
-    generation: i64,
-    operation_id: Uuid,
-    operation_kind: &str,
-    previous_updated_at: chrono::DateTime<chrono::Utc>,
-    claim_secs: i64,
-) -> Result<Option<chrono::DateTime<chrono::Utc>>, MutationLeaseError> {
-    Ok(sqlx::query_scalar(
-        "UPDATE external_resource_mutation_leases
-            SET updated_at = clock_timestamp()
-                    + ($7::bigint * interval '1 second')
-          WHERE resource_scope = 'kubernetes_namespace'
-            AND resource_key = $1
-            AND owner_token = $2
-            AND generation = $3
-            AND operation_id = $4
-            AND operation_kind = $5
-            AND reclaim_after = 'infinity'::timestamptz
-            AND locked_until <= clock_timestamp()
-            AND updated_at = $6
-            AND updated_at <= clock_timestamp()
-        RETURNING updated_at",
-    )
-    .bind(namespace)
-    .bind(owner_token)
-    .bind(generation)
-    .bind(operation_id)
-    .bind(operation_kind)
-    .bind(previous_updated_at)
-    .bind(claim_secs)
-    .fetch_optional(pool)
-    .await?)
-}
-
-/// Put a probe cursor back where the select found it. Only the value this
-/// pass just stamped is restored, so a concurrent writer that moved the
-/// cursor further is left alone. A zero-row update means the fence was
-/// released or renewed; there is nothing to probe.
-#[allow(clippy::too_many_arguments)]
-async fn restore_retained_fence_probe_cursor(
-    pool: &PgPool,
-    namespace: &str,
-    owner_token: Uuid,
-    generation: i64,
-    operation_id: Uuid,
-    operation_kind: &str,
-    previous_updated_at: chrono::DateTime<chrono::Utc>,
-    stamped_updated_at: chrono::DateTime<chrono::Utc>,
-) -> Result<(), MutationLeaseError> {
-    sqlx::query(
-        "UPDATE external_resource_mutation_leases
-            SET updated_at = $7
-          WHERE resource_scope = 'kubernetes_namespace'
-            AND resource_key = $1
-            AND owner_token = $2
-            AND generation = $3
-            AND operation_id = $4
-            AND operation_kind = $5
-            AND reclaim_after = 'infinity'::timestamptz
-            AND locked_until <= clock_timestamp()
-            AND updated_at = $6",
-    )
-    .bind(namespace)
-    .bind(owner_token)
-    .bind(generation)
-    .bind(operation_id)
-    .bind(operation_kind)
-    .bind(stamped_updated_at)
-    .bind(previous_updated_at)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// Drop an in-flight probe claim so the fence is selectable again and
-/// sorts behind fences this pass did not start. Only the future cursor
-/// this pass stamped is moved, so a peer that claimed the row after the
-/// claim expired is left alone. A zero-row update means the fence was
-/// released; the release already wrote its own `updated_at`.
-#[allow(clippy::too_many_arguments)]
-async fn clear_retained_fence_probe_claim(
-    pool: &PgPool,
-    namespace: &str,
-    owner_token: Uuid,
-    generation: i64,
-    operation_id: Uuid,
-    operation_kind: &str,
-    stamped_updated_at: chrono::DateTime<chrono::Utc>,
-) -> Result<(), MutationLeaseError> {
-    sqlx::query(
-        "UPDATE external_resource_mutation_leases
-            SET updated_at = clock_timestamp()
-          WHERE resource_scope = 'kubernetes_namespace'
-            AND resource_key = $1
-            AND owner_token = $2
-            AND generation = $3
-            AND operation_id = $4
-            AND operation_kind = $5
-            AND reclaim_after = 'infinity'::timestamptz
-            AND updated_at = $6",
-    )
-    .bind(namespace)
-    .bind(owner_token)
-    .bind(generation)
-    .bind(operation_id)
-    .bind(operation_kind)
-    .bind(stamped_updated_at)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// Retry the UID+resourceVersion-pinned namespace DELETE for a retained
@@ -1547,10 +1831,10 @@ async fn retry_retained_namespace_delete(
     namespace: &str,
     uid: String,
     resource_version: String,
-    window: ProbeWindow,
+    batch_deadline: tokio::time::Instant,
 ) -> bool {
     match tokio::time::timeout_at(
-        window.follow_up_deadline(),
+        batch_deadline.min(tokio::time::Instant::now() + RETAINED_NAMESPACE_PROBE_TIMEOUT),
         api.delete(
             namespace,
             &kube::api::DeleteParams {
@@ -1585,12 +1869,15 @@ async fn retry_retained_namespace_delete(
             return false;
         }
     }
-    // The delete was accepted. Confirm absence on a fresh probe window,
-    // not whatever the DELETE left of its own — a slow accept must not
-    // starve the 404 check. A still-live object (Terminating under
-    // finalizers) retains the fence and converges via the
-    // deletionTimestamp path on the next cycle.
-    match tokio::time::timeout_at(window.follow_up_deadline(), api.get_opt(namespace)).await {
+    // The delete was accepted. Confirm absence within the probe budget;
+    // a still-live object (Terminating under finalizers) retains the fence
+    // and converges via the deletionTimestamp path on the next cycle.
+    match tokio::time::timeout_at(
+        batch_deadline.min(tokio::time::Instant::now() + RETAINED_NAMESPACE_PROBE_TIMEOUT),
+        api.get_opt(namespace),
+    )
+    .await
+    {
         Ok(Ok(None)) => true,
         Ok(Ok(Some(_))) => {
             tracing::info!(
@@ -1623,169 +1910,43 @@ async fn release_retained_deployment_namespace_fences_with(
     pool: &PgPool,
     client: kube::Client,
 ) -> Result<u64, MutationLeaseError> {
-    release_retained_deployment_namespace_fences_budgeted(
-        pool,
-        client,
-        RETAINED_FENCE_BATCH_DEADLINE,
-        RETAINED_NAMESPACE_PROBE_TIMEOUT,
-        RETAINED_FENCE_RECONCILE_CONCURRENCY,
-    )
-    .await
-}
-
-/// Same as [`release_retained_deployment_namespace_fences_with`] with an
-/// injectable budget so tests can exhaust a slow-probe pass in milliseconds.
-/// Production callers pass the module constants.
-async fn release_retained_deployment_namespace_fences_budgeted(
-    pool: &PgPool,
-    client: kube::Client,
-    batch_budget: Duration,
-    probe_timeout: Duration,
-    concurrency: usize,
-) -> Result<u64, MutationLeaseError> {
     let retained = select_expired_retained_namespace_fences(pool).await?;
     if retained.is_empty() {
         return Ok(0);
     }
     let api: kube::Api<k8s_openapi::api::core::v1::Namespace> = kube::Api::all(client);
-    // Codex P2 bounded the pass so one slow namespace could not delay every
-    // later fence. cap#240: that shared deadline itself starved later fences
-    // when a slow prefix burned it. Start a probe only while a full
-    // reconciliation sequence remains, and stamp `updated_at` so the next
-    // pass resumes at the fences this pass did not start. Fast probes still
-    // drain the whole set in one pass — there is no hard page cap.
-    let window = ProbeWindow {
-        batch_deadline: tokio::time::Instant::now() + batch_budget,
-        probe_timeout,
-        captured_deadline: None,
-    };
-    // A claim lasts the batch budget, measured from the stamp on the
-    // Postgres clock. Selection ignores that future cursor. Kubernetes
-    // calls are capped by the batch deadline, but the release transaction
-    // can still be waiting on the deployment-lane lock after the claim
-    // expires; a peer may then start a duplicate probe. The release
-    // compare-and-swap still makes the clear exactly-once. The claim is
-    // cleared when the probe returns; a crash leaves it until this
-    // interval elapses. `locked_until` is not the claim.
-    let claim_secs = i64::try_from(batch_budget.as_secs()).unwrap_or(i64::MAX);
+    // Codex P2: bound the whole batch. A sequential loop let one slow
+    // namespace (probe + retry DELETE + confirmation, each up to 30 s)
+    // delay the release of every later fence — an unrelated app whose
+    // namespace is already absent stayed Busy behind entries it does not
+    // care about. Every request is capped by the remaining batch deadline
+    // and entries are reconciled with bounded concurrency; anything the
+    // deadline cannot absorb is simply retained and revisited next pass
+    // (the loop is periodic), never dropped.
+    let batch_deadline = tokio::time::Instant::now() + RETAINED_FENCE_BATCH_DEADLINE;
     let results = {
         use futures::StreamExt as _;
         futures::stream::iter(retained)
             .map(
-                |(
-                    owner_token,
-                    namespace,
-                    operation_id,
-                    generation,
-                    operation_kind,
-                    previous_updated_at,
-                )| {
+                |(owner_token, namespace, operation_id, generation, operation_kind)| {
                     let api = api.clone();
                     let pool = pool.clone();
                     async move {
-                        // cap#240 / cap#373: do not start a probe the shared
-                        // deadline cannot give a full reconciliation sequence
-                        // (GET, pinned DELETE, confirmation). Leaving
-                        // `updated_at` untouched is what puts this fence ahead
-                        // of the ones we do start, on the next pass. One
-                        // remaining probe window is not that sequence: the
-                        // GET would consume it and the DELETE would see an
-                        // expired follow-up deadline, then the cursor clear
-                        // would rotate a fence that never completed.
-                        if !window.has_sequence_budget() {
-                            tracing::debug!(
-                                namespace = %namespace,
-                                "retained-namespace fence deferred; batch deadline cannot cover the reconciliation sequence"
-                            );
-                            return Ok(false);
-                        }
-                        // Claim the cursor this replica selected. The stamp
-                        // is in the future, so a peer that selects after it
-                        // does not see this fence. A peer that already
-                        // loaded the same snapshot loses the CAS and skips;
-                        // the stream then pulls a later fence.
-                        let Some(stamped_updated_at) = stamp_retained_fence_probe(
-                            &pool,
-                            &namespace,
-                            owner_token,
-                            generation,
-                            operation_id,
-                            &operation_kind,
-                            previous_updated_at,
-                            claim_secs,
-                        )
-                        .await?
-                        else {
-                            return Ok(false);
-                        };
-                        // The stamp is an await. If it consumed the sequence
-                        // budget, put the cursor back and do not call
-                        // reconcile — an expired timeout_at is not a probe,
-                        // and a moved cursor would send this fence to the
-                        // back of the queue.
-                        if !window.has_sequence_budget() {
-                            restore_retained_fence_probe_cursor(
-                                &pool,
-                                &namespace,
-                                owner_token,
-                                generation,
-                                operation_id,
-                                &operation_kind,
-                                previous_updated_at,
-                                stamped_updated_at,
-                            )
-                            .await?;
-                            tracing::debug!(
-                                namespace = %namespace,
-                                "retained-namespace fence probe cursor restored; stamp consumed the reconciliation sequence"
-                            );
-                            return Ok(false);
-                        }
-                        // No await between this capture and the first GET.
-                        // Follow-ups do not reuse it; see follow_up_deadline.
-                        let window = ProbeWindow {
-                            captured_deadline: Some(
-                                tokio::time::Instant::now() + window.probe_timeout,
-                            ),
-                            ..window
-                        };
-                        let outcome = reconcile_one_retained_namespace(
+                        reconcile_one_retained_namespace(
                             &pool,
                             &api,
                             owner_token,
-                            namespace.clone(),
+                            namespace,
                             operation_id,
                             generation,
                             &operation_kind,
-                            window,
-                        )
-                        .await;
-                        // Drop the in-flight claim so a retained fence is
-                        // eligible next pass, behind fences this pass did
-                        // not start. A release already cleared the owner
-                        // and matches zero rows.
-                        if let Err(error) = clear_retained_fence_probe_claim(
-                            &pool,
-                            &namespace,
-                            owner_token,
-                            generation,
-                            operation_id,
-                            &operation_kind,
-                            stamped_updated_at,
+                            batch_deadline,
                         )
                         .await
-                        {
-                            tracing::warn!(
-                                namespace = %namespace,
-                                error = %error,
-                                "retained-namespace fence probe claim could not be cleared; cursor stays hidden until it expires"
-                            );
-                        }
-                        outcome
                     }
                 },
             )
-            .buffer_unordered(concurrency.max(1))
+            .buffer_unordered(RETAINED_FENCE_RECONCILE_CONCURRENCY)
             .collect::<Vec<_>>()
             .await
     };
@@ -1831,7 +1992,7 @@ async fn bound_stranded_foreign_namespace_fence(
     namespace: &str,
     operation_id: Uuid,
     generation: i64,
-    window: ProbeWindow,
+    batch_deadline: tokio::time::Instant,
 ) -> Result<bool, MutationLeaseError> {
     let mut tx = pool.begin().await?;
     let lane_app: Option<Uuid> = sqlx::query_scalar(
@@ -1885,7 +2046,7 @@ async fn bound_stranded_foreign_namespace_fence(
     // retained and the deleting/absence arms converge on their own safe
     // resolutions. GET errors and timeouts roll back too (fail closed).
     let still_live_and_not_deleting = match tokio::time::timeout_at(
-        window.follow_up_deadline(),
+        batch_deadline.min(tokio::time::Instant::now() + RETAINED_NAMESPACE_PROBE_TIMEOUT),
         api.get_opt(namespace),
     )
     .await
@@ -1954,14 +2115,8 @@ async fn retained_marker_namespace_provenance(
 /// kind — [`RETAINED_DEPLOYMENT_NAMESPACE_OPERATION`] or `app_delete`; only
 /// the retained marker authorizes the live-namespace retry/bounding arms
 /// below, while an `app_delete` fence releases on the observed 404 alone
-/// (cap#336). `window` caps every Kubernetes request in this entry. The
-/// captured deadline applies only to the initial GET. The pinned DELETE,
-/// the absence confirmation, and the foreign-namespace re-check each take
-/// a fresh probe window still capped by the batch deadline, so a slow GET
-/// cannot starve the call that clears the fence (cap#373 review).
-/// Admission reserves that full sequence before the first GET, so the
-/// cap is not already expired when the DELETE starts. A follow-up whose
-/// batch deadline has already passed fails closed.
+/// (cap#336). `batch_deadline` caps every Kubernetes request so one entry
+/// cannot stretch the caller's batch budget.
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_one_retained_namespace(
     pool: &PgPool,
@@ -1971,15 +2126,18 @@ async fn reconcile_one_retained_namespace(
     operation_id: Uuid,
     generation: i64,
     operation_kind: &str,
-    window: ProbeWindow,
+    batch_deadline: tokio::time::Instant,
 ) -> Result<bool, MutationLeaseError> {
     {
         // Bound each individual probe so one stalled Kubernetes GET cannot
         // block this reconciliation beyond the batch budget. A timed-out
         // probe is treated exactly like a GET error: retain the fence and
         // revisit next cycle.
-        let live = match tokio::time::timeout_at(window.request_deadline(), api.get_opt(&namespace))
-            .await
+        let live = match tokio::time::timeout_at(
+            batch_deadline.min(tokio::time::Instant::now() + RETAINED_NAMESPACE_PROBE_TIMEOUT),
+            api.get_opt(&namespace),
+        )
+        .await
         {
             Ok(Ok(live)) => live,
             Ok(Err(error)) => {
@@ -2093,7 +2251,7 @@ async fn reconcile_one_retained_namespace(
                         &namespace,
                         operation_id,
                         generation,
-                        window,
+                        batch_deadline,
                     )
                     .await;
                 }
@@ -2135,7 +2293,7 @@ async fn reconcile_one_retained_namespace(
                             &namespace,
                             uid,
                             resource_version,
-                            window,
+                            batch_deadline,
                         )
                         .await
                         {
@@ -2168,7 +2326,7 @@ async fn reconcile_one_retained_namespace(
                             &namespace,
                             operation_id,
                             generation,
-                            window,
+                            batch_deadline,
                         )
                         .await;
                     }
@@ -2613,6 +2771,85 @@ pub(crate) mod tests {
         pool
     }
 
+    /// These tests share one database, while the fence reconcilers scan
+    /// whole tables and return how many fences they released or bounded —
+    /// including rows left behind by other tests or earlier runs on an
+    /// accumulated database (CI never sees that: every job runs against a
+    /// fresh postgres service). The count assertions in this module are
+    /// therefore scoped to each test's own fixture keys, which keeps the
+    /// same semantics on any database state and stays correct under the
+    /// default parallel test runner: a delete-first cleanup would instead
+    /// race concurrent tests' fixtures, and the reconcilers' global return
+    /// counts can never be deterministic once the table carries foreign
+    /// rows. Release sets `owner_token` to NULL; bounding keeps the row
+    /// owned but gives `reclaim_after` a finite deadline.
+    async fn owned_fence_count(pool: &PgPool, resource_scope: &str, keys: &[&str]) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_resource_mutation_leases
+              WHERE resource_scope = $1 AND resource_key = ANY($2)
+                AND owner_token IS NOT NULL",
+        )
+        .bind(resource_scope)
+        .bind(keys)
+        .fetch_one(pool)
+        .await
+        .expect("count this test's still-owned fences")
+    }
+
+    async fn released_fence_count(pool: &PgPool, resource_scope: &str, keys: &[&str]) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_resource_mutation_leases
+              WHERE resource_scope = $1 AND resource_key = ANY($2)
+                AND owner_token IS NULL",
+        )
+        .bind(resource_scope)
+        .bind(keys)
+        .fetch_one(pool)
+        .await
+        .expect("count this test's released fences")
+    }
+
+    async fn bounded_fence_count(pool: &PgPool, resource_scope: &str, keys: &[&str]) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_resource_mutation_leases
+              WHERE resource_scope = $1 AND resource_key = ANY($2)
+                AND reclaim_after IS NOT NULL
+                AND reclaim_after <> 'infinity'::timestamptz",
+        )
+        .bind(resource_scope)
+        .bind(keys)
+        .fetch_one(pool)
+        .await
+        .expect("count this test's bounded fences")
+    }
+
+    async fn infinite_owned_fence_count(pool: &PgPool, resource_scope: &str, keys: &[&str]) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_resource_mutation_leases
+              WHERE resource_scope = $1 AND resource_key = ANY($2)
+                AND owner_token IS NOT NULL
+                AND reclaim_after = 'infinity'::timestamptz",
+        )
+        .bind(resource_scope)
+        .bind(keys)
+        .fetch_one(pool)
+        .await
+        .expect("count this test's still-unbounded fences")
+    }
+
+    async fn bounded_fence_count_for_owner(pool: &PgPool, owner_token: Uuid) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_resource_mutation_leases
+              WHERE owner_token = $1
+                AND reclaim_after IS NOT NULL
+                AND reclaim_after <> 'infinity'::timestamptz",
+        )
+        .bind(owner_token)
+        .fetch_one(pool)
+        .await
+        .expect("count this owner's bounded fences")
+    }
+
     async fn insert_app(pool: &PgPool, hostname: &str) -> (Uuid, Uuid) {
         let org_id = Uuid::new_v4();
         let app_id = Uuid::new_v4();
@@ -2657,6 +2894,324 @@ pub(crate) mod tests {
         state.side_effect_admission = crate::state::side_effect_admission_for_pool(&pool);
         state.db = pool;
         state
+    }
+
+    async fn dns_fence_is_infinite(pool: &PgPool, hostname: &str) -> bool {
+        sqlx::query_scalar(
+            "SELECT reclaim_after = 'infinity'::timestamptz
+               FROM external_resource_mutation_leases
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(hostname)
+        .fetch_one(pool)
+        .await
+        .expect("dns fence row")
+    }
+
+    async fn dns_fence_owner(pool: &PgPool, hostname: &str) -> Option<Uuid> {
+        sqlx::query_scalar(
+            "SELECT owner_token
+               FROM external_resource_mutation_leases
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(hostname)
+        .fetch_one(pool)
+        .await
+        .expect("dns fence row")
+    }
+
+    /// Stage what a cancelled-or-crashed app delete leaves behind (cap#438):
+    /// a `dns_hostname` fence armed to `reclaim_after='infinity'` under
+    /// `operation_kind='app_delete'` with every renewable deadline elapsed.
+    /// Goes through the production `claim` + arm path (the same call shape as
+    /// `delete_app_before`) and asserts the arm recorded the owning app id --
+    /// the reconciler resolves by it.
+    async fn poison_app_delete_dns_fence(pool: &PgPool, hostname: &str, app_id: Uuid) -> Uuid {
+        let state = state_with_pool(pool.clone());
+        let delete = claim(
+            &state,
+            app_id,
+            "app_delete",
+            app_id,
+            true,
+            vec![ResourceFence::dns(hostname)],
+        )
+        .await
+        .expect("claim app delete dns fence");
+        let owner_token = delete.token;
+        delete
+            .arm_resource_scope_until_reconciled("dns_hostname")
+            .await
+            .expect("arm app delete dns fence");
+        drop(delete);
+        let stored: Uuid = sqlx::query_scalar(
+            "SELECT operation_id
+               FROM external_resource_mutation_leases
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(hostname)
+        .fetch_one(pool)
+        .await
+        .expect("dns fence operation id");
+        assert_eq!(
+            stored, app_id,
+            "an app_delete claim must record the owning app id as operation_id"
+        );
+        sqlx::query(
+            "UPDATE app_mutation_leases
+                SET locked_until = clock_timestamp() - interval '5 minutes'
+              WHERE app_id = $1",
+        )
+        .bind(app_id)
+        .execute(pool)
+        .await
+        .expect("expire app-delete owner deadline");
+        sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET locked_until = clock_timestamp() - interval '5 minutes'
+              WHERE owner_token = $1",
+        )
+        .bind(owner_token)
+        .execute(pool)
+        .await
+        .expect("expire dns fence owner deadline");
+        owner_token
+    }
+
+    #[tokio::test]
+    async fn cancelled_dns_arm_guard_bounds_the_infinity_fence() {
+        let pool = database_test_pool(2).await;
+        let hostname = format!("cancel-guard-{}.example.test", Uuid::new_v4().simple());
+        let (_, app_id) = insert_app(&pool, &hostname).await;
+        let state = Arc::new(state_with_pool(pool.clone()));
+        let lease = claim(
+            &state,
+            app_id,
+            "app_delete",
+            Uuid::new_v4(),
+            true,
+            vec![ResourceFence::dns(&hostname)],
+        )
+        .await
+        .expect("claim delete lane");
+        let guard = lease
+            .arm_dns_scope_cancel_safe("dns_hostname")
+            .await
+            .expect("arm dns fences");
+        assert!(
+            dns_fence_is_infinite(&pool, &hostname).await,
+            "the pre-arm must stay infinite while the provider call is in flight"
+        );
+        // Dropping the guard is the cancellation path: no error return runs.
+        drop(guard);
+        let mut bounded = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if !dns_fence_is_infinite(&pool, &hostname).await {
+                bounded = true;
+                break;
+            }
+        }
+        assert!(
+            bounded,
+            "a dropped delete future must bound its pre-armed DNS fences"
+        );
+    }
+
+    #[tokio::test]
+    async fn disarmed_dns_arm_guard_keeps_the_infinity_fence() {
+        let pool = database_test_pool(2).await;
+        let hostname = format!("disarm-guard-{}.example.test", Uuid::new_v4().simple());
+        let (_, app_id) = insert_app(&pool, &hostname).await;
+        let state = Arc::new(state_with_pool(pool.clone()));
+        let lease = claim(
+            &state,
+            app_id,
+            "app_delete",
+            Uuid::new_v4(),
+            true,
+            vec![ResourceFence::dns(&hostname)],
+        )
+        .await
+        .expect("claim delete lane");
+        let guard = lease
+            .arm_dns_scope_cancel_safe("dns_hostname")
+            .await
+            .expect("arm dns fences");
+        guard.disarm();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            dns_fence_is_infinite(&pool, &hostname).await,
+            "an explicit retain keeps the fence infinite for the reconciler"
+        );
+        sqlx::query(
+            "DELETE FROM external_resource_mutation_leases
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(&hostname)
+        .execute(&pool)
+        .await
+        .expect("clean the retained dns fence");
+    }
+
+    #[tokio::test]
+    async fn stranded_dns_fence_reconciler_releases_deleting_app_after_dns_delete() {
+        let pool = database_test_pool(2).await;
+        let (_, app_id) = insert_app(&pool, "stranded-deleting.example.test").await;
+        sqlx::query("UPDATE apps SET status = 'deleting' WHERE id = $1")
+            .bind(app_id)
+            .execute(&pool)
+            .await
+            .expect("mark app deleting");
+        poison_app_delete_dns_fence(&pool, "stranded-deleting.example.test", app_id).await;
+        let deleted = Arc::new(Mutex::new(Vec::<Uuid>::new()));
+        let sink = deleted.clone();
+        let released = release_stranded_dns_delete_fences_with(&pool, true, move |app_id| {
+            let sink = sink.clone();
+            async move {
+                sink.lock().await.push(app_id);
+                Ok(())
+            }
+        })
+        .await
+        .expect("reconcile stranded fences");
+        assert!(released >= 1);
+        assert!(
+            deleted.lock().await.contains(&app_id),
+            "the fence's own app is the one passed to the DNS delete"
+        );
+        assert_eq!(
+            dns_fence_owner(&pool, "stranded-deleting.example.test").await,
+            None,
+            "the exact fence must be released after the app-scoped DNS delete succeeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn stranded_dns_fence_reconciler_never_deletes_a_replacement_apps_records() {
+        let pool = database_test_pool(2).await;
+        let hostname = format!(
+            "stranded-replacement-{}.example.test",
+            Uuid::new_v4().simple()
+        );
+        // The original owner of the stale fence is gone; a replacement app now
+        // owns the hostname and is itself deleting. Resolving by hostname would
+        // pass the replacement to the app-scoped DNS delete and remove records
+        // the old fence never owned.
+        let (_, original_id) = insert_app(&pool, &hostname).await;
+        poison_app_delete_dns_fence(&pool, &hostname, original_id).await;
+        sqlx::query("DELETE FROM apps WHERE id = $1")
+            .bind(original_id)
+            .execute(&pool)
+            .await
+            .expect("remove the original app row");
+        let (_, replacement_id) = insert_app(&pool, &hostname).await;
+        sqlx::query("UPDATE apps SET status = 'deleting' WHERE id = $1")
+            .bind(replacement_id)
+            .execute(&pool)
+            .await
+            .expect("mark replacement deleting");
+        let deleted = Arc::new(Mutex::new(Vec::<Uuid>::new()));
+        let sink = deleted.clone();
+        release_stranded_dns_delete_fences_with(&pool, true, move |app_id| {
+            let sink = sink.clone();
+            async move {
+                sink.lock().await.push(app_id);
+                Ok(())
+            }
+        })
+        .await
+        .expect("reconcile stranded fences");
+        assert!(
+            !deleted.lock().await.contains(&replacement_id),
+            "a replacement app reusing the hostname must never be passed to the DNS delete"
+        );
+        assert_eq!(
+            dns_fence_owner(&pool, &hostname).await,
+            None,
+            "the stale fence of the vanished original app is released without provider work"
+        );
+    }
+
+    #[tokio::test]
+    async fn stranded_dns_fence_reconciler_releases_vanished_app() {
+        let pool = database_test_pool(2).await;
+        let hostname = "stranded-vanished.example.test";
+        let (_, vanished_id) = insert_app(&pool, hostname).await;
+        poison_app_delete_dns_fence(&pool, hostname, vanished_id).await;
+        sqlx::query("DELETE FROM apps WHERE id = $1")
+            .bind(vanished_id)
+            .execute(&pool)
+            .await
+            .expect("remove the vanished app row");
+        release_stranded_dns_delete_fences_with(&pool, true, |_| async { Ok(()) })
+            .await
+            .expect("reconcile stranded fences");
+        assert_eq!(
+            dns_fence_owner(&pool, hostname).await,
+            None,
+            "no app row means no live owner of the hostname"
+        );
+    }
+
+    #[tokio::test]
+    async fn stranded_dns_fence_reconciler_never_touches_live_app() {
+        let pool = database_test_pool(2).await;
+        // Unique per run: the live-app path intentionally leaves its infinity
+        // fence behind, so a fixed hostname would make a second run against the
+        // same database fail claim() with Busy.
+        let hostname = format!("stranded-live-{}.example.test", Uuid::new_v4().simple());
+        let (_, app_id) = insert_app(&pool, &hostname).await;
+        let owner = poison_app_delete_dns_fence(&pool, &hostname, app_id).await;
+        release_stranded_dns_delete_fences_with(&pool, true, |_| async { Ok(()) })
+            .await
+            .expect("reconcile stranded fences");
+        assert_eq!(
+            dns_fence_owner(&pool, &hostname).await,
+            Some(owner),
+            "a live app's DNS records are not ours to delete"
+        );
+        sqlx::query(
+            "DELETE FROM external_resource_mutation_leases
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(&hostname)
+        .execute(&pool)
+        .await
+        .expect("clean the retained dns fence");
+    }
+
+    #[tokio::test]
+    async fn stranded_dns_fence_reconciler_retains_on_dns_delete_error() {
+        let pool = database_test_pool(2).await;
+        // Unique per run: the retain path leaves its infinity fence behind by
+        // design, so a fixed hostname would make a second run fail claim().
+        let hostname = format!("stranded-error-{}.example.test", Uuid::new_v4().simple());
+        let (_, app_id) = insert_app(&pool, &hostname).await;
+        sqlx::query("UPDATE apps SET status = 'deleting' WHERE id = $1")
+            .bind(app_id)
+            .execute(&pool)
+            .await
+            .expect("mark app deleting");
+        let owner = poison_app_delete_dns_fence(&pool, &hostname, app_id).await;
+        release_stranded_dns_delete_fences_with(&pool, true, |_| async {
+            Err(crate::dns::DnsError::NotConfigured)
+        })
+        .await
+        .expect("reconcile stranded fences");
+        assert_eq!(
+            dns_fence_owner(&pool, &hostname).await,
+            Some(owner),
+            "a failed provider delete must keep the fence for the next pass"
+        );
+        sqlx::query(
+            "DELETE FROM external_resource_mutation_leases
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(&hostname)
+        .execute(&pool)
+        .await
+        .expect("clean the retained dns fence");
     }
 
     #[tokio::test]
@@ -3963,19 +4518,37 @@ pub(crate) mod tests {
         // Error, live, and Terminating namespaces all retain the fences.
         for observe in [MOCK_NS_ERROR, MOCK_NS_LIVE, MOCK_NS_TERMINATING] {
             mode.store(observe, std::sync::atomic::Ordering::SeqCst);
-            let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+            release_retained_deployment_namespace_fences_with(&pool, client.clone())
                 .await
                 .expect("reconcile app-delete fences against unobservable/live namespace");
-            assert_eq!(released, 0, "app_delete fences must retain on live/error");
+            assert_eq!(
+                owned_fence_count(
+                    &pool,
+                    "kubernetes_namespace",
+                    &[&namespace_one, &namespace_two]
+                )
+                .await,
+                2,
+                "app_delete fences must retain on live/error"
+            );
         }
 
         // Observed absence releases both expired fences; the sibling dns
         // fence keeps the second app row owned.
         mode.store(MOCK_NS_ABSENT, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile app-delete fences after namespace deletion");
-        assert_eq!(released, 2, "both expired app_delete fences must release");
+        assert_eq!(
+            released_fence_count(
+                &pool,
+                "kubernetes_namespace",
+                &[&namespace_one, &namespace_two]
+            )
+            .await,
+            2,
+            "both expired app_delete fences must release"
+        );
         for (app, namespace, expect_owner) in [
             (app_one, &namespace_one, false),
             (app_two, &namespace_two, true),
@@ -4082,10 +4655,19 @@ pub(crate) mod tests {
         let client = mock_kube_client(&server_url);
 
         mode.store(MOCK_NS_ABSENT, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client)
+        release_retained_deployment_namespace_fences_with(&pool, client)
             .await
             .expect("reconcile app-delete fences during generation race");
-        assert_eq!(released, 0, "the raced and unexpired fences must stay");
+        assert_eq!(
+            owned_fence_count(
+                &pool,
+                "kubernetes_namespace",
+                &[&namespace_race, &namespace_live]
+            )
+            .await,
+            2,
+            "the raced and unexpired fences must stay"
+        );
         let raced_retained: bool = sqlx::query_scalar(
             "SELECT reclaim_after = 'infinity'::timestamptz
                FROM external_resource_mutation_leases
@@ -4271,11 +4853,7 @@ pub(crate) mod tests {
                 operation_id,
                 generation,
                 RETAINED_DEPLOYMENT_NAMESPACE_OPERATION,
-                ProbeWindow {
-                    batch_deadline: tokio::time::Instant::now() + Duration::from_secs(5),
-                    probe_timeout: RETAINED_NAMESPACE_PROBE_TIMEOUT,
-                    captured_deadline: None,
-                },
+                tokio::time::Instant::now() + Duration::from_secs(5)
             )
             .await
             .unwrap()
@@ -4290,11 +4868,7 @@ pub(crate) mod tests {
                 operation_id,
                 generation,
                 RETAINED_DEPLOYMENT_NAMESPACE_OPERATION,
-                ProbeWindow {
-                    batch_deadline: tokio::time::Instant::now() + Duration::from_secs(5),
-                    probe_timeout: RETAINED_NAMESPACE_PROBE_TIMEOUT,
-                    captured_deadline: None,
-                },
+                tokio::time::Instant::now() + Duration::from_secs(5)
             )
             .await
             .unwrap()
@@ -4343,20 +4917,35 @@ pub(crate) mod tests {
 
         // An unobservable namespace (GET error) must retain the fence.
         mode.store(MOCK_NS_ERROR, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile retained fence with erroring API");
         assert_eq!(
-            released, 0,
+            owned_fence_count(
+                &pool,
+                "kubernetes_namespace",
+                &[&namespace_one, &namespace_two, &namespace_three]
+            )
+            .await,
+            3,
             "an unobservable namespace must retain its fence"
         );
 
         // A live namespace (Terminating counts as existing) must retain it.
         mode.store(MOCK_NS_LIVE, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile retained fence with live namespace");
-        assert_eq!(released, 0, "a live namespace must retain its fence");
+        assert_eq!(
+            owned_fence_count(
+                &pool,
+                "kubernetes_namespace",
+                &[&namespace_one, &namespace_two, &namespace_three]
+            )
+            .await,
+            3,
+            "a live namespace must retain its fence"
+        );
         for namespace in [&namespace_one, &namespace_two, &namespace_three] {
             let still_retained: bool = sqlx::query_scalar(
                 "SELECT reclaim_after = 'infinity'::timestamptz
@@ -4375,11 +4964,17 @@ pub(crate) mod tests {
         // not (generation moved under the SELECT), and the vanished-app fence
         // releases too.
         mode.store(MOCK_NS_ABSENT, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile retained fences after namespace deletion");
         assert_eq!(
-            released, 2,
+            released_fence_count(
+                &pool,
+                "kubernetes_namespace",
+                &[&namespace_one, &namespace_three]
+            )
+            .await,
+            2,
             "only the exact fence and the vanished-app fence release"
         );
         let (one_owner, two_owner, three_owner): (Option<Uuid>, Option<Uuid>, Option<Uuid>) =
@@ -4508,11 +5103,12 @@ pub(crate) mod tests {
         // Unsettled (owner vanished ~2 s ago): fail closed. The namespace
         // is live and foreign, but the owner may still have had a DELETE in
         // flight when its heartbeat lapsed — the marker must stay infinite.
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile unsettled foreign marker");
         assert_eq!(
-            released, 0,
+            owned_fence_count(&pool, "kubernetes_namespace", &[&namespace]).await,
+            1,
             "an unsettled foreign marker must stay retained"
         );
         let still_infinite: bool = sqlx::query_scalar(
@@ -4539,11 +5135,12 @@ pub(crate) mod tests {
         .execute(&pool)
         .await
         .expect("age the stranded marker past the settle margin");
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile settled foreign marker");
         assert_eq!(
-            released, 1,
+            bounded_fence_count(&pool, "kubernetes_namespace", &[&namespace]).await,
+            1,
             "a settled foreign marker must bound, not strand"
         );
         // The marker is now bounded on a FRESH full quarantine — never
@@ -4608,11 +5205,12 @@ pub(crate) mod tests {
         let client = mock_kube_client(&server_url);
 
         mode.store(MOCK_NS_OURS, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile retained fence against a live owned namespace");
         assert_eq!(
-            released, 1,
+            released_fence_count(&pool, "kubernetes_namespace", &[&namespace_one]).await,
+            1,
             "the pinned delete retry releases the fence after confirmed absence"
         );
         let one_owner: Option<Uuid> =
@@ -4647,12 +5245,16 @@ pub(crate) mod tests {
         .await
         .expect("advance the second fixture's fence generation");
         mode.store(MOCK_NS_OURS, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile retained fence against a replaced-generation namespace");
         assert_eq!(
-            released, 0,
-            "a namespace that no longer classifies as the fence's generation is never deleted"
+            infinite_owned_fence_count(&pool, "kubernetes_namespace", &[&namespace_two]).await,
+            1,
+            "while unsettled (inside the settle window) a namespace that no longer \
+             classifies as the fence's generation is neither deleted nor bounded — \
+             it must stay infinite, not merely owned; only the settled-marker path \
+             bounds it, and that is the other test"
         );
         let two_owner: Option<Uuid> =
             sqlx::query_scalar("SELECT owner_token FROM external_resource_mutation_leases WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1")
@@ -4682,12 +5284,15 @@ pub(crate) mod tests {
         let (forged_url, forged_mode, forged_server) =
             mock_forged_post_cutover_namespace_server().await;
         let forged_client = mock_kube_client(&forged_url);
-        let released = release_retained_deployment_namespace_fences_with(&pool, forged_client)
+        release_retained_deployment_namespace_fences_with(&pool, forged_client)
             .await
             .expect("reconcile retained fence against a forged post-cutover namespace");
         assert_eq!(
-            released, 0,
-            "a forged post-cutover namespace never gains delete authority (cap#272)"
+            infinite_owned_fence_count(&pool, "kubernetes_namespace", &[&namespace_three]).await,
+            1,
+            "while unsettled (inside the settle window) a forged post-cutover namespace never \
+             gains delete authority (cap#272) — the fence must stay infinite, not merely owned; \
+             only the settled-marker path bounds it, and that is the other test"
         );
         let three_owner: Option<Uuid> =
             sqlx::query_scalar("SELECT owner_token FROM external_resource_mutation_leases WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1")
@@ -4827,14 +5432,22 @@ pub(crate) mod tests {
         // the fence's fresh generation alone would have misread it as
         // foreign and bounded the marker without ever deleting.
         mode.store(MOCK_NS_OURS, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client.clone())
+        release_retained_deployment_namespace_fences_with(&pool, client.clone())
             .await
             .expect("reconcile provenance-annotated namespace");
-        assert_eq!(
-            released,
-            if rewritten || observing { 0 } else { 1 },
-            "a recorded provenance generation authorizes the pinned delete retry"
-        );
+        if rewritten || observing {
+            assert_eq!(
+                owned_fence_count(&pool, "kubernetes_namespace", &[&namespace_one]).await,
+                1,
+                "a rewritten or watched marker stays retained, never deleted"
+            );
+        } else {
+            assert_eq!(
+                released_fence_count(&pool, "kubernetes_namespace", &[&namespace_one]).await,
+                1,
+                "a recorded provenance generation authorizes the pinned delete retry"
+            );
+        }
         assert_eq!(
             mode.load(std::sync::atomic::Ordering::SeqCst),
             if rewritten || observing {
@@ -4890,11 +5503,12 @@ pub(crate) mod tests {
         .await;
         let client_two = mock_kube_client(&server_url_two);
         mode_two.store(MOCK_NS_OURS, std::sync::atomic::Ordering::SeqCst);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client_two)
+        release_retained_deployment_namespace_fences_with(&pool, client_two)
             .await
             .expect("reconcile stranger-annotated namespace");
         assert_eq!(
-            released, 0,
+            owned_fence_count(&pool, "kubernetes_namespace", &[&namespace_two]).await,
+            1,
             "an annotation matching neither the fence nor the recorded set is never deleted"
         );
         assert_eq!(
@@ -4938,1648 +5552,724 @@ pub(crate) mod tests {
         }
     }
 
-    /// cap#240: a slow prefix must not starve a later retained fence. The
-    /// first `fair_page` probes each burn the full probe timeout, so the
-    /// shared batch deadline is spent before a fence ordered after them can
-    /// start. The next pass has to give that fence a real GET — not an
-    /// already-expired timeout — and release it when the namespace is gone.
     #[tokio::test]
-    async fn later_retained_fence_is_probed_after_slow_prefix_exhausts_the_batch() {
-        use axum::http::StatusCode;
-        use axum::response::IntoResponse;
-
-        let probe = Duration::from_secs(2);
-        // One wave per pass. The sequence is three probe windows (6s);
-        // the extra second is slack so the cursor stamp's Postgres
-        // round-trip cannot eat the budget the way 20ms did. A batch
-        // equal to the sequence would defer everyone: a few microseconds
-        // elapse before the first future is polled. The next wave, one
-        // probe later, no longer holds a full sequence.
-        let batch = Duration::from_secs(7);
-        let concurrency = 4usize;
-        let page = retained_fence_fair_page(batch, probe, concurrency);
-        assert_eq!(
-            page, concurrency,
-            "7s admits exactly one wave of `concurrency`; the next wave no longer holds a 6s sequence"
-        );
-        // Two full pages of slow fences ahead of the deleted namespace, so
-        // it must survive pass 1 and pass 2 and release on pass 3.
-        let slow_count = concurrency * 2;
-
-        let pool = database_test_pool(4).await;
-        // A previous panic leaves expired retained fences in this database,
-        // and the reconciler selects every one of them. Drop those leftovers
-        // before staging so the page under test is the only page.
-        sqlx::query(
-            "DELETE FROM external_resource_mutation_leases
-              WHERE resource_scope = 'kubernetes_namespace'
-                AND (resource_key LIKE 'retained-kube-%'
-                  OR resource_key LIKE 'delete-fence-%')",
-        )
-        .execute(&pool)
-        .await
-        .expect("drop leftover retained-fence fixtures");
-        let mut slow_namespaces = Vec::with_capacity(slow_count);
-        let mut orgs = Vec::with_capacity(slow_count + 1);
-        for _ in 0..slow_count {
-            let (org, _app, _token, namespace) =
-                stage_retained_namespace_fixture(&pool, Vec::new()).await;
-            slow_namespaces.push(namespace);
-            orgs.push(org);
-        }
-        let (victim_org, _app, _token, victim_namespace) =
-            stage_retained_namespace_fixture(&pool, Vec::new()).await;
-        orgs.push(victim_org);
-        // Oldest-first cursor: the slow prefix sorts ahead of the deleted
-        // namespace, which is the starvation order cap#240 describes.
-        for namespace in &slow_namespaces {
-            sqlx::query(
-                "UPDATE external_resource_mutation_leases
-                    SET updated_at = clock_timestamp() - interval '2 hours'
-                  WHERE resource_scope = 'kubernetes_namespace'
-                    AND resource_key = $1",
-            )
-            .bind(namespace)
-            .execute(&pool)
-            .await
-            .expect("age slow-prefix cursor");
-        }
-        sqlx::query(
-            "UPDATE external_resource_mutation_leases
-                SET updated_at = clock_timestamp() - interval '1 hour'
-              WHERE resource_scope = 'kubernetes_namespace'
-                AND resource_key = $1",
-        )
-        .bind(&victim_namespace)
-        .execute(&pool)
-        .await
-        .expect("age victim cursor behind the slow prefix");
-
-        let gets = Arc::new(Mutex::new(Vec::<String>::new()));
-        let slow = Arc::new(slow_namespaces.clone());
-        let victim = victim_namespace.clone();
-        let hang = probe * 5;
-        let app = Router::new().fallback({
-            let gets = Arc::clone(&gets);
-            let slow = Arc::clone(&slow);
-            let victim = victim.clone();
-            move |request: axum::extract::Request| {
-                let gets = Arc::clone(&gets);
-                let slow = Arc::clone(&slow);
-                let victim = victim.clone();
-                async move {
-                    let name = request
-                        .uri()
-                        .path()
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
-                    if request.method() == axum::http::Method::GET
-                        && (slow.iter().any(|namespace| namespace == &name) || name == victim)
-                    {
-                        gets.lock().await.push(name.clone());
-                    }
-                    if name == victim {
-                        return (
-                            StatusCode::NOT_FOUND,
-                            Json(json!({
-                                "apiVersion": "v1",
-                                "kind": "Status",
-                                "status": "Failure",
-                                "reason": "NotFound",
-                                "message": "namespaces \"victim\" not found",
-                                "code": 404
-                            })),
-                        )
-                            .into_response();
-                    }
-                    if slow.iter().any(|namespace| namespace == &name) {
-                        tokio::time::sleep(hang).await;
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(json!({
-                                "apiVersion": "v1",
-                                "kind": "Status",
-                                "status": "Failure",
-                                "reason": "InternalError",
-                                "message": "slow",
-                                "code": 500
-                            })),
-                        )
-                            .into_response();
-                    }
-                    (
-                        StatusCode::NOT_FOUND,
-                        Json(json!({
-                            "apiVersion": "v1",
-                            "kind": "Status",
-                            "status": "Failure",
-                            "reason": "NotFound",
-                            "code": 404
-                        })),
-                    )
-                        .into_response()
-                }
-            }
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind slow-prefix mock API");
-        let address = listener.local_addr().expect("slow-prefix mock address");
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("serve slow-prefix mock API");
-        });
-        let client = mock_kube_client(&format!("http://{address}"));
-
-        let released = release_retained_deployment_namespace_fences_budgeted(
-            &pool,
-            client.clone(),
-            batch,
-            probe,
-            concurrency,
-        )
-        .await
-        .expect("first pass");
-        let pass1 = gets.lock().await.clone();
-        let contacted_slow: Vec<String> = pass1
-            .iter()
-            .filter(|name| slow_namespaces.iter().any(|namespace| namespace == *name))
-            .cloned()
-            .collect();
-        let rotated: bool = sqlx::query_scalar(
-            "SELECT COALESCE(bool_and(probed.updated_at > victim.updated_at), false)
-               FROM external_resource_mutation_leases AS probed
-               JOIN external_resource_mutation_leases AS victim
-                 ON victim.resource_scope = 'kubernetes_namespace'
-                AND victim.resource_key = $1
-              WHERE probed.resource_scope = 'kubernetes_namespace'
-                AND probed.resource_key = ANY($2)",
-        )
-        .bind(&victim_namespace)
-        .bind(&contacted_slow)
-        .fetch_one(&pool)
-        .await
-        .expect("compare probe cursor");
-        assert!(
-            rotated,
-            "a started probe must rotate that fence behind fences this pass did not start; gets={pass1:?}"
-        );
-        assert!(
-            !pass1.iter().any(|name| name == &victim_namespace),
-            "the later fence must not be probed once the batch window is spent; gets={pass1:?}"
-        );
-        assert_eq!(
-            released, 0,
-            "the deleted namespace is past the first page and must stay fenced"
-        );
-
-        gets.lock().await.clear();
-        let released = release_retained_deployment_namespace_fences_budgeted(
-            &pool,
-            client.clone(),
-            batch,
-            probe,
-            concurrency,
-        )
-        .await
-        .expect("second pass");
-        let pass2 = gets.lock().await.clone();
-        assert!(
-            !pass2.iter().any(|name| name == &victim_namespace),
-            "the second page of slow fences must still be ahead of the victim; gets={pass2:?}"
-        );
-        assert_eq!(
-            released, 0,
-            "the deleted namespace is still past the second page"
-        );
-
-        gets.lock().await.clear();
-        let released = release_retained_deployment_namespace_fences_budgeted(
-            &pool,
-            client,
-            batch,
-            probe,
-            concurrency,
-        )
-        .await
-        .expect("third pass");
-        let pass3 = gets.lock().await.clone();
-        assert!(
-            pass3.iter().any(|name| name == &victim_namespace),
-            "pass 3 must GET the fence the first two passes skipped; gets={pass3:?}"
-        );
-        assert_eq!(
-            released, 1,
-            "the skipped deleted namespace must release on the pass that probes it"
-        );
-        let victim_released: bool = sqlx::query_scalar(
-            "SELECT owner_token IS NULL
-               FROM external_resource_mutation_leases
-              WHERE resource_scope = 'kubernetes_namespace'
-                AND resource_key = $1",
-        )
-        .bind(&victim_namespace)
-        .fetch_one(&pool)
-        .await
-        .expect("read victim fence after the 404 probe");
-        assert!(
-            victim_released,
-            "the victim GET must have observed 404 and cleared that fence, not some other row"
-        );
-
-        server.abort();
-        for namespace in slow_namespaces
-            .iter()
-            .chain(std::iter::once(&victim_namespace))
-        {
-            sqlx::query(
-                "DELETE FROM external_resource_mutation_leases
-                  WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
-            )
-            .bind(namespace)
-            .execute(&pool)
-            .await
-            .expect("remove starvation-fixture fence");
-        }
-        for org in orgs {
-            sqlx::query("DELETE FROM organizations WHERE id = $1")
-                .bind(org)
-                .execute(&pool)
-                .await
-                .expect("remove starvation-fixture organization");
-        }
-    }
-
-    #[test]
-    fn retained_fence_production_page_fits_inside_the_batch_deadline() {
-        let page = retained_fence_fair_page(
-            RETAINED_FENCE_BATCH_DEADLINE,
-            RETAINED_NAMESPACE_PROBE_TIMEOUT,
-            RETAINED_FENCE_RECONCILE_CONCURRENCY,
-        );
-        // Two waves of concurrency 4. The second is polled after one full
-        // probe plus stamp and claim-clear, and still has a 90s sequence
-        // (GET, pinned DELETE, confirmation). Exact equality (probe +
-        // sequence) counts that wave and then skips it: the timeout fires
-        // at or after the probe. A third wave must not fit.
-        assert_eq!(page, 8);
-        let waves = page / RETAINED_FENCE_RECONCILE_CONCURRENCY;
-        assert_eq!(waves, 2);
-        assert_eq!(
-            RETAINED_FENCE_BATCH_DEADLINE,
-            RETAINED_NAMESPACE_PROBE_TIMEOUT * (RETAINED_FENCE_SEQUENCE_CALLS + 1)
-                + RETAINED_FENCE_WAVE_SLACK,
-            "production must be probe + sequence + slack, not the 120s equality that skips the second wave"
-        );
-        assert!(
-            RETAINED_FENCE_WAVE_SLACK < RETAINED_NAMESPACE_PROBE_TIMEOUT,
-            "wave slack must not be large enough for fair_page to count a third wave"
-        );
-        let second_wave = RETAINED_NAMESPACE_PROBE_TIMEOUT;
-        assert!(
-            second_wave
-                + RETAINED_FENCE_WAVE_SLACK
-                + RETAINED_NAMESPACE_PROBE_TIMEOUT * RETAINED_FENCE_SEQUENCE_CALLS
-                <= RETAINED_FENCE_BATCH_DEADLINE,
-            "the second wave, polled after the timeout plus slack, must still hold a full sequence"
-        );
-        let third_wave = RETAINED_NAMESPACE_PROBE_TIMEOUT * 2;
-        assert!(
-            third_wave + RETAINED_NAMESPACE_PROBE_TIMEOUT * RETAINED_FENCE_SEQUENCE_CALLS
-                > RETAINED_FENCE_BATCH_DEADLINE,
-            "a third wave must not fit; admitting it with one probe left rotates an unfinished fence"
-        );
-        // A live owned retry is three Kubernetes calls (GET, pinned DELETE,
-        // confirmation), each allowed a full probe window capped by the
-        // batch. A batch shorter than that reintroduces the never-clears
-        // bug even for a fence admitted at the start of the pass. The
-        // remainder after that sequence is also sqlx's default
-        // acquire_timeout (30s); DB work between those calls has to fit
-        // in it when the fence is admitted at the start.
-        let remainder = RETAINED_FENCE_BATCH_DEADLINE
-            - RETAINED_NAMESPACE_PROBE_TIMEOUT * RETAINED_FENCE_SEQUENCE_CALLS;
-        assert!(
-            remainder >= Duration::from_secs(30),
-            "DB work between the three calls has to fit in sqlx's default acquire_timeout when the fence is admitted at the start"
-        );
-    }
-
-    /// A healthy pass (every namespace already gone) must still release the
-    /// whole set in one call. The fairness gate only stops probes that would
-    /// start without a full window; it must not hard-cap a pass whose probes
-    /// return immediately. `fair_page + 1` is the count a static LIMIT would
-    /// leave short.
-    #[tokio::test]
-    async fn retained_fence_pass_releases_every_absent_namespace_when_probes_are_fast() {
-        let fence_count = retained_fence_fair_page(
-            RETAINED_FENCE_BATCH_DEADLINE,
-            RETAINED_NAMESPACE_PROBE_TIMEOUT,
-            RETAINED_FENCE_RECONCILE_CONCURRENCY,
-        ) + 1;
-        let pool = database_test_pool(4).await;
-        sqlx::query(
-            "DELETE FROM external_resource_mutation_leases
-              WHERE resource_scope = 'kubernetes_namespace'
-                AND (resource_key LIKE 'retained-kube-%'
-                  OR resource_key LIKE 'delete-fence-%')",
-        )
-        .execute(&pool)
-        .await
-        .expect("drop leftover retained-fence fixtures");
-        let mut orgs = Vec::with_capacity(fence_count);
-        let mut namespaces = Vec::with_capacity(fence_count);
-        for _ in 0..fence_count {
-            let (org, _app, _token, namespace) =
-                stage_retained_namespace_fixture(&pool, Vec::new()).await;
-            orgs.push(org);
-            namespaces.push(namespace);
-        }
-        let (server_url, mode, server) =
-            mock_namespace_api_server(None, Arc::new(std::sync::atomic::AtomicI64::new(0))).await;
-        mode.store(MOCK_NS_ABSENT, std::sync::atomic::Ordering::SeqCst);
-        let client = mock_kube_client(&server_url);
-        let released = release_retained_deployment_namespace_fences_with(&pool, client)
-            .await
-            .expect("fast pass");
-        assert_eq!(
-            released, fence_count as u64,
-            "instant 404s must all release in one pass; a hard page cap would leave some Busy"
-        );
-        server.abort();
-        for namespace in &namespaces {
-            sqlx::query(
-                "DELETE FROM external_resource_mutation_leases
-                  WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
-            )
-            .bind(namespace)
-            .execute(&pool)
-            .await
-            .expect("remove fast-pass fixture fence");
-        }
-        for org in orgs {
-            sqlx::query("DELETE FROM organizations WHERE id = $1")
-                .bind(org)
-                .execute(&pool)
-                .await
-                .expect("remove fast-pass fixture organization");
-        }
-    }
-
-    /// cap#373 review: two replicas that selected the same oldest-first
-    /// cursor must not both stamp it. The update compare-and-swaps that
-    /// `updated_at`; the loser skips the probe. Restoring the winner's
-    /// stamp puts the cursor back, so a replica that did not probe can
-    /// claim it on a later pass.
-    #[tokio::test]
-    async fn retained_fence_probe_cursor_is_claimed_once_per_selected_updated_at() {
+    async fn custom_domain_fence_reconciler_bounds_orphaned_infinite_fences() {
+        // The F-C wedge, reproduced at the data layer: a custom_domain_set
+        // verify armed the infinite namespace fence, then lost its request;
+        // the lease heartbeat died and locked_until lapsed. The reconciler
+        // must bound the fence to the ordinary reclaim quarantine so the
+        // next mutation can proceed — this is also the repair for apps
+        // wedged by the pre-fix behavior.
         let pool = database_test_pool(2).await;
-        drop_leftover_retained_fence_fixtures(&pool).await;
-        let (org, _app, _token, namespace) =
-            stage_retained_namespace_fixture(&pool, Vec::new()).await;
-        sqlx::query(
-            "UPDATE external_resource_mutation_leases
-                SET updated_at = clock_timestamp() - interval '1 hour'
-              WHERE resource_scope = 'kubernetes_namespace'
-                AND resource_key = $1",
+        let (_org_id, app_id) = insert_app(&pool, "fence-reconcile.example.test").await;
+        let state = std::sync::Arc::new(state_with_pool(pool.clone()));
+        let operation_id = Uuid::new_v4();
+        let resources = vec![ResourceFence::new(
+            "kubernetes_namespace",
+            format!("cap-testing-fence-{}", uuid::Uuid::new_v4().simple()),
+        )];
+        let lease = claim(
+            &state,
+            app_id,
+            CUSTOM_DOMAIN_SET_OPERATION,
+            operation_id,
+            false,
+            resources.clone(),
         )
-        .bind(&namespace)
-        .execute(&pool)
         .await
-        .expect("age the fixture cursor so a won stamp must move it");
-        let selected = select_expired_retained_namespace_fences(&pool)
+        .expect("claim custom_domain_set lease");
+        lease
+            .arm_resource_scope_until_reconciled("kubernetes_namespace")
             .await
-            .expect("select expired retained fences");
-        let (
-            owner_token,
-            selected_namespace,
-            operation_id,
-            generation,
-            operation_kind,
-            previous_updated_at,
-        ) = selected
-            .into_iter()
-            .find(|row| row.1 == namespace)
-            .expect("fixture fence is selected");
-        assert_eq!(selected_namespace, namespace);
-
-        let (first, second) = tokio::join!(
-            stamp_retained_fence_probe(
-                &pool,
-                &namespace,
-                owner_token,
-                generation,
-                operation_id,
-                &operation_kind,
-                previous_updated_at,
-                120,
-            ),
-            stamp_retained_fence_probe(
-                &pool,
-                &namespace,
-                owner_token,
-                generation,
-                operation_id,
-                &operation_kind,
-                previous_updated_at,
-                120,
-            ),
-        );
-        let first = first.expect("first claim");
-        let second = second.expect("second claim");
-        let wins = [first, second].into_iter().flatten().collect::<Vec<_>>();
-        assert_eq!(
-            wins.len(),
-            1,
-            "two replicas holding the same selected cursor must not both claim it"
-        );
-        let stamped = wins[0];
-        assert_ne!(
-            stamped, previous_updated_at,
-            "a won claim must move the probe cursor"
-        );
-        let hidden = select_expired_retained_namespace_fences(&pool)
-            .await
-            .expect("select while the claim is in flight");
-        assert!(
-            hidden.iter().all(|row| row.1 != namespace),
-            "a replica that selects after the stamp must not see the in-flight fence"
-        );
-        let third = stamp_retained_fence_probe(
-            &pool,
-            &namespace,
-            owner_token,
-            generation,
-            operation_id,
-            &operation_kind,
-            previous_updated_at,
-            120,
-        )
-        .await
-        .expect("third claim");
-        assert!(
-            third.is_none(),
-            "a later replica still holding the pre-claim cursor must not stamp over the winner"
-        );
-
-        restore_retained_fence_probe_cursor(
-            &pool,
-            &namespace,
-            owner_token,
-            generation,
-            operation_id,
-            &operation_kind,
-            previous_updated_at,
-            stamped,
-        )
-        .await
-        .expect("restore cursor");
-        let after_restore = stamp_retained_fence_probe(
-            &pool,
-            &namespace,
-            owner_token,
-            generation,
-            operation_id,
-            &operation_kind,
-            previous_updated_at,
-            120,
-        )
-        .await
-        .expect("claim after restore");
-        assert!(
-            after_restore.is_some(),
-            "restoring the cursor must make the unprobed fence claimable again"
-        );
-
-        sqlx::query(
-            "DELETE FROM external_resource_mutation_leases
-              WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
-        )
-        .bind(&namespace)
-        .execute(&pool)
-        .await
-        .expect("remove claim-fixture fence");
-        sqlx::query("DELETE FROM organizations WHERE id = $1")
-            .bind(org)
+            .expect("arm the infinite fence (the pre-F-C behavior)");
+        let (owner_token, _generation) = (lease.token, 0i64);
+        // Simulate the lost holder: `renew` keeps the app lease and every
+        // fence in ONE transaction, so heartbeat death (process loss,
+        // request cancellation) lapses BOTH clocks together — that is the
+        // real orphan shape this reconciler repairs. Nothing ever bounds
+        // an armed fence on its own: `renew`'s CASE preserves
+        // reclaim_after = 'infinity', so once the holder is gone the
+        // fence-row clock is the only selector that can pick it up.
+        for table in ["app_mutation_leases", "external_resource_mutation_leases"] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET locked_until = clock_timestamp() - interval '1 second' WHERE owner_token = $1"
+            ))
+            .bind(owner_token)
             .execute(&pool)
             .await
-            .expect("remove claim-fixture organization");
-    }
-
-    /// cap#373 review: a replica that starts after another has stamped must
-    /// not GET that fence. The claim parks `updated_at` in the future;
-    /// selection ignores it. Clearing the claim makes the next pass probe
-    /// and release an absent namespace. `locked_until` is not the claim.
-    #[tokio::test]
-    async fn later_pass_does_not_reprobe_an_in_flight_retained_fence_claim() {
-        let pool = database_test_pool(2).await;
-        drop_leftover_retained_fence_fixtures(&pool).await;
-        let (org, _app, _token, namespace) =
-            stage_retained_namespace_fixture(&pool, Vec::new()).await;
-        sqlx::query(
-            "UPDATE external_resource_mutation_leases
-                SET updated_at = clock_timestamp() - interval '1 hour'
-              WHERE resource_scope = 'kubernetes_namespace'
-                AND resource_key = $1",
+            .expect("expire the holder's rows");
+        }
+        let still_infinite: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_resource_mutation_leases WHERE reclaim_after = 'infinity'::timestamptz AND owner_token = $1",
         )
-        .bind(&namespace)
-        .execute(&pool)
-        .await
-        .expect("age the fixture cursor");
-        let (
-            owner_token,
-            _selected_namespace,
-            operation_id,
-            generation,
-            operation_kind,
-            previous_updated_at,
-        ) = select_expired_retained_namespace_fences(&pool)
-            .await
-            .expect("select expired retained fences")
-            .into_iter()
-            .find(|row| row.1 == namespace)
-            .expect("fixture fence is selected");
-        let stamped = stamp_retained_fence_probe(
-            &pool,
-            &namespace,
-            owner_token,
-            generation,
-            operation_id,
-            &operation_kind,
-            previous_updated_at,
-            120,
-        )
-        .await
-        .expect("claim")
-        .expect("the selected cursor is claimable");
-
-        let (server_url, mode, server) =
-            mock_namespace_api_server(None, Arc::new(std::sync::atomic::AtomicI64::new(0))).await;
-        mode.store(MOCK_NS_ABSENT, std::sync::atomic::Ordering::SeqCst);
-        let client = mock_kube_client(&server_url);
-        let released = release_retained_deployment_namespace_fences_budgeted(
-            &pool,
-            client.clone(),
-            Duration::from_secs(7),
-            Duration::from_secs(2),
-            1,
-        )
-        .await
-        .expect("pass while the claim is held");
-        assert_eq!(
-            released, 0,
-            "a later pass must not probe a cursor another replica still holds"
-        );
-        let still_owned: bool = sqlx::query_scalar(
-            "SELECT owner_token IS NOT NULL
-               FROM external_resource_mutation_leases
-              WHERE resource_scope = 'kubernetes_namespace'
-                AND resource_key = $1",
-        )
-        .bind(&namespace)
+        .bind(owner_token)
         .fetch_one(&pool)
         .await
-        .expect("owner during the in-flight claim");
-        assert!(
-            still_owned,
-            "skipping the in-flight fence must not release it"
-        );
+        .expect("count infinite fences");
+        assert_eq!(still_infinite, 1, "precondition: the fence is infinite");
 
-        clear_retained_fence_probe_claim(
-            &pool,
-            &namespace,
-            owner_token,
-            generation,
-            operation_id,
-            &operation_kind,
-            stamped,
-        )
-        .await
-        .expect("clear the claim");
-        let released = release_retained_deployment_namespace_fences_budgeted(
-            &pool,
-            client,
-            Duration::from_secs(7),
-            Duration::from_secs(2),
-            1,
-        )
-        .await
-        .expect("pass after the claim is cleared");
+        reconcile_orphaned_custom_domain_fences(&pool)
+            .await
+            .expect("reconciler run");
         assert_eq!(
-            released, 1,
-            "clearing the claim must let the next pass probe and release the absent namespace"
+            bounded_fence_count_for_owner(&pool, owner_token).await,
+            1,
+            "the orphaned custom_domain_set fence is bounded"
         );
-
-        server.abort();
-        sqlx::query(
-            "DELETE FROM external_resource_mutation_leases
-              WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
+        let bounded: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+            "SELECT reclaim_after FROM external_resource_mutation_leases WHERE owner_token = $1 AND resource_scope = 'kubernetes_namespace'",
         )
-        .bind(&namespace)
-        .execute(&pool)
+        .bind(owner_token)
+        .fetch_one(&pool)
         .await
-        .expect("remove in-flight-claim fixture fence");
-        sqlx::query("DELETE FROM organizations WHERE id = $1")
-            .bind(org)
+        .expect("fetch the bounded fence");
+        let bounded = bounded.expect("reclaim_after is finite now");
+        assert!(
+            bounded > chrono::Utc::now(),
+            "the reclaim window is in the future (quarantine), not immediate"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_domain_fence_reconciler_leaves_live_leases_and_other_kinds_alone() {
+        let pool = database_test_pool(2).await;
+        let (_org_id, app_id) = insert_app(&pool, "fence-live.example.test").await;
+        let state = std::sync::Arc::new(state_with_pool(pool.clone()));
+        let operation_id = Uuid::new_v4();
+        let lease = claim(
+            &state,
+            app_id,
+            CUSTOM_DOMAIN_SET_OPERATION,
+            operation_id,
+            false,
+            vec![ResourceFence::new(
+                "kubernetes_namespace",
+                format!("cap-testing-fence-{}", uuid::Uuid::new_v4().simple()),
+            )],
+        )
+        .await
+        .expect("claim");
+        lease
+            .arm_resource_scope_until_reconciled("kubernetes_namespace")
+            .await
+            .expect("arm");
+        // Lease still LIVE (locked_until in the future): the reconciler
+        // must not touch THIS lease's fence (the global repair count is
+        // not asserted — a sibling test's genuinely orphaned row may
+        // legitimately be bounded by the same run).
+        let _ = reconcile_orphaned_custom_domain_fences(&pool)
+            .await
+            .expect("reconciler run");
+        let still_infinite: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_resource_mutation_leases WHERE reclaim_after = 'infinity'::timestamptz AND owner_token = $1",
+        )
+        .bind(lease.token)
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+        assert_eq!(still_infinite, 1, "the live lease's fence stays armed");
+
+        // An expired DEPLOYMENT-apply infinite fence (the deliberately
+        // retained marker kind) is not this reconciler's business either.
+        let (_org_two, app_two) = insert_app(&pool, "fence-other.example.test").await;
+        let state_two = std::sync::Arc::new(state_with_pool(pool.clone()));
+        let op_two = Uuid::new_v4();
+        let other = claim(
+            &state_two,
+            app_two,
+            RETAINED_DEPLOYMENT_NAMESPACE_OPERATION,
+            op_two,
+            false,
+            vec![ResourceFence::new(
+                "kubernetes_namespace",
+                format!("cap-testing-fence-{}", uuid::Uuid::new_v4().simple()),
+            )],
+        )
+        .await
+        .expect("claim");
+        other
+            .arm_resource_scope_until_reconciled("kubernetes_namespace")
+            .await
+            .expect("arm");
+        sqlx::query("UPDATE app_mutation_leases SET locked_until = clock_timestamp() - interval '1 second' WHERE owner_token = $1")
+            .bind(other.token)
             .execute(&pool)
             .await
-            .expect("remove in-flight-claim fixture organization");
-    }
-
-    #[test]
-    fn follow_up_deadline_ignores_a_nearly_spent_captured_instant() {
-        let now = tokio::time::Instant::now();
-        let window = ProbeWindow {
-            batch_deadline: now + Duration::from_secs(90),
-            probe_timeout: Duration::from_secs(30),
-            captured_deadline: Some(now + Duration::from_millis(200)),
-        };
-        assert_eq!(
-            window.request_deadline(),
-            window.captured_deadline.unwrap(),
-            "the admitted GET keeps the captured instant"
-        );
-        let follow = window.follow_up_deadline();
-        assert!(
-            follow > now + Duration::from_secs(20),
-            "a follow-up must not inherit a nearly spent GET deadline"
-        );
-        assert!(follow <= window.batch_deadline);
-
-        let expired = ProbeWindow {
-            batch_deadline: now - Duration::from_secs(1),
-            probe_timeout: Duration::from_secs(30),
-            captured_deadline: Some(now + Duration::from_secs(30)),
-        };
-        assert!(
-            expired.follow_up_deadline() <= now,
-            "a passed batch deadline fail-closes the follow-up even while the captured GET window is still open"
-        );
-        assert!(
-            expired.request_deadline() > now,
-            "the admitted GET still uses its captured instant; only follow-ups are capped by the batch"
-        );
-    }
-
-    #[test]
-    fn sequence_budget_rejects_a_single_remaining_probe_window() {
-        let probe = Duration::from_secs(30);
-        let one_window = ProbeWindow {
-            batch_deadline: tokio::time::Instant::now() + probe,
-            probe_timeout: probe,
-            captured_deadline: None,
-        };
-        assert!(
-            !one_window.has_sequence_budget(),
-            "one probe window covers the GET only; the DELETE and confirmation would expire"
-        );
-        let admits = ProbeWindow {
-            batch_deadline: tokio::time::Instant::now()
-                + probe * RETAINED_FENCE_SEQUENCE_CALLS
-                + Duration::from_secs(1),
-            probe_timeout: probe,
-            captured_deadline: None,
-        };
-        assert!(
-            admits.has_sequence_budget(),
-            "a batch that still holds the full sequence must admit"
-        );
-    }
-
-    /// cap#373 review: `<=` still admits a wave polled at the exact probe
-    /// instant. A timeout fires at or after that instant, and the next
-    /// wave is polled only after the claim clear, so a batch equal to
-    /// probe + sequence rejects it. Wave slack must still admit that
-    /// overrun, and must not keep admitting once the overrun exceeds it.
-    #[tokio::test(start_paused = true)]
-    async fn wave_slack_admits_the_second_wave_past_the_probe_instant() {
-        let probe = RETAINED_NAMESPACE_PROBE_TIMEOUT;
-        let sequence = probe * RETAINED_FENCE_SEQUENCE_CALLS;
-        let start = tokio::time::Instant::now();
-        let tight = ProbeWindow {
-            batch_deadline: start + probe + sequence,
-            probe_timeout: probe,
-            captured_deadline: None,
-        };
-        let with_slack = ProbeWindow {
-            batch_deadline: start + probe + sequence + RETAINED_FENCE_WAVE_SLACK,
-            probe_timeout: probe,
-            captured_deadline: None,
-        };
-        assert!(tight.has_sequence_budget());
-        tokio::time::advance(probe + Duration::from_millis(1)).await;
-        assert!(
-            !tight.has_sequence_budget(),
-            "probe + sequence rejects the wave polled after the timeout fires"
-        );
-        assert!(
-            with_slack.has_sequence_budget(),
-            "wave slack must still admit the wave a full probe timeout left nearly a sequence"
-        );
-        tokio::time::advance(RETAINED_FENCE_WAVE_SLACK).await;
-        assert!(
-            !with_slack.has_sequence_budget(),
-            "slack is a bound; an overrun past it must defer the fence instead of starting a short sequence"
-        );
-    }
-
-    /// A batch deadline that has already passed must not let the pinned
-    /// DELETE run out the captured GET window. The server hangs; reusing
-    /// the captured instant would wait it out.
-    #[tokio::test]
-    async fn passed_batch_deadline_does_not_wait_out_the_captured_get_window() {
-        use axum::http::StatusCode;
-        use axum::response::IntoResponse;
-
-        let app = Router::new().fallback(|_request: axum::extract::Request| async move {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            StatusCode::OK.into_response()
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .expect("expire");
+        reconcile_orphaned_custom_domain_fences(&pool)
             .await
-            .expect("bind hung-delete mock");
-        let address = listener.local_addr().expect("hung-delete mock address");
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("serve hung-delete mock");
-        });
-        let api = kube::Api::all(mock_kube_client(&format!("http://{address}")));
-        let window = ProbeWindow {
-            batch_deadline: tokio::time::Instant::now() - Duration::from_millis(10),
-            probe_timeout: Duration::from_secs(30),
-            captured_deadline: Some(tokio::time::Instant::now() + Duration::from_secs(30)),
-        };
-        let started = tokio::time::Instant::now();
-        let finished = tokio::time::timeout(
-            Duration::from_secs(5),
-            retry_retained_namespace_delete(&api, "ns", "uid".to_string(), "1".to_string(), window),
+            .expect("reconciler run");
+        // The retained deployment marker kind is not this reconciler's
+        // business: its fence stays infinite even with the lease expired.
+        let other_still_infinite: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_resource_mutation_leases WHERE reclaim_after = 'infinity'::timestamptz AND owner_token = $1",
+        )
+        .bind(other.token)
+        .fetch_one(&pool)
+        .await
+        .expect("count other");
+        assert_eq!(
+            other_still_infinite, 1,
+            "the retained deployment marker kind is untouched by the custom-domain reconciler"
+        );
+    }
+
+    // cap#442: the non-delete dns_hostname bounded-reclaim loop
+    // (reconcile_stranded_non_delete_dns_fences) — staged through the
+    // production claim + arm paths, asserted through the real claim().
+
+    #[tokio::test]
+    async fn stranded_create_dns_fence_bounded_only_after_expiry_and_reclaimable() {
+        // Decision 4a: a dead owner's app_create_dns fence stays infinite
+        // while its lease is live, is bounded on the first tick after
+        // expiry, and a second app's real claim() on the same hostname
+        // succeeds only after the quarantine elapses.
+        let pool = database_test_pool(2).await;
+        let hostname = format!(
+            "create-strand-{}.example.test",
+            uuid::Uuid::new_v4().simple()
+        );
+        let (_org_id, app_id) = insert_app(&pool, &hostname).await;
+        let state = std::sync::Arc::new(state_with_pool(pool.clone()));
+        let dead = claim(
+            &state,
+            app_id,
+            "app_create_dns",
+            app_id,
+            false,
+            vec![ResourceFence::dns(&hostname)],
+        )
+        .await
+        .expect("claim the create dns fence");
+        dead.arm_resource_scope_until_reconciled("dns_hostname")
+            .await
+            .expect("arm the create dns fence");
+        let owner_token = dead.token;
+        drop(dead);
+
+        // While the owner lease is LIVE, the loop must not touch the fence.
+        reconcile_stranded_non_delete_dns_fences(&pool)
+            .await
+            .expect("reconciler run with a live owner");
+        assert_eq!(
+            bounded_fence_count(&pool, "dns_hostname", &[&hostname]).await,
+            0,
+            "a live owner's fence is never bounded"
+        );
+        assert!(
+            dns_fence_is_infinite(&pool, &hostname).await,
+            "precondition: the create fence is still infinite"
+        );
+
+        // The owner dies: both clocks lapse together (renew keeps the app
+        // lease and the fence in one transaction).
+        for table in ["app_mutation_leases", "external_resource_mutation_leases"] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET locked_until = clock_timestamp() - interval '1 second' WHERE owner_token = $1"
+            ))
+            .bind(owner_token)
+            .execute(&pool)
+            .await
+            .expect("expire the dead owner's rows");
+        }
+        reconcile_stranded_non_delete_dns_fences(&pool)
+            .await
+            .expect("reconciler run after expiry");
+        assert_eq!(
+            bounded_fence_count(&pool, "dns_hostname", &[&hostname]).await,
+            1,
+            "the dead owner's create fence is bounded"
+        );
+        assert!(
+            !dns_fence_is_infinite(&pool, &hostname).await,
+            "the fence is no longer infinite"
+        );
+        // Bounded, never cleared: the owner token and operation stay, so
+        // the next claim takes over the generation CAS.
+        assert_eq!(
+            dns_fence_owner(&pool, &hostname).await,
+            Some(owner_token),
+            "the row keeps its owner token — the bound is a deadline, not a clear"
+        );
+
+        // A second app's REAL create claim on the same hostname: Busy until
+        // the quarantine elapses, then it succeeds.
+        let (_org_two, app_two) = insert_app(&pool, "create-strand-second.example.test").await;
+        let state_two = std::sync::Arc::new(state_with_pool(pool.clone()));
+        let busy = claim(
+            &state_two,
+            app_two,
+            "app_create_dns",
+            app_two,
+            false,
+            vec![ResourceFence::dns(&hostname)],
         )
         .await;
         assert!(
-            matches!(finished, Ok(false)),
-            "a passed batch deadline must fail the DELETE closed without using the captured GET window; got {finished:?}"
+            matches!(busy, Err(MutationLeaseError::Busy)),
+            "inside the quarantine window the hostname is still fenced: {busy:?}"
         );
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "fail-closed must return before the captured window, not after the server answers"
-        );
-        server.abort();
-    }
-
-    /// Namespace API that delays only `/namespaces/` calls. Other paths
-    /// answer immediately so client discovery cannot consume the probe
-    /// window. `owned_generation: Some` serves the ledgered CAP-created
-    /// shape; `None` serves a live foreign namespace. A DELETE flips later
-    /// GETs to 404 after the same delay, so the confirmation probe is slow
-    /// too.
-    async fn delayed_namespace_server(
-        owned_generation: Option<i64>,
-        delay: Duration,
-    ) -> (
-        String,
-        Arc<std::sync::atomic::AtomicU32>,
-        Arc<std::sync::atomic::AtomicU32>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        use axum::http::StatusCode;
-        use axum::response::IntoResponse;
-        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-
-        let gets = Arc::new(AtomicU32::new(0));
-        let deletes = Arc::new(AtomicU32::new(0));
-        let deleted = Arc::new(AtomicBool::new(false));
-        let gets_state = Arc::clone(&gets);
-        let deletes_state = Arc::clone(&deletes);
-        let deleted_state = Arc::clone(&deleted);
-        let app = Router::new().fallback(move |request: axum::extract::Request| {
-            let gets = Arc::clone(&gets_state);
-            let deletes = Arc::clone(&deletes_state);
-            let deleted = Arc::clone(&deleted_state);
-            async move {
-                let path = request.uri().path().to_string();
-                let namespace_call = path.contains("/namespaces/");
-                if !namespace_call {
-                    // Discovery and other client chatter must not consume
-                    // the probe window. Same instant shape the other mocks
-                    // return for every path.
-                    return (
-                        StatusCode::OK,
-                        Json(json!({
-                            "apiVersion": "v1",
-                            "kind": "Namespace",
-                            "metadata": {
-                                "name": "discovery",
-                                "uid": "discovery",
-                                "resourceVersion": "1"
-                            }
-                        })),
-                    )
-                        .into_response();
-                }
-                tokio::time::sleep(delay).await;
-                let name = path.rsplit('/').next().unwrap_or("ns").to_string();
-                if request.method() == axum::http::Method::DELETE {
-                    deletes.fetch_add(1, Ordering::SeqCst);
-                    deleted.store(true, Ordering::SeqCst);
-                    return (
-                        StatusCode::OK,
-                        Json(json!({
-                            "apiVersion": "v1",
-                            "kind": "Status",
-                            "status": "Success",
-                            "code": 200
-                        })),
-                    )
-                        .into_response();
-                }
-                gets.fetch_add(1, Ordering::SeqCst);
-                if deleted.load(Ordering::SeqCst) {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(json!({
-                            "apiVersion": "v1",
-                            "kind": "Status",
-                            "status": "Failure",
-                            "reason": "NotFound",
-                            "message": "namespaces \"ns\" not found",
-                            "code": 404
-                        })),
-                    )
-                        .into_response();
-                }
-                let Some(generation) = owned_generation else {
-                    return (
-                        StatusCode::OK,
-                        Json(json!({
-                            "apiVersion": "v1",
-                            "kind": "Namespace",
-                            "metadata": {
-                                "name": name,
-                                "uid": "foreign",
-                                "resourceVersion": "1"
-                            }
-                        })),
-                    )
-                        .into_response();
-                };
-                let annotations = std::collections::BTreeMap::from([
-                    (
-                        enclava_engine::apply::generation::MUTATION_GENERATION_ANNOTATION
-                            .to_string(),
-                        generation.to_string(),
-                    ),
-                    (
-                        enclava_engine::apply::generation::NAMESPACE_CREATED_BY_ANNOTATION
-                            .to_string(),
-                        generation.to_string(),
-                    ),
-                ]);
-                (
-                    StatusCode::OK,
-                    Json(json!({
-                        "apiVersion": "v1",
-                        "kind": "Namespace",
-                        "metadata": {
-                            "name": name,
-                            "uid": "fixture",
-                            "resourceVersion": "1",
-                            "creationTimestamp": "2026-10-01T00:00:00Z",
-                            "annotations": annotations,
-                            "managedFields": [{
-                                "manager": "enclava-platform",
-                                "apiVersion": "v1",
-                                "time": "2026-01-01T00:00:00Z",
-                                "fieldsType": "FieldsV1",
-                                "fieldsV1": {
-                                    "f:metadata": {
-                                        "f:annotations": {
-                                            format!(
-                                                "f:{}",
-                                                enclava_engine::apply::generation::NAMESPACE_CREATED_BY_ANNOTATION
-                                            ): {}
-                                        }
-                                    }
-                                }
-                            }]
-                        }
-                    })),
-                )
-                    .into_response()
-            }
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind delayed-namespace mock");
-        let address = listener
-            .local_addr()
-            .expect("delayed-namespace mock address");
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("serve delayed-namespace mock");
-        });
-        (format!("http://{address}"), gets, deletes, server)
-    }
-
-    async fn drop_leftover_retained_fence_fixtures(pool: &PgPool) {
-        // Same predicate the reconciler selects, not a name prefix: a
-        // panic leftover under another prefix would be probed and change
-        // an exact `released` count.
-        sqlx::query(
-            "DELETE FROM external_resource_mutation_leases
-              WHERE resource_scope = 'kubernetes_namespace'
-                AND operation_kind IN ($1, 'app_delete')
-                AND reclaim_after = 'infinity'::timestamptz
-                AND locked_until <= clock_timestamp()",
-        )
-        .bind(RETAINED_DEPLOYMENT_NAMESPACE_OPERATION)
-        .execute(pool)
-        .await
-        .expect("drop leftover retained-fence fixtures");
-    }
-
-    /// cap#373 review: a GET that consumes most of the admitted probe
-    /// window must not starve the pinned DELETE or the confirmation GET.
-    /// `delay` is longer than the remainder of that window, and two
-    /// follow-ups cannot share one fresh probe window either — each call
-    /// needs its own. The batch still has room, so the cap is not what
-    /// would fail this pass.
-    #[tokio::test]
-    async fn slow_owned_namespace_get_still_completes_the_pinned_delete() {
-        let probe = Duration::from_secs(3);
-        let batch = Duration::from_secs(20);
-        let delay = Duration::from_secs(2);
-        assert!(delay < probe, "the admitted GET must fit its own window");
-        assert!(
-            delay > probe - delay,
-            "sabotage: the DELETE must be longer than the captured window's remainder"
-        );
-        assert!(
-            delay + delay > probe,
-            "sabotage: DELETE and confirmation must not fit in one shared follow-up window"
-        );
-        assert!(
-            probe + delay + delay < batch,
-            "the batch cap must not be what fails this pass"
-        );
-
-        let pool = database_test_pool(2).await;
-        drop_leftover_retained_fence_fixtures(&pool).await;
-        let (org, _app, _token, namespace) =
-            stage_retained_namespace_fixture(&pool, Vec::new()).await;
-        let generation: i64 = sqlx::query_scalar(
-            "SELECT generation FROM external_resource_mutation_leases
-              WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
-        )
-        .bind(&namespace)
-        .fetch_one(&pool)
-        .await
-        .expect("load retained fence generation");
-        let (url, gets, deletes, server) = delayed_namespace_server(Some(generation), delay).await;
-        let released = release_retained_deployment_namespace_fences_budgeted(
-            &pool,
-            mock_kube_client(&url),
-            batch,
-            probe,
-            1,
-        )
-        .await
-        .expect("reconcile a slow owned namespace");
-        assert_eq!(
-            released, 1,
-            "a slow GET must not starve the pinned DELETE or the confirmation GET"
-        );
-        assert!(
-            deletes.load(std::sync::atomic::Ordering::SeqCst) >= 1,
-            "the pinned DELETE must have been accepted"
-        );
-        assert!(
-            gets.load(std::sync::atomic::Ordering::SeqCst) >= 2,
-            "the admission GET and the confirmation GET must both have completed"
-        );
-        let owner: Option<Uuid> = sqlx::query_scalar(
-            "SELECT owner_token FROM external_resource_mutation_leases
-              WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
-        )
-        .bind(&namespace)
-        .fetch_one(&pool)
-        .await
-        .expect("read the owned fence after the slow delete");
-        assert_eq!(owner, None, "the exact fence must be cleared");
-        server.abort();
-        sqlx::query(
-            "DELETE FROM external_resource_mutation_leases
-              WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
-        )
-        .bind(&namespace)
-        .execute(&pool)
-        .await
-        .expect("remove slow-delete fixture fence");
-        sqlx::query("DELETE FROM organizations WHERE id = $1")
-            .bind(org)
-            .execute(&pool)
-            .await
-            .expect("remove slow-delete fixture organization");
-    }
-
-    /// Same shared-window bug on the foreign-namespace bounding re-check:
-    /// a slow admission GET must not time out the re-check that commits
-    /// the bound. The marker has already settled.
-    #[tokio::test]
-    async fn slow_foreign_namespace_get_still_bounds_on_its_own_recheck_window() {
-        let probe = Duration::from_secs(3);
-        let batch = Duration::from_secs(20);
-        let delay = Duration::from_secs(2);
-        assert!(delay < probe);
-        assert!(delay > probe - delay);
-
-        let pool = database_test_pool(2).await;
-        drop_leftover_retained_fence_fixtures(&pool).await;
-        let (org, _app, _token, namespace) =
-            stage_retained_namespace_fixture(&pool, Vec::new()).await;
+        // Quarantine elapses (simulated time travel on the deadline only).
         sqlx::query(
             "UPDATE external_resource_mutation_leases
-                SET locked_until = clock_timestamp() - interval '10 minutes'
-              WHERE resource_scope = 'kubernetes_namespace'
-                AND resource_key = $1",
+                SET reclaim_after = clock_timestamp() - interval '1 second'
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
         )
-        .bind(&namespace)
+        .bind(&hostname)
         .execute(&pool)
         .await
-        .expect("age the foreign marker past the settle margin");
-        let (url, gets, deletes, server) = delayed_namespace_server(None, delay).await;
-        let released = release_retained_deployment_namespace_fences_budgeted(
-            &pool,
-            mock_kube_client(&url),
-            batch,
-            probe,
-            1,
+        .expect("advance the quarantine deadline");
+        let replacement = claim(
+            &state_two,
+            app_two,
+            "app_create_dns",
+            app_two,
+            false,
+            vec![ResourceFence::dns(&hostname)],
         )
         .await
-        .expect("reconcile a slow foreign namespace");
-        assert_eq!(
-            released, 1,
-            "a slow admission GET must not time out the bounding re-check"
-        );
-        assert_eq!(
-            deletes.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "a foreign namespace must be bounded, not deleted"
-        );
-        assert!(
-            gets.load(std::sync::atomic::Ordering::SeqCst) >= 2,
-            "the admission GET and the bounding re-check must both have completed"
-        );
-        let (infinite, is_future): (bool, bool) = sqlx::query_as(
-            "SELECT reclaim_after = 'infinity'::timestamptz,
-                    reclaim_after > clock_timestamp()
-               FROM external_resource_mutation_leases
-              WHERE resource_scope = 'kubernetes_namespace'
-                AND resource_key = $1",
-        )
-        .bind(&namespace)
-        .fetch_one(&pool)
-        .await
-        .expect("load the bounded marker");
-        assert!(!infinite, "a settled foreign marker must not stay infinite");
-        assert!(
-            is_future,
-            "the bound must be a fresh quarantine, not already past"
-        );
-        server.abort();
-        sqlx::query(
-            "DELETE FROM external_resource_mutation_leases
-              WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
-        )
-        .bind(&namespace)
-        .execute(&pool)
-        .await
-        .expect("remove slow-recheck fixture fence");
-        sqlx::query("DELETE FROM organizations WHERE id = $1")
-            .bind(org)
-            .execute(&pool)
+        .expect("the replacement create claim succeeds after the quarantine");
+        replacement
+            .finish()
             .await
-            .expect("remove slow-recheck fixture organization");
+            .expect("finish the replacement claim");
     }
 
-    /// cap#373 review: a later wave that still has one probe window must
-    /// not admit a live owned fence. Reconciliation may still need a GET,
-    /// a pinned DELETE, and a confirmation. Admitting it would spend the
-    /// window on the GET, then clear the claim and rotate a fence the
-    /// DELETE never finished. The next pass, which still has the sequence,
-    /// must issue that DELETE and release the fence.
     #[tokio::test]
-    async fn later_wave_does_not_rotate_an_owned_fence_without_sequence_budget() {
-        use axum::http::StatusCode;
-        use axum::response::IntoResponse;
-        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-
-        let probe = Duration::from_secs(2);
-        let batch = Duration::from_secs(7);
-        let delay = Duration::from_secs(1);
-        let sequence = probe * RETAINED_FENCE_SEQUENCE_CALLS;
-        assert!(batch > sequence, "the first wave must be admissible");
-        assert!(
-            batch - probe < sequence,
-            "after one burned probe the sequence must no longer fit"
-        );
-        assert!(
-            batch - probe >= probe,
-            "sabotage: the old one-window gate would still admit"
-        );
-        assert!(
-            delay * 3 < batch - probe,
-            "sabotage: those three calls would finish in the leftover window"
-        );
-
+    async fn stranded_worker_dns_fences_are_bounded_per_kind() {
+        // Decision 4b (the fence-level half): a dead setup job's and a dead
+        // cleanup job's dns_hostname fences — operation_id = deployment id,
+        // exactly as the job runners claim them — are both bounded by the
+        // one loop. The retry-consumer halves live in the
+        // deployment_jobs tests.
         let pool = database_test_pool(2).await;
-        drop_leftover_retained_fence_fixtures(&pool).await;
-        let (slow_org, _slow_app, _slow_token, slow_namespace) =
-            stage_retained_namespace_fixture(&pool, Vec::new()).await;
-        let (victim_org, _victim_app, _victim_token, victim_namespace) =
-            stage_retained_namespace_fixture(&pool, Vec::new()).await;
-        let victim_generation: i64 = sqlx::query_scalar(
-            "SELECT generation FROM external_resource_mutation_leases
-              WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
-        )
-        .bind(&victim_namespace)
-        .fetch_one(&pool)
-        .await
-        .expect("load victim fence generation");
-        sqlx::query(
-            "UPDATE external_resource_mutation_leases
-                SET updated_at = clock_timestamp() - interval '2 hours'
-              WHERE resource_scope = 'kubernetes_namespace'
-                AND resource_key = $1",
-        )
-        .bind(&slow_namespace)
-        .execute(&pool)
-        .await
-        .expect("age the slow prefix ahead of the victim");
-        sqlx::query(
-            "UPDATE external_resource_mutation_leases
-                SET updated_at = clock_timestamp() - interval '1 hour'
-              WHERE resource_scope = 'kubernetes_namespace'
-                AND resource_key = $1",
-        )
-        .bind(&victim_namespace)
-        .execute(&pool)
-        .await
-        .expect("age the victim behind the slow prefix");
-        let victim_cursor_before: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
-            "SELECT updated_at FROM external_resource_mutation_leases
-              WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
-        )
-        .bind(&victim_namespace)
-        .fetch_one(&pool)
-        .await
-        .expect("read the victim cursor before the short pass");
-
-        let gets = Arc::new(Mutex::new(Vec::<String>::new()));
-        let deletes = Arc::new(AtomicU32::new(0));
-        let deleted = Arc::new(AtomicBool::new(false));
-        let hang = probe * 5;
-        let app = Router::new().fallback({
-            let gets = Arc::clone(&gets);
-            let deletes = Arc::clone(&deletes);
-            let deleted = Arc::clone(&deleted);
-            let slow_namespace = slow_namespace.clone();
-            let victim_namespace = victim_namespace.clone();
-            move |request: axum::extract::Request| {
-                let gets = Arc::clone(&gets);
-                let deletes = Arc::clone(&deletes);
-                let deleted = Arc::clone(&deleted);
-                let slow_namespace = slow_namespace.clone();
-                let victim_namespace = victim_namespace.clone();
-                async move {
-                    let path = request.uri().path().to_string();
-                    if !path.contains("/namespaces/") {
-                        return (
-                            StatusCode::OK,
-                            Json(json!({
-                                "apiVersion": "v1",
-                                "kind": "Namespace",
-                                "metadata": {
-                                    "name": "discovery",
-                                    "uid": "discovery",
-                                    "resourceVersion": "1"
-                                }
-                            })),
-                        )
-                            .into_response();
-                    }
-                    let name = path.rsplit('/').next().unwrap_or("").to_string();
-                    if name == slow_namespace {
-                        if request.method() == axum::http::Method::GET {
-                            gets.lock().await.push(name);
-                        }
-                        tokio::time::sleep(hang).await;
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(json!({
-                                "apiVersion": "v1",
-                                "kind": "Status",
-                                "status": "Failure",
-                                "code": 500
-                            })),
-                        )
-                            .into_response();
-                    }
-                    if name != victim_namespace {
-                        return (
-                            StatusCode::NOT_FOUND,
-                            Json(json!({
-                                "apiVersion": "v1",
-                                "kind": "Status",
-                                "reason": "NotFound",
-                                "code": 404
-                            })),
-                        )
-                            .into_response();
-                    }
-                    tokio::time::sleep(delay).await;
-                    if request.method() == axum::http::Method::DELETE {
-                        deletes.fetch_add(1, Ordering::SeqCst);
-                        deleted.store(true, Ordering::SeqCst);
-                        return (
-                            StatusCode::OK,
-                            Json(json!({
-                                "apiVersion": "v1",
-                                "kind": "Status",
-                                "status": "Success",
-                                "code": 200
-                            })),
-                        )
-                            .into_response();
-                    }
-                    if request.method() == axum::http::Method::GET {
-                        gets.lock().await.push(name.clone());
-                    }
-                    if deleted.load(Ordering::SeqCst) {
-                        return (
-                            StatusCode::NOT_FOUND,
-                            Json(json!({
-                                "apiVersion": "v1",
-                                "kind": "Status",
-                                "reason": "NotFound",
-                                "code": 404
-                            })),
-                        )
-                            .into_response();
-                    }
-                    let annotations = std::collections::BTreeMap::from([
-                        (
-                            enclava_engine::apply::generation::MUTATION_GENERATION_ANNOTATION
-                                .to_string(),
-                            victim_generation.to_string(),
-                        ),
-                        (
-                            enclava_engine::apply::generation::NAMESPACE_CREATED_BY_ANNOTATION
-                                .to_string(),
-                            victim_generation.to_string(),
-                        ),
-                    ]);
-                    (
-                        StatusCode::OK,
-                        Json(json!({
-                            "apiVersion": "v1",
-                            "kind": "Namespace",
-                            "metadata": {
-                                "name": name,
-                                "uid": "fixture",
-                                "resourceVersion": "1",
-                                "creationTimestamp": "2026-10-01T00:00:00Z",
-                                "annotations": annotations,
-                                "managedFields": [{
-                                    "manager": "enclava-platform",
-                                    "apiVersion": "v1",
-                                    "time": "2026-01-01T00:00:00Z",
-                                    "fieldsType": "FieldsV1",
-                                    "fieldsV1": {
-                                        "f:metadata": {
-                                            "f:annotations": {
-                                                format!(
-                                                    "f:{}",
-                                                    enclava_engine::apply::generation::NAMESPACE_CREATED_BY_ANNOTATION
-                                                ): {}
-                                            }
-                                        }
-                                    }
-                                }]
-                            }
-                        })),
-                    )
-                        .into_response()
-                }
-            }
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind sequence-budget mock");
-        let address = listener.local_addr().expect("sequence-budget mock address");
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("serve sequence-budget mock");
-        });
-        let client = mock_kube_client(&format!("http://{address}"));
-
-        let released = release_retained_deployment_namespace_fences_budgeted(
-            &pool,
-            client.clone(),
-            batch,
-            probe,
-            1,
-        )
-        .await
-        .expect("pass that can finish only the slow prefix");
-        let pass1 = gets.lock().await.clone();
-        assert!(
-            pass1.iter().any(|name| name == &slow_namespace),
-            "the prefix must burn its probe so the victim is checked with one window left; gets={pass1:?}"
-        );
-        assert!(
-            !pass1.iter().any(|name| name == &victim_namespace),
-            "the owned fence must not be probed once the sequence no longer fits; gets={pass1:?}"
-        );
-        assert_eq!(released, 0, "the deferred owned fence must stay retained");
-        assert_eq!(
-            deletes.load(Ordering::SeqCst),
-            0,
-            "a deferred fence must not issue the pinned DELETE"
-        );
-        let victim_cursor_after: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
-            "SELECT updated_at FROM external_resource_mutation_leases
-              WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
-        )
-        .bind(&victim_namespace)
-        .fetch_one(&pool)
-        .await
-        .expect("read the victim cursor after the short pass");
-        assert_eq!(
-            victim_cursor_before, victim_cursor_after,
-            "deferring the fence must not rotate its cursor"
-        );
-
-        gets.lock().await.clear();
-        let released =
-            release_retained_deployment_namespace_fences_budgeted(&pool, client, batch, probe, 1)
-                .await
-                .expect("pass with a fresh sequence budget");
-        let pass2 = gets.lock().await.clone();
-        assert!(
-            pass2.iter().any(|name| name == &victim_namespace),
-            "the next pass must GET the fence this pass deferred; gets={pass2:?}"
-        );
-        assert!(
-            deletes.load(Ordering::SeqCst) >= 1,
-            "the admitted owned fence must issue the pinned DELETE"
-        );
-        assert_eq!(
-            released, 1,
-            "the owned fence must release once the sequence fits"
-        );
-        let owner: Option<Uuid> = sqlx::query_scalar(
-            "SELECT owner_token FROM external_resource_mutation_leases
-              WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
-        )
-        .bind(&victim_namespace)
-        .fetch_one(&pool)
-        .await
-        .expect("read the owned fence after the full-sequence pass");
-        assert_eq!(owner, None, "the exact owned fence must be cleared");
-
-        server.abort();
-        for namespace in [&slow_namespace, &victim_namespace] {
-            sqlx::query(
-                "DELETE FROM external_resource_mutation_leases
-                  WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
+        for (kind, label) in [
+            ("deployment_setup", "setup"),
+            ("deployment_cleanup", "cleanup"),
+        ] {
+            let hostname = format!(
+                "{label}-strand-{}.example.test",
+                uuid::Uuid::new_v4().simple()
+            );
+            let (_org_id, app_id) = insert_app(&pool, &hostname).await;
+            let state = std::sync::Arc::new(state_with_pool(pool.clone()));
+            let deployment_id = Uuid::new_v4();
+            let dead = claim(
+                &state,
+                app_id,
+                kind,
+                deployment_id,
+                false,
+                vec![ResourceFence::dns(&hostname)],
             )
-            .bind(namespace)
-            .execute(&pool)
             .await
-            .expect("remove sequence-budget fixture fence");
-        }
-        for org in [slow_org, victim_org] {
-            sqlx::query("DELETE FROM organizations WHERE id = $1")
-                .bind(org)
+            .unwrap_or_else(|_| panic!("claim the {kind} dns fence"));
+            dead.arm_resource_scope_until_reconciled("dns_hostname")
+                .await
+                .unwrap_or_else(|_| panic!("arm the {kind} dns fence"));
+            let owner_token = dead.token;
+            drop(dead);
+            for table in ["app_mutation_leases", "external_resource_mutation_leases"] {
+                sqlx::query(&format!(
+                    "UPDATE {table} SET locked_until = clock_timestamp() - interval '1 second' WHERE owner_token = $1"
+                ))
+                .bind(owner_token)
                 .execute(&pool)
                 .await
-                .expect("remove sequence-budget fixture organization");
+                .expect("expire the dead worker's rows");
+            }
+            reconcile_stranded_non_delete_dns_fences(&pool)
+                .await
+                .unwrap_or_else(|_| panic!("reconciler run for {kind}"));
+            assert_eq!(
+                bounded_fence_count(&pool, "dns_hostname", &[&hostname]).await,
+                1,
+                "the dead {kind} fence is bounded"
+            );
+            assert!(
+                !dns_fence_is_infinite(&pool, &hostname).await,
+                "the {kind} fence is no longer infinite"
+            );
         }
     }
 
-    /// cap#373 review: four GETs that burn a full probe timeout must not
-    /// skip the next wave. That wave is polled only after the stamp and
-    /// the claim clear, so a batch equal to probe + sequence rejects an
-    /// already-absent namespace with nearly a full sequence left. The
-    /// production formula (probe + sequence + wave slack) must GET it and
-    /// release it in this pass.
     #[tokio::test]
-    async fn slow_probe_wave_still_releases_the_absent_namespace_behind_it() {
-        use axum::http::StatusCode;
-        use axum::response::IntoResponse;
-
-        let probe = Duration::from_secs(2);
-        let batch = probe * (RETAINED_FENCE_SEQUENCE_CALLS + 1) + RETAINED_FENCE_WAVE_SLACK;
-        let concurrency = RETAINED_FENCE_RECONCILE_CONCURRENCY;
+    async fn retained_error_path_dns_fence_is_bounded_and_the_retry_claim_proceeds() {
+        // Decision 4c: the fail-closed error path RETAINS the fence to
+        // infinity through the production retain call; once the owner's
+        // clocks lapse, the loop bounds it and the retried mutation's real
+        // claim() proceeds — the same DB shape at all three sites (the
+        // sites' code paths are deliberately unchanged).
+        let pool = database_test_pool(2).await;
+        let hostname = format!(
+            "retain-strand-{}.example.test",
+            uuid::Uuid::new_v4().simple()
+        );
+        let (_org_id, app_id) = insert_app(&pool, &hostname).await;
+        let state = std::sync::Arc::new(state_with_pool(pool.clone()));
+        let deployment_id = Uuid::new_v4();
+        let mut retained = claim(
+            &state,
+            app_id,
+            "deployment_setup",
+            deployment_id,
+            false,
+            vec![ResourceFence::dns(&hostname)],
+        )
+        .await
+        .expect("claim the setup dns fence");
+        retained
+            .arm_resource_scope_until_reconciled("dns_hostname")
+            .await
+            .expect("arm the setup dns fence");
+        let owner_token = retained.token;
+        retained
+            .retain_resource_scope_until_reconciled("dns_hostname")
+            .await
+            .expect("retain the fence (the fail-closed error path)");
+        drop(retained);
         assert!(
-            batch > probe + probe * RETAINED_FENCE_SEQUENCE_CALLS,
-            "without wave slack the second wave is the skip this test locks"
+            dns_fence_is_infinite(&pool, &hostname).await,
+            "the retained fence is infinite"
         );
 
-        let pool = database_test_pool(8).await;
-        drop_leftover_retained_fence_fixtures(&pool).await;
-        let mut slow_namespaces = Vec::with_capacity(concurrency);
-        let mut orgs = Vec::with_capacity(concurrency + 1);
-        for _ in 0..concurrency {
-            let (org, _app, _token, namespace) =
-                stage_retained_namespace_fixture(&pool, Vec::new()).await;
-            slow_namespaces.push(namespace);
-            orgs.push(org);
-        }
-        let (victim_org, _app, _token, victim_namespace) =
-            stage_retained_namespace_fixture(&pool, Vec::new()).await;
-        orgs.push(victim_org);
-        for namespace in &slow_namespaces {
-            sqlx::query(
-                "UPDATE external_resource_mutation_leases
-                    SET updated_at = clock_timestamp() - interval '2 hours'
-                  WHERE resource_scope = 'kubernetes_namespace'
-                    AND resource_key = $1",
-            )
-            .bind(namespace)
+        // The heartbeat stopped with the retain; the clocks lapse. The
+        // app lease's finite reclaim window elapses with them (the fence
+        // row is the infinite one).
+        for table in ["app_mutation_leases", "external_resource_mutation_leases"] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET locked_until = clock_timestamp() - interval '2 seconds',
+                        reclaim_after = clock_timestamp() - interval '1 second'
+                  WHERE owner_token = $1 AND reclaim_after <> 'infinity'::timestamptz"
+            ))
+            .bind(owner_token)
             .execute(&pool)
             .await
-            .expect("age slow-prefix cursor ahead of the absent namespace");
+            .expect("expire the retained owner's finite rows");
         }
         sqlx::query(
             "UPDATE external_resource_mutation_leases
-                SET updated_at = clock_timestamp() - interval '1 hour'
-              WHERE resource_scope = 'kubernetes_namespace'
-                AND resource_key = $1",
+                SET locked_until = clock_timestamp() - interval '1 second'
+              WHERE owner_token = $1",
         )
-        .bind(&victim_namespace)
+        .bind(owner_token)
         .execute(&pool)
         .await
-        .expect("age the absent namespace behind the slow prefix");
-
-        let gets = Arc::new(Mutex::new(Vec::<(String, tokio::time::Instant)>::new()));
-        let hang = probe * 5;
-        let app = Router::new().fallback({
-            let gets = Arc::clone(&gets);
-            let slow_namespaces = slow_namespaces.clone();
-            let victim_namespace = victim_namespace.clone();
-            move |request: axum::extract::Request| {
-                let gets = Arc::clone(&gets);
-                let slow_namespaces = slow_namespaces.clone();
-                let victim_namespace = victim_namespace.clone();
-                async move {
-                    let path = request.uri().path().to_string();
-                    if !path.contains("/namespaces/") {
-                        return (
-                            StatusCode::OK,
-                            Json(json!({
-                                "apiVersion": "v1",
-                                "kind": "Namespace",
-                                "metadata": {
-                                    "name": "discovery",
-                                    "uid": "discovery",
-                                    "resourceVersion": "1"
-                                }
-                            })),
-                        )
-                            .into_response();
-                    }
-                    let name = path.rsplit('/').next().unwrap_or("").to_string();
-                    if request.method() == axum::http::Method::GET
-                        && (slow_namespaces.iter().any(|namespace| namespace == &name)
-                            || name == victim_namespace)
-                    {
-                        gets.lock()
-                            .await
-                            .push((name.clone(), tokio::time::Instant::now()));
-                    }
-                    if name == victim_namespace {
-                        return (
-                            StatusCode::NOT_FOUND,
-                            Json(json!({
-                                "apiVersion": "v1",
-                                "kind": "Status",
-                                "status": "Failure",
-                                "reason": "NotFound",
-                                "code": 404
-                            })),
-                        )
-                            .into_response();
-                    }
-                    if slow_namespaces.iter().any(|namespace| namespace == &name) {
-                        tokio::time::sleep(hang).await;
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(json!({
-                                "apiVersion": "v1",
-                                "kind": "Status",
-                                "status": "Failure",
-                                "code": 500
-                            })),
-                        )
-                            .into_response();
-                    }
-                    (
-                        StatusCode::NOT_FOUND,
-                        Json(json!({
-                            "apiVersion": "v1",
-                            "kind": "Status",
-                            "reason": "NotFound",
-                            "code": 404
-                        })),
-                    )
-                        .into_response()
-                }
-            }
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .expect("expire the retained fence's clock");
+        reconcile_stranded_non_delete_dns_fences(&pool)
             .await
-            .expect("bind slow-wave mock API");
-        let address = listener.local_addr().expect("slow-wave mock address");
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("serve slow-wave mock API");
-        });
-        let client = mock_kube_client(&format!("http://{address}"));
-        let released = release_retained_deployment_namespace_fences_budgeted(
-            &pool,
-            client,
-            batch,
-            probe,
-            concurrency,
-        )
-        .await
-        .expect("pass with wave slack");
-        let seen = gets.lock().await.clone();
-        let slow_first = seen
-            .iter()
-            .filter(|(name, _)| slow_namespaces.iter().any(|namespace| namespace == name))
-            .map(|(_, at)| *at)
-            .min();
-        let victim_at = seen
-            .iter()
-            .find(|(name, _)| name == &victim_namespace)
-            .map(|(_, at)| *at);
-        assert!(
-            slow_first.is_some(),
-            "the slow prefix must be probed; gets={seen:?}"
-        );
-        let victim_at =
-            victim_at.expect("the absent namespace behind the slow wave must be probed");
-        assert!(
-            victim_at > slow_first.unwrap() + probe / 2,
-            "the absent namespace must start after the slow wave, not inside it; gets={seen:?}"
-        );
+            .expect("reconciler run");
         assert_eq!(
-            released, 1,
-            "the absent namespace must release in this pass, not wait for the next repair sleep"
+            bounded_fence_count(&pool, "dns_hostname", &[&hostname]).await,
+            1,
+            "the retained fence is bounded"
         );
-        let victim_released: bool = sqlx::query_scalar(
-            "SELECT owner_token IS NULL
-               FROM external_resource_mutation_leases
-              WHERE resource_scope = 'kubernetes_namespace'
-                AND resource_key = $1",
+        // Quarantine elapses; the retry's real claim (the same call shape
+        // the setup runner makes) proceeds.
+        sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET reclaim_after = clock_timestamp() - interval '1 second'
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
         )
-        .bind(&victim_namespace)
-        .fetch_one(&pool)
+        .bind(&hostname)
+        .execute(&pool)
         .await
-        .expect("read the absent fence after the second wave");
+        .expect("advance the quarantine deadline");
+        let retry = claim(
+            &state,
+            app_id,
+            "deployment_setup",
+            deployment_id,
+            false,
+            vec![ResourceFence::dns(&hostname)],
+        )
+        .await
+        .expect("the retried setup claim proceeds");
+        retry.finish().await.expect("finish the retry claim");
+    }
+
+    #[tokio::test]
+    async fn app_delete_dns_fence_stays_infinite_under_the_non_delete_loop() {
+        // Decision 4d (boundary): a staged app_delete dns fence (an
+        // expired owner, exactly #438's stranded shape) stays infinite
+        // after THIS loop runs — the delete kind is #440's provider-level
+        // sweep's alone.
+        let pool = database_test_pool(2).await;
+        let hostname = format!(
+            "delete-boundary-{}.example.test",
+            uuid::Uuid::new_v4().simple()
+        );
+        let (_org_id, app_id) = insert_app(&pool, &hostname).await;
+        poison_app_delete_dns_fence(&pool, &hostname, app_id).await;
+
+        reconcile_stranded_non_delete_dns_fences(&pool)
+            .await
+            .expect("the non-delete loop runs");
+        assert_eq!(
+            bounded_fence_count(&pool, "dns_hostname", &[&hostname]).await,
+            0,
+            "the non-delete loop selects no app_delete row"
+        );
         assert!(
-            victim_released,
-            "the second-wave GET must have observed 404 and cleared that fence"
+            dns_fence_is_infinite(&pool, &hostname).await,
+            "the app_delete fence stays infinite — #440's sweep owns it"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_apps_delete_refuses_a_hostname_reused_by_the_replacement() {
+        // cap#442 (Decision 4e): after the bound, a replacement app takes
+        // the hostname; the failed app's later delete must not remove the
+        // replacement's records — delete_managed_dns_record_by_hostname
+        // refuses with HostnameInUse while another app owns the name.
+        let pool = database_test_pool(2).await;
+        let hostname = format!("reuse-{}.example.test", uuid::Uuid::new_v4().simple());
+        let (_org_failed, app_failed) = insert_app(&pool, &hostname).await;
+        let (_org_replacement, app_replacement) =
+            insert_app(&pool, "reuse-replacement-base.example.test").await;
+        // The replacement's create claimed the hostname (Decision 4a's
+        // claim) and its ensure_dns_pair persisted record ownership.
+        sqlx::query(
+            "INSERT INTO dns_records (id, app_id, hostname, zone_id, record_id, record_type, target, is_custom)
+             VALUES ($1, $2, $3, NULL, NULL, 'A', 'managed-target', false)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(app_replacement)
+        .bind(&hostname)
+        .execute(&pool)
+        .await
+        .expect("persist the replacement's record ownership");
+
+        let config = crate::dns::DnsConfig {
+            cloudflare_api_token: "test-token".to_string(),
+            cloudflare_api_base_url: "http://127.0.0.1:9".to_string(),
+            cloudflare_zone_id: None,
+            cloudflare_zone_name: "example.test".to_string(),
+            target: "managed-target".to_string(),
+            required: true,
+        };
+        let client = reqwest::Client::new();
+        let error = crate::dns::delete_managed_dns_record_by_hostname(
+            &pool,
+            &client,
+            Some(&config),
+            app_failed,
+            &hostname,
+        )
+        .await;
+        assert!(
+            matches!(error, Err(crate::dns::DnsError::HostnameInUse { .. })),
+            "the failed app's delete must refuse the reused hostname: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn renewing_owner_fence_is_never_bounded() {
+        // Decision 4d (liveness): a fence whose owner is still renewing is
+        // never bounded. The discriminating shape: the FENCE row's clock
+        // has lapsed (stale) while the owner's app lease is still live —
+        // only the NOT EXISTS guard keeps the loop away.
+        let pool = database_test_pool(2).await;
+        let hostname = format!("live-owner-{}.example.test", uuid::Uuid::new_v4().simple());
+        let (_org_id, app_id) = insert_app(&pool, &hostname).await;
+        let state = std::sync::Arc::new(state_with_pool(pool.clone()));
+        let live = claim(
+            &state,
+            app_id,
+            "app_create_dns",
+            app_id,
+            false,
+            vec![ResourceFence::dns(&hostname)],
+        )
+        .await
+        .expect("claim the live owner's fence");
+        live.arm_resource_scope_until_reconciled("dns_hostname")
+            .await
+            .expect("arm the live owner's fence");
+        let owner_token = live.token;
+        drop(live);
+        // The fence row's own clock goes stale; the app lease keeps
+        // renewing (locked_until in the future).
+        sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET locked_until = clock_timestamp() - interval '5 minutes'
+              WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+        )
+        .bind(&hostname)
+        .execute(&pool)
+        .await
+        .expect("stale the fence clock only");
+        sqlx::query(
+            "UPDATE app_mutation_leases
+                SET locked_until = clock_timestamp() + interval '5 minutes'
+              WHERE owner_token = $1",
+        )
+        .bind(owner_token)
+        .execute(&pool)
+        .await
+        .expect("keep the owner lease live");
+
+        reconcile_stranded_non_delete_dns_fences(&pool)
+            .await
+            .expect("reconciler run");
+        assert_eq!(
+            bounded_fence_count(&pool, "dns_hostname", &[&hostname]).await,
+            0,
+            "a renewing owner's fence is never bounded"
+        );
+        assert!(
+            dns_fence_is_infinite(&pool, &hostname).await,
+            "the live owner's fence stays armed to infinity"
         );
 
-        server.abort();
-        for namespace in slow_namespaces
-            .iter()
-            .chain(std::iter::once(&victim_namespace))
-        {
-            sqlx::query(
-                "DELETE FROM external_resource_mutation_leases
-                  WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
-            )
-            .bind(namespace)
+        // The staged fence is test-local state on a shared database: remove
+        // it (and its lease rows) so later runs' loop counts stay exact.
+        sqlx::query("DELETE FROM external_resource_mutation_leases WHERE owner_token = $1")
+            .bind(owner_token)
             .execute(&pool)
             .await
-            .expect("remove slow-wave fixture fence");
-        }
-        for org in orgs {
-            sqlx::query("DELETE FROM organizations WHERE id = $1")
-                .bind(org)
-                .execute(&pool)
-                .await
-                .expect("remove slow-wave fixture organization");
-        }
+            .expect("remove the liveness fence fixture");
+        sqlx::query("DELETE FROM app_mutation_leases WHERE owner_token = $1")
+            .bind(owner_token)
+            .execute(&pool)
+            .await
+            .expect("remove the liveness lease fixture");
+    }
+
+    #[tokio::test]
+    async fn custom_domain_fence_reconciler_repairs_after_app_lease_replacement() {
+        // Devin review on this PR: a later operation (deployment setup)
+        // can replace an expired app lease WITHOUT claiming the namespace
+        // fence, so an owner-token JOIN would lose the orphan forever.
+        // Selection is by the fence row's own expired clock; a live owner
+        // is excluded explicitly.
+        let pool = database_test_pool(2).await;
+        let (_org_id, app_id) = insert_app(&pool, "fence-replaced.example.test").await;
+        let state = std::sync::Arc::new(state_with_pool(pool.clone()));
+        let fence_key = format!("cap-testing-fence-{}", uuid::Uuid::new_v4().simple());
+        let mut lease = claim(
+            &state,
+            app_id,
+            CUSTOM_DOMAIN_SET_OPERATION,
+            Uuid::new_v4(),
+            false,
+            vec![ResourceFence::new("kubernetes_namespace", &fence_key)],
+        )
+        .await
+        .expect("claim");
+        lease
+            .arm_resource_scope_until_reconciled("kubernetes_namespace")
+            .await
+            .expect("arm");
+        // Holder death: stop the heartbeat (no more renewal), keep the
+        // durable rows, then lap BOTH clocks. Dropping the lease object
+        // also releases the side-effect admission the replacement claim
+        // needs; the fenced rows persist exactly as a crashed holder's do.
+        let orphan_token = lease.token;
+        lease.stop_heartbeat();
+        drop(lease);
+        // Both clocks lapse AND the app lease's reclaim quarantine elapses
+        // (a real replacement claim cannot happen before it).
+        // Both timestamps past, preserving the reclaim_after > locked_until
+        // shape constraint the schema enforces on owned rows.
+        sqlx::query(
+            "UPDATE app_mutation_leases SET locked_until = clock_timestamp() - interval '2 seconds', reclaim_after = clock_timestamp() - interval '1 second' WHERE owner_token = $1",
+        )
+        .bind(orphan_token)
+        .execute(&pool)
+        .await
+        .expect("expire the app lease");
+        sqlx::query(
+            "UPDATE external_resource_mutation_leases SET locked_until = clock_timestamp() - interval '1 second' WHERE owner_token = $1",
+        )
+        .bind(orphan_token)
+        .execute(&pool)
+        .await
+        .expect("expire the fence row");
+        // A later operation replaces the app lease (deployment setup does
+        // not request the namespace fence) — the orphan's owner row is gone.
+        let replacement = claim(
+            &state,
+            app_id,
+            "deployment_setup",
+            Uuid::new_v4(),
+            false,
+            vec![],
+        )
+        .await
+        .expect("replacement claim without the namespace fence");
+
+        reconcile_orphaned_custom_domain_fences(&pool)
+            .await
+            .expect("reconciler run");
+        assert_eq!(
+            bounded_fence_count_for_owner(&pool, orphan_token).await,
+            1,
+            "the fence is bounded even though its app lease was replaced"
+        );
+        let bounded = sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+            "SELECT reclaim_after FROM external_resource_mutation_leases WHERE owner_token = $1 AND resource_scope = 'kubernetes_namespace'",
+        )
+        .bind(orphan_token)
+        .fetch_one(&pool)
+        .await
+        .expect("fetch the bounded reclaim deadline");
+        assert!(bounded > chrono::Utc::now());
+        drop(replacement);
+    }
+
+    #[tokio::test]
+    async fn custom_domain_fence_reconciler_never_bounds_a_fence_with_live_owner() {
+        // The crash-between-renews shape: `renew` (app lease) and
+        // `renew_resources` (fence rows) are SEPARATE transactions, so a
+        // holder can crash between them leaving fence-EXPIRED +
+        // owner-LIVE. The NOT-EXISTS live-owner exclusion is what keeps
+        // the reconciler from bounding a live operation's fence (which
+        // would admit a concurrent same-scope mutation mid-operation).
+        // Mixed clocks — ONLY the fence row's clock is expired.
+        let pool = database_test_pool(2).await;
+        let (_org_id, app_id) = insert_app(&pool, "fence-mixed-clock.example.test").await;
+        let state = std::sync::Arc::new(state_with_pool(pool.clone()));
+        let fence_key = format!("cap-testing-fence-{}", uuid::Uuid::new_v4().simple());
+        let lease = claim(
+            &state,
+            app_id,
+            "custom_domain_set",
+            Uuid::new_v4(),
+            false,
+            vec![ResourceFence::new("kubernetes_namespace", &fence_key)],
+        )
+        .await
+        .expect("claim");
+        lease
+            .arm_resource_scope_until_reconciled("kubernetes_namespace")
+            .await
+            .expect("arm");
+        // ONLY the fence row's clock lapses; the app lease stays live
+        // (heartbeat still running).
+        sqlx::query(
+            "UPDATE external_resource_mutation_leases SET locked_until = clock_timestamp() - interval '1 second' WHERE owner_token = $1 AND resource_scope = 'kubernetes_namespace'",
+        )
+        .bind(lease.token)
+        .execute(&pool)
+        .await
+        .expect("lapse only the fence clock");
+
+        reconcile_orphaned_custom_domain_fences(&pool)
+            .await
+            .expect("reconciler run");
+        assert_eq!(
+            bounded_fence_count_for_owner(&pool, lease.token).await,
+            0,
+            "a fence whose owner lease is still live is never bounded"
+        );
+        let still_infinite: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_resource_mutation_leases WHERE reclaim_after = 'infinity'::timestamptz AND owner_token = $1 AND resource_scope = 'kubernetes_namespace'",
+        )
+        .bind(lease.token)
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+        assert_eq!(still_infinite, 1, "the live owner's fence stays armed");
     }
 }

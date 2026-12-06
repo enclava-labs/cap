@@ -103,6 +103,9 @@ struct IdempotencyLease {
     key: String,
     token: Uuid,
     operation_id: Uuid,
+    /// The request path the operation was claimed under (cap#422: logged
+    /// when a 5xx is converted into a fail-closed receipt).
+    path: String,
     reclaimed: bool,
     regenerate: bool,
     committed_keyring_checkpoint: bool,
@@ -179,6 +182,7 @@ impl IdempotencyLease {
         token: Uuid,
         claim: IdempotencyLeaseClaim,
         recovery: IdempotencyRecovery,
+        path: &str,
     ) -> Self {
         let lease_seconds = recovery.lease_seconds();
         let heartbeat_pool = pool.clone();
@@ -217,6 +221,7 @@ impl IdempotencyLease {
             key,
             token,
             operation_id: claim.operation_id,
+            path: path.to_string(),
             reclaimed: claim.reclaimed,
             regenerate: claim.regenerate,
             committed_keyring_checkpoint: claim.committed_keyring_checkpoint,
@@ -1044,6 +1049,46 @@ fn idempotency_recovery_required_body() -> serde_json::Value {
     })
 }
 
+/// cap#422: the code-shaped error carried by the receipt — a single
+/// snake-case token, bounded at 128 chars. Provider text (free-form error
+/// strings, kube object names) is never carried: it degrades to
+/// `unavailable`, so the stored and replayed receipt cannot expose
+/// internal details.
+fn outcome_unknown_cause_code(body: &serde_json::Value) -> String {
+    fn is_code_shaped(code: &str) -> bool {
+        let mut chars = code.chars();
+        matches!(chars.next(), Some(first) if first.is_ascii_lowercase())
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    }
+    body.get("error")
+        .and_then(serde_json::Value::as_str)
+        .map(|code| code.chars().take(128).collect::<String>())
+        .filter(|code| is_code_shaped(code))
+        .unwrap_or_else(|| "unavailable".to_string())
+}
+
+/// cap#422: the recovery-required 409 body with an additive
+/// `outcome_cause` field (upstream status + error code) so the CLI user
+/// and support can act. The existing keys are unchanged; the field is
+/// named `outcome_cause`, not `cause`, because the PaaS relay reads the
+/// existing `cause` field as a plain string (cap_proxy deferral causes).
+fn idempotency_recovery_required_body_with_cause(
+    status: StatusCode,
+    code: &str,
+) -> serde_json::Value {
+    let mut body = idempotency_recovery_required_body();
+    if let Some(map) = body.as_object_mut() {
+        map.insert(
+            "outcome_cause".to_string(),
+            serde_json::json!({
+                "status": status.as_u16(),
+                "error": code,
+            }),
+        );
+    }
+    body
+}
+
 async fn complete_unrecoverable_idempotency_request(
     pool: &sqlx::PgPool,
     key: &str,
@@ -1410,6 +1455,7 @@ async fn begin_idempotent_request_with_recovery_and_binding(
                 config_token_receipt,
             },
             recovery,
+            path,
         )));
     }
 
@@ -1538,6 +1584,7 @@ async fn begin_idempotent_request_with_recovery_and_binding(
                     config_token_receipt: Some(receipt),
                 },
                 recovery,
+                path,
             )));
         }
         if !reclaimable {
@@ -1725,6 +1772,7 @@ async fn begin_idempotent_request_with_recovery_and_binding(
                 }),
         },
         recovery,
+        path,
     )))
 }
 
@@ -1866,6 +1914,25 @@ async fn finish_idempotent_request(
 /// never grants re-execution authority.
 const TRANSIENT_RETRY_CONFLICT_MESSAGES: &[&str] = &[
     "app mutation already in progress",
+    // cap#438 part 3: the destroy pre-flight's authority re-check fires
+    // BEFORE any resource teardown is applied (apps.rs: the phase
+    // transaction is rolled into the mutation finish and no DNS/kube
+    // deletion has run), so this is a known-not-applied outcome: same-key
+    // retries must re-execute the check instead of replaying the cached
+    // receipt whose own instruction ("retry deletion") was otherwise
+    // unimplementable. Terminalized pre-reclassification receipts are
+    // reopened by begin_app_delete_request's revive instead.
+    crate::routes::apps::APP_DELETE_AUTHORITY_CHANGED_MESSAGE,
+    // Code-shaped verify refusals (custom-domain paths): both fire BEFORE
+    // any mutation is applied. deployment_in_progress is transient and
+    // waitable — a same-key retry after the blocking deployment settles
+    // must RE-EXECUTE instead of replaying the refusal. volume_init_
+    // unproven is deliberately NOT here: it is a recovery-needed state
+    // that does not clear on retry, so it must surface to the caller on
+    // the FIRST response (and replay on same-key retries) rather than
+    // hide behind idempotency_request_in_progress forever (Devin T1 on
+    // #415's round-3 commit).
+    "deployment_in_progress",
     "deployment mutation is still in progress",
     "deployment mutation is still in progress; retry after its lease completes",
     "deployment mutation is still in progress; retry rollback",
@@ -2002,10 +2069,37 @@ async fn complete_idempotent_result(
             match idempotency_error_disposition(status, &body) {
                 IdempotencyErrorDisposition::KnownNotApplied => {
                     release_known_not_applied_idempotent_request(lease).await?;
-                    return Err(idempotency_in_progress_error());
+                    // cap#438 part 4: the conflict body can carry the
+                    // in-band lease hint (held_by / retry_after -- apps.rs's
+                    // "app mutation already in progress" assembly). The
+                    // uniform in-progress rewrite used to drop it; carrying
+                    // the two hint fields through lets the CLI and the
+                    // hosted observer see who holds the lane and when a
+                    // same-key retry can re-execute.
+                    let (status, Json(mut rewritten)) = idempotency_in_progress_error();
+                    for field in ["held_by", "retry_after"] {
+                        if let Some(value) = body.get(field) {
+                            rewritten[field] = value.clone();
+                        }
+                    }
+                    return Err((status, Json(rewritten)));
                 }
                 IdempotencyErrorDisposition::OutcomeUnknown => {
-                    let terminal = idempotency_recovery_required_body();
+                    // cap#422: a 5xx masked as recovery_required used to be
+                    // invisible — the real status and code reached neither
+                    // the log nor the 409 body. Log at ERROR (operation id,
+                    // path, upstream status, code-shaped error; no provider
+                    // text, no secrets) and carry the cause additively.
+                    let cause_code = outcome_unknown_cause_code(&body);
+                    tracing::error!(
+                        operation_id = %lease.operation_id,
+                        path = %lease.path,
+                        upstream_status = status.as_u16(),
+                        upstream_error = %cause_code,
+                        "idempotent request failed with a server error; fail-closed receipt recorded"
+                    );
+                    let terminal =
+                        idempotency_recovery_required_body_with_cause(status, &cause_code);
                     finish_idempotent_request(lease, StatusCode::CONFLICT, &terminal).await?;
                     return Err((StatusCode::CONFLICT, Json(terminal)));
                 }
@@ -2060,6 +2154,16 @@ async fn complete_app_delete_result(
             // step failures carry none, so copy whatever is present.
             if let Some(reason) = body.get("reason") {
                 deferred_body["reason"] = reason.clone();
+            }
+            // piece i-b: the direct delete refusal answers a 5xx with a
+            // machine-readable `code` beside the sentence (the PaaS
+            // sanitizer forwards code-shaped tokens and collapses free
+            // text), but the deferral dropped it, so a hosted caller never
+            // saw the code half of the refusal. Copy it when the original
+            // body carries a STRING code (never fabricated, never retyped);
+            // a body without one defers byte-identically to before.
+            if let Some(code) = body.get("code").and_then(serde_json::Value::as_str) {
+                deferred_body["code"] = serde_json::json!(code);
             }
             return Err((deferred_status, Json(deferred_body)));
         }
@@ -3948,11 +4052,34 @@ async fn begin_app_delete_request(
         if row.method != "DELETE" || row.path != path || row.request_hash != hash {
             return Err(idempotency_key_reused_error());
         }
+        // cap#438 part 3: the known-not-applied path never caches the
+        // authority-changed body, so NEW occurrences re-execute directly
+        // through the incomplete-row handling below. Receipts terminalized
+        // BEFORE that reclassification cached the completion-stamped
+        // authority-changed body; the exact-match compare against the
+        // generic recovery body excluded them, so a same-key retry replayed
+        // the receipt forever and its own instruction ("retry deletion")
+        // was unimplementable. Accept the code-shaped receipt as well: the
+        // same-incarnation guards below still apply unchanged.
+        let authority_changed_receipt = row
+            .response_body
+            .as_ref()
+            .is_some_and(crate::routes::apps::is_app_delete_authority_changed_receipt);
         if row.recovery_kind.as_deref() == Some("retry_safe")
             && row.response_status == Some(409)
-            && row.response_body.as_ref() == Some(&idempotency_recovery_required_body())
             && row.completed_at.is_some()
+            && (row.response_body.as_ref() == Some(&idempotency_recovery_required_body())
+                || authority_changed_receipt)
         {
+            // $7 below binds the exact body this guard accepted: the generic
+            // recovery body, or the terminalized authority-changed receipt.
+            let revivable_body = if authority_changed_receipt {
+                row.response_body
+                    .clone()
+                    .unwrap_or_else(idempotency_recovery_required_body)
+            } else {
+                idempotency_recovery_required_body()
+            };
             let app_id: Option<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM apps
                   WHERE org_id = $1 AND name = $2
@@ -4010,7 +4137,7 @@ async fn begin_app_delete_request(
                     .bind(row.reservation_token)
                     .bind(path)
                     .bind(&hash)
-                    .bind(idempotency_recovery_required_body())
+                    .bind(&revivable_body)
                     .execute(&mut *tx)
                     .await
                     .map_err(|_| db_error())?;
@@ -4031,6 +4158,7 @@ async fn begin_app_delete_request(
                             config_token_receipt: None,
                         },
                         IdempotencyRecovery::RetrySafe,
+                        path,
                     )));
                 }
             }
@@ -4715,11 +4843,14 @@ pub async fn deploy_paas_app(
             log_encryption: body.log_encryption,
             customer_config_roll_hold_seconds: None,
         };
-        let (status, Json(response)) = crate::routes::deployments::deploy(
+        // The lease's operation id flows onto the signing-refusal WARN so a
+        // masked 5xx can be matched to its receipt (cap#426 follow-up).
+        let (status, Json(response)) = crate::routes::deployments::deploy_with_operation_id(
             auth,
-            State(state.clone()),
-            Path(app_name),
-            Json(deploy_request),
+            state.clone(),
+            app_name,
+            deploy_request,
+            Some(&idempotency.operation_id().to_string()),
         )
         .await?;
         let response = to_value(response)?;
@@ -5157,10 +5288,18 @@ pub async fn verify_paas_domain_challenge(
         IdempotencyBegin::Replay((status, body)) => return Ok((status, Json(body))),
     };
     let result: Result<IdempotencyResponse, InternalRouteError> = async {
+        // cap F1: the relay body may carry the explicit replacement
+        // consent (`"replace": true`); absent means false, so pre-F1
+        // relay callers keep the refusing behavior.
+        let replace = body
+            .get("replace")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
         let Json(response) = crate::routes::domains::verify_challenge(
             auth,
             State(state.clone()),
             Path((app_name, domain)),
+            Query(crate::routes::domains::VerifyParams { replace }),
         )
         .await?;
         Ok((StatusCode::OK, to_value(response)?))
@@ -5387,11 +5526,14 @@ pub async fn rollback_paas_app(
     };
     let result: Result<IdempotencyResponse, InternalRouteError> = async {
         let parsed = parse_internal_body(body)?;
-        let (status, Json(response)) = crate::routes::deployments::rollback(
+        // The lease's operation id flows onto the signing-refusal WARN so a
+        // masked 5xx can be matched to its receipt (cap#449's third sibling).
+        let (status, Json(response)) = crate::routes::deployments::rollback_with_operation_id(
             auth,
-            State(state.clone()),
-            Path(app_name),
-            Json(parsed),
+            state.clone(),
+            app_name,
+            parsed,
+            Some(&idempotency.operation_id().to_string()),
         )
         .await?;
         Ok((status, to_value(response)?))
@@ -5451,11 +5593,14 @@ pub async fn create_paas_generic_deployment(
                 idempotency.operation_id(),
             ));
         }
+        // The lease's operation id flows onto the signing-refusal WARN so a
+        // masked 5xx can be matched to its receipt (cap#426 follow-up).
         let (status, Json(response)) = crate::routes::deployments::create_generic_deployment_inner(
             auth,
             state.clone(),
             parsed,
             true,
+            Some(&idempotency.operation_id().to_string()),
         )
         .await?;
         Ok((status, to_value(response)?))

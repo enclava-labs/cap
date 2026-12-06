@@ -388,6 +388,11 @@ pub struct AgentPolicyRequest {
     pub descriptor: DeploymentDescriptor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_encryption: Option<LogEncryptionConfig>,
+    /// Contract v1 (policy-templates#23): relayed unchanged from the CLI
+    /// request. False is omitted on the wire so a legacy relay against an
+    /// older signing service stays byte-for-byte.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_pod_supplemental_groups: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,6 +402,12 @@ pub struct AgentPolicyResponse {
     pub genpolicy_version_pin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_encryption: Option<LogEncryptionConfig>,
+    /// Contract v1 (policy-templates#23): present only when the signing
+    /// service ran the guest-pull group discovery — the effective
+    /// sorted-unique list for the CLI to merge into the descriptor and
+    /// re-call. Absent on legacy services (serde default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_supplemental_groups: Option<Vec<i64>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -432,6 +443,13 @@ pub struct OwnerStatusResponse {
 pub struct RotateOwnerRequest {
     pub org_id: Uuid,
     pub replacement_owner_pubkey_b64: String,
+    /// Directive binding: the keyring version the rotation supersedes and
+    /// its creation witness. The service re-derives
+    /// `owner_rotation_directive_bytes` verbatim over these fields when
+    /// verifying `signature_b64` (coordinated contract change per
+    /// AGENTS.md; see enclava-common::crypto).
+    pub base_keyring_version: i64,
+    pub base_keyring_created_at: DateTime<Utc>,
     pub signed_at: DateTime<Utc>,
     pub reason: String,
     pub signing_pubkey_b64: String,
@@ -708,7 +726,10 @@ impl DeploymentSigningArtifacts {
         let expected = hex::encode(self.descriptor.expected_cc_init_data_hash);
         if expected != actual_hash_hex {
             return Err(SigningServiceError::Mismatch(
-                "expected_cc_init_data_hash".into(),
+                enclava_engine::manifest::cc_init_data::cc_init_data_hash_mismatch_detail(
+                    &expected,
+                    actual_hash_hex,
+                ),
             ));
         }
         Ok(())
@@ -1900,27 +1921,28 @@ fn pin_matching_cc_init_data_render(
         binding.legacy_collapsed_trustee_key = false;
         binding.omit_log_spool_bind_claim = false;
     }
+    let (_, rendered_hash) = enclava_engine::manifest::cc_init_data::compute_cc_init_data(app);
+    let hashes = enclava_engine::manifest::cc_init_data::cc_init_data_hash_mismatch_detail(
+        expected_hash_hex,
+        &rendered_hash,
+    );
     if claim_bearing_spool_match {
-        return Err(SigningServiceError::Mismatch(
+        return Err(SigningServiceError::Mismatch(format!(
             "expected_cc_init_data_hash (artifact was signed over a \
              log_spool_storage claim-bearing render but this API deployment \
              does not declare the log_spool_storage state-bind capability; \
              re-sign the artifact after the init rollout ships an \
-             enclava-init that understands the claim)"
-                .into(),
-        ));
+             enclava-init that understands the claim). {hashes}"
+        )));
     }
     if seal_required {
-        return Err(SigningServiceError::Mismatch(
+        return Err(SigningServiceError::Mismatch(format!(
             "expected_cc_init_data_hash (artifact predates the luks2_header_seal \
              claim while the active signed platform release requires sealing; \
-             re-sign the artifact against the current release)"
-                .into(),
-        ));
+             re-sign the artifact against the current release). {hashes}"
+        )));
     }
-    Err(SigningServiceError::Mismatch(
-        "expected_cc_init_data_hash".into(),
-    ))
+    Err(SigningServiceError::Mismatch(hashes))
 }
 
 #[derive(Debug, sqlx::FromRow)]

@@ -22,7 +22,8 @@ use base64::{
     engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE_NO_PAD},
 };
 use enclava_common::descriptor::LaunchIdentity;
-use rand::{RngCore, rngs::OsRng};
+use rand::TryRng;
+use rand::rngs::SysRng;
 use sha2::{Digest, Sha256};
 use x509_cert::der::Decode;
 
@@ -171,7 +172,18 @@ pub async fn attest_tee(
     let client = builder.build().map_err(|error| map_reqwest_error(&error))?;
 
     let mut nonce = [0u8; 32];
-    OsRng.fill_bytes(&mut nonce);
+    SysRng.try_fill_bytes(&mut nonce).map_err(|error| {
+        // AttestError deliberately carries only static text (transport
+        // and TLS strings can interpolate tenant-controlled endpoints),
+        // so the entropy failure's detail goes to the diagnosability
+        // chain instead of the error, per the #454 review.
+        tracing::warn!(
+            code = "tee_attestation_entropy",
+            %error,
+            "os entropy source unavailable"
+        );
+        AttestError::Attestation("os entropy source unavailable")
+    })?;
     let nonce_b64 = URL_SAFE_NO_PAD.encode(nonce);
     let leaf_spki_hex = hex::encode(leaf_spki_sha256);
     let mut attestation_url = attestation_url(&host, port);
