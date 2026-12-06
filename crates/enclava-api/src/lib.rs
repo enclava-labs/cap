@@ -441,6 +441,10 @@ fn internal_routes() -> Router<AppState> {
             "/internal/paas/orgs/{paas_org_id}/apps/{app_name}/unlock/mode",
             axum::routing::put(routes::internal::update_paas_unlock_mode),
         )
+        .route(
+            "/internal/paas/orgs/{paas_org_id}/apps/{app_name}/unlock/mode/preflight",
+            axum::routing::post(routes::internal::update_paas_unlock_mode_preflight),
+        )
 }
 
 fn build_api_routes(
@@ -706,6 +710,10 @@ fn unlock_routes(
         .route(
             "/apps/{name}/unlock/mode",
             axum::routing::put(routes::unlock::update_unlock_mode),
+        )
+        .route(
+            "/apps/{name}/unlock/mode/preflight",
+            axum::routing::post(routes::unlock::update_unlock_mode_preflight),
         )
         .route(
             "/apps/{name}/tee-chip-pin",
@@ -1113,6 +1121,7 @@ mod runtime_gate_tests {
             ("/apps/{name}/unlock/status", &[("GET", ALLOW)]),
             ("/apps/{name}/unlock/endpoint", &[("GET", ALLOW)]),
             ("/apps/{name}/unlock/mode", &[("PUT", MUTATION)]),
+            ("/apps/{name}/unlock/mode/preflight", &[("POST", MUTATION)]),
             ("/apps/{name}/tee-chip-pin", &[("DELETE", MUTATION)]),
             // workload
             ("/api/v1/workload/artifacts", &[("GET", ALLOW)]),
@@ -1265,6 +1274,10 @@ mod runtime_gate_tests {
             (
                 "/internal/paas/orgs/{paas_org_id}/apps/{app_name}/unlock/mode",
                 &[("PUT", MUTATION)],
+            ),
+            (
+                "/internal/paas/orgs/{paas_org_id}/apps/{app_name}/unlock/mode/preflight",
+                &[("POST", MUTATION)],
             ),
         ];
 

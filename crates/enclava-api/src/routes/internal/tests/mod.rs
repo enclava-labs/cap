@@ -10144,3 +10144,193 @@ async fn outcome_unknown_5xx_is_logged_and_carries_the_cause() {
     assert_eq!(replay.0, StatusCode::CONFLICT);
     assert_eq!(replay.1, masked.1.0);
 }
+
+// ---- unlock-mode pre-flight internal twin (cap#380 follow-up) ----
+
+/// The hosted twins' entitlement row, so `require_deploy_entitlement`
+/// admits the org (the pre-flight is read-only but the twin shares the
+/// real route's authority surface exactly).
+async fn insert_preflight_entitlement(state: &AppState, org_id: Uuid) {
+    sqlx::query(
+        "INSERT INTO organization_entitlements
+                 (org_id, version, deploy_allowed, limits)
+             VALUES ($1, 1, true, $2)",
+    )
+    .bind(org_id)
+    .bind(serde_json::json!({
+        "max_apps": 10, "max_cpu": "10", "max_memory": "10Gi", "max_storage": "100Gi"
+    }))
+    .execute(&state.db)
+    .await
+    .expect("insert preflight entitlement");
+}
+
+/// D5: the internal pre-flight twin takes NO idempotency lease - there is
+/// nothing to recover or replay - and answers the cap#380 refusal (an
+/// auto app with no recorded launch identity) through the same per-cause
+/// table as the public route, 200 `allowed: false` with the real text,
+/// while leaving no idempotency row and no app change behind.
+#[tokio::test]
+async fn paas_unlock_mode_preflight_refuses_with_no_idempotency_lease() {
+    let pool = database_test_pool().await;
+    let org_id = Uuid::new_v4();
+    let app_id = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let paas_org_id = format!("paas-preflight-{}", Uuid::new_v4().simple());
+    let paas_user_id = format!("paas-user-{}", Uuid::new_v4().simple());
+    let app_name = format!("preflight-app-{}", &paas_org_id[14..24]);
+    let org_name = format!("preflight-org-{}", &paas_org_id[14..22]);
+    insert_config_token_test_actor(
+        &pool,
+        org_id,
+        &org_name,
+        &paas_org_id,
+        user_id,
+        &paas_user_id,
+    )
+    .await;
+    insert_config_token_test_app(&pool, org_id, &org_name, app_id, &app_name, "preflight").await;
+    // The fixture app defaults to password mode (the live column default);
+    // the cap#380 shape this row fixes is a legacy AUTO app being
+    // converted, which under this fixture has no recorded identity.
+    sqlx::query("UPDATE apps SET unlock_mode = 'auto'::unlock_enum WHERE id = $1")
+        .bind(app_id)
+        .execute(&pool)
+        .await
+        .expect("set the twin fixture app to auto");
+    let mut state = idempotency_test_state(pool.clone());
+    // The internal PaaS surface only accepts writes on a managed instance.
+    state.management_mode = crate::state::CapManagementMode::PaasManaged;
+    insert_preflight_entitlement(&state, org_id).await;
+
+    let app_before: serde_json::Value =
+        sqlx::query_scalar("SELECT row_to_json(a) FROM apps a WHERE id = $1")
+            .bind(app_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read app before preflight");
+
+    let headers =
+        config_token_actor_headers(&format!("preflight-{}", Uuid::new_v4()), &paas_user_id);
+    let Json(body) = update_paas_unlock_mode_preflight(
+        internal_test_auth(),
+        State(state.clone()),
+        Path((paas_org_id.clone(), app_name.clone())),
+        headers,
+        Json(serde_json::json!({
+            "mode": "password",
+            "customer_descriptor_blob": "blob",
+            "org_keyring_blob": "blob",
+            "signed_policy_artifact": "blob",
+        })),
+    )
+    .await
+    .expect("the preflight twin must answer, not error");
+    assert_eq!(body["allowed"], serde_json::json!(false));
+    assert_eq!(
+        body["reason"],
+        serde_json::json!(
+            "the app has no recorded TEE instance identity to bind the transition quote"
+        )
+    );
+
+    // The no-lease proof: nothing in the idempotency table for this actor
+    // or path (a lease row here would mean the pre-flight began a
+    // recoverable operation - it never does).
+    let lease_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM cap_internal_idempotency
+          WHERE idempotency_key LIKE 'preflight-%'
+             OR path LIKE '%/unlock/mode/preflight%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count preflight idempotency rows");
+    assert_eq!(
+        lease_rows, 0,
+        "the preflight twin takes no idempotency lease"
+    );
+
+    // Read-only: the app row is untouched.
+    let app_after: serde_json::Value =
+        sqlx::query_scalar("SELECT row_to_json(a) FROM apps a WHERE id = $1")
+            .bind(app_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read app after preflight");
+    assert_eq!(app_before, app_after);
+
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(org_id)
+        .execute(&pool)
+        .await
+        .expect("delete preflight test org");
+}
+
+/// The unchanged case through the twin: a password app asking for
+/// password is allowed, again without a lease - the answer the hosted
+/// proxy relays to the CLI before it touches the TEE.
+#[tokio::test]
+async fn paas_unlock_mode_preflight_allows_unchanged_password_mode() {
+    let pool = database_test_pool().await;
+    let org_id = Uuid::new_v4();
+    let app_id = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let paas_org_id = format!("paas-preflight-{}", Uuid::new_v4().simple());
+    let paas_user_id = format!("paas-user-{}", Uuid::new_v4().simple());
+    let app_name = format!("preflight-app-{}", &paas_org_id[14..24]);
+    let org_name = format!("preflight-org-{}", &paas_org_id[14..22]);
+    insert_config_token_test_actor(
+        &pool,
+        org_id,
+        &org_name,
+        &paas_org_id,
+        user_id,
+        &paas_user_id,
+    )
+    .await;
+    insert_config_token_test_app(&pool, org_id, &org_name, app_id, &app_name, "preflight").await;
+    sqlx::query("UPDATE apps SET unlock_mode = 'password'::unlock_enum WHERE id = $1")
+        .bind(app_id)
+        .execute(&pool)
+        .await
+        .expect("set the twin fixture app to password");
+    let mut state = idempotency_test_state(pool.clone());
+    // The internal PaaS surface only accepts writes on a managed instance.
+    state.management_mode = crate::state::CapManagementMode::PaasManaged;
+    insert_preflight_entitlement(&state, org_id).await;
+
+    let headers =
+        config_token_actor_headers(&format!("preflight-{}", Uuid::new_v4()), &paas_user_id);
+    let Json(body) = update_paas_unlock_mode_preflight(
+        internal_test_auth(),
+        State(state),
+        Path((paas_org_id, app_name)),
+        headers,
+        Json(serde_json::json!({
+            "mode": "password",
+            "customer_descriptor_blob": "blob",
+            "org_keyring_blob": "blob",
+            "signed_policy_artifact": "blob",
+        })),
+    )
+    .await
+    .expect("the unchanged case must answer, not error");
+    assert_eq!(body["allowed"], serde_json::json!(true));
+    assert!(body["reason"].is_null(), "no reason on an allow: {body}");
+
+    let lease_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM cap_internal_idempotency
+          WHERE idempotency_key LIKE 'preflight-%'
+             OR path LIKE '%/unlock/mode/preflight%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count preflight idempotency rows after the allowed answer");
+    assert_eq!(lease_rows, 0, "an allowed preflight still takes no lease");
+
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(org_id)
+        .execute(&pool)
+        .await
+        .expect("delete preflight test org");
+}

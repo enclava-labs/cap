@@ -877,6 +877,27 @@ impl ApiClient {
         read_bounded_json(resp).await
     }
 
+    /// cap#380 follow-up (D7): the read-only unlock-mode pre-flight. The
+    /// error path carries enough for the caller to distinguish a route that
+    /// is absent on an older server (`404`, `code: None`) from a typed
+    /// `app not found` refusal (`404`, `code: Some("app not found")`) —
+    /// `check_response` collapses the body into `code`/`message`.
+    pub async fn unlock_mode_preflight(
+        &self,
+        app_name: &str,
+        req: &UnlockModePreflightRequest,
+    ) -> Result<UnlockModePreflightResponse, ApiError> {
+        let resp = self
+            .http
+            .post(self.url(&format!("/apps/{app_name}/unlock/mode/preflight")))
+            .headers(self.auth_headers()?)
+            .json(req)
+            .send()
+            .await?;
+        let resp = self.check_response(resp).await?;
+        read_bounded_json(resp).await
+    }
+
     /// Clear the app's pinned TEE chip (cap#379): the next attested
     /// unlock-mode transition re-pins.
     pub async fn clear_tee_chip_pin(&self, app_name: &str) -> Result<serde_json::Value, ApiError> {

@@ -5873,6 +5873,32 @@ pub async fn get_paas_unlock_endpoint(
     Ok(Json(to_value(response)?))
 }
 
+/// cap#380 follow-up (D1): the read-only pre-flight twin. Same internal
+/// authority surface as `update_paas_unlock_mode` (the org's deploy
+/// entitlement), but the evaluation writes nothing (D5: no lane take, no
+/// DB write, no kube call, no signing-service request), so it takes no
+/// idempotency lease — there is nothing to recover or replay.
+pub async fn update_paas_unlock_mode_preflight(
+    _auth: InternalAuth,
+    State(state): State<AppState>,
+    Path((paas_org_id, app_name)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    validate_external_id(&paas_org_id, "paas_org_id")?;
+    let auth = internal_actor_context(&state, &paas_org_id, &headers).await?;
+    require_deploy_entitlement(&state, auth.org_id).await?;
+    let parsed = parse_internal_body(body)?;
+    let Json(response) = crate::routes::unlock::update_unlock_mode_preflight(
+        auth,
+        State(state),
+        Path(app_name),
+        Json(parsed),
+    )
+    .await?;
+    Ok(Json(to_value(response)?))
+}
+
 pub async fn update_paas_unlock_mode(
     _auth: InternalAuth,
     State(state): State<AppState>,

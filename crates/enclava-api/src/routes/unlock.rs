@@ -53,6 +53,37 @@ pub struct UpdateUnlockModeResponse {
     pub status: String,
 }
 
+/// cap#380 follow-up (D2): the read-only unlock-mode pre-flight request —
+/// the real `UpdateUnlockModeRequest` minus `transition_receipt` and
+/// `transition_attestation`. The pre-flight never carries (or needs) the
+/// TEE's evidence: it evaluates the receipt- and attestation-independent
+/// refusals so the CLI can refuse BEFORE it removes the KBS-gated seed
+/// wrap inside the TEE. The three blobs are mandatory here (D2: an
+/// evaluation without them is "less checked" and is not offered) — the
+/// CLI always holds all three by the time it would touch the TEE.
+#[derive(Debug, Deserialize)]
+pub struct UnlockModePreflightRequest {
+    pub mode: String,
+    #[serde(default)]
+    pub customer_descriptor_blob: Option<String>,
+    #[serde(default)]
+    pub org_keyring_blob: Option<String>,
+    #[serde(default)]
+    pub signed_policy_artifact: Option<String>,
+}
+
+/// cap#380 follow-up (D3): the pre-flight answer. HTTP 200 whenever an
+/// evaluation ran; `allowed: false` carries the real route's message for
+/// the same cause as the `reason`. Admission failures and internal errors
+/// (app not found, database errors, the launch-identity store being
+/// unavailable) propagate exactly as the real route's — no new codes, no
+/// new statuses.
+#[derive(Debug, Serialize)]
+pub struct UnlockModePreflightResponse {
+    pub allowed: bool,
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SignedReceiptResponse {
     pub operation: String,
@@ -1684,6 +1715,381 @@ fn unlock_endpoint_response(
 /// The owner password must never pass through this route. The CLI calls the
 /// tenant TEE endpoint first to create/remove the sealed seed, then calls this
 /// route with only the desired CAP deployment mode.
+/// cap#380 follow-up (RA3/D4): the app row both unlock-mode routes load
+/// through one function, so the real handler's and the pre-flight's
+/// `app not found` / database-error semantics can never drift. The real
+/// handler keeps calling it at its current position; its order, messages
+/// and statuses are unchanged.
+pub(crate) async fn load_unlock_app(
+    db: &sqlx::PgPool,
+    org_id: Uuid,
+    app_name: &str,
+) -> Result<App, UnlockModeError> {
+    sqlx::query_as("SELECT * FROM apps WHERE org_id = $1 AND name = $2")
+        .bind(org_id)
+        .bind(app_name)
+        .fetch_optional(db)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "database error"})),
+            )
+        })?
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "app not found"})),
+        ))
+}
+
+/// The receipt- and attestation-independent reapply observation the real
+/// handler and the pre-flight share (RA3/D4): the observed containers, the
+/// observed resources and the source deployment generation checks that
+/// gate a mode transition, extracted verbatim so the pre-flight runs the
+/// same SQL and raises the same conflicts in the same order.
+#[derive(Debug)]
+pub(crate) struct UnlockReapplyObservation {
+    pub image_digest: Option<String>,
+    pub observed_resources: crate::models::AppResources,
+    pub observed_authority: crate::deploy::ExistingAppAuthoritySnapshot,
+    pub source_deployment_id: Uuid,
+    pub log_encryption: Option<LogEncryptionConfig>,
+}
+
+pub(crate) async fn load_unlock_reapply_observation(
+    db: &sqlx::PgPool,
+    app: &App,
+) -> Result<UnlockReapplyObservation, UnlockModeError> {
+    let observed_containers: Vec<crate::models::AppContainer> = sqlx::query_as(
+        "SELECT * FROM app_containers WHERE app_id = $1 ORDER BY is_primary DESC, id",
+    )
+    .bind(app.id)
+    .fetch_all(db)
+    .await
+    .map_err(|_| unlock_database_error())?;
+    let primary = observed_containers
+        .iter()
+        .find(|container| container.is_primary)
+        .ok_or_else(|| unlock_transition_conflict("app has no primary container"))?;
+    let image_digest = primary.image_digest.clone();
+    let current_profile = primary
+        .workload_security_profile
+        .clone()
+        .unwrap_or_else(|| "restricted".to_string());
+    let observed_resources: crate::models::AppResources =
+        sqlx::query_as("SELECT * FROM app_resources WHERE app_id = $1")
+            .bind(app.id)
+            .fetch_one(db)
+            .await
+            .map_err(|_| unlock_database_error())?;
+    let observed_authority = crate::deploy::ExistingAppAuthoritySnapshot::new(
+        app.updated_at,
+        observed_containers,
+        observed_resources.clone(),
+    );
+    let source: (Uuid, String, Option<String>, serde_json::Value) = sqlx::query_as(
+        "SELECT deployment.id, deployment.status::text,
+                deployment.image_digest, deployment.spec_snapshot
+           FROM deployments AS deployment
+           JOIN deployment_apply_jobs AS apply_job
+             ON apply_job.deployment_id = deployment.id
+          WHERE deployment.app_id = $1
+          ORDER BY apply_job.generation DESC
+          LIMIT 1",
+    )
+    .bind(app.id)
+    .fetch_optional(db)
+    .await
+    .map_err(|_| unlock_database_error())?
+    .ok_or_else(|| unlock_transition_conflict("app has no deployment generation"))?;
+    if matches!(source.1.as_str(), "pending" | "applying" | "watching") {
+        return Err(unlock_transition_conflict(
+            "current deployment generation is still in progress",
+        ));
+    }
+    if source.2.as_deref() != image_digest.as_deref() {
+        return Err(unlock_transition_conflict(
+            "current runtime does not match its deployment generation",
+        ));
+    }
+    let resolved = source.3.get("resolved_resources").ok_or_else(|| {
+        unlock_transition_conflict(
+            "current deployment predates exact resource snapshots; deploy a current generation first",
+        )
+    })?;
+    let exact_resource = |field: &str, expected: &str| {
+        resolved.get(field).and_then(serde_json::Value::as_str) == Some(expected)
+    };
+    if !exact_resource("cpu", &observed_resources.cpu_limit)
+        || !exact_resource("memory", &observed_resources.memory_limit)
+        || !exact_resource("storage", &observed_resources.app_data_size)
+        || !exact_resource("tls_storage", &observed_resources.tls_data_size)
+    {
+        return Err(unlock_transition_conflict(
+            "current resource authority does not match its deployment generation",
+        ));
+    }
+    if source
+        .3
+        .get("workload_security_profile")
+        .and_then(serde_json::Value::as_str)
+        != Some(current_profile.as_str())
+    {
+        return Err(unlock_transition_conflict(
+            "current workload security profile does not match its deployment generation",
+        ));
+    }
+    let log_encryption: Option<LogEncryptionConfig> = serde_json::from_value(
+        source
+            .3
+            .get("log_encryption")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+    )
+    .map_err(|_| unlock_transition_conflict("stored log encryption metadata is invalid"))?;
+    let source_deployment_id = source.0;
+    Ok(UnlockReapplyObservation {
+        image_digest,
+        observed_resources,
+        observed_authority,
+        source_deployment_id,
+        log_encryption,
+    })
+}
+
+/// cap#380 follow-up (D3): a client-state refusal answers HTTP 200 with
+/// `allowed: false` and the real route's message as the `reason` — the
+/// quote-gate and signing bodies carry their human-readable text under
+/// `reason`/`detail`, the plain refusals under `error`.
+fn preflight_refusal(
+    error: UnlockModeError,
+) -> Result<Json<UnlockModePreflightResponse>, UnlockModeError> {
+    let (_status, body) = error;
+    let reason = ["reason", "detail", "error"]
+        .iter()
+        .find_map(|key| body.0.get(key).and_then(serde_json::Value::as_str))
+        .unwrap_or("unlock mode pre-flight refused")
+        .to_string();
+    Ok(Json(UnlockModePreflightResponse {
+        allowed: false,
+        reason: Some(reason),
+    }))
+}
+
+/// cap#380 follow-up (D3, review round 1): the reapply observation and
+/// the verify-only input validation can fail with EITHER a client-state
+/// refusal (4xx: a generation still in progress, a digest or resource
+/// mismatch, a signed-input mismatch) or a genuine internal failure (5xx:
+/// database, server configuration). Only the first kind is an evaluation
+/// result — the CLI reaches its refusal branch solely through a 200 —
+/// while the second keeps the real route's error so admission and server
+/// failures stay loud.
+fn preflight_client_state_refusal(
+    error: UnlockModeError,
+) -> Result<Json<UnlockModePreflightResponse>, UnlockModeError> {
+    if error.0.is_client_error() {
+        preflight_refusal(error)
+    } else {
+        Err(error)
+    }
+}
+
+/// cap#380 follow-up (D1-D7): the read-only unlock-mode pre-flight. The
+/// CLI calls this before any TEE interaction, so a refusal lands while
+/// the KBS-gated seed wrap is still in place ("no TEE session was opened
+/// and no TEE changes were made" is then literally true).
+///
+/// Evaluates every receipt- and attestation-independent refusal the real
+/// [`update_unlock_mode`] handler raises, through the same functions, in
+/// the same order: mode parse, the auto-refusal, app load, app-status
+/// conflict, transition validity, the unchanged case, the launch-identity
+/// load and the no-recorded-identity refusal (the cause cap#380 itself
+/// added), blob decode and the artifact-without-blobs refusal, storage
+/// destinations (cap#448), the signed-deploy prerequisites, the
+/// observed-container/generation/digest/resource/profile/log-encryption
+/// conflicts, and the signed-artifact validation in verify-only mode.
+/// NOT covered, stated as such: the receipt (presence, signature,
+/// freshness, replay), the attestation, the SNP quote and its chip pin,
+/// volume claims, lane waits, the commit and the kube apply.
+///
+/// Read-only by construction (D5): no lane take, no DB write, no kube
+/// call, no signing-service request.
+pub async fn update_unlock_mode_preflight(
+    auth: AuthContext,
+    State(state): State<AppState>,
+    Path(app_name): Path<String>,
+    Json(body): Json<UnlockModePreflightRequest>,
+) -> Result<Json<UnlockModePreflightResponse>, UnlockModeError> {
+    scopes::require_owner(&auth)?;
+    scopes::require_scope(&auth, "apps:write")?;
+    crate::routes::apps::ensure_management_write_allowed(&state, &auth).await?;
+
+    let requested = match RequestedUnlockMode::parse(&body.mode) {
+        Ok(mode) => mode,
+        Err(e) => {
+            return preflight_refusal((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": e})),
+            ));
+        }
+    };
+    // Auto-unlock is hard-disabled: refuse any auto target before app reads
+    // or attestation work, exactly as the real route does.
+    if requested == RequestedUnlockMode::Auto {
+        return preflight_refusal(auto_unlock_disabled_error());
+    }
+    // D2: an evaluation without the blobs is "less checked" and is not
+    // offered. This is a request-shape refusal, not an evaluation result.
+    if body.customer_descriptor_blob.is_none()
+        || body.org_keyring_blob.is_none()
+        || body.signed_policy_artifact.is_none()
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "unlock mode preflight requires customer_descriptor_blob, org_keyring_blob and signed_policy_artifact"
+            })),
+        ));
+    }
+
+    let app = load_unlock_app(&state.db, auth.org_id, &app_name).await?;
+    if let Some(error) = crate::routes::deployments::runtime_reapply_status_error(app.status) {
+        return preflight_refusal(unlock_transition_conflict(error));
+    }
+
+    let current = current_mode(&app);
+    if !validate_transition(current, requested) {
+        return preflight_refusal((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "invalid unlock mode transition"})),
+        ));
+    }
+
+    if current == requested {
+        return Ok(Json(UnlockModePreflightResponse {
+            allowed: true,
+            reason: None,
+        }));
+    }
+
+    // The launch-identity load and the no-recorded-identity refusal run
+    // here (covered per D4); the chip-pin load and the quote verification
+    // stay out — they are quote-dependent (RA3). A load error is an
+    // internal failure and propagates exactly as the real route's 503.
+    let recorded_identities =
+        crate::tee_attestation::load_admissible_launch_identities(&state.db, &app)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    app = %app.id,
+                    category = error.category(),
+                    reason = error.reason(),
+                    "recorded TEE launch identities unavailable for unlock-mode preflight"
+                );
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "error": "launch identity unavailable" })),
+                )
+            })?;
+    if recorded_identities.is_empty() {
+        return preflight_refusal(quote_gate_error_response(
+            TransitionQuoteError::NoRecordedIdentity,
+        ));
+    }
+
+    let signing_artifacts = match crate::signing_service::decode_optional_blobs(
+        body.customer_descriptor_blob.clone(),
+        body.org_keyring_blob.clone(),
+    ) {
+        Ok(artifacts) => artifacts,
+        Err(e) => {
+            return preflight_refusal(crate::routes::deployments::signing_error_response(e, None));
+        }
+    };
+    if body.signed_policy_artifact.is_some() && signing_artifacts.is_none() {
+        return preflight_refusal(crate::routes::deployments::signing_error_response(
+            crate::signing_service::SigningServiceError::ArtifactWithoutBlobs,
+            None,
+        ));
+    }
+    if let Some(artifacts) = signing_artifacts.as_ref()
+        && let Err(error) =
+            crate::deploy::validate_descriptor_storage_destinations(&artifacts.descriptor)
+    {
+        return preflight_refusal(
+            crate::routes::deployments::descriptor_validation_error_response(error),
+        );
+    }
+    let signed_required = crate::routes::deployments::customer_signed_deploy_required(
+        state.attestation.as_ref(),
+        state.signing_service.is_some() || state.require_customer_signed_policy_artifact,
+    );
+    if signed_required && signing_artifacts.is_none() {
+        return preflight_refusal((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "signed unlock-mode redeployments require customer_descriptor_blob and org_keyring_blob; use a current enclava CLI to sign the updated deployment descriptor"
+            })),
+        ));
+    }
+
+    let observed = match load_unlock_reapply_observation(&state.db, &app).await {
+        Ok(observed) => observed,
+        // Review round 1: the observation's generation/digest/resource
+        // conflicts are client-state refusals, not errors — wrap them so
+        // the CLI's refusal branch (a 200) receives them; database
+        // failures keep the real route's 5xx.
+        Err(error) => return preflight_client_state_refusal(error),
+    };
+    let image_digest = observed.image_digest;
+
+    if let Some(artifacts) = signing_artifacts.as_ref() {
+        // Verify-only (D4): the same validation the real handler makes, and
+        // nothing after it — no re-render, no signed-policy resolution, no
+        // commit, no kube apply. Input mismatches are client-state
+        // refusals (review round 1); configuration failures stay errors.
+        let image_digest_ref = match image_digest.as_deref() {
+            Some(digest) => digest,
+            None => {
+                return preflight_refusal((
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "signed unlock-mode redeployment requires an existing digest-pinned primary image"
+                    })),
+                ));
+            }
+        };
+        let mut signed_app = app.clone();
+        signed_app.unlock_mode = requested.model_value();
+        let api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
+        let platform_binding = match crate::signing_service::descriptor_platform_binding_for(
+            &state,
+            &observed.observed_resources.memory_limit,
+        )
+        .map_err(|e| crate::routes::deployments::signing_error_response(e, None))
+        {
+            Ok(binding) => binding,
+            Err(error) => return preflight_client_state_refusal(error),
+        };
+        if let Err(error) = artifacts
+            .validate_deployment_inputs(
+                &signed_app,
+                image_digest_ref,
+                &api_signing_pubkey,
+                &platform_binding,
+            )
+            .map_err(|e| crate::routes::deployments::signing_error_response(e, None))
+        {
+            return preflight_client_state_refusal(error);
+        }
+    }
+
+    Ok(Json(UnlockModePreflightResponse {
+        allowed: true,
+        reason: None,
+    }))
+}
+
 pub async fn update_unlock_mode(
     auth: AuthContext,
     State(state): State<AppState>,
@@ -1707,21 +2113,7 @@ pub async fn update_unlock_mode(
         return Err(auto_unlock_disabled_error());
     }
 
-    let app: App = sqlx::query_as("SELECT * FROM apps WHERE org_id = $1 AND name = $2")
-        .bind(auth.org_id)
-        .bind(&app_name)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "database error"})),
-            )
-        })?
-        .ok_or((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "app not found"})),
-        ))?;
+    let app = load_unlock_app(&state.db, auth.org_id, &app_name).await?;
     if let Some(error) = crate::routes::deployments::runtime_reapply_status_error(app.status) {
         return Err(unlock_transition_conflict(error));
     }
@@ -1868,94 +2260,14 @@ pub async fn update_unlock_mode(
         ));
     }
 
-    let observed_containers: Vec<crate::models::AppContainer> = sqlx::query_as(
-        "SELECT * FROM app_containers WHERE app_id = $1 ORDER BY is_primary DESC, id",
-    )
-    .bind(app.id)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|_| unlock_database_error())?;
-    let primary = observed_containers
-        .iter()
-        .find(|container| container.is_primary)
-        .ok_or_else(|| unlock_transition_conflict("app has no primary container"))?;
-    let image_digest = primary.image_digest.clone();
-    let current_profile = primary
-        .workload_security_profile
-        .clone()
-        .unwrap_or_else(|| "restricted".to_string());
-    let observed_resources: crate::models::AppResources =
-        sqlx::query_as("SELECT * FROM app_resources WHERE app_id = $1")
-            .bind(app.id)
-            .fetch_one(&state.db)
-            .await
-            .map_err(|_| unlock_database_error())?;
-    let observed_authority = crate::deploy::ExistingAppAuthoritySnapshot::new(
-        app.updated_at,
-        observed_containers,
-        observed_resources.clone(),
-    );
-    let source: (Uuid, String, Option<String>, serde_json::Value) = sqlx::query_as(
-        "SELECT deployment.id, deployment.status::text,
-                deployment.image_digest, deployment.spec_snapshot
-           FROM deployments AS deployment
-           JOIN deployment_apply_jobs AS apply_job
-             ON apply_job.deployment_id = deployment.id
-          WHERE deployment.app_id = $1
-          ORDER BY apply_job.generation DESC
-          LIMIT 1",
-    )
-    .bind(app.id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|_| unlock_database_error())?
-    .ok_or_else(|| unlock_transition_conflict("app has no deployment generation"))?;
-    if matches!(source.1.as_str(), "pending" | "applying" | "watching") {
-        return Err(unlock_transition_conflict(
-            "current deployment generation is still in progress",
-        ));
-    }
-    if source.2.as_deref() != image_digest.as_deref() {
-        return Err(unlock_transition_conflict(
-            "current runtime does not match its deployment generation",
-        ));
-    }
-    let resolved = source.3.get("resolved_resources").ok_or_else(|| {
-        unlock_transition_conflict(
-            "current deployment predates exact resource snapshots; deploy a current generation first",
-        )
-    })?;
-    let exact_resource = |field: &str, expected: &str| {
-        resolved.get(field).and_then(serde_json::Value::as_str) == Some(expected)
-    };
-    if !exact_resource("cpu", &observed_resources.cpu_limit)
-        || !exact_resource("memory", &observed_resources.memory_limit)
-        || !exact_resource("storage", &observed_resources.app_data_size)
-        || !exact_resource("tls_storage", &observed_resources.tls_data_size)
-    {
-        return Err(unlock_transition_conflict(
-            "current resource authority does not match its deployment generation",
-        ));
-    }
-    if source
-        .3
-        .get("workload_security_profile")
-        .and_then(serde_json::Value::as_str)
-        != Some(current_profile.as_str())
-    {
-        return Err(unlock_transition_conflict(
-            "current workload security profile does not match its deployment generation",
-        ));
-    }
-    let log_encryption: Option<LogEncryptionConfig> = serde_json::from_value(
-        source
-            .3
-            .get("log_encryption")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-    )
-    .map_err(|_| unlock_transition_conflict("stored log encryption metadata is invalid"))?;
-    let source_deployment_id = source.0;
+    let observed = load_unlock_reapply_observation(&state.db, &app).await?;
+    let UnlockReapplyObservation {
+        image_digest,
+        observed_resources,
+        observed_authority,
+        source_deployment_id,
+        log_encryption,
+    } = observed;
 
     let mut signed_app = app.clone();
     signed_app.unlock_mode = requested.model_value();
@@ -2149,8 +2461,10 @@ mod tests {
         BUILTIN_AMD_ARK_SHA256_PINS, LaunchIdentity, ReceiptEnvelope, ReceiptPayloadView,
         RequestedUnlockMode, SignedReceiptResponse, TransitionQuoteError,
         TransitionReceiptAttestation, TransitionSnpQuote, UnlockModeCommitRequest,
-        auto_unlock_disabled_error, commit_unlock_mode_transition, snp_guest_policy_allows_debug,
-        tee_ownership_state_from_value, transition_receipt_is_fresh, unlock_status,
+        UnlockModePreflightRequest, auto_unlock_disabled_error, commit_unlock_mode_transition,
+        preflight_client_state_refusal, snp_guest_policy_allows_debug,
+        tee_ownership_state_from_value, transition_receipt_is_fresh, unlock_database_error,
+        unlock_status, unlock_transition_conflict, update_unlock_mode_preflight,
         validate_transition, verify_transition_attestation, verify_transition_receipt,
         verify_transition_snp_quote,
     };
@@ -2508,6 +2822,17 @@ mod tests {
             .expect("delete unlock test organization");
     }
 
+    /// The raw request blobs the unlock-mode pre-flight takes (cap#380
+    /// follow-up D2): exactly the envelope strings `decode_optional_blobs`
+    /// consumed above, plus the signed policy artifact as the string the
+    /// route's request shape carries.
+    #[derive(Clone)]
+    struct UnlockPreflightTestBlobs {
+        customer_descriptor_blob: String,
+        org_keyring_blob: String,
+        signed_policy_artifact: String,
+    }
+
     fn test_signing_artifacts(
         app: &App,
         deploy_id: Uuid,
@@ -2516,6 +2841,7 @@ mod tests {
     ) -> (
         crate::signing_service::DeploymentSigningArtifacts,
         crate::signing_service::SignedPolicyArtifact,
+        UnlockPreflightTestBlobs,
     ) {
         test_signing_artifacts_with_pod_groups(
             app,
@@ -2524,6 +2850,7 @@ mod tests {
             api_signing_pubkey,
             None,
             "auto",
+            Vec::new(),
         )
     }
 
@@ -2531,7 +2858,9 @@ mod tests {
     /// `pod_supplemental_groups` (the contract-v1 shape), so the admission
     /// decision has something to refuse when the capability is off. The
     /// unlock mode is the REQUESTED one (validate_deployment_inputs compares
-    /// the descriptor against the post-transition app shape).
+    /// the descriptor against the post-transition app shape). The mounts are
+    /// the descriptor's oci_runtime_spec mounts (cap#448: a storage bind
+    /// under the reserved /state/.enclava subtree is refused).
     #[allow(clippy::type_complexity)]
     fn test_signing_artifacts_with_pod_groups(
         app: &App,
@@ -2540,9 +2869,11 @@ mod tests {
         api_signing_pubkey: &str,
         pod_supplemental_groups: Option<Vec<i64>>,
         unlock_mode: &str,
+        mounts: Vec<serde_json::Value>,
     ) -> (
         crate::signing_service::DeploymentSigningArtifacts,
         crate::signing_service::SignedPolicyArtifact,
+        UnlockPreflightTestBlobs,
     ) {
         let descriptor = serde_json::json!({
             "pod_supplemental_groups": pod_supplemental_groups,
@@ -2572,7 +2903,7 @@ mod tests {
                 "args": ["/usr/local/bin/test"],
                 "env": [],
                 "ports": [{"container_port": 8080, "protocol": "TCP"}],
-                "mounts": [],
+                "mounts": mounts,
                 "capabilities": {"add": [], "drop": []},
                 "security_context": {
                     "run_as_user": 1000,
@@ -2654,8 +2985,8 @@ mod tests {
         })
         .to_string();
         let artifacts = crate::signing_service::decode_optional_blobs(
-            Some(descriptor_blob),
-            Some(keyring_blob),
+            Some(descriptor_blob.clone()),
+            Some(keyring_blob.clone()),
         )
         .expect("decode test signing artifacts")
         .expect("test signing artifacts present");
@@ -2681,7 +3012,13 @@ mod tests {
             "verify_pubkey_b64": B64.encode([0x0e; 32]),
         }))
         .expect("decode test signed policy artifact");
-        (artifacts, signed)
+        let blobs = UnlockPreflightTestBlobs {
+            customer_descriptor_blob: descriptor_blob,
+            org_keyring_blob: keyring_blob,
+            signed_policy_artifact: serde_json::to_string(&signed)
+                .expect("serialize test signed policy artifact"),
+        };
+        (artifacts, signed, blobs)
     }
 
     /// The transition route's identity loader must include the ROLLBACK's
@@ -2786,7 +3123,8 @@ mod tests {
         )
         .await;
         crate::kbs::tests::set_test_setup_state(&pool, deploy_id, "accepted").await;
-        let (artifacts, signed) = test_signing_artifacts(app, deploy_id, "sha256:test-image", "");
+        let (artifacts, signed, _blobs) =
+            test_signing_artifacts(app, deploy_id, "sha256:test-image", "");
         let descriptor_payload =
             serde_json::to_value(&artifacts.descriptor).expect("descriptor payload serializes");
         sqlx::query(
@@ -2937,7 +3275,7 @@ mod tests {
         for (deploy_id, cc_init_data) in
             [(older_deploy, [0x06_u8; 32]), (newer_deploy, [0x16_u8; 32])]
         {
-            let (mut artifacts, signed) =
+            let (mut artifacts, signed, _blobs) =
                 test_signing_artifacts(app, deploy_id, "sha256:test-image", "");
             artifacts.descriptor.expected_cc_init_data_hash = cc_init_data;
             let descriptor_payload =
@@ -3014,7 +3352,7 @@ mod tests {
         .await;
         crate::kbs::tests::set_test_setup_state(&pool, newer_deploy, "accepted").await;
         crate::kbs::tests::mark_test_workload_published(&pool, newer_deploy).await;
-        let (mut newer_artifacts, newer_signed) =
+        let (mut newer_artifacts, newer_signed, _newer_blobs) =
             test_signing_artifacts(app, newer_deploy, "sha256:test-image-2", "");
         newer_artifacts.descriptor.expected_cc_init_data_hash = [0x16_u8; 32];
         let newer_payload = serde_json::to_value(&newer_artifacts.descriptor)
@@ -4347,13 +4685,14 @@ mod tests {
         let image_digest =
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let api_signing_pubkey = "test-api-signing-key";
-        let (artifacts, signed) = test_signing_artifacts_with_pod_groups(
+        let (artifacts, signed, _blobs) = test_signing_artifacts_with_pod_groups(
             &app,
             deploy_id,
             image_digest,
             api_signing_pubkey,
             Some(vec![0, 6]),
             "password",
+            Vec::new(),
         );
 
         let before = unlock_transition_row_snapshot(&pool, app.id).await;
@@ -4449,13 +4788,14 @@ mod tests {
         let image_digest =
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let api_signing_pubkey = "test-api-signing-key";
-        let (artifacts, signed) = test_signing_artifacts_with_pod_groups(
+        let (artifacts, signed, _blobs) = test_signing_artifacts_with_pod_groups(
             &app,
             deploy_id,
             image_digest,
             api_signing_pubkey,
             Some(vec![0, 6]),
             "password",
+            Vec::new(),
         );
         let result = commit_unlock_mode_transition(
             &pool,
@@ -4557,7 +4897,7 @@ mod tests {
         let image_digest =
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let api_signing_pubkey = "test-api-signing-key";
-        let (artifacts, signed) =
+        let (artifacts, signed, _blobs) =
             test_signing_artifacts(&app, deploy_id, image_digest, api_signing_pubkey);
 
         let result = commit_unlock_mode_transition(
@@ -5592,5 +5932,715 @@ mod tests {
             None,
             "the pin row follows its app (ON DELETE CASCADE)"
         );
+    }
+
+    // ---- unlock-mode pre-flight (cap#380 follow-up: the read-only hop
+    // the CLI takes before removing the TEE seed wrap) ----
+
+    /// The route's auth shape: the fixture's owner membership, public
+    /// management origin, the standalone default state.
+    fn preflight_auth(fixture: &UnlockTestFixture) -> crate::auth::middleware::AuthContext {
+        crate::auth::middleware::AuthContext {
+            user_id: fixture.user_id,
+            org_id: fixture.app.org_id,
+            org_name: "unlock-preflight-test".to_string(),
+            role: crate::models::Role::Owner,
+            api_key: None,
+            management_origin: crate::auth::middleware::ManagementOrigin::Public,
+        }
+    }
+
+    fn preflight_request(
+        mode: &str,
+        blobs: Option<&UnlockPreflightTestBlobs>,
+    ) -> UnlockModePreflightRequest {
+        UnlockModePreflightRequest {
+            mode: mode.to_string(),
+            customer_descriptor_blob: blobs.map(|b| b.customer_descriptor_blob.clone()),
+            org_keyring_blob: blobs.map(|b| b.org_keyring_blob.clone()),
+            signed_policy_artifact: blobs.map(|b| b.signed_policy_artifact.clone()),
+        }
+    }
+
+    /// Seed exactly one admissible launch identity for the app (the
+    /// cap#474 pattern: a signed workload artifact, its keyring version,
+    /// and the job's artifact columns), on a NEW serving generation whose
+    /// snapshot MATCHES the fixture's runtime (digest, resources, profile)
+    /// so the reapply observation the pre-flight shares with the real
+    /// route still sees a consistent generation.
+    async fn insert_preflight_launch_identity(pool: &sqlx::PgPool, fixture: &UnlockTestFixture) {
+        insert_preflight_launch_identity_drifted(pool, fixture, "healthy", None).await;
+    }
+
+    /// The same seed, with the two drift shapes the observation guards:
+    /// `deployment_status` can be a nonterminal generation ("applying" —
+    /// the job must exist before the status flip, the trigger enforces
+    /// it), and `serving_digest` can disagree with the app's primary
+    /// container digest.
+    async fn insert_preflight_launch_identity_drifted(
+        pool: &sqlx::PgPool,
+        fixture: &UnlockTestFixture,
+        deployment_status: &str,
+        serving_digest: Option<&str>,
+    ) {
+        let app = &fixture.app;
+        let resources: crate::models::AppResources =
+            sqlx::query_as("SELECT * FROM app_resources WHERE app_id = $1")
+                .bind(app.id)
+                .fetch_one(pool)
+                .await
+                .expect("load preflight fixture resources");
+        let primary_container: crate::models::AppContainer =
+            sqlx::query_as("SELECT * FROM app_containers WHERE app_id = $1 AND is_primary")
+                .bind(app.id)
+                .fetch_one(pool)
+                .await
+                .expect("load preflight fixture primary container");
+        let image_digest = primary_container
+            .image_digest
+            .clone()
+            .expect("preflight fixture primary digest");
+        let deploy_id = Uuid::new_v4();
+        let (artifacts, signed, _blobs) = test_signing_artifacts(app, deploy_id, &image_digest, "");
+        let descriptor_payload =
+            serde_json::to_value(&artifacts.descriptor).expect("descriptor payload serializes");
+        let spec_snapshot = serde_json::json!({
+            "image": "ghcr.io/enclava-labs/test",
+            "image_digest": &image_digest,
+            "resolved_resources": {
+                "cpu": &resources.cpu_limit,
+                "memory": &resources.memory_limit,
+                "storage": &resources.app_data_size,
+                "tls_storage": &resources.tls_data_size,
+            },
+            "workload_security_profile": "restricted",
+            "signed_descriptor_core_hash": null,
+            "log_encryption": null,
+            "setup_state": crate::deployment_jobs::DEPLOYMENT_SETUP_ACCEPTED,
+        });
+        let serving_digest = serving_digest.unwrap_or(&image_digest).to_string();
+        let mut tx = pool.begin().await.expect("begin preflight seed");
+        sqlx::query(
+            "INSERT INTO deployments (
+                 id, org_id, app_id, status, spec_snapshot, image_digest, created_at
+             ) VALUES ($1, $2, $3, $6::deploy_status_enum, $4, $5, now())",
+        )
+        .bind(deploy_id)
+        .bind(app.org_id)
+        .bind(app.id)
+        .bind(&spec_snapshot)
+        .bind(&serving_digest)
+        .bind(deployment_status)
+        .execute(&mut *tx)
+        .await
+        .expect("insert preflight serving deployment");
+        sqlx::query(
+            "INSERT INTO workload_artifacts (
+                 descriptor_core_hash, app_id, deploy_id, descriptor_payload,
+                 descriptor_signature, descriptor_signing_key_id,
+                 org_keyring_payload, org_keyring_signature,
+                 signed_policy_artifact
+             ) VALUES ($1, $2, $3, $4, $5, 'test-key',
+                       '{}'::jsonb, $6, $7)",
+        )
+        .bind(artifacts.descriptor_core_hash.to_vec())
+        .bind(app.id)
+        .bind(deploy_id)
+        .bind(&descriptor_payload)
+        .bind(vec![1_u8; 64])
+        .bind(vec![2_u8; 64])
+        .bind(serde_json::to_value(&signed).expect("signed policy serializes"))
+        .execute(&mut *tx)
+        .await
+        .expect("insert preflight workload artifact");
+        // The nonterminal-status constraint is deferred: the deployment and
+        // its durable in-flight job must commit together, so a non-healthy
+        // status takes the job inline in this transaction ('running' — the
+        // state an applying generation's job actually holds).
+        let job_state = if deployment_status == "healthy" {
+            "completed"
+        } else {
+            "running"
+        };
+        sqlx::query(
+            "INSERT INTO deployment_apply_jobs (
+                 deployment_id, app_id, org_id, source_deployment_id,
+                 payload_version, payload, payload_sha256,
+                 cleanup_app_on_setup_failure, signed_required,
+                 artifact_deployment_id, artifact_descriptor_core_hash,
+                 log_encryption, state, lock_token, locked_until
+             ) VALUES (
+                 $1, $2, $3, $1, 1,
+                 '{\"version\":1,\"log_encryption\":null}'::jsonb,
+                 $4, false, $5, $1, $6, NULL, $7::text, $8, $9
+             )",
+        )
+        .bind(deploy_id)
+        .bind(app.id)
+        .bind(app.org_id)
+        .bind(vec![3_u8; 32])
+        .bind(true)
+        .bind(artifacts.descriptor_core_hash.to_vec())
+        .bind(job_state)
+        // A running job holds its lease: lock_token and locked_until pair.
+        .bind((job_state == "running").then(Uuid::new_v4))
+        .bind((job_state == "running").then_some(Utc::now() + chrono::Duration::minutes(5)))
+        .execute(&mut *tx)
+        .await
+        .expect("insert preflight apply job");
+        tx.commit().await.expect("commit preflight seed");
+        crate::kbs::tests::insert_test_keyring_version(
+            pool,
+            app.org_id,
+            1,
+            &[&hex::encode(artifacts.descriptor_signing_pubkey)],
+        )
+        .await;
+    }
+
+    /// Placeholder blobs for the arms evaluated AFTER the mandatory-blob
+    /// check but before decode (identity/status refusals): the contents
+    /// never reach a decode on those paths.
+    fn dummy_preflight_blobs() -> UnlockPreflightTestBlobs {
+        UnlockPreflightTestBlobs {
+            customer_descriptor_blob: "unused-on-this-path".to_string(),
+            org_keyring_blob: "unused-on-this-path".to_string(),
+            signed_policy_artifact: "unused-on-this-path".to_string(),
+        }
+    }
+
+    async fn set_app_status(pool: &sqlx::PgPool, app_id: Uuid, status: &str) {
+        sqlx::query("UPDATE apps SET status = $1::app_status_enum WHERE id = $2")
+            .bind(status)
+            .bind(app_id)
+            .execute(pool)
+            .await
+            .expect("set preflight app status");
+    }
+
+    /// D1/D3: the client-state refusals answer HTTP 200 `allowed: false`
+    /// with the REAL route's text as the reason — the mode parse, the hard
+    /// auto refusal, and the cap#380 cause itself (no recorded TEE
+    /// instance identity). A wrong or drifting text fails this test.
+    #[tokio::test]
+    async fn unlock_mode_preflight_refusals_answer_200_with_the_real_routes_texts() {
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        let auth = preflight_auth(&fixture);
+
+        // The mode-parse refusal: the real route's 400 text, as a reason.
+        let Json(body) = update_unlock_mode_preflight(
+            auth.clone(),
+            State(state.clone()),
+            Path(fixture.app.name.clone()),
+            Json(preflight_request("banana", None)),
+        )
+        .await
+        .expect("the mode-parse refusal is an answer, not an error");
+        assert!(!body.allowed);
+        assert_eq!(
+            body.reason.as_deref(),
+            Some("invalid unlock mode: expected 'password' or 'auto-unlock'")
+        );
+
+        // The hard auto refusal: the real route's stable code, as a reason.
+        let Json(body) = update_unlock_mode_preflight(
+            auth.clone(),
+            State(state.clone()),
+            Path(fixture.app.name.clone()),
+            Json(preflight_request("auto", None)),
+        )
+        .await
+        .expect("the auto refusal is an answer, not an error");
+        assert!(!body.allowed);
+        assert_eq!(body.reason.as_deref(), Some("auto_unlock_disabled"));
+
+        // The cap#380 cause: an auto app with no recorded launch identity
+        // would strand the seed wrap — the pre-flight must name it BEFORE
+        // the TEE step, with the quote gate's own text.
+        let dummy = dummy_preflight_blobs();
+        let Json(body) = update_unlock_mode_preflight(
+            auth,
+            State(state),
+            Path(fixture.app.name.clone()),
+            Json(preflight_request("password", Some(&dummy))),
+        )
+        .await
+        .expect("the no-identity refusal is an answer, not an error");
+        assert!(!body.allowed);
+        assert_eq!(
+            body.reason.as_deref(),
+            Some("the app has no recorded TEE instance identity to bind the transition quote")
+        );
+
+        delete_unlock_test_org(&pool, fixture.app.org_id).await;
+    }
+
+    /// D2: an evaluation without the blobs is "less checked" and is not
+    /// offered — a missing blob is a request-shape 400 (an admission
+    /// failure, propagated like the real route's), never an evaluation
+    /// result. One of three missing is still missing.
+    #[tokio::test]
+    async fn unlock_mode_preflight_blob_absence_is_a_400_request_shape_error() {
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        let auth = preflight_auth(&fixture);
+
+        let error = update_unlock_mode_preflight(
+            auth.clone(),
+            State(state.clone()),
+            Path(fixture.app.name.clone()),
+            Json(preflight_request("password", None)),
+        )
+        .await
+        .expect_err("blob absence must refuse the request shape");
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error.1.0["error"],
+            "unlock mode preflight requires customer_descriptor_blob, org_keyring_blob and signed_policy_artifact"
+        );
+
+        // Two of three present: still a request-shape refusal, before any
+        // app read (the app is unknown, and the 400 must not 404).
+        let error = update_unlock_mode_preflight(
+            auth,
+            State(state),
+            Path("never-inserted-app".to_string()),
+            Json(UnlockModePreflightRequest {
+                mode: "password".to_string(),
+                customer_descriptor_blob: Some("{}".to_string()),
+                org_keyring_blob: Some("{}".to_string()),
+                signed_policy_artifact: None,
+            }),
+        )
+        .await
+        .expect_err("partial blobs must refuse the request shape");
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+
+        delete_unlock_test_org(&pool, fixture.app.org_id).await;
+    }
+
+    /// D3: admission failures propagate exactly as the real route's — an
+    /// unknown app is its typed 404, NOT a 200 refusal envelope.
+    #[tokio::test]
+    async fn unlock_mode_preflight_unknown_app_propagates_the_real_route_404() {
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        let auth = preflight_auth(&fixture);
+
+        let dummy = dummy_preflight_blobs();
+        let error = update_unlock_mode_preflight(
+            auth,
+            State(state),
+            Path("never-inserted-app".to_string()),
+            Json(preflight_request("password", Some(&dummy))),
+        )
+        .await
+        .expect_err("the unknown app must propagate the real 404");
+        assert_eq!(error.0, StatusCode::NOT_FOUND);
+        assert_eq!(error.1.0["error"], "app not found");
+
+        delete_unlock_test_org(&pool, fixture.app.org_id).await;
+    }
+
+    /// D4: the app-status conflicts the real route raises (Deleting /
+    /// Stopped) answer 200 with the reapply texts.
+    #[tokio::test]
+    async fn unlock_mode_preflight_status_conflicts_use_the_reapply_texts() {
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        let auth = preflight_auth(&fixture);
+
+        let dummy = dummy_preflight_blobs();
+        set_app_status(&pool, fixture.app.id, "deleting").await;
+        let Json(body) = update_unlock_mode_preflight(
+            auth.clone(),
+            State(state.clone()),
+            Path(fixture.app.name.clone()),
+            Json(preflight_request("password", Some(&dummy))),
+        )
+        .await
+        .expect("the deleting conflict is an answer, not an error");
+        assert!(!body.allowed);
+        assert_eq!(body.reason.as_deref(), Some("app deletion is in progress"));
+
+        set_app_status(&pool, fixture.app.id, "stopped").await;
+        let Json(body) = update_unlock_mode_preflight(
+            auth,
+            State(state),
+            Path(fixture.app.name.clone()),
+            Json(preflight_request("password", Some(&dummy))),
+        )
+        .await
+        .expect("the stopped conflict is an answer, not an error");
+        assert!(!body.allowed);
+        assert_eq!(
+            body.reason.as_deref(),
+            Some("start the stopped app before deploying")
+        );
+
+        delete_unlock_test_org(&pool, fixture.app.org_id).await;
+    }
+
+    /// D5 (read-only, refusal side): the cap#380 refusal reads the app and
+    /// its launch identities and writes NOTHING — the #424 row snapshot
+    /// (apps, containers, resources, deployments, receipts, audit, jobs)
+    /// is byte-identical before and after.
+    #[tokio::test]
+    async fn unlock_mode_preflight_no_identity_refusal_changes_no_rows() {
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        let auth = preflight_auth(&fixture);
+
+        let before = unlock_transition_row_snapshot(&pool, fixture.app.id).await;
+        let dummy = dummy_preflight_blobs();
+        let Json(body) = update_unlock_mode_preflight(
+            auth,
+            State(state),
+            Path(fixture.app.name.clone()),
+            Json(preflight_request("password", Some(&dummy))),
+        )
+        .await
+        .expect("the refusal is an answer");
+        assert!(!body.allowed);
+        let after = unlock_transition_row_snapshot(&pool, fixture.app.id).await;
+        assert_eq!(before, after, "a refused pre-flight must write nothing");
+
+        delete_unlock_test_org(&pool, fixture.app.org_id).await;
+    }
+
+    /// D4/D5 (the allowed side, the strongest form): with an admissible
+    /// launch identity and matching signed blobs the pre-flight answers
+    /// `allowed: true`, and STILL writes nothing — no lane, no receipt, no
+    /// audit, no job. And with the signing service configured at a dead
+    /// endpoint, an allowed answer also proves the pre-flight makes ZERO
+    /// signing-service requests (any request would fail closed and turn
+    /// this into a 5xx refusal, not an allow).
+    #[tokio::test]
+    async fn unlock_mode_preflight_allows_and_changes_nothing_with_no_signing_service_call() {
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        insert_preflight_launch_identity(&pool, &fixture).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        // A dead signing service: any signing-service request fails closed
+        // (loopback connection refused), so an `allowed` answer is a proof
+        // that none was made.
+        state.signing_service = Some(
+            crate::signing_service::SigningServiceClient::new(
+                "http://127.0.0.1:9".to_string(),
+                None,
+            )
+            .expect("dead signing service client"),
+        );
+        let auth = preflight_auth(&fixture);
+        let api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
+        let image_digest =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let (_artifacts, _signed, blobs) = test_signing_artifacts_with_pod_groups(
+            &fixture.app,
+            Uuid::new_v4(),
+            image_digest,
+            &api_signing_pubkey,
+            None,
+            "password",
+            Vec::new(),
+        );
+
+        let before = unlock_transition_row_snapshot(&pool, fixture.app.id).await;
+        let Json(body) = update_unlock_mode_preflight(
+            auth,
+            State(state),
+            Path(fixture.app.name.clone()),
+            Json(preflight_request("password", Some(&blobs))),
+        )
+        .await
+        .expect("the pre-flight must answer, not error");
+        assert!(
+            body.allowed,
+            "an admissible identity and matching blobs must be allowed: {:?}",
+            body.reason
+        );
+        let after = unlock_transition_row_snapshot(&pool, fixture.app.id).await;
+        assert_eq!(
+            before, after,
+            "an ALLOWED pre-flight must still write nothing"
+        );
+
+        delete_unlock_test_org(&pool, fixture.app.org_id).await;
+    }
+
+    /// cap#448 parity: a storage destination under the platform-reserved
+    /// /state/.enclava subtree refuses with the real validation text, as a
+    /// 200 reason — the same refusal the real deploy route raises, seen
+    /// BEFORE any TEE work.
+    #[tokio::test]
+    async fn unlock_mode_preflight_storage_destination_refusal_uses_the_real_text() {
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        insert_preflight_launch_identity(&pool, &fixture).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        let auth = preflight_auth(&fixture);
+        let api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
+        let image_digest =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let (_artifacts, _signed, blobs) = test_signing_artifacts_with_pod_groups(
+            &fixture.app,
+            Uuid::new_v4(),
+            image_digest,
+            &api_signing_pubkey,
+            None,
+            "password",
+            vec![serde_json::json!({
+                "source": "state-mount:/data",
+                "destination": "/state/.enclava/config-store",
+                "type": "kubernetes-volume-subpath",
+                "options": [],
+            })],
+        );
+
+        let Json(body) = update_unlock_mode_preflight(
+            auth,
+            State(state),
+            Path(fixture.app.name.clone()),
+            Json(preflight_request("password", Some(&blobs))),
+        )
+        .await
+        .expect("the storage refusal is an answer, not an error");
+        assert!(!body.allowed);
+        let reason = body.reason.as_deref().expect("reason present");
+        assert!(
+            reason.contains("storage destination /state/.enclava/config-store"),
+            "the reason must name the destination: {reason}"
+        );
+        assert!(
+            reason.contains("platform-reserved /state/.enclava subtree"),
+            "the reason must name the reserved subtree: {reason}"
+        );
+
+        delete_unlock_test_org(&pool, fixture.app.org_id).await;
+    }
+
+    /// Review round 1 (thread 1): the reapply observation's generation
+    /// conflicts are CLIENT-STATE refusals — an in-progress generation must
+    /// answer 200 `allowed: false` with the real text, not escape as the
+    /// real route's 409 (only a successful HTTP response reaches the CLI's
+    /// refusal branch).
+    #[tokio::test]
+    async fn unlock_mode_preflight_in_progress_generation_is_a_200_refusal() {
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        insert_preflight_launch_identity_drifted(&pool, &fixture, "applying", None).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        let auth = preflight_auth(&fixture);
+        let api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
+        let image_digest =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let (_artifacts, _signed, blobs) = test_signing_artifacts_with_pod_groups(
+            &fixture.app,
+            Uuid::new_v4(),
+            image_digest,
+            &api_signing_pubkey,
+            None,
+            "password",
+            Vec::new(),
+        );
+
+        let Json(body) = update_unlock_mode_preflight(
+            auth,
+            State(state),
+            Path(fixture.app.name.clone()),
+            Json(preflight_request("password", Some(&blobs))),
+        )
+        .await
+        .expect("the in-progress conflict is an answer, not an error");
+        assert!(!body.allowed);
+        assert_eq!(
+            body.reason.as_deref(),
+            Some("current deployment generation is still in progress")
+        );
+
+        delete_unlock_test_org(&pool, fixture.app.org_id).await;
+    }
+
+    /// Review round 1 (thread 1): a digest that disagrees with the current
+    /// generation is likewise a 200 refusal with the real text.
+    #[tokio::test]
+    async fn unlock_mode_preflight_generation_digest_mismatch_is_a_200_refusal() {
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        // The serving generation pins a DIFFERENT digest than the app's
+        // primary container — the exact drift the observation guards
+        // (seeded at insert time; the row is immutable afterwards).
+        insert_preflight_launch_identity_drifted(
+            &pool,
+            &fixture,
+            "healthy",
+            Some("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        )
+        .await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        let auth = preflight_auth(&fixture);
+        let api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
+        let image_digest =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let (_artifacts, _signed, blobs) = test_signing_artifacts_with_pod_groups(
+            &fixture.app,
+            Uuid::new_v4(),
+            image_digest,
+            &api_signing_pubkey,
+            None,
+            "password",
+            Vec::new(),
+        );
+
+        let Json(body) = update_unlock_mode_preflight(
+            auth,
+            State(state),
+            Path(fixture.app.name.clone()),
+            Json(preflight_request("password", Some(&blobs))),
+        )
+        .await
+        .expect("the digest mismatch is an answer, not an error");
+        assert!(!body.allowed);
+        assert_eq!(
+            body.reason.as_deref(),
+            Some("current runtime does not match its deployment generation")
+        );
+
+        delete_unlock_test_org(&pool, fixture.app.org_id).await;
+    }
+
+    /// Review round 1 (thread 1): the 4xx/5xx split itself — a client-state
+    /// conflict becomes the 200 refusal envelope, a database failure keeps
+    /// the real route's error (admission and server failures stay loud).
+    #[test]
+    fn preflight_client_state_split_wraps_4xx_and_propagates_5xx() {
+        let Json(body) =
+            preflight_client_state_refusal(unlock_transition_conflict("busy right now"))
+                .expect("a 409 conflict is a client-state refusal");
+        assert!(!body.allowed);
+        assert_eq!(body.reason.as_deref(), Some("busy right now"));
+
+        let error = preflight_client_state_refusal(unlock_database_error())
+            .expect_err("a database failure must stay an error");
+        assert_eq!(error.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.1.0["error"], "database error");
+    }
+
+    /// A corrupted customer signature refuses with the real signing error
+    /// code, as a 200 reason (signed_artifact_invalid): the CLI's operator
+    /// sees the same code the real route would have produced, before the
+    /// TEE step.
+    #[tokio::test]
+    async fn unlock_mode_preflight_bad_signature_refuses_with_the_signing_code() {
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        insert_preflight_launch_identity(&pool, &fixture).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        let auth = preflight_auth(&fixture);
+        let api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
+        let image_digest =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let (_artifacts, _signed, mut blobs) = test_signing_artifacts_with_pod_groups(
+            &fixture.app,
+            Uuid::new_v4(),
+            image_digest,
+            &api_signing_pubkey,
+            None,
+            "password",
+            Vec::new(),
+        );
+        // Corrupt the descriptor's ed25519 signature: one hex digit in the
+        // middle of the signature field is flipped, so the envelope still
+        // parses but the signature no longer verifies.
+        let mut envelope: serde_json::Value = serde_json::from_str(&blobs.customer_descriptor_blob)
+            .expect("the fixture envelope parses");
+        let mut signature = envelope["signature"]
+            .as_str()
+            .expect("the fixture envelope carries a signature")
+            .to_string();
+        let mid = signature.len() / 2;
+        let flipped = if signature.as_bytes()[mid] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        unsafe { signature.as_bytes_mut()[mid] = flipped }
+        envelope["signature"] = serde_json::Value::String(signature);
+        blobs.customer_descriptor_blob =
+            serde_json::to_string(&envelope).expect("the corrupted envelope serializes");
+
+        let Json(body) = update_unlock_mode_preflight(
+            auth,
+            State(state),
+            Path(fixture.app.name.clone()),
+            Json(preflight_request("password", Some(&blobs))),
+        )
+        .await
+        .expect("the signature refusal is an answer, not an error");
+        assert!(!body.allowed);
+        assert_eq!(
+            body.reason.as_deref(),
+            Some("signed_artifact_signature_invalid"),
+            "the real route's stable code for a failed ed25519 verification, as the reason"
+        );
+
+        delete_unlock_test_org(&pool, fixture.app.org_id).await;
+    }
+
+    /// The unchanged case: a password app asking for password is allowed
+    /// WITHOUT touching the launch-identity store or the blobs' content
+    /// (the same early-allow the real route answers with "unchanged").
+    #[tokio::test]
+    async fn unlock_mode_preflight_allows_the_unchanged_mode_without_identity_reads() {
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        sqlx::query("UPDATE apps SET unlock_mode = 'password'::unlock_enum WHERE id = $1")
+            .bind(fixture.app.id)
+            .execute(&pool)
+            .await
+            .expect("set the fixture app to password mode");
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        let auth = preflight_auth(&fixture);
+        // No launch identity seeded and blobs that would fail every check:
+        // the unchanged allow must fire before any of that.
+        let blobs = UnlockPreflightTestBlobs {
+            customer_descriptor_blob: "not-a-blob".to_string(),
+            org_keyring_blob: "not-a-blob".to_string(),
+            signed_policy_artifact: "not-a-blob".to_string(),
+        };
+
+        let Json(body) = update_unlock_mode_preflight(
+            auth,
+            State(state),
+            Path(fixture.app.name.clone()),
+            Json(preflight_request("password", Some(&blobs))),
+        )
+        .await
+        .expect("the unchanged case is an answer");
+        assert!(
+            body.allowed,
+            "password -> password is unchanged and allowed: {:?}",
+            body.reason
+        );
+        assert_eq!(body.reason, None);
+
+        delete_unlock_test_org(&pool, fixture.app.org_id).await;
     }
 }

@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use enclava_cli::api_client::{ApiClient, ApiError};
-use enclava_cli::api_types::{UnlockEndpointResponse, UpdateUnlockModeRequest};
+use enclava_cli::api_types::{
+    UnlockEndpointResponse, UnlockModePreflightRequest, UpdateUnlockModeRequest,
+};
 use enclava_cli::app_config::AppConfig;
 use enclava_cli::config::{self, CliPaths};
 use enclava_cli::descriptor::TrustedDeploymentExpectation;
@@ -519,6 +521,95 @@ async fn ensure_unlock_mode_change_supported(
             "unlock-mode capability probe got an unexpected success; refusing to touch the TEE"
                 .into(),
         ),
+    }
+}
+
+/// The unlock-mode pre-flight hop (cap#380 follow-up, D7 as revised):
+/// called after `build_signed_deploy_blobs` and after `enforce_org_binding`,
+/// immediately before `resolve_tee_endpoint` — before ANY TEE interaction —
+/// so a refusal lands while the KBS-gated seed wrap is still in place.
+///
+/// Arms (D7): `allowed: true` proceeds; a refusal stops the command with
+/// the reason and the no-TEE line; a 404 with no typed code means the route
+/// is absent on an older server — warn and keep today's behaviour; a typed
+/// `app not found` 404 is a refusal; any other error fails closed before
+/// the TEE.
+/// D8 recovery guidance: reads back the unlock mode CAP still records for
+/// the app so the operator sees the exact persisted value (`unlock-status`
+/// reports lock state, not the recorded mode). On a failed read the lines
+/// make no recorded-mode claim — the refused update's own error already
+/// reached the operator, and a divergence statement without a successful
+/// read would be a guess.
+async fn post_wrap_recovery_guidance(api: &ApiClient, app_name: &str) -> Vec<String> {
+    match api.get_app(app_name).await {
+        Ok(recorded) => {
+            let mut lines = vec![format!(
+                "CAP still records unlock mode '{}' for {app_name} while the TEE no longer \
+                 wraps the seed.",
+                recorded.unlock_mode
+            )];
+            if recorded.unlock_mode == "auto" {
+                lines.push(
+                    "Contact the platform operator to correct the recorded mode (a normal \
+                     re-deploy cannot reconcile it: the API refuses deployments of apps \
+                     still recorded as auto)."
+                        .to_string(),
+                );
+            } else {
+                lines.push(
+                    "The recorded mode already matches this command's target; contact the \
+                     platform operator about the refused update."
+                        .to_string(),
+                );
+            }
+            lines
+        }
+        Err(_) => vec![
+            "CAP refused the unlock-mode update and the recorded mode could not be read \
+             back."
+                .to_string(),
+            "Contact the platform operator to reconcile the recorded mode with the TEE."
+                .to_string(),
+        ],
+    }
+}
+
+async fn run_unlock_mode_preflight(
+    api: &ApiClient,
+    app_name: &str,
+    request: &UnlockModePreflightRequest,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match api.unlock_mode_preflight(app_name, request).await {
+        Ok(response) if response.allowed => Ok(()),
+        Ok(response) => Err(format!(
+            "unlock-mode pre-flight refused: {}. \
+             No TEE session was opened and no TEE changes were made.",
+            response.reason.as_deref().unwrap_or("no reason given")
+        )
+        .into()),
+        Err(ApiError::Api {
+            status: 404,
+            code: None,
+            ..
+        }) => {
+            eprintln!(
+                "unlock-mode pre-flight unavailable on this server (older CAP); \
+                 continuing without it"
+            );
+            Ok(())
+        }
+        Err(ApiError::Api {
+            status: 404,
+            code: Some(code),
+            ..
+        }) if code == "app not found" => Err("unlock-mode pre-flight refused: app not found. \
+                 No TEE session was opened and no TEE changes were made."
+            .into()),
+        Err(error) => Err(format!(
+            "unlock-mode pre-flight failed: {error}; refusing to touch the TEE. \
+             No TEE session was opened and no TEE changes were made."
+        )
+        .into()),
     }
 }
 
@@ -1412,6 +1503,21 @@ pub async fn auto_unlock(cmd: AutoUnlockCommand) -> Result<(), Box<dyn std::erro
             let high_water =
                 crate::commands::deploy_binding::enforce_org_binding(&paths, &app_name, &org_id)
                     .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
+            // cap#380 follow-up (RA4): the pre-flight runs after the blobs
+            // and the org binding, immediately before the TEE endpoint is
+            // even resolved — before ANY TEE interaction — so its refusal
+            // line is literally true and the seed wrap is still in place.
+            run_unlock_mode_preflight(
+                &api,
+                &app_name,
+                &UnlockModePreflightRequest {
+                    mode: "password".to_string(),
+                    customer_descriptor_blob: signed_blobs.customer_descriptor_blob.clone(),
+                    org_keyring_blob: signed_blobs.org_keyring_blob.clone(),
+                    signed_policy_artifact: signed_blobs.signed_policy_artifact.clone(),
+                },
+            )
+            .await?;
             let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
             let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
             let tee = TeeClient::new_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
@@ -1445,7 +1551,7 @@ pub async fn auto_unlock(cmd: AutoUnlockCommand) -> Result<(), Box<dyn std::erro
                     &transition_attestation,
                 )
                 .await?;
-            let transition = api
+            let transition = match api
                 .update_unlock_mode(
                     &app_name,
                     &UpdateUnlockModeRequest {
@@ -1457,7 +1563,25 @@ pub async fn auto_unlock(cmd: AutoUnlockCommand) -> Result<(), Box<dyn std::erro
                         signed_policy_artifact: Some(signed_blobs.signed_policy_artifact),
                     },
                 )
-                .await?;
+                .await
+            {
+                Ok(transition) => transition,
+                Err(error) => {
+                    // D8: the seed wrap is already removed inside the TEE,
+                    // so a rejection here leaves the app running but with
+                    // the recorded mode and the TEE state in disagreement.
+                    // The guidance reads the mode CAP actually records back
+                    // and prints it (`unlock-status` reports lock state, not
+                    // the recorded mode); a failed read keeps only the
+                    // refusal's own error.
+                    eprintln!("CAP refused the unlock-mode update after the TEE step: {error}");
+                    eprintln!("The app keeps running, but restarts now require the password.");
+                    for line in post_wrap_recovery_guidance(&api, &app_name).await {
+                        eprintln!("{line}");
+                    }
+                    return Err(error.into());
+                }
+            };
             match transition.deployment_id {
                 Some(id) => println!(
                     "CAP unlock mode updated to {}. Redeploy started: {id}",
@@ -2927,6 +3051,421 @@ mod tests {
                     && request.contains("__capability_probe__")
             ),
             "the command probes once and stops: no app lookup, no manifest, no TEE seal — {recorded:?}"
+        );
+    }
+
+    /// D7, the four arms of `run_unlock_mode_preflight` (with both 404
+    /// shapes): allowed proceeds; a refusal stops the command with the
+    /// server's reason and the no-TEE line; an UNTYPED 404 means the route
+    /// is absent on an older server (warn and keep today's behaviour); a
+    /// TYPED `app not found` 404 is a refusal; any other error fails
+    /// closed before the TEE.
+    #[tokio::test]
+    async fn unlock_mode_preflight_covers_its_four_arms_with_both_404_shapes() {
+        use crate::commands::app::tests::{isolated_state_env, spawn_json_api_stub};
+        use enclava_cli::api_types::UnlockModePreflightRequest;
+
+        let request = UnlockModePreflightRequest {
+            mode: "password".to_string(),
+            customer_descriptor_blob: "descriptor".to_string(),
+            org_keyring_blob: "keyring".to_string(),
+            signed_policy_artifact: "policy".to_string(),
+        };
+        let cases: &[(&str, u16, serde_json::Value, Result<(), &str>)] = &[
+            // (label, status, body, expected)
+            ("allowed", 200, serde_json::json!({"allowed": true}), Ok(())),
+            (
+                "refusal",
+                200,
+                serde_json::json!({"allowed": false, "reason": "no recorded identity"}),
+                Err(
+                    "unlock-mode pre-flight refused: no recorded identity. No TEE session was opened and no TEE changes were made.",
+                ),
+            ),
+            (
+                "untyped 404: route absent on an older server",
+                404,
+                serde_json::json!({}),
+                Ok(()),
+            ),
+            (
+                "typed 404: app not found",
+                404,
+                serde_json::json!({"error": "app not found"}),
+                Err(
+                    "unlock-mode pre-flight refused: app not found. No TEE session was opened and no TEE changes were made.",
+                ),
+            ),
+            (
+                "other errors fail closed",
+                500,
+                serde_json::json!({}),
+                Err("refusing to touch the TEE"),
+            ),
+        ];
+        for (label, status, body, expected) in cases {
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let status = *status;
+            let body = body.clone();
+            let api_address =
+                spawn_json_api_stub(events.clone(), move |_| (status, body.clone())).await;
+            let _env = isolated_state_env(&format!("http://{api_address}"), false);
+            let api = ApiClient::new(&format!("http://{api_address}"), Some("t".to_string()));
+
+            let outcome = run_unlock_mode_preflight(&api, "shell", &request).await;
+            match expected {
+                Ok(()) => {
+                    assert!(outcome.is_ok(), "{label}: expected Ok, got {outcome:?}");
+                }
+                Err(fragment) => {
+                    let message = outcome
+                        .expect_err(&format!("{label}: expected a refusal"))
+                        .to_string();
+                    assert!(
+                        message.contains(fragment),
+                        "{label}: message {message:?} missing {fragment:?}"
+                    );
+                }
+            }
+            let recorded = events.lock().unwrap().clone();
+            assert_eq!(
+                recorded.len(),
+                1,
+                "{label}: exactly one preflight request: {recorded:?}"
+            );
+            assert!(
+                recorded[0].starts_with("POST /apps/shell/unlock/mode/preflight "),
+                "{label}: the request must hit the preflight route: {recorded:?}"
+            );
+        }
+    }
+
+    /// D8 guidance (review round 2): after a refused post-TEE update the
+    /// recovery lines must show the unlock mode CAP actually records — the
+    /// read-back itself, not a pointer at `unlock-status` (that command
+    /// reports lock state, not the recorded mode). A failed read-back makes
+    /// NO recorded-mode claim: only the mode-independent reconciliation
+    /// lines, so the operator is never told a divergence that was not
+    /// observed.
+    #[tokio::test]
+    async fn post_wrap_recovery_guidance_reads_back_the_recorded_mode() {
+        use crate::commands::app::tests::spawn_json_api_stub;
+        use std::sync::{Arc, Mutex};
+
+        let app_json = serde_json::json!({
+            "id": "44444444-4444-4444-4444-444444444444",
+            "name": "shell",
+            "namespace": "cap-shell",
+            "instance_id": "instance-shell",
+            "service_account": "cap-shell-sa",
+            "bootstrap_owner_pubkey_hash": "33".repeat(32),
+            "tenant_instance_identity_hash": "44".repeat(32),
+            "domain": "shell.tee.enclava.dev",
+            "tee_domain": "shell.tee.enclava.dev",
+            "custom_domain": null,
+            "status": "running",
+            "unlock_mode": "auto",
+            "signer_identity_subject": "preflight-subject",
+            "signer_identity_issuer": "preflight-issuer",
+            "created_at": "2026-12-06T10:00:00Z",
+        });
+
+        // Case 1: the read-back succeeds and CAP still records auto.
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let body = app_json.clone();
+        let api_address = spawn_json_api_stub(requests.clone(), move |path: &str| {
+            assert_eq!(path, "/apps/shell", "the read-back is one GET: {path}");
+            (200, body.clone())
+        })
+        .await;
+        let api = ApiClient::new(&format!("http://{api_address}"), Some("t".to_string()));
+        let lines = post_wrap_recovery_guidance(&api, "shell").await;
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("CAP still records unlock mode 'auto' for shell")),
+            "the persisted mode must be printed verbatim: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line
+                    .contains("Contact the platform operator to correct the recorded mode")),
+            "the auto case carries the operator escalation: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("unlock-status")),
+            "the guidance must not point at a lock-state report: {lines:?}"
+        );
+
+        // Case 2: the read-back fails — no recorded-mode claim, only the
+        // reconciliation lines (the refusal's own error was already
+        // printed by the caller).
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let api_address = spawn_json_api_stub(requests.clone(), |_path: &str| {
+            (500, serde_json::json!({"error": "internal"}))
+        })
+        .await;
+        let api = ApiClient::new(&format!("http://{api_address}"), Some("t".to_string()));
+        let lines = post_wrap_recovery_guidance(&api, "shell").await;
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("the recorded mode could not be read back")),
+            "the failed read is stated: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("records unlock mode")),
+            "no recorded-mode claim without a successful read: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Contact the platform operator to reconcile")),
+            "the failed read still reconciles: {lines:?}"
+        );
+    }
+
+    /// RA7: the pre-flight runs BEFORE any TEE interaction. The stub API
+    /// answers the full blob-building chain (probe, app read, deployment
+    /// context, org/keyring bootstrap, agent policy) and then REFUSES the
+    /// pre-flight: the command must fail with the refusal and the no-TEE
+    /// line while NEVER resolving the TEE endpoint — the recorded request
+    /// sequence has no `GET /apps/shell/unlock/endpoint` (a TEE endpoint
+    /// resolution would make one, and the seed wrap would already be at
+    /// risk).
+    #[tokio::test]
+    async fn unlock_mode_preflight_refusal_stops_the_command_before_any_tee_contact() {
+        use std::sync::{Arc, Mutex};
+
+        const TEST_USER_ID: uuid::Uuid =
+            uuid::Uuid::from_u128(0x11111111_1111_1111_1111_111111111111);
+        const TEST_ORG_ID: uuid::Uuid =
+            uuid::Uuid::from_u128(0x22222222_2222_3333_4444_555555555555);
+        const TEST_SEED: [u8; 32] = [7u8; 32];
+
+        // The bundled dev release profile only trusts 127.0.0.1:3000/4000
+        // (and localhost:3000/4000) as API origins, so the stub serves on
+        // the loopback :3000 and the isolated CLI config points at it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:3000")
+            .await
+            .expect("bind the profile-trusted API stub port 127.0.0.1:3000");
+        let api_url = "http://127.0.0.1:3000";
+
+        let release = enclava_cli::platform_release::PlatformRelease::load_verified(api_url)
+            .expect("the bundled dev profile serves the release baseline");
+        let agent_policy_text = "package agent_policy\n\ndefault CreateContainerRequest := true\n";
+        let agent_policy_sha256 = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(agent_policy_text.as_bytes()))
+        };
+
+        let owner_key = {
+            use enclava_cli::keys;
+            keys::derive_org_owner_key(TEST_USER_ID, TEST_ORG_ID, &TEST_SEED).unwrap()
+        };
+        let keyring_response = {
+            use enclava_cli::keyring::{Role, sign_keyring, single_member_keyring};
+            let keyring =
+                single_member_keyring(TEST_ORG_ID, 1, &owner_key, Role::Owner, chrono::Utc::now());
+            let envelope = serde_json::to_value(sign_keyring(&owner_key, keyring)).unwrap();
+            serde_json::json!({
+                "org_id": TEST_ORG_ID.to_string(),
+                "version": 1,
+                "keyring_payload": envelope["keyring"].clone(),
+                "signature": envelope["signature"].clone(),
+                "signing_pubkey": hex::encode(owner_key.public.to_bytes()),
+                "fingerprint": hex::encode(owner_key.public.to_bytes()),
+                "created_at": chrono::Utc::now(),
+            })
+        };
+
+        // The disable target: an AUTO app (the legacy migration case) with a
+        // pinned identity hash, trusted signer identity, and a domain.
+        let app_json = serde_json::json!({
+            "id": "44444444-4444-4444-4444-444444444444",
+            "name": "shell",
+            "namespace": "cap-shell",
+            "instance_id": "instance-shell",
+            "service_account": "cap-shell-sa",
+            "bootstrap_owner_pubkey_hash": "33".repeat(32),
+            "tenant_instance_identity_hash": "44".repeat(32),
+            "domain": "shell.tee.enclava.dev",
+            "tee_domain": "shell.tee.enclava.dev",
+            "custom_domain": null,
+            "status": "running",
+            "unlock_mode": "auto",
+            "signer_identity_subject": "preflight-subject",
+            "signer_identity_issuer": "preflight-issuer",
+            "created_at": "2026-12-06T10:00:00Z",
+        });
+
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let keyring_json = keyring_response.clone();
+        let genpolicy_pin = release.genpolicy_version.clone();
+        let address = crate::commands::app::tests::serve_json_api(
+            listener,
+            requests.clone(),
+            move |path: &str| {
+                if path == "/apps/shell/unlock/mode" {
+                    // The capability probe: 400 with an invalid-mode error
+                    // means the route exists and supports the change.
+                    (
+                        400,
+                        serde_json::json!({"error": "invalid unlock mode: expected 'password' or 'auto-unlock'"}),
+                    )
+                } else if path == "/apps/shell/unlock/mode/preflight" {
+                    // The pre-flight refuses (e.g. the cap#380
+                    // no-recorded-identity cause) while the seed wrap is
+                    // still in place.
+                    (
+                        200,
+                        serde_json::json!({
+                            "allowed": false,
+                            "reason": "the app has no recorded TEE instance identity to bind the transition quote",
+                        }),
+                    )
+                } else if path == "/apps/shell" {
+                    (200, app_json.clone())
+                } else if path == "/platform/deployment-context" {
+                    (
+                        200,
+                        serde_json::json!({
+                            "api_signing_pubkey": "11".repeat(32),
+                            "tls_certificate_broker_url": "http://broker.example.test",
+                            "log_spool_state_bind_supported": false,
+                        }),
+                    )
+                } else if path == "/users/me" {
+                    (
+                        200,
+                        serde_json::json!({
+                            "user_id": TEST_USER_ID.to_string(),
+                            "display_name": "tester",
+                            "active_org": {
+                                "id": TEST_ORG_ID.to_string(),
+                                "name": "team",
+                                "display_name": null,
+                                "role": "owner",
+                                "is_personal": false,
+                            },
+                            "orgs": [],
+                        }),
+                    )
+                } else if path == "/users/me/public-keys" {
+                    (
+                        200,
+                        serde_json::json!({
+                            "id": "key-1",
+                            "public_key": hex::encode(owner_key.public.to_bytes()),
+                        }),
+                    )
+                } else if path == "/orgs/team/keyring" {
+                    (200, keyring_json.clone())
+                } else if path == "/orgs/team/keyring/bootstrap-signing-service" {
+                    (
+                        200,
+                        serde_json::json!({
+                            "org_id": TEST_ORG_ID.to_string(),
+                            "state": "bootstrapped",
+                            "owner_pubkey_fingerprint": hex::encode(owner_key.public.to_bytes()),
+                        }),
+                    )
+                } else if path == "/apps/shell/agent-policy" {
+                    (
+                        200,
+                        serde_json::json!({
+                            "agent_policy_text": agent_policy_text,
+                            "agent_policy_sha256": agent_policy_sha256,
+                            "genpolicy_version_pin": genpolicy_pin.clone(),
+                        }),
+                    )
+                } else {
+                    // Everything else — including /apps/shell/unlock/endpoint
+                    // — must never be reached; a 500 makes any stray call
+                    // fail loudly in the recorded sequence below.
+                    (500, serde_json::json!({"error": "unexpected route", "path": path}))
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            address.port(),
+            3000,
+            "the stub must serve the trusted origin"
+        );
+
+        let env = crate::commands::app::tests::isolated_state_env(api_url, true);
+        enclava_cli::keys::store_seed_at(&env.paths().recovery_seed, &TEST_SEED, false).unwrap();
+        // The keyring self-bootstraps from the stub's owner-signed keyring
+        // (the seed derives the same owner key, so the trust-on-first-use
+        // and the envelope cache are established by the flow itself).
+        // The manifest the blob builder reads (cwd is the isolated root).
+        std::fs::write(
+            "enclava.toml",
+            "[app]\nname = \"shell\"\nport = 8080\ncommand = [\"/usr/local/bin/test\"]\n",
+        )
+        .unwrap();
+        let password_file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut password_file.as_file(), b"preflight-test-password\n")
+            .unwrap();
+
+        let error = auto_unlock(AutoUnlockCommand::Disable {
+            app: Some("shell".to_string()),
+            image: format!("ghcr.io/enclava-labs/test@sha256:{}", "aa".repeat(32)),
+            password_file: Some(password_file.path().to_path_buf()),
+            accept_deployment: None,
+        })
+        .await
+        .expect_err("the pre-flight refusal must stop the command")
+        .to_string();
+        assert!(
+            error.contains(
+                "unlock-mode pre-flight refused: the app has no recorded TEE instance identity"
+            ),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("No TEE session was opened and no TEE changes were made."),
+            "the refusal must name what did NOT happen: {error}"
+        );
+
+        let recorded = requests.lock().unwrap().clone();
+        // The pre-flight ran, after the blob chain, and the command stopped
+        // there: no TEE endpoint resolution, no signed deployment list, no
+        // TEE attestation.
+        assert!(
+            recorded
+                .iter()
+                .any(|request| request.starts_with("POST /apps/shell/unlock/mode/preflight ")),
+            "the pre-flight must have run: {recorded:?}"
+        );
+        assert!(
+            !recorded
+                .iter()
+                .any(|request| request.starts_with("GET /apps/shell/unlock/endpoint ")),
+            "RA7: a TEE endpoint must never be resolved before the pre-flight allows it: {recorded:?}"
+        );
+        assert!(
+            !recorded.iter().any(
+                |request| request.starts_with("PUT /apps/shell/unlock/mode ")
+                    && !request.contains("__capability_probe__")
+            ),
+            "no real unlock-mode update was sent: {recorded:?}"
+        );
+        // The refusal must arrive AFTER the blobs are built (they are in the
+        // request body of the pre-flight call) and after the org binding.
+        let preflight_at = recorded
+            .iter()
+            .position(|request| request.starts_with("POST /apps/shell/unlock/mode/preflight "))
+            .expect("the pre-flight request is recorded");
+        assert!(
+            recorded[..preflight_at]
+                .iter()
+                .any(|request| request.starts_with("POST /apps/shell/agent-policy ")),
+            "the blob chain ran before the pre-flight: {recorded:?}"
         );
     }
 }
