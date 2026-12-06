@@ -897,12 +897,13 @@ fn issue_via_broker(
             || coverage_reissue_defer
         {
             // Defer to a later check instead of sleeping or ordering; the
-            // persisted deadline stays in force.
+            // persisted deadline stays in force. cap#446 C1: the diagnostic
+            // carries the `deferred_by_backoff` sibling so an operator
+            // reading the failure file can tell this arm (wait out our own
+            // marker; the broker was never contacted) from a broker-
+            // ANSWERED rate limit under the same closed code.
             return Err(anyhow::Error::new(TlsBrokerFailure {
-                diagnostic: SafeBootstrapDiagnostic::new(
-                    SafeDiagnosticCode::AcmeRateLimited,
-                    Some(deadline),
-                ),
+                diagnostic: SafeBootstrapDiagnostic::deferred_by_backoff(deadline),
             }));
         }
         (wait.sleep_until)(deadline);
