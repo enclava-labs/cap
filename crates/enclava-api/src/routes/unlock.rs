@@ -53,6 +53,37 @@ pub struct UpdateUnlockModeResponse {
     pub status: String,
 }
 
+/// cap#380 follow-up (D2): the read-only unlock-mode pre-flight request —
+/// the real `UpdateUnlockModeRequest` minus `transition_receipt` and
+/// `transition_attestation`. The pre-flight never carries (or needs) the
+/// TEE's evidence: it evaluates the receipt- and attestation-independent
+/// refusals so the CLI can refuse BEFORE it removes the KBS-gated seed
+/// wrap inside the TEE. The three blobs are mandatory here (D2: an
+/// evaluation without them is "less checked" and is not offered) — the
+/// CLI always holds all three by the time it would touch the TEE.
+#[derive(Debug, Deserialize)]
+pub struct UnlockModePreflightRequest {
+    pub mode: String,
+    #[serde(default)]
+    pub customer_descriptor_blob: Option<String>,
+    #[serde(default)]
+    pub org_keyring_blob: Option<String>,
+    #[serde(default)]
+    pub signed_policy_artifact: Option<String>,
+}
+
+/// cap#380 follow-up (D3): the pre-flight answer. HTTP 200 whenever an
+/// evaluation ran; `allowed: false` carries the real route's message for
+/// the same cause as the `reason`. Admission failures and internal errors
+/// (app not found, database errors, the launch-identity store being
+/// unavailable) propagate exactly as the real route's — no new codes, no
+/// new statuses.
+#[derive(Debug, Serialize)]
+pub struct UnlockModePreflightResponse {
+    pub allowed: bool,
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SignedReceiptResponse {
     pub operation: String,
@@ -1684,6 +1715,353 @@ fn unlock_endpoint_response(
 /// The owner password must never pass through this route. The CLI calls the
 /// tenant TEE endpoint first to create/remove the sealed seed, then calls this
 /// route with only the desired CAP deployment mode.
+/// cap#380 follow-up (RA3/D4): the app row both unlock-mode routes load
+/// through one function, so the real handler's and the pre-flight's
+/// `app not found` / database-error semantics can never drift. The real
+/// handler keeps calling it at its current position; its order, messages
+/// and statuses are unchanged.
+pub(crate) async fn load_unlock_app(
+    db: &sqlx::PgPool,
+    org_id: Uuid,
+    app_name: &str,
+) -> Result<App, UnlockModeError> {
+    sqlx::query_as("SELECT * FROM apps WHERE org_id = $1 AND name = $2")
+        .bind(org_id)
+        .bind(app_name)
+        .fetch_optional(db)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "database error"})),
+            )
+        })?
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "app not found"})),
+        ))
+}
+
+/// The receipt- and attestation-independent reapply observation the real
+/// handler and the pre-flight share (RA3/D4): the observed containers, the
+/// observed resources and the source deployment generation checks that
+/// gate a mode transition, extracted verbatim so the pre-flight runs the
+/// same SQL and raises the same conflicts in the same order.
+#[derive(Debug)]
+pub(crate) struct UnlockReapplyObservation {
+    pub image_digest: Option<String>,
+    pub observed_resources: crate::models::AppResources,
+    pub observed_authority: crate::deploy::ExistingAppAuthoritySnapshot,
+    pub source_deployment_id: Uuid,
+    pub log_encryption: Option<LogEncryptionConfig>,
+}
+
+pub(crate) async fn load_unlock_reapply_observation(
+    db: &sqlx::PgPool,
+    app: &App,
+) -> Result<UnlockReapplyObservation, UnlockModeError> {
+    let observed_containers: Vec<crate::models::AppContainer> = sqlx::query_as(
+        "SELECT * FROM app_containers WHERE app_id = $1 ORDER BY is_primary DESC, id",
+    )
+    .bind(app.id)
+    .fetch_all(db)
+    .await
+    .map_err(|_| unlock_database_error())?;
+    let primary = observed_containers
+        .iter()
+        .find(|container| container.is_primary)
+        .ok_or_else(|| unlock_transition_conflict("app has no primary container"))?;
+    let image_digest = primary.image_digest.clone();
+    let current_profile = primary
+        .workload_security_profile
+        .clone()
+        .unwrap_or_else(|| "restricted".to_string());
+    let observed_resources: crate::models::AppResources =
+        sqlx::query_as("SELECT * FROM app_resources WHERE app_id = $1")
+            .bind(app.id)
+            .fetch_one(db)
+            .await
+            .map_err(|_| unlock_database_error())?;
+    let observed_authority = crate::deploy::ExistingAppAuthoritySnapshot::new(
+        app.updated_at,
+        observed_containers,
+        observed_resources.clone(),
+    );
+    let source: (Uuid, String, Option<String>, serde_json::Value) = sqlx::query_as(
+        "SELECT deployment.id, deployment.status::text,
+                deployment.image_digest, deployment.spec_snapshot
+           FROM deployments AS deployment
+           JOIN deployment_apply_jobs AS apply_job
+             ON apply_job.deployment_id = deployment.id
+          WHERE deployment.app_id = $1
+          ORDER BY apply_job.generation DESC
+          LIMIT 1",
+    )
+    .bind(app.id)
+    .fetch_optional(db)
+    .await
+    .map_err(|_| unlock_database_error())?
+    .ok_or_else(|| unlock_transition_conflict("app has no deployment generation"))?;
+    if matches!(source.1.as_str(), "pending" | "applying" | "watching") {
+        return Err(unlock_transition_conflict(
+            "current deployment generation is still in progress",
+        ));
+    }
+    if source.2.as_deref() != image_digest.as_deref() {
+        return Err(unlock_transition_conflict(
+            "current runtime does not match its deployment generation",
+        ));
+    }
+    let resolved = source.3.get("resolved_resources").ok_or_else(|| {
+        unlock_transition_conflict(
+            "current deployment predates exact resource snapshots; deploy a current generation first",
+        )
+    })?;
+    let exact_resource = |field: &str, expected: &str| {
+        resolved.get(field).and_then(serde_json::Value::as_str) == Some(expected)
+    };
+    if !exact_resource("cpu", &observed_resources.cpu_limit)
+        || !exact_resource("memory", &observed_resources.memory_limit)
+        || !exact_resource("storage", &observed_resources.app_data_size)
+        || !exact_resource("tls_storage", &observed_resources.tls_data_size)
+    {
+        return Err(unlock_transition_conflict(
+            "current resource authority does not match its deployment generation",
+        ));
+    }
+    if source
+        .3
+        .get("workload_security_profile")
+        .and_then(serde_json::Value::as_str)
+        != Some(current_profile.as_str())
+    {
+        return Err(unlock_transition_conflict(
+            "current workload security profile does not match its deployment generation",
+        ));
+    }
+    let log_encryption: Option<LogEncryptionConfig> = serde_json::from_value(
+        source
+            .3
+            .get("log_encryption")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+    )
+    .map_err(|_| unlock_transition_conflict("stored log encryption metadata is invalid"))?;
+    let source_deployment_id = source.0;
+    Ok(UnlockReapplyObservation {
+        image_digest,
+        observed_resources,
+        observed_authority,
+        source_deployment_id,
+        log_encryption,
+    })
+}
+
+/// cap#380 follow-up (D3): a client-state refusal answers HTTP 200 with
+/// `allowed: false` and the real route's message as the `reason` — the
+/// quote-gate and signing bodies carry their human-readable text under
+/// `reason`/`detail`, the plain refusals under `error`.
+fn preflight_refusal(
+    error: UnlockModeError,
+) -> Result<Json<UnlockModePreflightResponse>, UnlockModeError> {
+    let (_status, body) = error;
+    let reason = ["reason", "detail", "error"]
+        .iter()
+        .find_map(|key| body.0.get(key).and_then(serde_json::Value::as_str))
+        .unwrap_or("unlock mode pre-flight refused")
+        .to_string();
+    Ok(Json(UnlockModePreflightResponse {
+        allowed: false,
+        reason: Some(reason),
+    }))
+}
+
+/// cap#380 follow-up (D1-D7): the read-only unlock-mode pre-flight. The
+/// CLI calls this before any TEE interaction, so a refusal lands while
+/// the KBS-gated seed wrap is still in place ("no TEE session was opened
+/// and no TEE changes were made" is then literally true).
+///
+/// Evaluates every receipt- and attestation-independent refusal the real
+/// [`update_unlock_mode`] handler raises, through the same functions, in
+/// the same order: mode parse, the auto-refusal, app load, app-status
+/// conflict, transition validity, the unchanged case, the launch-identity
+/// load and the no-recorded-identity refusal (the cause cap#380 itself
+/// added), blob decode and the artifact-without-blobs refusal, storage
+/// destinations (cap#448), the signed-deploy prerequisites, the
+/// observed-container/generation/digest/resource/profile/log-encryption
+/// conflicts, and the signed-artifact validation in verify-only mode.
+/// NOT covered, stated as such: the receipt (presence, signature,
+/// freshness, replay), the attestation, the SNP quote and its chip pin,
+/// volume claims, lane waits, the commit and the kube apply.
+///
+/// Read-only by construction (D5): no lane take, no DB write, no kube
+/// call, no signing-service request.
+pub async fn update_unlock_mode_preflight(
+    auth: AuthContext,
+    State(state): State<AppState>,
+    Path(app_name): Path<String>,
+    Json(body): Json<UnlockModePreflightRequest>,
+) -> Result<Json<UnlockModePreflightResponse>, UnlockModeError> {
+    scopes::require_owner(&auth)?;
+    scopes::require_scope(&auth, "apps:write")?;
+    crate::routes::apps::ensure_management_write_allowed(&state, &auth).await?;
+
+    let requested = match RequestedUnlockMode::parse(&body.mode) {
+        Ok(mode) => mode,
+        Err(e) => {
+            return preflight_refusal((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": e})),
+            ));
+        }
+    };
+    // Auto-unlock is hard-disabled: refuse any auto target before app reads
+    // or attestation work, exactly as the real route does.
+    if requested == RequestedUnlockMode::Auto {
+        return preflight_refusal(auto_unlock_disabled_error());
+    }
+    // D2: an evaluation without the blobs is "less checked" and is not
+    // offered. This is a request-shape refusal, not an evaluation result.
+    if body.customer_descriptor_blob.is_none()
+        || body.org_keyring_blob.is_none()
+        || body.signed_policy_artifact.is_none()
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "unlock mode preflight requires customer_descriptor_blob, org_keyring_blob and signed_policy_artifact"
+            })),
+        ));
+    }
+
+    let app = load_unlock_app(&state.db, auth.org_id, &app_name).await?;
+    if let Some(error) = crate::routes::deployments::runtime_reapply_status_error(app.status) {
+        return preflight_refusal(unlock_transition_conflict(error));
+    }
+
+    let current = current_mode(&app);
+    if !validate_transition(current, requested) {
+        return preflight_refusal((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "invalid unlock mode transition"})),
+        ));
+    }
+
+    if current == requested {
+        return Ok(Json(UnlockModePreflightResponse {
+            allowed: true,
+            reason: None,
+        }));
+    }
+
+    // The launch-identity load and the no-recorded-identity refusal run
+    // here (covered per D4); the chip-pin load and the quote verification
+    // stay out — they are quote-dependent (RA3). A load error is an
+    // internal failure and propagates exactly as the real route's 503.
+    let recorded_identities =
+        crate::tee_attestation::load_admissible_launch_identities(&state.db, &app)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    app = %app.id,
+                    category = error.category(),
+                    reason = error.reason(),
+                    "recorded TEE launch identities unavailable for unlock-mode preflight"
+                );
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "error": "launch identity unavailable" })),
+                )
+            })?;
+    if recorded_identities.is_empty() {
+        return preflight_refusal(quote_gate_error_response(
+            TransitionQuoteError::NoRecordedIdentity,
+        ));
+    }
+
+    let signing_artifacts =
+        match crate::signing_service::decode_optional_blobs(
+            body.customer_descriptor_blob.clone(),
+            body.org_keyring_blob.clone(),
+        ) {
+            Ok(artifacts) => artifacts,
+            Err(e) => {
+                return preflight_refusal(
+                    crate::routes::deployments::signing_error_response(e, None),
+                );
+            }
+        };
+    if body.signed_policy_artifact.is_some() && signing_artifacts.is_none() {
+        return preflight_refusal(crate::routes::deployments::signing_error_response(
+            crate::signing_service::SigningServiceError::ArtifactWithoutBlobs,
+            None,
+        ));
+    }
+    if let Some(artifacts) = signing_artifacts.as_ref() {
+        if let Err(error) =
+            crate::deploy::validate_descriptor_storage_destinations(&artifacts.descriptor)
+        {
+            return preflight_refusal(
+                crate::routes::deployments::descriptor_validation_error_response(error),
+            );
+        }
+    }
+    let signed_required = crate::routes::deployments::customer_signed_deploy_required(
+        state.attestation.as_ref(),
+        state.signing_service.is_some() || state.require_customer_signed_policy_artifact,
+    );
+    if signed_required && signing_artifacts.is_none() {
+        return preflight_refusal((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "signed unlock-mode redeployments require customer_descriptor_blob and org_keyring_blob; use a current enclava CLI to sign the updated deployment descriptor"
+            })),
+        ));
+    }
+
+    let observed = load_unlock_reapply_observation(&state.db, &app).await?;
+    let image_digest = observed.image_digest;
+
+    if let Some(artifacts) = signing_artifacts.as_ref() {
+        // Verify-only (D4): the same validation the real handler makes, and
+        // nothing after it — no re-render, no signed-policy resolution, no
+        // commit, no kube apply.
+        let image_digest_ref = match image_digest.as_deref() {
+            Some(digest) => digest,
+            None => {
+                return preflight_refusal((
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "signed unlock-mode redeployment requires an existing digest-pinned primary image"
+                    })),
+                ));
+            }
+        };
+        let mut signed_app = app.clone();
+        signed_app.unlock_mode = requested.model_value();
+        let api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
+        let platform_binding =
+            crate::signing_service::descriptor_platform_binding_for(
+                &state,
+                &observed.observed_resources.memory_limit,
+            )
+            .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
+        artifacts
+            .validate_deployment_inputs(
+                &signed_app,
+                image_digest_ref,
+                &api_signing_pubkey,
+                &platform_binding,
+            )
+            .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
+    }
+
+    Ok(Json(UnlockModePreflightResponse {
+        allowed: true,
+        reason: None,
+    }))
+}
+
 pub async fn update_unlock_mode(
     auth: AuthContext,
     State(state): State<AppState>,
@@ -1707,21 +2085,7 @@ pub async fn update_unlock_mode(
         return Err(auto_unlock_disabled_error());
     }
 
-    let app: App = sqlx::query_as("SELECT * FROM apps WHERE org_id = $1 AND name = $2")
-        .bind(auth.org_id)
-        .bind(&app_name)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "database error"})),
-            )
-        })?
-        .ok_or((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "app not found"})),
-        ))?;
+    let app = load_unlock_app(&state.db, auth.org_id, &app_name).await?;
     if let Some(error) = crate::routes::deployments::runtime_reapply_status_error(app.status) {
         return Err(unlock_transition_conflict(error));
     }
@@ -1868,94 +2232,14 @@ pub async fn update_unlock_mode(
         ));
     }
 
-    let observed_containers: Vec<crate::models::AppContainer> = sqlx::query_as(
-        "SELECT * FROM app_containers WHERE app_id = $1 ORDER BY is_primary DESC, id",
-    )
-    .bind(app.id)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|_| unlock_database_error())?;
-    let primary = observed_containers
-        .iter()
-        .find(|container| container.is_primary)
-        .ok_or_else(|| unlock_transition_conflict("app has no primary container"))?;
-    let image_digest = primary.image_digest.clone();
-    let current_profile = primary
-        .workload_security_profile
-        .clone()
-        .unwrap_or_else(|| "restricted".to_string());
-    let observed_resources: crate::models::AppResources =
-        sqlx::query_as("SELECT * FROM app_resources WHERE app_id = $1")
-            .bind(app.id)
-            .fetch_one(&state.db)
-            .await
-            .map_err(|_| unlock_database_error())?;
-    let observed_authority = crate::deploy::ExistingAppAuthoritySnapshot::new(
-        app.updated_at,
-        observed_containers,
-        observed_resources.clone(),
-    );
-    let source: (Uuid, String, Option<String>, serde_json::Value) = sqlx::query_as(
-        "SELECT deployment.id, deployment.status::text,
-                deployment.image_digest, deployment.spec_snapshot
-           FROM deployments AS deployment
-           JOIN deployment_apply_jobs AS apply_job
-             ON apply_job.deployment_id = deployment.id
-          WHERE deployment.app_id = $1
-          ORDER BY apply_job.generation DESC
-          LIMIT 1",
-    )
-    .bind(app.id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|_| unlock_database_error())?
-    .ok_or_else(|| unlock_transition_conflict("app has no deployment generation"))?;
-    if matches!(source.1.as_str(), "pending" | "applying" | "watching") {
-        return Err(unlock_transition_conflict(
-            "current deployment generation is still in progress",
-        ));
-    }
-    if source.2.as_deref() != image_digest.as_deref() {
-        return Err(unlock_transition_conflict(
-            "current runtime does not match its deployment generation",
-        ));
-    }
-    let resolved = source.3.get("resolved_resources").ok_or_else(|| {
-        unlock_transition_conflict(
-            "current deployment predates exact resource snapshots; deploy a current generation first",
-        )
-    })?;
-    let exact_resource = |field: &str, expected: &str| {
-        resolved.get(field).and_then(serde_json::Value::as_str) == Some(expected)
-    };
-    if !exact_resource("cpu", &observed_resources.cpu_limit)
-        || !exact_resource("memory", &observed_resources.memory_limit)
-        || !exact_resource("storage", &observed_resources.app_data_size)
-        || !exact_resource("tls_storage", &observed_resources.tls_data_size)
-    {
-        return Err(unlock_transition_conflict(
-            "current resource authority does not match its deployment generation",
-        ));
-    }
-    if source
-        .3
-        .get("workload_security_profile")
-        .and_then(serde_json::Value::as_str)
-        != Some(current_profile.as_str())
-    {
-        return Err(unlock_transition_conflict(
-            "current workload security profile does not match its deployment generation",
-        ));
-    }
-    let log_encryption: Option<LogEncryptionConfig> = serde_json::from_value(
-        source
-            .3
-            .get("log_encryption")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-    )
-    .map_err(|_| unlock_transition_conflict("stored log encryption metadata is invalid"))?;
-    let source_deployment_id = source.0;
+    let observed = load_unlock_reapply_observation(&state.db, &app).await?;
+    let UnlockReapplyObservation {
+        image_digest,
+        observed_resources,
+        observed_authority,
+        source_deployment_id,
+        log_encryption,
+    } = observed;
 
     let mut signed_app = app.clone();
     signed_app.unlock_mode = requested.model_value();

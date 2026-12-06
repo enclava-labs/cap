@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use enclava_cli::api_client::{ApiClient, ApiError};
-use enclava_cli::api_types::{UnlockEndpointResponse, UpdateUnlockModeRequest};
+use enclava_cli::api_types::{
+    UnlockEndpointResponse, UnlockModePreflightRequest, UpdateUnlockModeRequest,
+};
 use enclava_cli::app_config::AppConfig;
 use enclava_cli::config::{self, CliPaths};
 use enclava_cli::descriptor::TrustedDeploymentExpectation;
@@ -519,6 +521,53 @@ async fn ensure_unlock_mode_change_supported(
             "unlock-mode capability probe got an unexpected success; refusing to touch the TEE"
                 .into(),
         ),
+    }
+}
+
+/// The unlock-mode pre-flight hop (cap#380 follow-up, D7 as revised):
+/// called after `build_signed_deploy_blobs` and after `enforce_org_binding`,
+/// immediately before `resolve_tee_endpoint` — before ANY TEE interaction —
+/// so a refusal lands while the KBS-gated seed wrap is still in place.
+///
+/// Arms (D7): `allowed: true` proceeds; a refusal stops the command with
+/// the reason and the no-TEE line; a 404 with no typed code means the route
+/// is absent on an older server — warn and keep today's behaviour; a typed
+/// `app not found` 404 is a refusal; any other error fails closed before
+/// the TEE.
+async fn run_unlock_mode_preflight(
+    api: &ApiClient,
+    app_name: &str,
+    request: &UnlockModePreflightRequest,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match api.unlock_mode_preflight(app_name, request).await {
+        Ok(response) if response.allowed => Ok(()),
+        Ok(response) => Err(format!(
+            "unlock-mode pre-flight refused: {}. \
+             No TEE session was opened and no TEE changes were made.",
+            response.reason.as_deref().unwrap_or("no reason given")
+        )
+        .into()),
+        Err(ApiError::Api { status: 404, code: None, .. }) => {
+            eprintln!(
+                "unlock-mode pre-flight unavailable on this server (older CAP); \
+                 continuing without it"
+            );
+            Ok(())
+        }
+        Err(ApiError::Api { status: 404, code: Some(code), .. })
+            if code == "app not found" =>
+        {
+            Err(
+                "unlock-mode pre-flight refused: app not found. \
+                 No TEE session was opened and no TEE changes were made."
+                    .into(),
+            )
+        }
+        Err(error) => Err(format!(
+            "unlock-mode pre-flight failed: {error}; refusing to touch the TEE. \
+             No TEE session was opened and no TEE changes were made."
+        )
+        .into()),
     }
 }
 
@@ -1412,6 +1461,21 @@ pub async fn auto_unlock(cmd: AutoUnlockCommand) -> Result<(), Box<dyn std::erro
             let high_water =
                 crate::commands::deploy_binding::enforce_org_binding(&paths, &app_name, &org_id)
                     .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
+            // cap#380 follow-up (RA4): the pre-flight runs after the blobs
+            // and the org binding, immediately before the TEE endpoint is
+            // even resolved — before ANY TEE interaction — so its refusal
+            // line is literally true and the seed wrap is still in place.
+            run_unlock_mode_preflight(
+                &api,
+                &app_name,
+                &UnlockModePreflightRequest {
+                    mode: "password".to_string(),
+                    customer_descriptor_blob: signed_blobs.customer_descriptor_blob.clone(),
+                    org_keyring_blob: signed_blobs.org_keyring_blob.clone(),
+                    signed_policy_artifact: signed_blobs.signed_policy_artifact.clone(),
+                },
+            )
+            .await?;
             let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
             let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
             let tee = TeeClient::new_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
@@ -1445,7 +1509,7 @@ pub async fn auto_unlock(cmd: AutoUnlockCommand) -> Result<(), Box<dyn std::erro
                     &transition_attestation,
                 )
                 .await?;
-            let transition = api
+            let transition = match api
                 .update_unlock_mode(
                     &app_name,
                     &UpdateUnlockModeRequest {
@@ -1457,7 +1521,28 @@ pub async fn auto_unlock(cmd: AutoUnlockCommand) -> Result<(), Box<dyn std::erro
                         signed_policy_artifact: Some(signed_blobs.signed_policy_artifact),
                     },
                 )
-                .await?;
+                .await
+            {
+                Ok(transition) => transition,
+                Err(error) => {
+                    // D8: the seed wrap is already removed inside the TEE,
+                    // so a rejection here leaves the app running but with
+                    // the recorded mode and the TEE state in disagreement.
+                    // Guide the operator to the reconciliation path instead
+                    // of a bare transport error.
+                    eprintln!("CAP refused the unlock-mode update after the TEE step: {error}");
+                    eprintln!("The app keeps running. Restarts now require the password.");
+                    eprintln!(
+                        "CAP still records the app's unlock mode while the TEE no longer \
+                         wraps the seed: the recorded mode and the TEE state differ."
+                    );
+                    eprintln!(
+                        "Run `enclava app redeploy` in password mode to reconcile the \
+                         recorded mode with the TEE."
+                    );
+                    return Err(error.into());
+                }
+            };
             match transition.deployment_id {
                 Some(id) => println!(
                     "CAP unlock mode updated to {}. Redeploy started: {id}",

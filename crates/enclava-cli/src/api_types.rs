@@ -982,6 +982,27 @@ pub struct UpdateUnlockModeResponse {
     pub status: String,
 }
 
+/// cap#380 follow-up (D2): the read-only unlock-mode pre-flight request —
+/// the real `UpdateUnlockModeRequest` minus the receipt and the
+/// attestation. The CLI always holds all three blobs by the time it
+/// would touch the TEE, so they are mandatory fields here.
+#[derive(Debug, Serialize)]
+pub struct UnlockModePreflightRequest {
+    pub mode: String,
+    pub customer_descriptor_blob: String,
+    pub org_keyring_blob: String,
+    pub signed_policy_artifact: String,
+}
+
+/// cap#380 follow-up (D3): the pre-flight answer. `allowed: false` carries
+/// the server's refusal `reason` (the real route's message for the same
+/// cause).
+#[derive(Debug, Deserialize)]
+pub struct UnlockModePreflightResponse {
+    pub allowed: bool,
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedReceiptResponse {
     pub operation: String,
