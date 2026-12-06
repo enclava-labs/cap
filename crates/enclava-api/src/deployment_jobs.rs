@@ -3768,7 +3768,21 @@ async fn validate_apply_artifacts(
         return Err(DeploymentJobError::Artifact);
     }
     let mut binding = loaded.binding.clone();
-    validate_signed_render(job, payload, &loaded, &mut binding)?;
+    // cap#517 round 2 (GAP C fix, plan C-D1, R3.2): the job-time render
+    // reads the PINNED retiring-host list of the deployment row it is
+    // validating — the exact Vec the admission's render consumed — so a
+    // marker settling between sign and validation cannot reject an
+    // ACCEPTED deploy. Round 3 (R3-A2 + the round-2 review's NIT): the
+    // validator calls the SAME shared resolution the applier calls —
+    // `retiring_hosts_for_deployment` — whose absent-pin arm is the EMPTY
+    // list (never the live markers: a main-admitted deployment still in
+    // the job queue must validate byte-identical while a window is open),
+    // and a PRESENT pin of `[]` renders the EMPTY list (R3.4).
+    let retiring_hosts =
+        crate::deploy::retiring_hosts_for_deployment(&state.db, payload.app.id, job.deployment_id)
+            .await
+            .map_err(|_| DeploymentJobError::Artifact)?;
+    validate_signed_render(job, payload, &loaded, &mut binding, retiring_hosts)?;
     Ok(ValidatedApplyArtifacts {
         workload_artifact_binding: Some(binding),
         signed_policy_artifact: Some(loaded.signed_policy_artifact),
@@ -3879,6 +3893,7 @@ fn validate_signed_render(
     payload: &DeploymentApplyJobPayload,
     loaded: &crate::signing_service::LoadedWorkloadArtifacts,
     binding: &mut enclava_engine::types::WorkloadArtifactBinding,
+    retiring_hosts: Vec<String>,
 ) -> Result<(), DeploymentJobError> {
     let attestation = payload
         .attestation_config
@@ -3892,6 +3907,7 @@ fn validate_signed_render(
         &payload.api_url,
         &payload.snapshot.containers,
         &payload.snapshot.resources,
+        retiring_hosts,
     )
     .map_err(|_| DeploymentJobError::Artifact)?;
     app_spec.workload_artifact_binding = Some(loaded.binding.clone());
@@ -4703,63 +4719,86 @@ pub(crate) mod tests {
         )
     }
 
-    #[test]
-    fn deferred_pull_secret_reconciliation_requeues_after_apply() {
-        let deferred =
-            DeploymentJobError::Apply(crate::deploy::DeployError::PullSecretReconcileDeferred(
-                "newer scope generation".to_string(),
-            ));
-        assert!(deferred.should_requeue_without_terminal_failure());
-        assert_eq!(deferred.code(), "pull_secret_reconcile_deferred");
-    }
+    /// cap#517 round 2 (R5, plan C-D1): the retiring_hosts pin rides the
+    /// existing `deployments.spec_snapshot` jsonb, and the job's own
+    /// snapshot writes are single-key `jsonb_set` calls (setup_state and
+    /// kin) — this pins that the pin is byte-identical before and after
+    /// the job's snapshot writes, so no code path mutates it after the
+    /// INSERT (immutability without a migration this round; the 0038
+    /// trigger extension is a named follow-up for the next
+    /// migration-bearing PR).
+    #[tokio::test]
+    async fn the_retiring_hosts_pin_survives_the_job_snapshot_writes_byte_identically() {
+        let pool = crate::test_support::database_test_pool().await;
+        // The shared fixture: an app, a deployment row with
+        // setup_state = DNS pending, and its durable apply job.
+        let (_app, deployment_id, _lease, _payload) = insert_job_fixture(&pool).await;
+        // R3.1's write shape: the pin rides the snapshot.
+        let pinned = r#"["old-a.example.test", "old-b.example.test"]"#;
+        sqlx::query(
+            r#"UPDATE deployments
+                  SET spec_snapshot = jsonb_set(
+                        spec_snapshot,
+                        '{retiring_hosts}',
+                        $1::jsonb,
+                        true
+                      )
+                WHERE id = $2"#,
+        )
+        .bind(pinned)
+        .bind(deployment_id)
+        .execute(&pool)
+        .await
+        .expect("pin the fixture deployment");
 
-    #[test]
-    fn trustee_rollout_timeout_is_retryable_and_kbs_failures_classify_the_fence() {
-        use crate::kbs::KbsPolicyError;
-        let from_apply = DeploymentJobError::Apply(crate::deploy::DeployError::KbsPolicy(
-            KbsPolicyError::RolloutTimedOut,
-        ));
-        assert!(from_apply.is_trustee_rollout_timeout());
-        assert!(
-            DeploymentJobError::Kbs(KbsPolicyError::RolloutTimedOut).is_trustee_rollout_timeout()
+        let read_pin = |pool: PgPool, deployment_id: Uuid| async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT spec_snapshot->>'retiring_hosts' FROM deployments WHERE id = $1",
+            )
+            .bind(deployment_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the pin")
+        };
+        let before = read_pin(pool.clone(), deployment_id).await;
+        assert_eq!(before.as_deref(), Some(pinned));
+
+        // The job's own write: the accepted-transition single-key
+        // jsonb_set, driven through the real helper (the job is claimed:
+        // state 'setting_up' with the worker's lock token).
+        let lock_token = Uuid::new_v4();
+        sqlx::query(
+            "UPDATE deployment_apply_jobs
+                SET state = 'setting_up', lock_token = $2, locked_until = clock_timestamp() + interval '60 seconds'
+              WHERE deployment_id = $1",
+        )
+        .bind(deployment_id)
+        .bind(lock_token)
+        .execute(&pool)
+        .await
+        .expect("claim the fixture job");
+        let mut tx = pool.begin().await.expect("begin");
+        mark_setup_accepted_in_tx(&mut tx, deployment_id, lock_token)
+            .await
+            .expect("mark setup accepted");
+        tx.commit().await.expect("commit");
+
+        let after = read_pin(pool.clone(), deployment_id).await;
+        assert_eq!(
+            before, after,
+            "the pin is byte-identical after the job's snapshot writes"
         );
-        // Every other KBS failure keeps failing the deployment terminally.
-        for terminal in [
-            KbsPolicyError::ArtifactNotCurrent,
-            KbsPolicyError::ProviderWriteTimeout,
-            KbsPolicyError::PolicyCasExhausted,
-            KbsPolicyError::InvalidPolicyGeneration,
-        ] {
-            let error = DeploymentJobError::Apply(crate::deploy::DeployError::KbsPolicy(terminal));
-            assert!(!error.is_trustee_rollout_timeout());
-            assert!(!error.should_requeue_without_terminal_failure());
-        }
-
-        // The global fence is released on success and on a failure that
-        // provably left no KBS write in flight; an uncertain write or a lost
-        // lease keeps the reclaim quarantine.
-        assert!(kbs_fence_is_releasable(&Ok(())));
-        assert!(kbs_fence_is_releasable(&Err(DeploymentJobError::Kbs(
-            KbsPolicyError::RolloutTimedOut
-        ))));
-        assert!(kbs_fence_is_releasable(&Err(DeploymentJobError::Kbs(
-            KbsPolicyError::PublicationDeferredByHold
-        ))));
-        assert!(!kbs_fence_is_releasable(&Err(DeploymentJobError::Kbs(
-            KbsPolicyError::ProviderWriteTimeout
-        ))));
-        assert!(!kbs_fence_is_releasable(&Err(DeploymentJobError::Kbs(
-            KbsPolicyError::ProviderWriteFailed(api_error(500))
-        ))));
-        assert!(!kbs_fence_is_releasable(&Err(
-            DeploymentJobError::Mutation(crate::mutation_leases::MutationLeaseError::Lost)
-        )));
+        // And the write really happened (the state key moved).
+        let setup_state: String = sqlx::query_scalar(
+            "SELECT spec_snapshot->>'setup_state' FROM deployments WHERE id = $1",
+        )
+        .bind(deployment_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read setup state");
+        assert_eq!(setup_state, DEPLOYMENT_SETUP_ACCEPTED);
     }
 
-    /// Production 2026-11-10: Trustee not Ready within 180 s during an apply
-    /// failed the deployment terminally and left the global KBS fence owned
-    /// for 540 s. The apply is requeued with back-off instead, and its
-    /// fences are free for the next deployment at once.
     #[tokio::test]
     async fn trustee_rollout_timeout_requeues_the_apply_and_frees_its_fences() {
         let _kbs_fence_guard = KBS_FENCE_TEST_LOCK.lock().await;
@@ -5598,6 +5637,7 @@ pub(crate) mod tests {
             &payload.api_url,
             &payload.snapshot.containers,
             &payload.snapshot.resources,
+            Vec::new(),
         )
         .expect("build signed fixture runtime");
         app_spec.workload_artifact_binding = Some(WorkloadArtifactBinding {

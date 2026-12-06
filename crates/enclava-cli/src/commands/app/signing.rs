@@ -403,6 +403,21 @@ pub(crate) fn confidential_app_for_cc_hash(
             platform_domain: app.domain.clone(),
             tee_domain: app.tee_domain.clone().unwrap_or_else(|| app.domain.clone()),
             custom_domain: app.custom_domain.clone(),
+            // cap#436 follow-up (dual-host window): this app's live swap
+            // markers, installed from the API's published
+            // deployment-context value — the same rows, same order, the
+            // API's marker-sourced render joins — so both producers of
+            // expected_cc_init_data_hash render identical bytes (the
+            // tls_certificate_trust_anchors_pem pattern). An older API or
+            // a marker-free org yields an empty list and a byte-identical
+            // pre-change render. The app's own entries only: another app
+            // mid-swap in the same org does not move this app's render.
+            retiring_hosts: deployment_context
+                .custom_domain_swaps
+                .iter()
+                .filter(|entry| entry.app_name == app.name)
+                .map(|entry| entry.outgoing_domain.clone())
+                .collect(),
         },
         api_signing_pubkey,
         api_url: String::new(),

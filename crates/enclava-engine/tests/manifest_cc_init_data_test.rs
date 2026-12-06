@@ -1,8 +1,9 @@
 use enclava_engine::manifest::cc_init_data::{
-    ALLOW_DEV_RUNTIME_CLASS_ENV, COCO_DEV_RUNTIME_CLASS, CcInitDataOptions, DEFAULT_RUNTIME_CLASS,
-    RUNTIME_CLASS_ENV, RuntimeClassConfigError, build_toml, build_toml_with_options,
-    encode_cc_init_data, resolve_runtime_class_with_env, set_tls_certificate_trust_anchors_pem,
-    sha256_hex, validate_luks2_header_seal_claim,
+    ALLOW_DEV_RUNTIME_CLASS_ENV, CC_INIT_DATA_CONTRACT_VERSION, COCO_DEV_RUNTIME_CLASS,
+    CcInitDataOptions, DEFAULT_RUNTIME_CLASS, RUNTIME_CLASS_ENV, RuntimeClassConfigError,
+    build_toml, build_toml_with_options, cc_init_data_hash_mismatch_detail, encode_cc_init_data,
+    resolve_runtime_class_with_env, set_tls_certificate_trust_anchors_pem, sha256_hex,
+    validate_luks2_header_seal_claim,
 };
 use enclava_engine::manifest::enclava_init_config::generate_enclava_init_configmap;
 use enclava_engine::testutil::sample_app;
@@ -760,4 +761,84 @@ fn configured_anchors_render_into_both_guest_documents() {
         config.contains("QUFBQQ=="),
         "the ConfigMap must carry the anchor bytes"
     );
+}
+
+// --- cap#436 follow-up: the dual-host swap window (retiring hosts) ---
+
+#[test]
+fn tls_certificate_hostnames_claim_splits_required_and_retiring() {
+    // cap#517 round 3 (R3-D1): while a swap marker is live, the signed
+    // cc_init_data carries the REQUIRED list (platform + incoming custom,
+    // exactly what the descriptor covers) under
+    // tls_certificate_hostnames, and the retiring domain under its OWN
+    // tls_certificate_retiring_hostnames key. The retiring list still
+    // rides the signed TOML (D5: it still moves the signed digest), but
+    // the init can treat it as best-effort (R3-D2). serde_json serializes
+    // each list; push_toml_string wraps each as a TOML string.
+    let mut app = sample_app();
+    app.attestation.trustee_policy_read_available = true;
+    app.attestation.tls_certificate_broker_url = Some(
+        "http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate".to_string(),
+    );
+    app.domain.custom_domain = Some("new.example.com".to_string());
+    app.domain.retiring_hosts = vec!["old.example.com".to_string()];
+    let toml = build_toml(&app);
+    assert!(
+        toml.contains(
+            "tls_certificate_hostnames = \"[\\\"test-app.abcd1234.enclava.dev\\\",\\\"new.example.com\\\"]\""
+        ),
+        "the required hostname claim must list platform and the incoming custom host only: {toml}"
+    );
+    assert!(
+        toml.contains("tls_certificate_retiring_hostnames = \"[\\\"old.example.com\\\"]\""),
+        "the retiring hostname claim must carry the outgoing host under its own key: {toml}"
+    );
+    // The unioned three-host line must NOT exist anywhere — the split is
+    // real, not additive.
+    assert!(
+        !toml.contains(
+            "tls_certificate_hostnames = \"[\\\"test-app.abcd1234.enclava.dev\\\",\\\"new.example.com\\\",\\\"old.example.com\\\"]\""
+        ),
+        "the retiring host must not ride the required list: {toml}"
+    );
+}
+
+#[test]
+fn retiring_hosts_change_the_signed_hash() {
+    // D5: the cert-carrying deploy's signed list contains both hosts, and
+    // the per-deployment hash changes as every deploy's does — the retiring
+    // list is part of the hashed bytes while a marker is live.
+    let mut app = sample_app();
+    app.attestation.trustee_policy_read_available = true;
+    app.attestation.tls_certificate_broker_url = Some(
+        "http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate".to_string(),
+    );
+    app.domain.custom_domain = Some("new.example.com".to_string());
+    let without = sha256_hex(&build_toml(&app));
+    app.domain.retiring_hosts = vec!["old.example.com".to_string()];
+    let with = sha256_hex(&build_toml(&app));
+    assert_ne!(without, with);
+    // The hash-mismatch diagnostic contract is unchanged: it reports the
+    // two hashes and the contract version, nothing hostname-specific.
+    let detail = cc_init_data_hash_mismatch_detail(&without, &with);
+    assert!(detail.starts_with("expected_cc_init_data_hash mismatch:"));
+    assert!(detail.contains(&without));
+    assert!(detail.contains(&with));
+    assert!(detail.contains(&CC_INIT_DATA_CONTRACT_VERSION.to_string()));
+}
+
+#[test]
+fn empty_retiring_hosts_leave_the_toml_unchanged() {
+    // The marker-retired render is byte-identical to the pre-change layout:
+    // an empty retiring list never moves the signed bytes.
+    let mut app = sample_app();
+    app.attestation.trustee_policy_read_available = true;
+    app.attestation.tls_certificate_broker_url = Some(
+        "http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate".to_string(),
+    );
+    app.domain.custom_domain = Some("new.example.com".to_string());
+    let baseline = build_toml(&app);
+    app.domain.retiring_hosts = Vec::new();
+    assert_eq!(baseline, build_toml(&app));
+    assert!(!baseline.contains("old.example.com"));
 }

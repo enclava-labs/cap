@@ -511,12 +511,28 @@ pub fn build_toml_with_options(app: &ConfidentialApp, options: &CcInitDataOption
         }
         if let Some(url) = app.attestation.tls_certificate_broker_url.as_deref() {
             push_toml_string(&mut toml, "tls_certificate_broker_url", url);
+            let (required_hosts, retiring_hosts) =
+                crate::manifest::enclava_init_config::required_and_retiring_hosts(app);
             push_toml_string(
                 &mut toml,
                 "tls_certificate_hostnames",
-                &serde_json::to_string(&tls_certificate_hostnames(app))
+                &serde_json::to_string(&required_hosts)
                     .expect("hostname list serialization is infallible"),
             );
+            // R3-D1/R3-A3 (cap#517 round 3): the retiring hosts ride the
+            // signed TOML under their OWN key so the digest still covers
+            // them (D5) while the init can treat them as best-effort; the
+            // key is OMITTED when the list is empty so every non-window
+            // deployment's TOML stays byte-identical to the pre-split
+            // render.
+            if !retiring_hosts.is_empty() {
+                push_toml_string(
+                    &mut toml,
+                    "tls_certificate_retiring_hostnames",
+                    &serde_json::to_string(&retiring_hosts)
+                        .expect("hostname list serialization is infallible"),
+                );
+            }
             if let Some(anchors) = tls_certificate_trust_anchors_pem() {
                 push_toml_string(&mut toml, "tls_certificate_trust_anchors_pem", &anchors);
             }
@@ -761,17 +777,6 @@ fn push_toml_string(toml: &mut String, key: &str, value: &str) {
 
 fn push_toml_u32_string(toml: &mut String, key: &str, value: u32) {
     push_toml_string(toml, key, &value.to_string());
-}
-
-fn tls_certificate_hostnames(app: &ConfidentialApp) -> Vec<String> {
-    let mut hosts = vec![app.domain.platform_domain.clone()];
-    if let Some(custom) = app.domain.custom_domain.as_ref()
-        && !custom.is_empty()
-        && !hosts.iter().any(|host| host == custom)
-    {
-        hosts.push(custom.clone());
-    }
-    hosts
 }
 
 fn toml_string(value: &str) -> String {

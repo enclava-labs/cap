@@ -153,6 +153,7 @@ fn test_app_config() -> AppConfig {
 
 fn test_deployment_context() -> DeploymentContextResponse {
     DeploymentContextResponse {
+        custom_domain_swaps: Vec::new(),
         api_signing_pubkey: "test-api-signing-pubkey".to_string(),
         tls_certificate_broker_url: None,
         tls_certificate_trust_anchors_pem: None,
@@ -224,6 +225,7 @@ fn deployment_context_platform_release_is_verified_and_selected() {
     };
     let expected_release_id = envelope.payload.platform_release_version.clone();
     let deployment_context = DeploymentContextResponse {
+        custom_domain_swaps: Vec::new(),
         api_signing_pubkey: "test-api-signing-pubkey".to_string(),
         tls_certificate_broker_url: None,
         tls_certificate_trust_anchors_pem: None,
@@ -252,6 +254,7 @@ fn deployment_context_platform_release_tampering_fails_closed() {
         signing_pubkey: "44".repeat(32),
     };
     let deployment_context = DeploymentContextResponse {
+        custom_domain_swaps: Vec::new(),
         api_signing_pubkey: "test-api-signing-pubkey".to_string(),
         tls_certificate_broker_url: None,
         tls_certificate_trust_anchors_pem: None,
@@ -398,6 +401,7 @@ fn signed_cc_hash_app_uses_api_deployment_context_without_env_exports() {
     let mut release = test_release();
     release.tenant_caddy_tls_mode = "dns01-broker".to_string();
     let deployment_context = DeploymentContextResponse {
+        custom_domain_swaps: Vec::new(),
         api_signing_pubkey: "context-api-signing-pubkey".to_string(),
         tls_certificate_broker_url: Some(
             "http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate"

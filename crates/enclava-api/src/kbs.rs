@@ -10958,6 +10958,7 @@ resource_bindings := {
                     platform_domain: "mirror.example.test".into(),
                     tee_domain: "mirror.tee.example.test".into(),
                     custom_domain: None,
+                    retiring_hosts: Vec::new(),
                 },
                 api_signing_pubkey: String::new(),
                 api_url: String::new(),
