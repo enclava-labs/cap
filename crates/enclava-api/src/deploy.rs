@@ -7133,8 +7133,16 @@ pub async fn reapply_tenant_ingress(
     let cm = enclava_engine::manifest::ingress::generate_ingress_configmap(&app_spec);
 
     let ledger = crate::deployment_failure_cleanup::load_creation_ledger(pool, app.id).await?;
-    let engine =
-        ApplyEngine::new(client.clone(), ApplyConfig::default()).with_creation_ledger(ledger);
+    // cap#254: persist unresolved post-create compensation UIDs through the
+    // same engine that applies this render's objects.
+    let sink = std::sync::Arc::new(crate::compensation_reconcile::DbCompensationSink::new(
+        pool.clone(),
+        app.id,
+        deployment_id,
+    ));
+    let engine = ApplyEngine::new(client.clone(), ApplyConfig::default())
+        .with_creation_ledger(ledger)
+        .with_compensation_sink(sink);
     ensure_statefulset_exists(&engine, &app_spec.namespace, &app_spec.name).await?;
     let generation = MutationGeneration::new(kubernetes_mutation_generation)?;
     // No infinite namespace fence here, unlike a real deployment apply.
@@ -8322,7 +8330,16 @@ pub async fn apply_deployment_manifests(
     // fails the apply closed — nothing has been written yet.
     let engine = {
         let ledger = crate::deployment_failure_cleanup::load_creation_ledger(&pool, app.id).await?;
-        engine.with_creation_ledger(ledger)
+        // cap#254: persist unresolved post-create compensation UIDs before the
+        // apply path abandons them.
+        let sink = std::sync::Arc::new(crate::compensation_reconcile::DbCompensationSink::new(
+            pool.clone(),
+            app.id,
+            deployment_id,
+        ));
+        engine
+            .with_creation_ledger(ledger)
+            .with_compensation_sink(sink)
     };
     mutation
         .arm_resource_scope_until_reconciled("kubernetes_namespace")
