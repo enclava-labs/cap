@@ -3247,8 +3247,10 @@ async fn converge_trustee_policy_generation(
         // cap#439 route O2: the happy path no longer patches the pod
         // template per publication. When the live-reload fence can prove the
         // running Trustee re-read and accepted the newly published body
-        // (the counter advanced past the pre-write baseline), the reload IS
-        // the convergence and the patch below is skipped. Every other
+        // (the counter advanced past the pre-write baseline AND the
+        // served-policy-hash gauge, when the image exports it, reads the
+        // published body's hash — cap#469 D-C), the reload IS the
+        // convergence and the patch below is skipped. Every other
         // outcome — probe absent, baseline unreadable, or the bounded wait
         // elapsing without a reload — falls through to the deterministic
         // pod-template roll, so a Trustee without the reload task (or with
@@ -3261,15 +3263,22 @@ async fn converge_trustee_policy_generation(
         // delayed reload of the previous body as its proof of effect.
         if !reload_fence_attempted {
             reload_fence_attempted = true;
-            let fence_proven = if let PolicyReloadBaseline::Counts(baseline) =
+            let fence_outcome = if let PolicyReloadBaseline::Counts(baseline) =
                 policy_reload_baseline
                 && let Some(probe) = config.policy_probe.as_deref()
             {
-                Box::pin(wait_for_trustee_policy_reload(probe, baseline)).await
+                Some(
+                    Box::pin(wait_for_trustee_policy_reload(
+                        probe,
+                        baseline,
+                        policy_sha256_hex,
+                    ))
+                    .await,
+                )
             } else {
-                false
+                None
             };
-            if fence_proven {
+            if matches!(fence_outcome, Some(PolicyReloadFenceOutcome::Proven)) {
                 return Ok(GenerationDecision::Current);
             }
             match policy_reload_baseline {
@@ -3278,7 +3287,10 @@ async fn converge_trustee_policy_generation(
                     record_policy_reload_fallback("reload baseline unreadable", generation);
                 }
                 PolicyReloadBaseline::Counts(_) => {
-                    record_policy_reload_fallback("reload fence timed out", generation);
+                    record_policy_reload_fallback(
+                        reload_fence_timeout_reason(fence_outcome),
+                        generation,
+                    );
                 }
             }
         }
@@ -4140,17 +4152,108 @@ fn policy_reload_probe_from_env() -> Option<Box<PolicyReloadProbe>> {
     }))
 }
 
-/// Read the Trustee's `kbs_policy_reloads_total` counter from `/metrics`.
-/// `None` means the counter is not observable right now (endpoint
-/// unreachable, non-200, metric line absent on an image without the reload
-/// task, or unparseable) — the fence treats that as "no reload proven yet".
-async fn probe_policy_reload_count(probe: &PolicyReloadProbe) -> Option<u64> {
-    let response = probe.client.get(&probe.metrics_url).send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
+/// The read of the Trustee's served-policy-hash gauge (cap#469 D-C,
+/// decision D4). The gauge line is
+/// `kbs_served_policy_sha256{sha256="<64 lowercase hex>"} 1`, exported by
+/// the Trustee reload task with exactly one child for the policy body its
+/// storage currently serves.
+///
+/// `Absent` is a missing series — an old Trustee image without the gauge —
+/// and means byte-for-byte today's counter-only fence: never fail closed,
+/// never roll merely because the gauge is missing (D5). `Equal`/`NotEqual`
+/// compare the single value-1 child's label against the published hash:
+/// a present-but-different hash keeps waiting, then takes the existing
+/// fallback roll with `applied` unrecorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServedPolicyHash {
+    /// No `kbs_served_policy_sha256` child reads value 1 (an old Trustee
+    /// image without the gauge).
+    Absent,
+    /// Exactly one child reads value 1 and its label equals the published
+    /// policy hash.
+    Equal,
+    /// One child reads value 1 with a different label, more than one child
+    /// reads value 1, or a matching line is malformed: the conservative
+    /// reading (wait, then the existing fallback roll — never record
+    /// `applied` on an ambiguous read).
+    NotEqual,
+}
+
+/// Opening token of the served-policy-hash gauge line; a metric that
+/// merely shares the name prefix (no `{`) or carries another label set is
+/// not this series and is ignored (or malformed, per D4, when it does
+/// open the brace).
+const SERVED_POLICY_HASH_LINE_PREFIX: &str = "kbs_served_policy_sha256{";
+
+/// Parse `kbs_served_policy_sha256{sha256="<64 lowercase hex>"}` from a
+/// matching line's first whitespace token, returning the label hash.
+/// `None` marks the line malformed (a non-`sha256` label set, a hash that
+/// is not 64 lowercase hex, or trailing junk before the closing brace).
+fn served_policy_hash_label(token: &str) -> Option<&str> {
+    let rest = token.strip_prefix(SERVED_POLICY_HASH_LINE_PREFIX)?;
+    let rest = rest.strip_suffix('}')?;
+    let rest = rest.strip_prefix("sha256=\"")?;
+    let label = rest.strip_suffix('"')?;
+    (label.len() == 64
+        && label
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(label)
+}
+
+/// Read the served-policy-hash gauge from a `/metrics` body (decision
+/// D4): consider only the lines whose FIRST whitespace token starts with
+/// `kbs_served_policy_sha256{`. When exactly one matching line reads
+/// value 1, compare its label to the published hash; when no matching
+/// line does, `Absent`; more than one value-1 line or any malformed
+/// matching line reads `NotEqual` — the conservative reading. Lines of
+/// other metrics (including a name that merely shares the prefix) are
+/// ignored by both this reader and the counter reader.
+fn parse_served_policy_sha256(
+    metrics_text: &str,
+    published_policy_sha256_hex: &str,
+) -> ServedPolicyHash {
+    let mut served: Option<&str> = None;
+    let mut ambiguous = false;
+    for line in metrics_text.lines() {
+        let mut tokens = line.split_whitespace();
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        if !first.starts_with(SERVED_POLICY_HASH_LINE_PREFIX) {
+            continue;
+        }
+        let Some(value_token) = tokens.next() else {
+            ambiguous = true;
+            continue;
+        };
+        let (Some(label), Ok(value)) =
+            (served_policy_hash_label(first), value_token.parse::<u64>())
+        else {
+            ambiguous = true;
+            continue;
+        };
+        if value == 1 && served.replace(label).is_some() {
+            // Two value-1 children: an ambiguous gauge, never a proof.
+            ambiguous = true;
+        }
     }
-    let text = response.text().await.ok()?;
-    let line = text
+    if ambiguous {
+        return ServedPolicyHash::NotEqual;
+    }
+    match served {
+        None => ServedPolicyHash::Absent,
+        Some(label) if label == published_policy_sha256_hex => ServedPolicyHash::Equal,
+        Some(_) => ServedPolicyHash::NotEqual,
+    }
+}
+
+/// Read the Trustee's `kbs_policy_reloads_total` counter from a `/metrics`
+/// body. `None` means the counter is not observable right now (metric line
+/// absent on an image without the reload task, or unparseable) — the fence
+/// treats that as "no reload proven yet".
+fn parse_policy_reload_count(metrics_text: &str) -> Option<u64> {
+    let line = metrics_text
         .lines()
         .find(|line| line.split_whitespace().next() == Some("kbs_policy_reloads_total"))?;
     line.split_whitespace()
@@ -4158,21 +4261,93 @@ async fn probe_policy_reload_count(probe: &PolicyReloadProbe) -> Option<u64> {
         .and_then(|value| value.parse::<u64>().ok())
 }
 
-/// Wait, bounded, for the Trustee's reload counter to advance past the
-/// pre-write baseline: proof that the running Trustee re-read (and, per the
-/// reload task's Rego parse gate, accepted) a newly mounted policy body.
-/// False means the fence could not prove the reload within its bound and
-/// the caller must take the pod-template roll fallback.
-async fn wait_for_trustee_policy_reload(probe: &PolicyReloadProbe, baseline: u64) -> bool {
+/// Fetch the Trustee's `/metrics` body once. `None` means the endpoint is
+/// unreachable or not serving success right now — the fence treats that
+/// as "no proof yet" and keeps polling within its bound.
+async fn fetch_policy_metrics_text(probe: &PolicyReloadProbe) -> Option<String> {
+    let response = probe.client.get(&probe.metrics_url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.text().await.ok()
+}
+
+/// One-shot read of the reload counter for the pre-write baseline
+/// capture: one GET, the counter parsed from its body.
+async fn probe_policy_reload_count(probe: &PolicyReloadProbe) -> Option<u64> {
+    let metrics_text = fetch_policy_metrics_text(probe).await?;
+    parse_policy_reload_count(&metrics_text)
+}
+
+/// Outcome of the bounded live policy-reload fence wait (cap#469 D-C).
+/// `Proven` = the reload counter advanced past the pre-write baseline AND
+/// the served-policy-hash gauge, when present, reads equal to the
+/// published hash. The two timeout shapes distinguish the fallback's
+/// reason (D6): the counter never advanced, versus it advanced but the
+/// served hash never equalled the published body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyReloadFenceOutcome {
+    Proven,
+    /// The reload counter never advanced past the baseline.
+    TimedOutCounterSilent,
+    /// The counter advanced but the served-policy-hash gauge never read
+    /// equal to the published body (a late kubelet sync reloading the
+    /// PREVIOUS body, or a stalled swap).
+    TimedOutServedHashMismatch,
+}
+
+/// The fallback reason for a fence timeout (D6): one log shape, two
+/// causes, so the operator can tell WHICH proof failed.
+fn reload_fence_timeout_reason(outcome: Option<PolicyReloadFenceOutcome>) -> &'static str {
+    match outcome {
+        Some(PolicyReloadFenceOutcome::TimedOutServedHashMismatch) => {
+            "reload fence timed out (served policy hash mismatch)"
+        }
+        _ => "reload fence timed out",
+    }
+}
+
+/// Wait, bounded, for the live policy-reload fence (cap#469 D-C, D5):
+/// the reload counter must advance past the pre-write baseline AND the
+/// served-policy-hash gauge — when the Trustee exports it — must read
+/// equal to the published hash. The counter requirement STAYS (a
+/// hash-only proof would trust a startup-set gauge while the reload task
+/// is dead); a missing gauge line (`Absent`, an old Trustee image) keeps
+/// byte-for-byte today's counter-only proof. A present-but-different hash
+/// keeps waiting until the fence timeout, then the existing fallback
+/// roll, `applied` not recorded — that is the ambiguity this closes: a
+/// counter advance belonging to a late kubelet sync of the PREVIOUS body
+/// no longer stamps this generation applied while the old body serves.
+/// One GET per poll (D4): both readers take the same body.
+async fn wait_for_trustee_policy_reload(
+    probe: &PolicyReloadProbe,
+    baseline: u64,
+    published_policy_sha256_hex: &str,
+) -> PolicyReloadFenceOutcome {
     let start = Instant::now();
+    let mut counter_advanced = false;
     loop {
-        if let Some(current) = probe_policy_reload_count(probe).await
-            && current > baseline
-        {
-            return true;
+        if let Some(metrics_text) = fetch_policy_metrics_text(probe).await {
+            let current = parse_policy_reload_count(&metrics_text);
+            let served = parse_served_policy_sha256(&metrics_text, published_policy_sha256_hex);
+            if let Some(current) = current
+                && current > baseline
+            {
+                counter_advanced = true;
+                // The hash veto (D5): an old Trustee without the gauge
+                // (Absent) keeps today's proof; a present line must read
+                // the published body's hash.
+                if matches!(served, ServedPolicyHash::Absent | ServedPolicyHash::Equal) {
+                    return PolicyReloadFenceOutcome::Proven;
+                }
+            }
         }
         if start.elapsed() >= probe.fence_timeout {
-            return false;
+            return if counter_advanced {
+                PolicyReloadFenceOutcome::TimedOutServedHashMismatch
+            } else {
+                PolicyReloadFenceOutcome::TimedOutCounterSilent
+            };
         }
         tokio::time::sleep(probe.fence_poll).await;
     }
@@ -5807,21 +5982,31 @@ resource_bindings := {
     /// One-shot HTTP server standing in for the Trustee `/metrics` endpoint:
     /// serves `kbs_policy_reloads_total <counts[n]>` for the n-th GET,
     /// repeating the last entry, so a test scripts the baseline capture
-    /// (request 0, before the ConfigMap write) and any later advance.
+    /// (request 0, before the ConfigMap write) and any later advance. The
+    /// served-policy-hash gauge line (cap#469 D-C) is scripted separately:
+    /// `serve_served_policy_hashes` sets, per GET index, either a gauge
+    /// child `kbs_served_policy_sha256{sha256="<hash>"} 1` or no gauge line
+    /// at all (an old Trustee image); the script is settable AFTER spawn so
+    /// a test can first run its fixture and compute the exact published
+    /// hash the real Trustee would serve. An unset script serves no gauge
+    /// line for every GET.
     struct ReloadMetricsServer {
         url: String,
         requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        served_hashes: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
     }
 
     impl ReloadMetricsServer {
         async fn spawn(counts: Vec<u64>) -> Self {
             assert!(!counts.is_empty(), "script at least the baseline");
             let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let served_hashes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind metrics server");
             let port = listener.local_addr().expect("metrics port").port();
             let served_requests = requests.clone();
+            let served_hash_script = served_hashes.clone();
             tokio::spawn(async move {
                 loop {
                     let Ok((mut socket, _)) = listener.accept().await else {
@@ -5829,6 +6014,7 @@ resource_bindings := {
                     };
                     let counts = counts.clone();
                     let requests = served_requests.clone();
+                    let served_hashes = served_hash_script.clone();
                     tokio::spawn(async move {
                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
                         let mut buffer = [0u8; 2048];
@@ -5847,7 +6033,15 @@ resource_bindings := {
                         }
                         let index = requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let count = counts[index.min(counts.len() - 1)];
-                        let body = format!(
+                        let served_hash = {
+                            let script = served_hashes.lock().expect("served-hash script");
+                            script
+                                .get(index)
+                                .or_else(|| script.last())
+                                .cloned()
+                                .flatten()
+                        };
+                        let mut body = format!(
                             "# HELP kbs_policy_reloads_total Total accepted policy reloads.\n\
                              # TYPE kbs_policy_reloads_total counter\n\
                              kbs_policy_reloads_total {count}\n\
@@ -5855,6 +6049,13 @@ resource_bindings := {
                              # TYPE kbs_policy_reload_failures_total counter\n\
                              kbs_policy_reload_failures_total 0\n"
                         );
+                        if let Some(hash) = served_hash {
+                            body.push_str(&format!(
+                                "# HELP kbs_served_policy_sha256 The SHA-256 of the policy body the policy storage currently serves.\n\
+                                 # TYPE kbs_served_policy_sha256 gauge\n\
+                                 kbs_served_policy_sha256{{sha256=\"{hash}\"}} 1\n"
+                            ));
+                        }
                         let response = format!(
                             "HTTP/1.1 200 OK\r\ncontent-type: text/plain; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                             body.len(),
@@ -5867,7 +6068,19 @@ resource_bindings := {
             Self {
                 url: format!("http://127.0.0.1:{port}/metrics"),
                 requests,
+                served_hashes,
             }
+        }
+
+        /// Script the served-policy-hash gauge line per GET index (D4/D11),
+        /// repeating the last entry exactly as the counter script does:
+        /// `Some(hash)` serves `kbs_served_policy_sha256{sha256="<hash>"} 1`
+        /// for that GET; `None` serves no gauge line — an old Trustee image
+        /// without the gauge (an empty script serves no line for every
+        /// GET). Must be called before the reconcile that consults the
+        /// probe.
+        fn serve_served_policy_hashes(&self, script: Vec<Option<String>>) {
+            *self.served_hashes.lock().expect("served-hash script") = script;
         }
 
         fn probe_config(&self) -> PolicyReloadProbe {
@@ -6049,6 +6262,316 @@ resource_bindings := {
         assert_eq!(fake.trustee_rolls().await, rolls_before);
         assert_eq!(fake.configmap_writes().await, writes_before + 1);
         assert!(metrics.requests() <= requests_before + 1);
+    }
+
+    #[tokio::test]
+    async fn reload_fence_wait_proves_on_counter_advance_with_equal_or_absent_served_hash() {
+        // (a) The gauge-present happy path: the counter advances AND the
+        // served hash equals the published body -> Proven, exactly two
+        // GETs (one per poll, D4).
+        let published = "aa".repeat(32);
+        let previous = "11".repeat(32);
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        metrics.serve_served_policy_hashes(vec![Some(previous), Some(published.clone())]);
+        let outcome = wait_for_trustee_policy_reload(&metrics.probe_config(), 5, &published).await;
+        assert_eq!(
+            outcome,
+            PolicyReloadFenceOutcome::Proven,
+            "counter advance + equal served hash must prove the reload"
+        );
+        assert_eq!(
+            metrics.requests(),
+            2,
+            "one GET per poll: the first poll reads the pre-advance body, the second proves"
+        );
+
+        // (c) The gauge-ABSENT old-Trustee regression pin: the line missing,
+        // the counter advances -> Proven exactly as today (the fence never
+        // fails closed on a missing series, D5).
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        metrics.serve_served_policy_hashes(vec![None, None]);
+        let outcome = wait_for_trustee_policy_reload(&metrics.probe_config(), 5, &published).await;
+        assert_eq!(
+            outcome,
+            PolicyReloadFenceOutcome::Proven,
+            "an old Trustee without the gauge keeps today's counter-only proof"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_fence_wait_with_a_present_mismatched_hash_keeps_waiting_and_names_the_mismatch()
+    {
+        // (b) Present mismatch: the counter advances but the served hash
+        // differs (a late kubelet sync of the PREVIOUS body — the ambiguity
+        // this closes) -> keeps waiting to the fence timeout, then the
+        // existing fallback roll: TimedOutServedHashMismatch.
+        let published = "aa".repeat(32);
+        let served = "bb".repeat(32);
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        metrics.serve_served_policy_hashes(vec![Some(served)]);
+        let probe = metrics.probe_config();
+        let outcome = wait_for_trustee_policy_reload(&probe, 5, &published).await;
+        assert_eq!(
+            outcome,
+            PolicyReloadFenceOutcome::TimedOutServedHashMismatch,
+            "a counter advance for the previous body must not prove this publication"
+        );
+        // D4: ONE GET per poll — both readers take the same body. The 600 ms
+        // bound with a 50 ms poll is at most ~13 polls; a double-fetching
+        // loop (one GET per reader) would need twice that.
+        assert!(
+            metrics.requests() < 20,
+            "one GET per poll expected, got {} requests",
+            metrics.requests()
+        );
+        // The counter requirement stays (D5): without an advance the hash
+        // alone proves nothing — (d) the conjunction.
+        let metrics = ReloadMetricsServer::spawn(vec![5]).await;
+        metrics.serve_served_policy_hashes(vec![Some(published.clone())]);
+        let outcome = wait_for_trustee_policy_reload(&metrics.probe_config(), 5, &published).await;
+        assert_eq!(
+            outcome,
+            PolicyReloadFenceOutcome::TimedOutCounterSilent,
+            "a startup-set gauge reading the published hash must not prove a reload (a hash-only proof would trust a dead reload task)"
+        );
+    }
+
+    #[test]
+    fn reload_fence_timeout_reason_distinguishes_the_two_shapes() {
+        // D6: one log shape, two causes.
+        assert_eq!(
+            reload_fence_timeout_reason(Some(PolicyReloadFenceOutcome::TimedOutCounterSilent)),
+            "reload fence timed out"
+        );
+        assert_eq!(
+            reload_fence_timeout_reason(Some(PolicyReloadFenceOutcome::TimedOutServedHashMismatch)),
+            "reload fence timed out (served policy hash mismatch)"
+        );
+        // A probe-less or vanished-probe timeout keeps the plain reason.
+        assert_eq!(reload_fence_timeout_reason(None), "reload fence timed out");
+        assert_eq!(
+            reload_fence_timeout_reason(Some(PolicyReloadFenceOutcome::Proven)),
+            "reload fence timed out"
+        );
+    }
+
+    #[test]
+    fn served_policy_hash_reader_parses_the_exact_series_text() {
+        // (e) Reader units, against the exact series text the Trustee
+        // exports (D11): one value-1 child parses.
+        let published = "aa".repeat(32);
+        let other = "bb".repeat(32);
+        let body = format!(
+            "# HELP kbs_served_policy_sha256 The SHA-256 of the policy body the policy storage currently serves.\n\
+             # TYPE kbs_served_policy_sha256 gauge\n\
+             kbs_served_policy_sha256{{sha256=\"{published}\"}} 1\n"
+        );
+        assert_eq!(
+            parse_served_policy_sha256(&body, &published),
+            ServedPolicyHash::Equal
+        );
+        assert_eq!(
+            parse_served_policy_sha256(&body, &other),
+            ServedPolicyHash::NotEqual
+        );
+
+        // Two value-1 lines -> NotEqual (an ambiguous gauge, never a proof).
+        let churned = format!(
+            "kbs_served_policy_sha256{{sha256=\"{published}\"}} 1\n\
+             kbs_served_policy_sha256{{sha256=\"{other}\"}} 1\n"
+        );
+        assert_eq!(
+            parse_served_policy_sha256(&churned, &published),
+            ServedPolicyHash::NotEqual
+        );
+
+        // A malformed label set (a label that is not `sha256`) -> NotEqual.
+        let malformed = format!("kbs_served_policy_sha256{{digest=\"{published}\"}} 1\n");
+        assert_eq!(
+            parse_served_policy_sha256(&malformed, &published),
+            ServedPolicyHash::NotEqual
+        );
+
+        // Uppercase hex -> NotEqual (the contract is 64 LOWERCASE hex).
+        let uppercase = format!(
+            "kbs_served_policy_sha256{{sha256=\"{}\"}} 1\n",
+            published.to_uppercase()
+        );
+        assert_eq!(
+            parse_served_policy_sha256(&uppercase, &published),
+            ServedPolicyHash::NotEqual
+        );
+
+        // A missing value token -> NotEqual (malformed).
+        let valueless = format!("kbs_served_policy_sha256{{sha256=\"{published}\"}}\n");
+        assert_eq!(
+            parse_served_policy_sha256(&valueless, &published),
+            ServedPolicyHash::NotEqual
+        );
+
+        // No gauge line at all -> Absent (an old Trustee image).
+        let gaugeless = "kbs_policy_reloads_total 7\n";
+        assert_eq!(
+            parse_served_policy_sha256(gaugeless, &published),
+            ServedPolicyHash::Absent
+        );
+
+        // A differently named series sharing the prefix is ignored: not
+        // this gauge (no brace), not the counter.
+        let prefix_sharing = format!(
+            "kbs_served_policy_sha256_seconds 9\n\
+             kbs_policy_reloads_total_ever 5\n\
+             kbs_served_policy_sha256{{sha256=\"{published}\"}} 1\n\
+             kbs_policy_reloads_total 7\n"
+        );
+        assert_eq!(
+            parse_served_policy_sha256(&prefix_sharing, &published),
+            ServedPolicyHash::Equal
+        );
+        assert_eq!(parse_policy_reload_count(&prefix_sharing), Some(7));
+
+        // (f) The existing counter reader is unaffected by a labeled line
+        // placed before and after it (the exact-name find, byte-for-byte).
+        let labeled_around = format!(
+            "kbs_served_policy_sha256{{sha256=\"{published}\"}} 1\n\
+             kbs_policy_reloads_total 7\n\
+             kbs_served_policy_sha256{{sha256=\"{other}\"}} 1\n"
+        );
+        assert_eq!(parse_policy_reload_count(&labeled_around), Some(7));
+    }
+
+    #[tokio::test]
+    async fn gauge_present_and_equal_proves_the_publication_without_a_roll() {
+        // (a-int) The gauge-present happy path through the full reconciler:
+        // counter advances AND the served hash equals the published body
+        // -> Current, applied recorded, no pod-template roll, no fallback.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_gauge_happy", metrics.probe_config()).await;
+        let published = expected_published_policy_sha256_hex(&pool, &config).await;
+        metrics.serve_served_policy_hashes(vec![Some("11".repeat(32)), Some(published)]);
+        let rolls_before = fake.trustee_rolls().await;
+        let writes_before = fake.configmap_writes().await;
+        let fallbacks_before =
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed);
+
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("reconcile through the reload fence with the served hash equal");
+
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before,
+            "the hash-equal proof must not patch the Trustee pod template"
+        );
+        assert_eq!(
+            fake.configmap_writes().await,
+            writes_before + 1,
+            "the signed ConfigMap write is kept: exactly one publication"
+        );
+        assert_eq!(
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed),
+            fallbacks_before,
+            "a proven publication records no fallback"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (2, 2),
+            "applied_generation is recorded once the served body is proven equal"
+        );
+    }
+
+    #[tokio::test]
+    async fn gauge_mismatch_with_the_counter_advanced_keeps_applied_unrecorded_until_the_roll() {
+        // (b-int) The ambiguity this closes: the counter advances (a late
+        // kubelet sync reloading the PREVIOUS body) but the served hash
+        // differs -> the fence keeps waiting, times out, falls back to the
+        // pod-template roll; applied_generation is recorded only after the
+        // roll converges, never on the counter alone.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_gauge_mismatch", metrics.probe_config()).await;
+        metrics.serve_served_policy_hashes(vec![Some("22".repeat(32))]);
+        let rolls_before = fake.trustee_rolls().await;
+        let writes_before = fake.configmap_writes().await;
+        let fallbacks_before =
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed);
+
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("the fallback roll converges the publication despite the veto");
+
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before + 1,
+            "the veto must fall back to the existing pod-template roll"
+        );
+        assert_eq!(
+            fake.configmap_writes().await,
+            writes_before + 1,
+            "the signed ConfigMap write is kept: one publication, then the fallback"
+        );
+        assert!(
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed)
+                > fallbacks_before,
+            "the mismatch timeout records the fallback (exact +1 is pinned by the counter-silent test; cap#399 lands the suite-wide serialization of this process-global counter)"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (2, 2),
+            "applied_generation is recorded only after the fallback roll converged"
+        );
+    }
+
+    /// The policy body the fixture's next reconcile will publish, hashed
+    /// exactly as the reconciler will hash it (`policy_sha256_hex`,
+    /// decision D3's cross-repo equality): the same candidate selection and
+    /// the same body render over the same committed rows.
+    async fn expected_published_policy_sha256_hex(
+        pool: &sqlx::PgPool,
+        config: &KbsPolicyConfig,
+    ) -> String {
+        let candidates = load_signed_policy_candidates(pool, config.signed_policy_retention)
+            .await
+            .expect("load signed policy candidates");
+        let selected = select_signed_policy_artifacts_for_policy_body(
+            candidates,
+            config.signed_policy_max_bytes,
+        )
+        .expect("select signed policy artifacts");
+        let body =
+            signed_policy_artifact_policy_body(&selected).expect("render signed policy body");
+        hex::encode(Sha256::digest(body.as_bytes()))
+    }
+
+    #[tokio::test]
+    async fn gauge_present_and_equal_does_not_prove_a_silent_counter() {
+        // (d-int) The conjunction through the full reconciler: the served
+        // hash equals the published body but the counter never advances
+        // (a startup-set gauge while the reload task is dead) -> timeout,
+        // fallback roll, applied recorded only after the roll.
+        let metrics = ReloadMetricsServer::spawn(vec![5]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_gauge_counter_silent", metrics.probe_config())
+                .await;
+        let published = expected_published_policy_sha256_hex(&pool, &config).await;
+        metrics.serve_served_policy_hashes(vec![Some(published)]);
+        let rolls_before = fake.trustee_rolls().await;
+
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("the counter-silent timeout falls back to the roll");
+
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before + 1,
+            "a hash-only proof must not skip the roll (the counter requirement stays)"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (2, 2),
+            "applied_generation is recorded after the fallback roll converged"
+        );
     }
 
     #[tokio::test]
