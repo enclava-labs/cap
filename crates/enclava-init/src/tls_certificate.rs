@@ -3492,6 +3492,7 @@ hkdf-info = "tls-state-luks-key"
                 "failed_step": serde_json::Value::Null,
                 "transport_attempts": serde_json::Value::Null,
                 "transport_elapsed_ms": serde_json::Value::Null,
+                "broker_refusal_code": serde_json::Value::Null,
             })
         );
     }
@@ -3524,6 +3525,7 @@ hkdf-info = "tls-state-luks-key"
                 "failed_step": serde_json::Value::Null,
                 "transport_attempts": serde_json::Value::Null,
                 "transport_elapsed_ms": serde_json::Value::Null,
+                "broker_refusal_code": serde_json::Value::Null,
             })
         );
     }
@@ -3734,6 +3736,7 @@ hkdf-info = "tls-state-luks-key"
                 "failed_step": serde_json::Value::Null,
                 "transport_attempts": serde_json::Value::Null,
                 "transport_elapsed_ms": serde_json::Value::Null,
+                "broker_refusal_code": serde_json::Value::Null,
             })
         );
     }
@@ -4244,6 +4247,7 @@ hkdf-info = "tls-state-luks-key"
                 "failed_step": null,
                 "transport_attempts": serde_json::Value::Null,
                 "transport_elapsed_ms": serde_json::Value::Null,
+                "broker_refusal_code": serde_json::Value::Null,
                 "transport_attempts": 23,
                 "transport_elapsed_ms": 285_000,
             })
@@ -6080,7 +6084,7 @@ hkdf-info = "tls-state-luks-key"
         assert_eq!(
             rendered,
             format!(
-                "{{\"error\":\"enclava_init_failed\",\"failed_stage\":null,\"failed_step\":\"{}\",\"retry_after\":null,\"terminal\":true,\"transport_attempts\":null,\"transport_elapsed_ms\":null}}",
+                "{{\"broker_refusal_code\":null,\"error\":\"enclava_init_failed\",\"failed_stage\":null,\"failed_step\":\"{}\",\"retry_after\":null,\"terminal\":true,\"transport_attempts\":null,\"transport_elapsed_ms\":null}}",
                 step.as_str()
             ),
             "the rendered contract must carry the step literal and nothing else"

@@ -132,6 +132,7 @@ fn failure_surfaces_render_safe_json_and_stage_markers_stay_in_stage_file() {
         "failed_step": serde_json::Value::Null,
         "transport_attempts": serde_json::Value::Null,
         "transport_elapsed_ms": serde_json::Value::Null,
+        "broker_refusal_code": serde_json::Value::Null,
         "failed_stage": "provisioning static tls certificate",
     });
     let error_body = std::fs::read_to_string(&env.error).unwrap();
@@ -184,6 +185,7 @@ fn generic_bootstrap_failures_render_generic_safe_code() {
             "failed_step": serde_json::Value::Null,
             "transport_attempts": serde_json::Value::Null,
             "transport_elapsed_ms": serde_json::Value::Null,
+            "broker_refusal_code": serde_json::Value::Null,
             "failed_stage": "opening luks volumes",
         }),
         "unknown failures must degrade to the generic safe code: {error_body}"
@@ -278,6 +280,7 @@ fn re_latched_failure_re_pairs_stage_and_error_files() {
             "failed_step": serde_json::Value::Null,
             "transport_attempts": serde_json::Value::Null,
             "transport_elapsed_ms": serde_json::Value::Null,
+            "broker_refusal_code": serde_json::Value::Null,
             "failed_stage": "verifying trustee policy",
         }),
         "the error payload must name the stage this failure occurred at: {error_body}"
@@ -318,6 +321,7 @@ fn stage_less_latch_drops_the_marker_instead_of_naming_a_stage_it_never_reached(
             "failed_step": serde_json::Value::Null,
             "transport_attempts": serde_json::Value::Null,
             "transport_elapsed_ms": serde_json::Value::Null,
+            "broker_refusal_code": serde_json::Value::Null,
             "failed_stage": null,
         }),
         "an unrecorded stage renders as null: {error_body}"
@@ -2295,7 +2299,7 @@ fn publish_public_tls_certificate_write_failure_reports_handoff_step() {
     assert_eq!(diagnostic.step(), Some(InitFailedStep::TlsHandoffFailed));
     assert_eq!(
         diagnostic.render_json(),
-        "{\"error\":\"enclava_init_failed\",\"failed_stage\":null,\"failed_step\":\"tls_handoff_failed\",\"retry_after\":null,\"terminal\":true,\"transport_attempts\":null,\"transport_elapsed_ms\":null}"
+        "{\"broker_refusal_code\":null,\"error\":\"enclava_init_failed\",\"failed_stage\":null,\"failed_step\":\"tls_handoff_failed\",\"retry_after\":null,\"terminal\":true,\"transport_attempts\":null,\"transport_elapsed_ms\":null}"
     );
 }
 
@@ -2364,6 +2368,7 @@ fn report_failure_carries_the_step_on_every_surface() {
         "failed_step": "bind_target_create_failed",
         "transport_attempts": serde_json::Value::Null,
         "transport_elapsed_ms": serde_json::Value::Null,
+        "broker_refusal_code": serde_json::Value::Null,
     });
     let error_body = std::fs::read_to_string(&env.error).unwrap();
     let termination_body = std::fs::read_to_string(&env.termination).unwrap();
