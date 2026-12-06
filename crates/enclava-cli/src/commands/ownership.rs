@@ -1530,17 +1530,23 @@ pub async fn auto_unlock(cmd: AutoUnlockCommand) -> Result<(), Box<dyn std::erro
                     // D8: the seed wrap is already removed inside the TEE,
                     // so a rejection here leaves the app running but with
                     // the recorded mode and the TEE state in disagreement.
-                    // Guide the operator to the reconciliation path instead
-                    // of a bare transport error.
+                    // Guide the operator to a VERIFIED reconciliation path
+                    // instead of a bare transport error: `app redeploy` does
+                    // not exist, and a normal `deploy` cannot reconcile an
+                    // app CAP still records as auto (the API refuses
+                    // deployments of auto-recorded apps, and `deploy` signs
+                    // for the recorded mode).
                     eprintln!("CAP refused the unlock-mode update after the TEE step: {error}");
-                    eprintln!("The app keeps running. Restarts now require the password.");
+                    eprintln!("The app keeps running, but restarts now require the password.");
                     eprintln!(
                         "CAP still records the app's unlock mode while the TEE no longer \
                          wraps the seed: the recorded mode and the TEE state differ."
                     );
                     eprintln!(
-                        "Run `enclava app redeploy` in password mode to reconcile the \
-                         recorded mode with the TEE."
+                        "Check the recorded mode with `enclava unlock-status --app {app_name}`; \
+                         if it still reports auto, contact the platform operator to correct \
+                         the recorded mode (a normal re-deploy cannot reconcile it: the API \
+                         refuses deployments of apps still recorded as auto)."
                     );
                     return Err(error.into());
                 }

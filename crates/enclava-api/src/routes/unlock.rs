@@ -1876,6 +1876,24 @@ fn preflight_refusal(
     }))
 }
 
+/// cap#380 follow-up (D3, review round 1): the reapply observation and
+/// the verify-only input validation can fail with EITHER a client-state
+/// refusal (4xx: a generation still in progress, a digest or resource
+/// mismatch, a signed-input mismatch) or a genuine internal failure (5xx:
+/// database, server configuration). Only the first kind is an evaluation
+/// result — the CLI reaches its refusal branch solely through a 200 —
+/// while the second keeps the real route's error so admission and server
+/// failures stay loud.
+fn preflight_client_state_refusal(
+    error: UnlockModeError,
+) -> Result<Json<UnlockModePreflightResponse>, UnlockModeError> {
+    if error.0.is_client_error() {
+        preflight_refusal(error)
+    } else {
+        Err(error)
+    }
+}
+
 /// cap#380 follow-up (D1-D7): the read-only unlock-mode pre-flight. The
 /// CLI calls this before any TEE interaction, so a refusal lands while
 /// the KBS-gated seed wrap is still in place ("no TEE session was opened
@@ -2015,13 +2033,21 @@ pub async fn update_unlock_mode_preflight(
         ));
     }
 
-    let observed = load_unlock_reapply_observation(&state.db, &app).await?;
+    let observed = match load_unlock_reapply_observation(&state.db, &app).await {
+        Ok(observed) => observed,
+        // Review round 1: the observation's generation/digest/resource
+        // conflicts are client-state refusals, not errors — wrap them so
+        // the CLI's refusal branch (a 200) receives them; database
+        // failures keep the real route's 5xx.
+        Err(error) => return preflight_client_state_refusal(error),
+    };
     let image_digest = observed.image_digest;
 
     if let Some(artifacts) = signing_artifacts.as_ref() {
         // Verify-only (D4): the same validation the real handler makes, and
         // nothing after it — no re-render, no signed-policy resolution, no
-        // commit, no kube apply.
+        // commit, no kube apply. Input mismatches are client-state
+        // refusals (review round 1); configuration failures stay errors.
         let image_digest_ref = match image_digest.as_deref() {
             Some(digest) => digest,
             None => {
@@ -2036,19 +2062,26 @@ pub async fn update_unlock_mode_preflight(
         let mut signed_app = app.clone();
         signed_app.unlock_mode = requested.model_value();
         let api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
-        let platform_binding = crate::signing_service::descriptor_platform_binding_for(
+        let platform_binding = match crate::signing_service::descriptor_platform_binding_for(
             &state,
             &observed.observed_resources.memory_limit,
         )
-        .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
-        artifacts
+        .map_err(|e| crate::routes::deployments::signing_error_response(e, None))
+        {
+            Ok(binding) => binding,
+            Err(error) => return preflight_client_state_refusal(error),
+        };
+        if let Err(error) = artifacts
             .validate_deployment_inputs(
                 &signed_app,
                 image_digest_ref,
                 &api_signing_pubkey,
                 &platform_binding,
             )
-            .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
+            .map_err(|e| crate::routes::deployments::signing_error_response(e, None))
+        {
+            return preflight_client_state_refusal(error);
+        }
     }
 
     Ok(Json(UnlockModePreflightResponse {
@@ -2429,9 +2462,11 @@ mod tests {
         RequestedUnlockMode, SignedReceiptResponse, TransitionQuoteError,
         TransitionReceiptAttestation, TransitionSnpQuote, UnlockModeCommitRequest,
         UnlockModePreflightRequest, auto_unlock_disabled_error, commit_unlock_mode_transition,
-        snp_guest_policy_allows_debug, tee_ownership_state_from_value, transition_receipt_is_fresh,
-        unlock_status, update_unlock_mode_preflight, validate_transition,
-        verify_transition_attestation, verify_transition_receipt, verify_transition_snp_quote,
+        preflight_client_state_refusal, snp_guest_policy_allows_debug,
+        tee_ownership_state_from_value, transition_receipt_is_fresh, unlock_database_error,
+        unlock_status, unlock_transition_conflict, update_unlock_mode_preflight,
+        validate_transition, verify_transition_attestation, verify_transition_receipt,
+        verify_transition_snp_quote,
     };
     use crate::models::{App, AppContainer, AppStatus, UnlockMode};
 
@@ -5934,6 +5969,20 @@ mod tests {
     /// so the reapply observation the pre-flight shares with the real
     /// route still sees a consistent generation.
     async fn insert_preflight_launch_identity(pool: &sqlx::PgPool, fixture: &UnlockTestFixture) {
+        insert_preflight_launch_identity_drifted(pool, fixture, "healthy", None).await;
+    }
+
+    /// The same seed, with the two drift shapes the observation guards:
+    /// `deployment_status` can be a nonterminal generation ("applying" —
+    /// the job must exist before the status flip, the trigger enforces
+    /// it), and `serving_digest` can disagree with the app's primary
+    /// container digest.
+    async fn insert_preflight_launch_identity_drifted(
+        pool: &sqlx::PgPool,
+        fixture: &UnlockTestFixture,
+        deployment_status: &str,
+        serving_digest: Option<&str>,
+    ) {
         let app = &fixture.app;
         let resources: crate::models::AppResources =
             sqlx::query_as("SELECT * FROM app_resources WHERE app_id = $1")
@@ -5969,17 +6018,20 @@ mod tests {
             "log_encryption": null,
             "setup_state": crate::deployment_jobs::DEPLOYMENT_SETUP_ACCEPTED,
         });
+        let serving_digest = serving_digest.unwrap_or(&image_digest).to_string();
+        let mut tx = pool.begin().await.expect("begin preflight seed");
         sqlx::query(
             "INSERT INTO deployments (
                  id, org_id, app_id, status, spec_snapshot, image_digest, created_at
-             ) VALUES ($1, $2, $3, 'healthy', $4, $5, now())",
+             ) VALUES ($1, $2, $3, $6::deploy_status_enum, $4, $5, now())",
         )
         .bind(deploy_id)
         .bind(app.org_id)
         .bind(app.id)
         .bind(&spec_snapshot)
-        .bind(&image_digest)
-        .execute(pool)
+        .bind(&serving_digest)
+        .bind(deployment_status)
+        .execute(&mut *tx)
         .await
         .expect("insert preflight serving deployment");
         sqlx::query(
@@ -5998,23 +6050,50 @@ mod tests {
         .bind(vec![1_u8; 64])
         .bind(vec![2_u8; 64])
         .bind(serde_json::to_value(&signed).expect("signed policy serializes"))
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .expect("insert preflight workload artifact");
+        // The nonterminal-status constraint is deferred: the deployment and
+        // its durable in-flight job must commit together, so a non-healthy
+        // status takes the job inline in this transaction ('running' — the
+        // state an applying generation's job actually holds).
+        let job_state = if deployment_status == "healthy" {
+            "completed"
+        } else {
+            "running"
+        };
+        sqlx::query(
+            "INSERT INTO deployment_apply_jobs (
+                 deployment_id, app_id, org_id, source_deployment_id,
+                 payload_version, payload, payload_sha256,
+                 cleanup_app_on_setup_failure, signed_required,
+                 artifact_deployment_id, artifact_descriptor_core_hash,
+                 log_encryption, state, lock_token, locked_until
+             ) VALUES (
+                 $1, $2, $3, $1, 1,
+                 '{\"version\":1,\"log_encryption\":null}'::jsonb,
+                 $4, false, $5, $1, $6, NULL, $7::text, $8, $9
+             )",
+        )
+        .bind(deploy_id)
+        .bind(app.id)
+        .bind(app.org_id)
+        .bind(vec![3_u8; 32])
+        .bind(true)
+        .bind(artifacts.descriptor_core_hash.to_vec())
+        .bind(job_state)
+        // A running job holds its lease: lock_token and locked_until pair.
+        .bind((job_state == "running").then(Uuid::new_v4))
+        .bind((job_state == "running").then_some(Utc::now() + chrono::Duration::minutes(5)))
+        .execute(&mut *tx)
+        .await
+        .expect("insert preflight apply job");
+        tx.commit().await.expect("commit preflight seed");
         crate::kbs::tests::insert_test_keyring_version(
             pool,
             app.org_id,
             1,
             &[&hex::encode(artifacts.descriptor_signing_pubkey)],
-        )
-        .await;
-        crate::kbs::tests::insert_test_job(
-            pool,
-            app.org_id,
-            app.id,
-            deploy_id,
-            deploy_id,
-            Some((deploy_id, &signed)),
         )
         .await;
     }
@@ -6351,6 +6430,115 @@ mod tests {
         );
 
         delete_unlock_test_org(&pool, fixture.app.org_id).await;
+    }
+
+    /// Review round 1 (thread 1): the reapply observation's generation
+    /// conflicts are CLIENT-STATE refusals — an in-progress generation must
+    /// answer 200 `allowed: false` with the real text, not escape as the
+    /// real route's 409 (only a successful HTTP response reaches the CLI's
+    /// refusal branch).
+    #[tokio::test]
+    async fn unlock_mode_preflight_in_progress_generation_is_a_200_refusal() {
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        insert_preflight_launch_identity_drifted(&pool, &fixture, "applying", None).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        let auth = preflight_auth(&fixture);
+        let api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
+        let image_digest =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let (_artifacts, _signed, blobs) = test_signing_artifacts_with_pod_groups(
+            &fixture.app,
+            Uuid::new_v4(),
+            image_digest,
+            &api_signing_pubkey,
+            None,
+            "password",
+            Vec::new(),
+        );
+
+        let Json(body) = update_unlock_mode_preflight(
+            auth,
+            State(state),
+            Path(fixture.app.name.clone()),
+            Json(preflight_request("password", Some(&blobs))),
+        )
+        .await
+        .expect("the in-progress conflict is an answer, not an error");
+        assert!(!body.allowed);
+        assert_eq!(
+            body.reason.as_deref(),
+            Some("current deployment generation is still in progress")
+        );
+
+        delete_unlock_test_org(&pool, fixture.app.org_id).await;
+    }
+
+    /// Review round 1 (thread 1): a digest that disagrees with the current
+    /// generation is likewise a 200 refusal with the real text.
+    #[tokio::test]
+    async fn unlock_mode_preflight_generation_digest_mismatch_is_a_200_refusal() {
+        let pool = database_test_pool().await;
+        let fixture = insert_unlock_test_app(&pool).await;
+        // The serving generation pins a DIFFERENT digest than the app's
+        // primary container — the exact drift the observation guards
+        // (seeded at insert time; the row is immutable afterwards).
+        insert_preflight_launch_identity_drifted(
+            &pool,
+            &fixture,
+            "healthy",
+            Some("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        )
+        .await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        let auth = preflight_auth(&fixture);
+        let api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
+        let image_digest =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let (_artifacts, _signed, blobs) = test_signing_artifacts_with_pod_groups(
+            &fixture.app,
+            Uuid::new_v4(),
+            image_digest,
+            &api_signing_pubkey,
+            None,
+            "password",
+            Vec::new(),
+        );
+
+        let Json(body) = update_unlock_mode_preflight(
+            auth,
+            State(state),
+            Path(fixture.app.name.clone()),
+            Json(preflight_request("password", Some(&blobs))),
+        )
+        .await
+        .expect("the digest mismatch is an answer, not an error");
+        assert!(!body.allowed);
+        assert_eq!(
+            body.reason.as_deref(),
+            Some("current runtime does not match its deployment generation")
+        );
+
+        delete_unlock_test_org(&pool, fixture.app.org_id).await;
+    }
+
+    /// Review round 1 (thread 1): the 4xx/5xx split itself — a client-state
+    /// conflict becomes the 200 refusal envelope, a database failure keeps
+    /// the real route's error (admission and server failures stay loud).
+    #[test]
+    fn preflight_client_state_split_wraps_4xx_and_propagates_5xx() {
+        let Json(body) =
+            preflight_client_state_refusal(unlock_transition_conflict("busy right now"))
+                .expect("a 409 conflict is a client-state refusal");
+        assert!(!body.allowed);
+        assert_eq!(body.reason.as_deref(), Some("busy right now"));
+
+        let error = preflight_client_state_refusal(unlock_database_error())
+            .expect_err("a database failure must stay an error");
+        assert_eq!(error.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.1.0["error"], "database error");
     }
 
     /// A corrupted customer signature refuses with the real signing error
