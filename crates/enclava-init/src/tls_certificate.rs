@@ -764,6 +764,31 @@ fn provision_with_policy(
             expired,
             "retained static TLS certificate is due for renewal with the retained key"
         );
+        // The coverage re-order arm (cap#446 C2 folded into one call
+        // kind): only a coverage re-issue of a NOT-expired retained
+        // certificate takes it. Within the arm, only a certificate with
+        // MORE than the backoff plus one renewal tick of life arms the
+        // failure backoff (D7): the arm below whose failure keeps the
+        // retained certificate and lets init continue, and never a
+        // certificate whose backoff could still be pending at expiry —
+        // the expired path's cadence is unchanged in every case. A
+        // certificate inside its last backoff-plus-tick of life keeps
+        // today's behaviour on this arm: it orders on every tick and
+        // restart, nothing persisted — but still never sleeps out a
+        // marker an earlier call armed (D2, the Coverage kind without a
+        // backoff).
+        let reissue_kind = if coverage_reissue && !expired {
+            ReissueKind::Coverage {
+                backoff: retained_not_after
+                    .is_some_and(|not_after| {
+                        (wait.now)().timestamp() + coverage_reissue_backoff_horizon_secs()
+                            < not_after
+                    })
+                    .then(|| TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS)),
+            }
+        } else {
+            ReissueKind::Standard
+        };
         match issue_via_broker(
             cfg,
             broker_url,
@@ -771,26 +796,7 @@ fn provision_with_policy(
             &key_pair,
             trust_anchors,
             wait,
-            // Only a coverage re-issue of a not-expired retained certificate
-            // with MORE than the backoff plus one renewal tick of life
-            // arms the failure backoff (D7): exactly the arm below whose
-            // failure keeps the retained certificate and lets init
-            // continue, and never a certificate whose backoff could still
-            // be pending at expiry — the expired path's cadence is
-            // unchanged in every case. A certificate inside its last
-            // backoff-plus-tick of life keeps today's behaviour on this
-            // arm: it orders on every tick and restart, nothing persisted.
-            //
-            // The DEFER signal is the same arm without the D7 life
-            // requirement: a sub-horizon certificate still never sleeps
-            // out a marker an earlier call armed (D2).
-            coverage_reissue && !expired,
-            (!expired
-                && coverage_reissue
-                && retained_not_after.is_some_and(|not_after| {
-                    (wait.now)().timestamp() + coverage_reissue_backoff_horizon_secs() < not_after
-                }))
-            .then(|| TimeDelta::seconds(ACME_COVERAGE_REISSUE_BACKOFF_SECS)),
+            reissue_kind,
         ) {
             Ok(()) => {
                 tracing::info!(
@@ -827,9 +833,49 @@ fn provision_with_policy(
         trust_anchors,
         wait,
         // First issuance: no coverage defer, no failure backoff.
-        false,
-        None,
+        ReissueKind::Standard,
     )
+}
+
+/// Which issuance this broker call is (cap#446 C2 — the call-kind the
+/// round-2 review named, folding the two explicit coverage-reissue
+/// signals into one type):
+///
+/// - [`ReissueKind::Standard`]: first issuance, a plain renewal, or the
+///   expired path — no coverage defer, no failure backoff, today's
+///   behaviour everywhere.
+/// - [`ReissueKind::Coverage`]: a coverage re-issue of a NOT-expired
+///   retained certificate — the arm whose failure keeps the retained
+///   certificate and lets init continue. It ALWAYS defers on a persisted
+///   deadline (D2: never sleeps it out at boot or on a tick), including
+///   when `backoff` is `None` (a certificate inside its last
+///   backoff-plus-tick of life). `backoff` is `Some` only when the
+///   retained leaf had more than the backoff plus one renewal tick of
+///   life at call start (D7, re-checked at write time against the
+///   retained leaf's re-parsed expiry): a non-waitable or transport
+///   failure then persists `now + backoff` (the v1 marker, the same
+///   request sha) so pod restarts and renewal ticks inside the window
+///   defer instead of re-ordering.
+enum ReissueKind {
+    Standard,
+    Coverage { backoff: Option<TimeDelta> },
+}
+
+impl ReissueKind {
+    /// The D2 defer signal: a coverage re-order of a not-expired retained
+    /// certificate never sleeps out a persisted deadline.
+    fn is_coverage_defer(&self) -> bool {
+        matches!(self, ReissueKind::Coverage { .. })
+    }
+
+    /// The D7 arm-eligibility: `Some(backoff)` only on the coverage arm
+    /// with enough remaining certificate life to arm the failure backoff.
+    fn backoff(&self) -> Option<TimeDelta> {
+        match self {
+            ReissueKind::Standard => None,
+            ReissueKind::Coverage { backoff } => *backoff,
+        }
+    }
 }
 
 /// Order a certificate chain from the broker for `key_pair`, honoring the
@@ -837,10 +883,6 @@ fn provision_with_policy(
 /// with the same anchored checks, and atomically replace the retained
 /// `tls.crt`. Used for first issuance and for renewals alike; the caller
 /// guarantees `key_pair` is the retained workload key on renewal.
-// Eight parameters: the two coverage-reissue signals (D2 defer + D7 arm)
-// stay explicit rather than folded into a combined call-kind type, which
-// is a named follow-up. Repo precedent: see enclava-api deploy.rs.
-#[allow(clippy::too_many_arguments)]
 fn issue_via_broker(
     cfg: &Config,
     broker_url: &str,
@@ -848,22 +890,7 @@ fn issue_via_broker(
     key_pair: &KeyPair,
     trust_anchors: &[TrustAnchor<'_>],
     wait: &AcmeWait,
-    // True for a coverage re-issue of a NOT-expired retained certificate:
-    // the arm whose failure keeps the retained certificate and lets init
-    // continue. Gates the D2 defer on a persisted deadline — independently
-    // of the arm-eligibility below, so a certificate inside its last
-    // backoff-plus-tick of life still DEFERS (never sleeps) on a marker an
-    // earlier call armed while it had life left.
-    coverage_reissue_defer: bool,
-    // `Some(backoff)` marks the same arm AND enough remaining certificate
-    // life (D7: more than the backoff plus one renewal tick at call
-    // start, re-checked at write time against the retained leaf on disk):
-    // a non-waitable or transport failure then persists `now + backoff`
-    // (the v1 marker, the same request sha) so pod restarts and renewal
-    // ticks inside the window defer instead of re-ordering. First
-    // issuance, renewal, and the expired path pass `None` and keep
-    // today's behaviour.
-    coverage_reissue_backoff: Option<TimeDelta>,
+    reissue_kind: ReissueKind,
 ) -> Result<()> {
     let cert_path = cert_path(persistent_root);
     // The retained chain (when one exists) for the write-time D7
@@ -894,7 +921,7 @@ fn issue_via_broker(
         // whole window on every pod start.
         if wait.max_wait_rounds == 0
             || remaining > ACME_RETRY_MAX_WAIT_SECS
-            || coverage_reissue_defer
+            || reissue_kind.is_coverage_defer()
         {
             // Defer to a later check instead of sleeping or ordering; the
             // persisted deadline stays in force. cap#446 C1: the diagnostic
@@ -986,7 +1013,7 @@ fn issue_via_broker(
                     // persists its backoff here too, so the volume bound
                     // holds for transport failures as well, not only
                     // answered ones, and never sleeps the window out at boot.
-                    if let Some(backoff) = coverage_reissue_backoff {
+                    if let Some(backoff) = reissue_kind.backoff() {
                         persist_coverage_reissue_backoff(
                             persistent_root,
                             &request_sha256,
@@ -1051,7 +1078,7 @@ fn issue_via_broker(
             // certificate persists a bounded backoff: the certificate still
             // serves, so re-order volume is capped at one broker order per
             // window instead of one per pod start and per renewal tick.
-            if let Some(backoff) = coverage_reissue_backoff {
+            if let Some(backoff) = reissue_kind.backoff() {
                 persist_coverage_reissue_backoff(
                     persistent_root,
                     &request_sha256,
