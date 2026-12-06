@@ -701,7 +701,10 @@ pub(crate) async fn rollback_with_operation_id(
             crate::deploy::retiring_hosts_for_app(&state.db, apply_payload.app.id)
                 .await
                 .map_err(|_| {
-                    json_error(StatusCode::CONFLICT, "rollback target workload runtime is invalid")
+                    json_error(
+                        StatusCode::CONFLICT,
+                        "rollback target workload runtime is invalid",
+                    )
                 })?,
         )
         .map_err(|_| {

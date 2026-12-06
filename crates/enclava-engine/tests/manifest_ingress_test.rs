@@ -222,10 +222,7 @@ fn with_retiring_hosts_entry_adds_the_in_flight_outgoing() {
     // render entry.
     let mut app = sample_app();
     app.domain.custom_domain = Some("new.example.com".to_string());
-    let cm = generate_ingress_configmap_with_retiring_hosts(
-        &app,
-        &["old.example.com".to_string()],
-    );
+    let cm = generate_ingress_configmap_with_retiring_hosts(&app, &["old.example.com".to_string()]);
     let caddyfile = cm.data.as_ref().unwrap().get("Caddyfile").unwrap();
     assert!(caddyfile.contains("new.example.com"));
     assert!(caddyfile.contains("old.example.com"));
@@ -251,8 +248,7 @@ fn retiring_hosts_dedupe_against_platform_and_custom() {
         "new.example.com".to_string(),
         String::new(),
     ];
-    let caddyfile =
-        render_caddyfile_with_retiring_hosts(&app, &extra).expect("valid hosts render");
+    let caddyfile = render_caddyfile_with_retiring_hosts(&app, &extra).expect("valid hosts render");
     assert!(caddyfile.matches("old.example.com").count() == 1);
     assert!(caddyfile.contains(
         "test-app.abcd1234.enclava.dev:10443, new.example.com:10443, old.example.com:10443"
@@ -268,12 +264,10 @@ fn invalid_retiring_host_is_rejected() {
     let err = render_caddyfile(&app).expect_err("invalid host must be rejected");
     assert!(matches!(err, IngressRenderError::InvalidHostname(_)));
 
-    let mut app = sample_app();
-    let err = render_caddyfile_with_retiring_hosts(
-        &app,
-        &["https://evil.example.com/;rm".to_string()],
-    )
-    .expect_err("invalid extra host must be rejected");
+    let app = sample_app();
+    let err =
+        render_caddyfile_with_retiring_hosts(&app, &["https://evil.example.com/;rm".to_string()])
+            .expect_err("invalid extra host must be rejected");
     assert!(matches!(err, IngressRenderError::InvalidHostname(_)));
 }
 

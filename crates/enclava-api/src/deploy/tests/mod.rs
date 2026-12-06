@@ -11208,3 +11208,93 @@ async fn recover_unpublished_workload_spec_refuses_an_unreadable_in_flight_write
         .await
         .expect("delete unreadable publication fixture");
 }
+
+/// cap#436 follow-up (dual-host window): the marker join that feeds every
+/// `build_confidential_app` render — ordered, deduped upstream, and
+/// fail-closed when a stored marker is not a valid hostname (a corrupted
+/// marker must never silently shrink the served set).
+#[tokio::test]
+async fn retiring_hosts_join_is_ordered_and_fails_closed_on_corruption() {
+    let pool = crate::test_support::database_test_pool().await;
+    let org_id = uuid::Uuid::new_v4();
+    let app_id = uuid::Uuid::new_v4();
+    let suffix = app_id.simple().to_string();
+    sqlx::query("INSERT INTO organizations (id, name, cust_slug) VALUES ($1, $2, $3)")
+        .bind(org_id)
+        .bind(format!("retiring-join-{org_id}"))
+        .bind(&suffix[..8])
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO apps (
+             id, org_id, name, namespace, instance_id, tenant_id,
+             service_account, bootstrap_owner_pubkey_hash,
+             tenant_instance_identity_hash, unlock_mode, domain, tee_domain,
+             status, egress_allowlist, egress_mode, created_at, updated_at
+         ) VALUES (
+             $1, $2, $3, $4, $5, $6, $7, $8, $9, 'password',
+             $10, $11, 'running', '[]'::jsonb, 'restricted',
+             clock_timestamp(), clock_timestamp()
+         )",
+    )
+    .bind(app_id)
+    .bind(org_id)
+    .bind(format!("retiring-join-{}", &suffix[..12]))
+    .bind(format!("ns-{}", &suffix[..12]))
+    .bind(&suffix[..8])
+    .bind(format!("retiring-join-{suffix}"))
+    .bind("cap-retiring-join-sa")
+    .bind("11".repeat(32))
+    .bind("22".repeat(32))
+    .bind(format!("ns-{}.example.test", &suffix[..12]))
+    .bind(format!("ns-{}.tee.example.test", &suffix[..12]))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // No markers: no retiring hosts (the empty render is byte-identical to
+    // a pre-change render).
+    assert!(
+        crate::deploy::retiring_hosts_for_app(&pool, app_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    for outgoing in ["old-b.example.test", "old-a.example.test"] {
+        sqlx::query(
+            "INSERT INTO custom_domain_swaps (app_id, outgoing_domain) VALUES ($1::uuid, $2)",
+        )
+        .bind(app_id)
+        .bind(outgoing)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        crate::deploy::retiring_hosts_for_app(&pool, app_id)
+            .await
+            .unwrap(),
+        vec![
+            "old-a.example.test".to_string(),
+            "old-b.example.test".to_string()
+        ],
+        "the join is ordered by outgoing_domain (a stable sequence for both hash producers)"
+    );
+
+    // A corrupted marker (not a hostname) fails closed: the render refuses
+    // rather than silently serving fewer hosts than the window promised.
+    sqlx::query(
+        "INSERT INTO custom_domain_swaps (app_id, outgoing_domain) VALUES ($1::uuid, 'not a hostname!')",
+    )
+    .bind(app_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let refused = crate::deploy::retiring_hosts_for_app(&pool, app_id).await;
+    assert!(
+        matches!(refused, Err(crate::deploy::DeployError::Validation(_))),
+        "a corrupted marker must fail closed as a validation error: {refused:?}"
+    );
+}

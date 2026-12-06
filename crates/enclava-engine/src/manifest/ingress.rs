@@ -84,9 +84,7 @@ impl CaddyfileSpec {
             hosts.push(domain);
         }
         for retiring in app.domain.retiring_hosts.iter().chain(extra_retiring_hosts) {
-            if retiring.is_empty()
-                || hosts.iter().any(|h| h.as_str() == retiring.as_str())
-            {
+            if retiring.is_empty() || hosts.iter().any(|h| h.as_str() == retiring.as_str()) {
                 continue;
             }
             validate_fqdn(retiring)?;

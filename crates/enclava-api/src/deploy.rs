@@ -6349,7 +6349,10 @@ pub(crate) fn set_primary_descriptor_runtime(
 /// `validate_fqdn` the renderer uses — markers are written only from
 /// verified custom domains, so a failure here is corruption, and it fails
 /// closed instead of reaching a renderer.
-pub(crate) async fn retiring_hosts_for_app(pool: &PgPool, app_id: Uuid) -> Result<Vec<String>, DeployError> {
+pub(crate) async fn retiring_hosts_for_app(
+    pool: &PgPool,
+    app_id: Uuid,
+) -> Result<Vec<String>, DeployError> {
     let hosts: Vec<String> = sqlx::query_scalar(
         "SELECT outgoing_domain FROM custom_domain_swaps WHERE app_id = $1 ORDER BY outgoing_domain",
     )
@@ -6413,6 +6416,7 @@ pub async fn build_confidential_app(
 /// stays synchronous — every async caller performs the same marker join via
 /// [`retiring_hosts_for_app`], keeping every producer of the render (and of
 /// `expected_cc_init_data_hash`) on identical bytes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_confidential_app_from_rows(
     app: &App,
     deployment_id: Uuid,

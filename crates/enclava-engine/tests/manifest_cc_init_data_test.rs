@@ -774,8 +774,9 @@ fn tls_certificate_hostnames_claim_carries_retiring_hosts() {
     // it as a TOML string.
     let mut app = sample_app();
     app.attestation.trustee_policy_read_available = true;
-    app.attestation.tls_certificate_broker_url =
-        Some("http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate".to_string());
+    app.attestation.tls_certificate_broker_url = Some(
+        "http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate".to_string(),
+    );
     app.domain.custom_domain = Some("new.example.com".to_string());
     app.domain.retiring_hosts = vec!["old.example.com".to_string()];
     let toml = build_toml(&app);
@@ -794,8 +795,9 @@ fn retiring_hosts_change_the_signed_hash() {
     // list is part of the hashed bytes while a marker is live.
     let mut app = sample_app();
     app.attestation.trustee_policy_read_available = true;
-    app.attestation.tls_certificate_broker_url =
-        Some("http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate".to_string());
+    app.attestation.tls_certificate_broker_url = Some(
+        "http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate".to_string(),
+    );
     app.domain.custom_domain = Some("new.example.com".to_string());
     let without = sha256_hex(&build_toml(&app));
     app.domain.retiring_hosts = vec!["old.example.com".to_string()];
@@ -816,8 +818,9 @@ fn empty_retiring_hosts_leave_the_toml_unchanged() {
     // an empty retiring list never moves the signed bytes.
     let mut app = sample_app();
     app.attestation.trustee_policy_read_available = true;
-    app.attestation.tls_certificate_broker_url =
-        Some("http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate".to_string());
+    app.attestation.tls_certificate_broker_url = Some(
+        "http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate".to_string(),
+    );
     app.domain.custom_domain = Some("new.example.com".to_string());
     let baseline = build_toml(&app);
     app.domain.retiring_hosts = Vec::new();
