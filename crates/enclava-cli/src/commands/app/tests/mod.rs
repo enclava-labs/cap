@@ -1349,6 +1349,96 @@ async fn destroy_removes_the_orgs_deploy_binding_record_after_a_confirmed_destro
     );
 }
 
+/// cap#489 round 2 (tom-h's ruling on the round-1 review finding
+/// 4814634977): the foreign-org scan must not read a record the ruling
+/// says it must not. Under a matching `--org` with a valid own record the
+/// own record governs BEFORE any scan — a damaged foreign record cannot
+/// block a confirmed unlock, exactly like main; without the flag (or
+/// without an own record) the scan still runs and a damaged record still
+/// refuses naming the file, so the #485 never-quietly-absent discipline
+/// stands there.
+#[test]
+fn an_org_selected_unlock_reads_the_own_record_before_the_foreign_scan() {
+    use crate::commands::deploy_binding::{
+        advance_deploy_high_water, enforce_org_binding, record_org_binding,
+    };
+
+    let _env = isolated_state_env("http://127.0.0.1:1", false);
+    let paths = CliPaths::resolve().unwrap();
+    let org = Uuid::new_v4();
+    let foreign_org = Uuid::new_v4();
+    record_org_binding(&paths, &org, "demo").unwrap();
+    let high_water = enclava_cli::descriptor::DeployHighWater {
+        deploy_id: "33333333-3333-3333-3333-333333333333".to_string(),
+        created_at: chrono::Utc::now(),
+    };
+    advance_deploy_high_water(&paths, &org, "demo", &high_water).unwrap();
+
+    let foreign_path = paths
+        .root
+        .join("state")
+        .join(foreign_org.to_string())
+        .join("apps")
+        .join("demo.json");
+    std::fs::create_dir_all(foreign_path.parent().unwrap()).unwrap();
+
+    // (a) Own record valid + a DAMAGED foreign record + --org: the own
+    // record governs, the scan never reads the damaged file — Ok with the
+    // own high-water, no error.
+    std::fs::write(&foreign_path, "{ not json").unwrap();
+    assert_eq!(
+        enforce_org_binding(&paths, "demo", &org, true).unwrap(),
+        Some(high_water.clone()),
+        "(a) a confirmed unlock must not read a damaged foreign record at all"
+    );
+
+    // (b) Own record valid + the damaged foreign record + NO flag: the
+    // ambiguity scan runs, reads it, and refuses naming the file (the
+    // never-quietly-absent discipline is unchanged).
+    let refusal = enforce_org_binding(&paths, "demo", &org, false)
+        .expect_err("(b) the no-flag scan must still read and refuse the damaged record");
+    assert!(
+        refusal.contains(&foreign_path.display().to_string()) && refusal.contains("damaged"),
+        "(b) the refusal names the damaged file: {refusal}"
+    );
+
+    // (c) Own record ABSENT + a damaged foreign record + --org: the scan
+    // still runs (there is no own record to govern), and the damaged
+    // record refuses naming the file. A second app name keeps demo's own
+    // record out of the case.
+    let moved_damaged = paths
+        .root
+        .join("state")
+        .join(foreign_org.to_string())
+        .join("apps")
+        .join("moved.json");
+    std::fs::write(&moved_damaged, "{ not json").unwrap();
+    let refusal = enforce_org_binding(&paths, "moved", &org, true)
+        .expect_err("(c) with no own record the scan runs even under --org");
+    assert!(
+        refusal.contains(&moved_damaged.display().to_string()),
+        "(c) the refusal names the damaged file: {refusal}"
+    );
+
+    // (d) Own record valid + a VALID foreign record + --org: Ok with the
+    // own high-water (the ambiguity is resolved by the flag, so the other
+    // org's record does not refuse). The damaged foreign file from (a) is
+    // replaced by a valid record first.
+    std::fs::remove_file(&foreign_path).unwrap();
+    record_org_binding(&paths, &foreign_org, "demo").unwrap();
+    assert_eq!(
+        enforce_org_binding(&paths, "demo", &org, true).unwrap(),
+        Some(high_water),
+        "(d) a confirmed two-org machine keeps the own record's high-water"
+    );
+    // And without the flag the ambiguity refusal still stands on this
+    // machine (round 1's behavior, unchanged).
+    assert!(
+        enforce_org_binding(&paths, "demo", &org, false).is_err(),
+        "round 1's ambiguity refusal is unchanged without the flag"
+    );
+}
+
 #[test]
 fn deploy_accepts_storage_password_file_flag() {
     use clap::Parser as _;

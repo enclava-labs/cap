@@ -207,13 +207,17 @@ fn write_binding(path: &std::path::Path, stored: StoredAppDeployBinding) -> Resu
 ///
 /// cap#489: `org_selected` is the command-level `--org` confirmation (the
 /// flag already had to agree with the organization `/users/me` reports
-/// before this runs). Records under more than one org WITHOUT that
-/// confirmation are an ambiguity this machine cannot resolve on its own —
-/// the same app name deployed from two orgs would otherwise pass the check
-/// for either org's trust state — so the gate refuses and lists every org
-/// that holds a record. With the flag (or a single record) the behavior is
-/// unchanged; commands that expose no flag (the deploy-time secret path,
-/// export_mnemonic, auto-unlock disable) pass `false` and share the refusal.
+/// before this runs). With the confirmation AND a record under the
+/// reported org, that record governs and the foreign-org scan is skipped
+/// — the flag resolved the ambiguity by definition, and a damaged record
+/// under another org is surfaced by the next command run WITHOUT the flag.
+/// Without the confirmation, records for the app under more than one org
+/// are an ambiguity this machine cannot resolve on its own — the same app
+/// name deployed from two orgs would otherwise pass the check for either
+/// org's trust state — so the gate refuses and lists every org that holds
+/// a record, a record under another org only keeps today's refusal, and a
+/// damaged record anywhere the scan reads refuses naming the file. With no
+/// record under any org, every gate stays off.
 pub(crate) fn enforce_org_binding(
     paths: &CliPaths,
     app_name: &str,
@@ -221,6 +225,16 @@ pub(crate) fn enforce_org_binding(
     org_selected: bool,
 ) -> Result<Option<DeployHighWater>, String> {
     let own = read_binding(&binding_path(paths, current_org, app_name)?)?;
+    // cap#489 round 2 (tom-h's ruling on the round-1 review finding): with
+    // the --org confirmation and a valid own record the foreign-org scan is
+    // SKIPPED — the flag resolved the ambiguity by definition and the own
+    // record is the one the secret belongs to; a damaged foreign record is
+    // surfaced by the next command run WITHOUT the flag (the #485
+    // never-quietly-absent discipline stands there). Without the flag, and
+    // whenever the own record is absent, the scan runs below.
+    if org_selected && let Some(binding) = own {
+        return Ok(binding.deploy_high_water);
+    }
     let foreign = foreign_org_records(paths, app_name, current_org)?;
     if let Some(binding) = own {
         if !org_selected && !foreign.is_empty() {
