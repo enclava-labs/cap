@@ -312,6 +312,11 @@ fn persisted_retry_deadline(
 /// (or by a previous call) stays in force; the marker written is
 /// `max(existing, now + backoff)`. No existing or an expired marker means
 /// `now + backoff`.
+///
+/// Near certificate expiry the write is SKIPPED entirely (the D7
+/// write-time gate below): a marker that could still be pending at expiry
+/// would gate the recovery, so re-orders keep today's per-tick cadence
+/// instead of a backoff window.
 fn persist_coverage_reissue_backoff(
     persistent_root: &Path,
     request_sha256: &str,
@@ -321,10 +326,12 @@ fn persist_coverage_reissue_backoff(
 ) {
     // D7 re-checked at write time: the call-site gate used the clock at
     // call start, but a live rate-limit wait inside this call can have
-    // advanced the clock past that gate's margin. Re-read the retained
-    // leaf's own expiry from disk and skip the write entirely when the
-    // marker could still be pending at expiry — a skipped backoff only
-    // degrades to today's per-tick cadence, never to a gated recovery.
+    // advanced the clock past that gate's margin. Re-parse the retained
+    // leaf's expiry from the chain PEM read ONCE at call start (the same
+    // bytes the call-site gate judged) and skip the write entirely when
+    // the marker could still be pending at expiry — a skipped backoff
+    // only degrades to today's per-tick cadence, never to a gated
+    // recovery.
     if let Ok((_, not_after)) = leaf_validity_secs(retained_chain_pem) {
         // deadline (now + backoff) plus one renewal tick must still be
         // inside the leaf's validity — the same form as the call-site
@@ -895,7 +902,24 @@ fn issue_via_broker(
     let cert_path = cert_path(persistent_root);
     // The retained chain (when one exists) for the write-time D7
     // re-check: the certificate this call would keep serving on failure.
-    let retained_chain_pem = std::fs::read_to_string(&cert_path).unwrap_or_default();
+    // A missing file is the expected first-issuance shape and reads as
+    // empty. Any OTHER read failure also reads as empty — the call then
+    // behaves as if nothing were retained, which keeps issuance fail-open
+    // (a marker is only ever ARMMED here, never required) — but it is
+    // observed, because an unreadable retained chain on a renewal path
+    // deserves operator eyes.
+    let retained_chain_pem = match std::fs::read_to_string(&cert_path) {
+        Ok(pem) => pem,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            tracing::warn!(
+                cert = %cert_path.display(),
+                error = %error,
+                "retained TLS certificate chain unreadable; treating it as absent"
+            );
+            String::new()
+        }
+    };
     let csr_der = build_csr_der(&cfg.tls_certificate_hostnames, key_pair)?;
     let request_sha256 =
         acme_request_fingerprint(&key_pair.serialize_pem(), &cfg.tls_certificate_hostnames);
