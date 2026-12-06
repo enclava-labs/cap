@@ -48,15 +48,15 @@ flate2 = "1.0"
 axum = { version = "0.8", features = ["macros"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "derive", "migrate", "macros"] }
 jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs"] }
-ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
+ed25519-dalek = { version = "3", features = ["rand_core", "pkcs8"] }
 argon2 = "0.5"
 chacha20poly1305 = "0.10"
 hkdf = "0.12"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip"] }
 tower = "0.5"
 chrono = { version = "0.4", features = ["serde"] }
-rand = "0.8"
+rand = "0.10"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 nostr = "0.44.7"
 clap = { version = "4", features = ["derive"] }

@@ -1,7 +1,6 @@
 pub mod acme;
 pub mod auth;
 pub mod clients;
-pub mod compensation_reconcile;
 pub mod cosign;
 pub mod db;
 pub mod deploy;
@@ -707,6 +706,10 @@ fn unlock_routes(
         .route(
             "/apps/{name}/unlock/mode",
             axum::routing::put(routes::unlock::update_unlock_mode),
+        )
+        .route(
+            "/apps/{name}/tee-chip-pin",
+            axum::routing::delete(routes::unlock::clear_tee_chip_pin),
         );
 
     if enable_rate_limits {
@@ -1110,6 +1113,7 @@ mod runtime_gate_tests {
             ("/apps/{name}/unlock/status", &[("GET", ALLOW)]),
             ("/apps/{name}/unlock/endpoint", &[("GET", ALLOW)]),
             ("/apps/{name}/unlock/mode", &[("PUT", MUTATION)]),
+            ("/apps/{name}/tee-chip-pin", &[("DELETE", MUTATION)]),
             // workload
             ("/api/v1/workload/artifacts", &[("GET", ALLOW)]),
             (
@@ -1822,6 +1826,47 @@ pub(crate) mod test_support {
     pub(crate) static SIGNED_POLICY_SINGLETON_LOCK: tokio::sync::Mutex<()> =
         tokio::sync::Mutex::const_new(());
 
+    /// Serializes the #424 admission tests (cap#424): the gate-off tests
+    /// (T1/T2/T5) read the process gate, the gate-on controls (T3) set it;
+    /// cargo runs lib tests in parallel threads in one process, so a
+    /// set-while-read race is a flake in the whole binary. The only other
+    /// readers (`deployment_jobs`' worker check, the generic preflight, the
+    /// agent-policy negotiation) have no group-bearing handler fixtures, so
+    /// this lock covers every handler that observes the variable.
+    pub(crate) static POD_SUPPLEMENTAL_GROUPS_GATE_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
+    /// Sets `ENCLAVA_POD_SUPPLEMENTAL_GROUPS_SUPPORTED=1` for one test and
+    /// restores the exact prior state on drop (value or unset), the
+    /// POLICY_ENV_TEST_MUTEX guard pattern (main.rs): a panic mid-test
+    /// cannot leak the enabling value into other tests.
+    pub(crate) struct PodSupplementalGroupsGateGuard {
+        prior: Option<std::ffi::OsString>,
+    }
+    impl PodSupplementalGroupsGateGuard {
+        pub(crate) fn enable() -> Self {
+            let guard = Self {
+                prior: std::env::var_os("ENCLAVA_POD_SUPPLEMENTAL_GROUPS_SUPPORTED"),
+            };
+            unsafe {
+                std::env::set_var("ENCLAVA_POD_SUPPLEMENTAL_GROUPS_SUPPORTED", "1");
+            }
+            guard
+        }
+    }
+    impl Drop for PodSupplementalGroupsGateGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prior {
+                    Some(value) => {
+                        std::env::set_var("ENCLAVA_POD_SUPPLEMENTAL_GROUPS_SUPPORTED", value)
+                    }
+                    None => std::env::remove_var("ENCLAVA_POD_SUPPLEMENTAL_GROUPS_SUPPORTED"),
+                }
+            }
+        }
+    }
+
     use crate::auth::api_key::ValidatedApiKey;
     use crate::auth::middleware::{AuthContext, ManagementOrigin};
     use crate::clients::{AllowList, ClientConfig, RegistryClient};
@@ -1830,19 +1875,14 @@ pub(crate) mod test_support {
     use ed25519_dalek::SigningKey;
     use enclava_common::image::ImageRef;
     use enclava_engine::types::AttestationConfig;
-    use rand::rngs::OsRng;
+    use rand::rng;
     use sqlx::postgres::PgPoolOptions;
     use std::sync::Arc;
     use uuid::Uuid;
 
-    pub(crate) fn database_test_url() -> String {
-        std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgresql://test:test@localhost:5432/test".to_string())
-    }
-
     pub(crate) async fn database_test_pool() -> sqlx::PgPool {
-        let database_url = database_test_url();
-
+        let database_url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://test:test@localhost:5432/test".to_string());
         let pool = sqlx::PgPool::connect(&database_url)
             .await
             .expect("connect test database");
@@ -1850,6 +1890,36 @@ pub(crate) mod test_support {
             .await
             .expect("migrate test database");
         pool
+    }
+
+    /// The keyring version an owner-rotation directive binds as its base:
+    /// the superseded version plus its creation witness (issue #188).
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct KeyringBase {
+        pub(crate) version: i64,
+        pub(crate) created_at: chrono::DateTime<chrono::Utc>,
+    }
+
+    /// The org's latest keyring version as a directive base. Falls back to
+    /// a `(0, epoch)` sentinel when no keyring exists yet, for tests whose
+    /// requests are rejected before any keyring is read.
+    pub(crate) async fn latest_keyring_base(pool: &sqlx::PgPool, org_id: Uuid) -> KeyringBase {
+        let row: Option<(i64, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+            "SELECT version, created_at FROM org_keyrings
+              WHERE org_id = $1 ORDER BY version DESC LIMIT 1",
+        )
+        .bind(org_id)
+        .fetch_optional(pool)
+        .await
+        .expect("read latest keyring base");
+        row.map(|(version, created_at)| KeyringBase {
+            version,
+            created_at,
+        })
+        .unwrap_or(KeyringBase {
+            version: 0,
+            created_at: chrono::DateTime::UNIX_EPOCH,
+        })
     }
 
     pub(crate) fn auth_context(role: Role, scopes: &[&str]) -> AuthContext {
@@ -1886,7 +1956,7 @@ pub(crate) mod test_support {
             management_mode: crate::state::CapManagementMode::Standalone,
             deployment_dispatch_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             startup_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            signing_key: Arc::new(SigningKey::generate(&mut OsRng)),
+            signing_key: Arc::new(SigningKey::generate(&mut rng())),
             hmac_key: Arc::new([7u8; 32]),
             api_url: "https://api.example.test".to_string(),
             dashboard_url: Some("https://app.example.test".to_string()),
