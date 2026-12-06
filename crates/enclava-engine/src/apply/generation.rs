@@ -14,6 +14,7 @@ use kube::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::{fmt::Debug, time::Duration};
 
+use super::compensation::UnresolvedCompensationRecord;
 use super::creation_ledger::{CreationRecord, LineageProvenance, creation_lineage_provenance};
 use super::engine::{ApplyEngine, ApplyError};
 use super::fields_v1::flatten_owned_paths;
@@ -69,13 +70,29 @@ fn conflict_retry_delay(attempt: usize) -> Duration {
 /// a timeout is UNRESOLVED, not success — reported loudly below with a
 /// stable `error_code` so operators can find the object (the failed-apply
 /// cleanup will not remove it: it fails the creation-evidence gate).
-pub(super) async fn compensate_created_object<K>(api: &Api<K>, name: &str, created: &K)
-where
+///
+/// cap#254: when the compensating DELETE does not resolve, the POST-returned
+/// UID is made durable through the engine's [`UnresolvedCompensationSink`]
+/// before each unresolved return, so a crash cannot lose it and a reconciler
+/// can retry the exact UID. A sink that is missing, or whose write fails or
+/// times out, is NOT treated as recorded: the UID-pinned DELETE still runs
+/// while the UID is in hand, and the apply stays failed — the pre-#254
+/// log-and-return fallback. A 409 re-reads the live object and re-checks the
+/// mutation generation before any retry, refusing to delete a UID a later
+/// apply has adopted. Propagation is Orphan: Background GC would treat a
+/// tenant-written ownerReference as deletion authority (cap#254 review).
+pub(super) async fn compensate_created_object<K>(
+    engine: &ApplyEngine,
+    api: &Api<K>,
+    name: &str,
+    created: &K,
+    generation: MutationGeneration,
+) where
     K: Resource + Clone + Debug + DeserializeOwned,
 {
     // grok (minor): a missing UID would leave the precondition unpinned —
     // never issue a name-only DELETE that could hit a same-named
-    // replacement. Fail loudly instead.
+    // replacement. Fail loudly instead. There is nothing durable to record.
     let Some(uid) = created.meta().uid.clone() else {
         tracing::error!(
             kind = kind::<K>(),
@@ -85,7 +102,17 @@ where
         );
         return;
     };
-    let deadline = tokio::time::Instant::now() + COMPENSATE_TOTAL_TIMEOUT;
+    let deadline = tokio::time::Instant::now()
+        + engine
+            .compensation_budget_override()
+            .unwrap_or(COMPENSATE_TOTAL_TIMEOUT);
+    let record = UnresolvedCompensationRecord {
+        kind: kind::<K>(),
+        namespace: api.namespace().map(str::to_string),
+        name: name.to_string(),
+        uid: uid.clone(),
+        mutation_generation: generation.get(),
+    };
     let mut accepted = false;
     for attempt in 0..3 {
         let params = DeleteParams {
@@ -93,7 +120,10 @@ where
                 uid: Some(uid.clone()),
                 resource_version: None,
             }),
-            ..DeleteParams::default()
+            // Same rule as the reconciler's pinned delete: Background GC
+            // would delete a tenant PVC that attached this UID as an
+            // ownerReference. Orphan dependents; do not cascade.
+            ..DeleteParams::orphan()
         };
         match bounded_compensation(deadline, api.delete(name, &params)).await {
             Ok(_) => {
@@ -105,13 +135,53 @@ where
                 // devin 🔴: budget exhausted while the API server stalls.
                 // Stop hammering it: the fence hold is the cost, and the
                 // object is unresolved either way.
+                let persisted = persist_unresolved_compensation(engine, &record, deadline).await;
+                note_unpersisted(persisted, &record);
                 tracing::error!(
                     kind = kind::<K>(),
                     name,
+                    uid = %uid,
+                    persisted,
                     error_code = "compensation_timeout_unresolved",
                     "compensating delete of a just-created object exceeded its bounded budget; leaving the object unresolved — failed-apply cleanup will NOT remove it, manual removal required"
                 );
                 return;
+            }
+            Err(CompensationError::Kube(error)) if is_conflict(&error) => {
+                // A controller (or any same-UID writer) can change
+                // resourceVersion without advancing the mutation generation,
+                // and a later apply can adopt this UID. Re-read and re-check
+                // the generation BEFORE any retry: a newer annotation means
+                // a later apply owns the object now and it must not be
+                // deleted by this compensation. Never fall back to a
+                // name-only DELETE.
+                match refresh_compensation_target(deadline, api, name, &uid, generation).await {
+                    CompensationRefresh::Gone => return,
+                    CompensationRefresh::Refused(code) => {
+                        tracing::error!(
+                            kind = kind::<K>(),
+                            name,
+                            uid = %uid,
+                            error_code = code,
+                            "compensating delete conflicted and the live object is no longer the failed create; refusing a name-only delete and leaving it for the later apply that adopted it"
+                        );
+                        return;
+                    }
+                    CompensationRefresh::Retry => {
+                        tracing::warn!(
+                            kind = kind::<K>(),
+                            name,
+                            uid = %uid,
+                            attempt,
+                            "compensating delete conflicted; the live object is still the failed create — retrying the UID-pinned delete"
+                        );
+                        if tokio::time::Instant::now() + conflict_retry_delay(attempt) >= deadline {
+                            break;
+                        }
+                        tokio::time::sleep(conflict_retry_delay(attempt)).await;
+                    }
+                    CompensationRefresh::Unreadable => break,
+                }
             }
             Err(CompensationError::Kube(error)) => {
                 tracing::warn!(
@@ -129,6 +199,8 @@ where
         }
     }
     if !accepted {
+        let persisted = persist_unresolved_compensation(engine, &record, deadline).await;
+        note_unpersisted(persisted, &record);
         tracing::error!(
             kind = kind::<K>(),
             name,
@@ -150,18 +222,27 @@ where
             Ok(None) => return,
             Ok(Some(_)) => {
                 if wait == 4 {
+                    let persisted =
+                        persist_unresolved_compensation(engine, &record, deadline).await;
+                    note_unpersisted(persisted, &record);
                     tracing::error!(
                         kind = kind::<K>(),
                         name,
+                        uid = %uid,
+                        persisted,
                         error_code = "compensation_delete_unresolved",
                         "compensating delete was accepted but the object is not gone (finalizer?); failed-apply cleanup will NOT remove it — manual removal required"
                     );
                 }
             }
             Err(CompensationError::Timeout) => {
+                let persisted = persist_unresolved_compensation(engine, &record, deadline).await;
+                note_unpersisted(persisted, &record);
                 tracing::error!(
                     kind = kind::<K>(),
                     name,
+                    uid = %uid,
+                    persisted,
                     error_code = "compensation_timeout_unresolved",
                     "could not confirm compensating delete removed the object within the bounded budget; leaving it unresolved — manual removal required"
                 );
@@ -225,6 +306,122 @@ where
         Ok(Err(error)) => Err(CompensationError::Kube(error)),
         Err(_) => Err(CompensationError::Timeout),
     }
+}
+
+/// Make one unresolved compensation durable (cap#254). The write is bounded
+/// by BOTH the remaining compensation budget and the same per-request cap
+/// as every other compensation request (`timeout_at(min(deadline,
+/// now + COMPENSATE_REQUEST_TIMEOUT))`), so a stalled query cannot hold the
+/// mutation lease past the budget. A single attempt, not a retry loop: the
+/// sink is idempotent, and the UID-pinned DELETE must still run while the
+/// UID is in hand. `false` means the record is not durable — the caller must
+/// not treat the compensation as recorded.
+async fn persist_unresolved_compensation(
+    engine: &ApplyEngine,
+    record: &UnresolvedCompensationRecord,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let Some(sink) = engine.compensation_sink() else {
+        return false;
+    };
+    let per_request = tokio::time::Instant::now() + COMPENSATE_REQUEST_TIMEOUT;
+    match tokio::time::timeout_at(deadline.min(per_request), sink.persist(record)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                kind = %record.kind,
+                name = %record.name,
+                uid = %record.uid,
+                error = %error,
+                "durable compensation record write failed; not treating the compensation as recorded"
+            );
+            false
+        }
+        Err(_) => {
+            tracing::error!(
+                kind = %record.kind,
+                name = %record.name,
+                uid = %record.uid,
+                error_code = "compensation_persist_timeout",
+                "durable compensation record write exceeded the compensation budget; not treating the compensation as recorded"
+            );
+            false
+        }
+    }
+}
+
+fn note_unpersisted(persisted: bool, record: &UnresolvedCompensationRecord) {
+    if persisted {
+        return;
+    }
+    tracing::error!(
+        kind = %record.kind,
+        name = %record.name,
+        uid = %record.uid,
+        error_code = "compensation_record_unpersisted",
+        "unresolved compensation left the apply path without a durable POST-returned UID; failing closed — the object will not be deleted by name"
+    );
+}
+
+/// Outcome of re-reading a compensation target after a 409.
+enum CompensationRefresh {
+    Gone,
+    /// UID mismatch or a newer mutation generation. Do not delete.
+    Refused(&'static str),
+    /// Same UID, generation not newer. Retry the UID-pinned delete.
+    Retry,
+    /// Could not re-read. Do not issue another delete.
+    Unreadable,
+}
+
+fn is_conflict(error: &kube::Error) -> bool {
+    matches!(error, kube::Error::Api(status) if status.code == 409)
+}
+
+async fn refresh_compensation_target<K>(
+    deadline: tokio::time::Instant,
+    api: &Api<K>,
+    name: &str,
+    uid: &str,
+    generation: MutationGeneration,
+) -> CompensationRefresh
+where
+    K: Resource + Clone + Debug + DeserializeOwned,
+{
+    match bounded_compensation(deadline, api.get_opt(name)).await {
+        Ok(None) | Err(CompensationError::Gone) => CompensationRefresh::Gone,
+        Ok(Some(live)) => classify_compensation_refresh(&live, uid, generation),
+        Err(CompensationError::Timeout) | Err(CompensationError::Kube(_)) => {
+            CompensationRefresh::Unreadable
+        }
+    }
+}
+
+fn classify_compensation_refresh<K>(
+    live: &K,
+    uid: &str,
+    generation: MutationGeneration,
+) -> CompensationRefresh
+where
+    K: Resource,
+{
+    if live.meta().uid.as_deref() != Some(uid) {
+        return CompensationRefresh::Refused("compensation_uid_mismatch");
+    }
+    // Missing or equal generation has not advanced: a webhook may have
+    // stripped the stamp. Only a strictly newer annotation means a later
+    // apply adopted this UID.
+    if live
+        .meta()
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get(MUTATION_GENERATION_ANNOTATION))
+        .and_then(|raw| raw.parse::<i64>().ok())
+        .is_some_and(|actual| actual > generation.get())
+    {
+        return CompensationRefresh::Refused("compensation_later_generation");
+    }
+    CompensationRefresh::Retry
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -1126,7 +1323,7 @@ where
                     if let Err(verify_error) = verify_applied_generation(&applied, generation)
                         .and_then(|()| verify_creation_evidence(&applied, generation))
                     {
-                        compensate_created_object(api, name, &applied).await;
+                        compensate_created_object(engine, api, name, &applied, generation).await;
                         return Err(verify_error);
                     }
                     // cap#272: record the creation at the only moment it is
