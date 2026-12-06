@@ -534,6 +534,46 @@ async fn ensure_unlock_mode_change_supported(
 /// is absent on an older server — warn and keep today's behaviour; a typed
 /// `app not found` 404 is a refusal; any other error fails closed before
 /// the TEE.
+/// D8 recovery guidance: reads back the unlock mode CAP still records for
+/// the app so the operator sees the exact persisted value (`unlock-status`
+/// reports lock state, not the recorded mode). On a failed read the lines
+/// make no recorded-mode claim — the refused update's own error already
+/// reached the operator, and a divergence statement without a successful
+/// read would be a guess.
+async fn post_wrap_recovery_guidance(api: &ApiClient, app_name: &str) -> Vec<String> {
+    match api.get_app(app_name).await {
+        Ok(recorded) => {
+            let mut lines = vec![format!(
+                "CAP still records unlock mode '{}' for {app_name} while the TEE no longer \
+                 wraps the seed.",
+                recorded.unlock_mode
+            )];
+            if recorded.unlock_mode == "auto" {
+                lines.push(
+                    "Contact the platform operator to correct the recorded mode (a normal \
+                     re-deploy cannot reconcile it: the API refuses deployments of apps \
+                     still recorded as auto)."
+                        .to_string(),
+                );
+            } else {
+                lines.push(
+                    "The recorded mode already matches this command's target; contact the \
+                     platform operator about the refused update."
+                        .to_string(),
+                );
+            }
+            lines
+        }
+        Err(_) => vec![
+            "CAP refused the unlock-mode update and the recorded mode could not be read \
+             back."
+                .to_string(),
+            "Contact the platform operator to reconcile the recorded mode with the TEE."
+                .to_string(),
+        ],
+    }
+}
+
 async fn run_unlock_mode_preflight(
     api: &ApiClient,
     app_name: &str,
@@ -1530,24 +1570,15 @@ pub async fn auto_unlock(cmd: AutoUnlockCommand) -> Result<(), Box<dyn std::erro
                     // D8: the seed wrap is already removed inside the TEE,
                     // so a rejection here leaves the app running but with
                     // the recorded mode and the TEE state in disagreement.
-                    // Guide the operator to a VERIFIED reconciliation path
-                    // instead of a bare transport error: `app redeploy` does
-                    // not exist, and a normal `deploy` cannot reconcile an
-                    // app CAP still records as auto (the API refuses
-                    // deployments of auto-recorded apps, and `deploy` signs
-                    // for the recorded mode).
+                    // The guidance reads the mode CAP actually records back
+                    // and prints it (`unlock-status` reports lock state, not
+                    // the recorded mode); a failed read keeps only the
+                    // refusal's own error.
                     eprintln!("CAP refused the unlock-mode update after the TEE step: {error}");
                     eprintln!("The app keeps running, but restarts now require the password.");
-                    eprintln!(
-                        "CAP still records the app's unlock mode while the TEE no longer \
-                         wraps the seed: the recorded mode and the TEE state differ."
-                    );
-                    eprintln!(
-                        "Check the recorded mode with `enclava unlock-status --app {app_name}`; \
-                         if it still reports auto, contact the platform operator to correct \
-                         the recorded mode (a normal re-deploy cannot reconcile it: the API \
-                         refuses deployments of apps still recorded as auto)."
-                    );
+                    for line in post_wrap_recovery_guidance(&api, &app_name).await {
+                        eprintln!("{line}");
+                    }
                     return Err(error.into());
                 }
             };
@@ -3107,6 +3138,94 @@ mod tests {
                 "{label}: the request must hit the preflight route: {recorded:?}"
             );
         }
+    }
+
+    /// D8 guidance (review round 2): after a refused post-TEE update the
+    /// recovery lines must show the unlock mode CAP actually records — the
+    /// read-back itself, not a pointer at `unlock-status` (that command
+    /// reports lock state, not the recorded mode). A failed read-back makes
+    /// NO recorded-mode claim: only the mode-independent reconciliation
+    /// lines, so the operator is never told a divergence that was not
+    /// observed.
+    #[tokio::test]
+    async fn post_wrap_recovery_guidance_reads_back_the_recorded_mode() {
+        use crate::commands::app::tests::spawn_json_api_stub;
+        use std::sync::{Arc, Mutex};
+
+        let app_json = serde_json::json!({
+            "id": "44444444-4444-4444-4444-444444444444",
+            "name": "shell",
+            "namespace": "cap-shell",
+            "instance_id": "instance-shell",
+            "service_account": "cap-shell-sa",
+            "bootstrap_owner_pubkey_hash": "33".repeat(32),
+            "tenant_instance_identity_hash": "44".repeat(32),
+            "domain": "shell.tee.enclava.dev",
+            "tee_domain": "shell.tee.enclava.dev",
+            "custom_domain": null,
+            "status": "running",
+            "unlock_mode": "auto",
+            "signer_identity_subject": "preflight-subject",
+            "signer_identity_issuer": "preflight-issuer",
+            "created_at": "2026-12-06T10:00:00Z",
+        });
+
+        // Case 1: the read-back succeeds and CAP still records auto.
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let body = app_json.clone();
+        let api_address = spawn_json_api_stub(requests.clone(), move |path: &str| {
+            assert_eq!(path, "/apps/shell", "the read-back is one GET: {path}");
+            (200, body.clone())
+        })
+        .await;
+        let api = ApiClient::new(&format!("http://{api_address}"), Some("t".to_string()));
+        let lines = post_wrap_recovery_guidance(&api, "shell").await;
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("CAP still records unlock mode 'auto' for shell")),
+            "the persisted mode must be printed verbatim: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line
+                    .contains("Contact the platform operator to correct the recorded mode")),
+            "the auto case carries the operator escalation: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("unlock-status")),
+            "the guidance must not point at a lock-state report: {lines:?}"
+        );
+
+        // Case 2: the read-back fails — no recorded-mode claim, only the
+        // reconciliation lines (the refusal's own error was already
+        // printed by the caller).
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let api_address = spawn_json_api_stub(requests.clone(), |_path: &str| {
+            (500, serde_json::json!({"error": "internal"}))
+        })
+        .await;
+        let api = ApiClient::new(&format!("http://{api_address}"), Some("t".to_string()));
+        let lines = post_wrap_recovery_guidance(&api, "shell").await;
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("the recorded mode could not be read back")),
+            "the failed read is stated: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("records unlock mode")),
+            "no recorded-mode claim without a successful read: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Contact the platform operator to reconcile")),
+            "the failed read still reconciles: {lines:?}"
+        );
     }
 
     /// RA7: the pre-flight runs BEFORE any TEE interaction. The stub API
