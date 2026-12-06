@@ -420,6 +420,12 @@ async fn paas_orgs_for_deployment_context(
            JOIN memberships AS m ON m.user_id = em.cap_id
           WHERE em.resource_type = 'user'
             AND em.paas_external_id = $1
+            -- cap#517 round 3 (F2, Devin thread 4815301813): this
+            -- listing is an authorization path, and migration 0026
+            -- requires active authorization paths to keep only
+            -- removed_at IS NULL rows (the membership sync retains
+            -- removed rows for audit/reinvite semantics, never deleting).
+            AND m.removed_at IS NULL
           ORDER BY m.org_id",
     )
     .bind(paas_user_id)

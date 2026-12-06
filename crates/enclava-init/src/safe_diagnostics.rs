@@ -92,6 +92,21 @@ pub enum SafeDiagnosticCode {
     /// safe degradation for unknown, malformed, or unbounded broker
     /// responses.
     AcmeCertificateIssuanceFailed,
+    /// The broker's whole-order DNS-01 delegation preflight refused the
+    /// order because an out-of-zone hostname's `_acme-challenge` CNAME
+    /// chain into the managed zone is gone (exact code
+    /// `acme_delegation_missing`, cap#517 round 3 / R3-A5: the code was
+    /// NOT recognized before this change — `from_broker_code` knew only
+    /// `acme_rate_limited` and `acme_certificate_issuance_failed`, so the
+    /// 502 degraded to the generic issuance failure). One of the two
+    /// droppable-name codes: with retiring names requested the init makes
+    /// its single required-only fallback (R3-D2).
+    AcmeDelegationMissing,
+    /// The broker's allowlist refused a requested hostname the attested
+    /// descriptor, the deployment pin, and the live markers do not attest
+    /// (exact code `hostname_not_attested`, R3-A5). The second
+    /// droppable-name code, consumed by the same single fallback.
+    HostnameNotAttested,
     /// The TLS certificate broker was unreachable at the transport layer
     /// (connect refused, reset, or timed out) for the whole bounded retry
     /// window (cap#471): no broker answer was ever received, so no `acme_*`
@@ -111,6 +126,8 @@ impl SafeDiagnosticCode {
         match code {
             "acme_rate_limited" => Some(Self::AcmeRateLimited),
             "acme_certificate_issuance_failed" => Some(Self::AcmeCertificateIssuanceFailed),
+            "acme_delegation_missing" => Some(Self::AcmeDelegationMissing),
+            "hostname_not_attested" => Some(Self::HostnameNotAttested),
             _ => None,
         }
     }
@@ -119,6 +136,8 @@ impl SafeDiagnosticCode {
         match self {
             Self::AcmeRateLimited => "acme_rate_limited",
             Self::AcmeCertificateIssuanceFailed => "acme_certificate_issuance_failed",
+            Self::AcmeDelegationMissing => "acme_delegation_missing",
+            Self::HostnameNotAttested => "hostname_not_attested",
             Self::TlsBrokerTransportFailed => "tls_broker_transport_failed",
             Self::EnclavaInitFailed => "enclava_init_failed",
         }

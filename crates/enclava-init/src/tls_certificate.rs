@@ -837,9 +837,23 @@ fn provision_with_policy(
 /// with the same anchored checks, and atomically replace the retained
 /// `tls.crt`. Used for first issuance and for renewals alike; the caller
 /// guarantees `key_pair` is the retained workload key on renewal.
-// Eight parameters: the two coverage-reissue signals (D2 defer + D7 arm)
-// stay explicit rather than folded into a combined call-kind type, which
-// is a named follow-up. Repo precedent: see enclava-api deploy.rs.
+///
+/// cap#517 round 3 (R3-D2/R3-D4): the RETIRING names are best-effort.
+/// Attempt 1 requests the full set (`tls_certificate_hostnames` plus
+/// `tls_certificate_retiring_hostnames`, deduped — the window behavior:
+/// while the delegation exists the full certificate issues and the
+/// outgoing name keeps its coverage). When the broker answers with one of
+/// the two droppable-name codes — `acme_delegation_missing` (the 502
+/// whole-order delegation preflight refusal) or `hostname_not_attested`
+/// (the 403 allowlist refusal, including the broker's claimed-elsewhere
+/// filter) — AND retiring names were requested, the init makes EXACTLY
+/// ONE fallback with the required-only CSR (the same retained key, never
+/// replaced). A fallback that succeeds is not a failure: no failure-file
+/// write, no backoff marker, one bounded info line with the COUNT of
+/// dropped names (R3-A4: any other code, a second failure, or a request
+/// without retiring names keeps today's discipline — terminal, or the
+/// rate-limit wait). Renewal always tries the full set first, so the
+/// retiring coverage self-heals if the world allows the name again.
 #[allow(clippy::too_many_arguments)]
 fn issue_via_broker(
     cfg: &Config,
@@ -848,6 +862,97 @@ fn issue_via_broker(
     key_pair: &KeyPair,
     trust_anchors: &[TrustAnchor<'_>],
     wait: &AcmeWait,
+    coverage_reissue_defer: bool,
+    coverage_reissue_backoff: Option<TimeDelta>,
+) -> Result<()> {
+    let required = cfg.tls_certificate_hostnames.clone();
+    let mut full = required.clone();
+    for host in &cfg.tls_certificate_retiring_hostnames {
+        if !host.is_empty() && !full.iter().any(|existing| existing == host) {
+            full.push(host.clone());
+        }
+    }
+    if full == required {
+        // No retiring names requested: today's discipline, exactly.
+        return issue_via_broker_once(
+            cfg,
+            broker_url,
+            persistent_root,
+            key_pair,
+            trust_anchors,
+            wait,
+            &required,
+            coverage_reissue_defer,
+            coverage_reissue_backoff,
+        );
+    }
+    match issue_via_broker_once(
+        cfg,
+        broker_url,
+        persistent_root,
+        key_pair,
+        trust_anchors,
+        wait,
+        &full,
+        coverage_reissue_defer,
+        coverage_reissue_backoff,
+    ) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let droppable_code = err
+                .downcast_ref::<TlsBrokerFailure>()
+                .map(|failure| failure.diagnostic.code)
+                .filter(|code| {
+                    matches!(
+                        code,
+                        SafeDiagnosticCode::AcmeDelegationMissing
+                            | SafeDiagnosticCode::HostnameNotAttested
+                    )
+                });
+            let Some(code) = droppable_code else {
+                return Err(err);
+            };
+            // Exactly one fallback (R3-A4). The first attempt's terminal
+            // path may have persisted the coverage backoff for the
+            // FULL-set fingerprint; a fallback that succeeds must leave no
+            // marker — a stale one would defer a later renewal of the
+            // same full set — so the marker file is cleared before the
+            // retry (the success path clears it again; the required-set
+            // fingerprint differs, so the fallback never honors the full
+            // set's deadline either way).
+            clear_persisted_retry_deadline(persistent_root);
+            tracing::info!(
+                code = code.as_str(),
+                dropped_hostnames = cfg.tls_certificate_retiring_hostnames.len(),
+                "TLS certificate broker refused the retiring hostname names;                  retrying once with the required hostname set only"
+            );
+            issue_via_broker_once(
+                cfg,
+                broker_url,
+                persistent_root,
+                key_pair,
+                trust_anchors,
+                wait,
+                &required,
+                coverage_reissue_defer,
+                coverage_reissue_backoff,
+            )
+        }
+    }
+}
+
+// Nine parameters: the two coverage-reissue signals (D2 defer + D7 arm)
+// stay explicit rather than folded into a combined call-kind type, which
+// is a named follow-up. Repo precedent: see enclava-api deploy.rs.
+#[allow(clippy::too_many_arguments)]
+fn issue_via_broker_once(
+    cfg: &Config,
+    broker_url: &str,
+    persistent_root: &Path,
+    key_pair: &KeyPair,
+    trust_anchors: &[TrustAnchor<'_>],
+    wait: &AcmeWait,
+    hostnames: &[String],
     // True for a coverage re-issue of a NOT-expired retained certificate:
     // the arm whose failure keeps the retained certificate and lets init
     // continue. Gates the D2 defer on a persisted deadline — independently
@@ -869,9 +974,8 @@ fn issue_via_broker(
     // The retained chain (when one exists) for the write-time D7
     // re-check: the certificate this call would keep serving on failure.
     let retained_chain_pem = std::fs::read_to_string(&cert_path).unwrap_or_default();
-    let csr_der = build_csr_der(&cfg.tls_certificate_hostnames, key_pair)?;
-    let request_sha256 =
-        acme_request_fingerprint(&key_pair.serialize_pem(), &cfg.tls_certificate_hostnames);
+    let csr_der = build_csr_der(hostnames, key_pair)?;
+    let request_sha256 = acme_request_fingerprint(&key_pair.serialize_pem(), hostnames);
 
     // The persisted deadline is honored policy-independently up to the
     // defer horizon. Resuming it waits only when this call may actually
@@ -922,7 +1026,7 @@ fn issue_via_broker(
         .build()
         .context("building TLS certificate broker client")?;
     let request = CertificateRequest {
-        hostnames: &cfg.tls_certificate_hostnames,
+        hostnames,
         csr_der_base64: base64::engine::general_purpose::STANDARD.encode(&csr_der),
         cc_init_data_hash: local_cc_init_data_hash(cfg)?,
     };
@@ -1108,7 +1212,7 @@ fn issue_via_broker(
     validate_certificate_chain(
         &body.certificate_chain_pem,
         key_pair,
-        &cfg.tls_certificate_hostnames,
+        hostnames,
         trust_anchors,
         UnixTime::now(),
     )
@@ -1785,6 +1889,506 @@ hkdf-info = "tls-state-luks-key"
             ],
             "the dual-host window CSR must request all three configured SANs"
         );
+    }
+
+    // ── cap#517 round 3 (R3-D2): the retiring list is best-effort ───────
+
+    /// Broker config carrying the SPLIT hostname lists (R3-D1): required
+    /// under `tls-certificate-hostnames`, retiring under
+    /// `tls-certificate-retiring-hostnames`.
+    fn window_broker_config_with_endpoints(
+        dir: &Path,
+        required: &[&str],
+        retiring: &[&str],
+        broker_url: &str,
+        token_url: &str,
+    ) -> Config {
+        let cfg_path = dir.join("config.toml");
+        let quote = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| format!("\"{name}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let required_list = quote(required);
+        let retiring_line = if retiring.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "tls-certificate-retiring-hostnames = [{}]\n",
+                quote(retiring)
+            )
+        };
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+mode = "autounlock"
+tls-certificate-broker-url = "{broker_url}"
+tls-certificate-hostnames = [{required_list}]
+{retiring_line}kbs-attestation-token-url = "{token_url}"
+
+[state]
+device = "/dev/csi0"
+mapping-name = "cap-state"
+mount-path = "/state/app-data"
+hkdf-info = "state-luks-key"
+
+[tls-state]
+device = "/dev/csi1"
+mapping-name = "cap-tls-state"
+mount-path = "/state/tls-state"
+hkdf-info = "tls-state-luks-key"
+"#
+            ),
+        )
+        .unwrap();
+        Config::load(&cfg_path).unwrap()
+    }
+
+    /// Scripted broker that RECORDS every POST body: the responses are
+    /// served in script order (status line + body); a POST beyond the
+    /// script gets the generic terminal failure. The token endpoint
+    /// always answers.
+    /// The recorded broker POST bodies, in request order.
+    type RecordedPosts = std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+    fn spawn_recording_scripted_broker(
+        script: Vec<(String, String)>,
+    ) -> (String, std::thread::JoinHandle<()>, RecordedPosts) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let script = std::sync::Arc::new(std::sync::Mutex::new(
+            script
+                .into_iter()
+                .collect::<std::collections::VecDeque<_>>(),
+        ));
+        let posts: RecordedPosts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let posts_recorder = posts.clone();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(0) => break,
+                        Ok(_) => head.push(byte[0]),
+                        Err(_) => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let content_length = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut request_body = vec![0u8; content_length];
+                if content_length > 0 {
+                    stream.read_exact(&mut request_body).ok();
+                }
+                if head.starts_with("GET /kbs-token") {
+                    let body = "{\"token\":\"test-token\"}".to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).ok();
+                    stream.flush().ok();
+                    continue;
+                }
+                posts_recorder.lock().unwrap().push(request_body);
+                let (status_line, body) = {
+                    let mut script = script.lock().unwrap();
+                    match script.len() {
+                        0 => (
+                            "502 Bad Gateway".to_string(),
+                            "{\"error\":\"acme_certificate_issuance_failed\",\"terminal\":true,\"retry_after\":null}"
+                                .to_string(),
+                        ),
+                        _ => script.pop_front().unwrap(),
+                    }
+                };
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).ok();
+                stream.flush().ok();
+            }
+        });
+        (base, handle, posts)
+    }
+
+    /// The `hostnames` array of a recorded broker POST body.
+    fn recorded_request_hostnames(post: &[u8]) -> Vec<String> {
+        serde_json::from_slice::<serde_json::Value>(post)
+            .expect("broker POST body must be JSON")
+            .get("hostnames")
+            .and_then(serde_json::Value::as_array)
+            .expect("broker POST body must carry hostnames")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn delegation_missing_body() -> String {
+        json!({
+            "error": "acme_delegation_missing",
+            "terminal": true,
+            "retry_after": null,
+        })
+        .to_string()
+    }
+
+    fn hostname_not_attested_body() -> String {
+        json!({
+            "error": "hostname_not_attested",
+            "terminal": true,
+            "retry_after": null,
+        })
+        .to_string()
+    }
+
+    fn generic_issuance_failure_body() -> String {
+        json!({
+            "error": "acme_certificate_issuance_failed",
+            "terminal": true,
+            "retry_after": null,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn delegation_missing_falls_back_once_to_the_required_set() {
+        // R3-D2/R3-A4 (and the first-boot-after-delegation-loss shape,
+        // test 8): a window-admitted config (required + retiring) whose
+        // first full-set request is refused with 502
+        // acme_delegation_missing retries EXACTLY ONCE with the
+        // required-only CSR (the retained key, never replaced), writes
+        // the reduced certificate, and leaves NO marker — a fallback that
+        // succeeds is not a failure (no cooldown file, no persisted ACME
+        // retry deadline).
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, chain_pem, persistent) = seed_retained_key_and_chain(dir.path(), TEST_HOSTNAMES);
+        let anchors = [root.anchor()];
+        let success_body = json!({"certificate_chain_pem": chain_pem}).to_string();
+        let (base, _server, posts) = spawn_recording_scripted_broker(vec![
+            ("502 Bad Gateway".to_string(), delegation_missing_body()),
+            ("200 OK".to_string(), success_body),
+        ]);
+        let cfg = window_broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &["old.example.test"],
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let cooldown = dir.path().join("init-acme-cooldown");
+        let (wait, _clock) = fake_wait(cooldown.clone(), start, events.clone());
+        let key_before = std::fs::read(key_path(&persistent)).unwrap();
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        // Exactly two POSTs: the full set, then the required set.
+        let posts = posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 2, "exactly one fallback attempt");
+        assert_eq!(
+            recorded_request_hostnames(&posts[0]),
+            vec![
+                "app.example.test".to_string(),
+                "www.example.test".to_string(),
+                "old.example.test".to_string(),
+            ],
+            "attempt 1 requests the full window set"
+        );
+        assert_eq!(
+            recorded_request_hostnames(&posts[1]),
+            vec![
+                "app.example.test".to_string(),
+                "www.example.test".to_string(),
+            ],
+            "the fallback requests the required set only"
+        );
+        // The reduced certificate landed and the retained key never moved.
+        assert_eq!(
+            std::fs::read(cert_path(&persistent)).unwrap(),
+            chain_pem.into_bytes()
+        );
+        assert_eq!(std::fs::read(key_path(&persistent)).unwrap(), key_before);
+        // A successful fallback leaves no marker of any kind.
+        assert!(!cooldown.exists());
+        assert!(!persistent.join(ACME_RETRY_RELATIVE_PATH).exists());
+    }
+
+    #[test]
+    fn hostname_not_attested_falls_back_once_to_the_required_set() {
+        // R3-D2/R3-A4, the F3 shape (test 4): the 403 allowlist refusal
+        // (including the broker's claimed-elsewhere filter) is the second
+        // droppable-name code — same single required-only fallback.
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, chain_pem, persistent) = seed_retained_key_and_chain(dir.path(), TEST_HOSTNAMES);
+        let anchors = [root.anchor()];
+        let success_body = json!({"certificate_chain_pem": chain_pem}).to_string();
+        let (base, _server, posts) = spawn_recording_scripted_broker(vec![
+            ("403 Forbidden".to_string(), hostname_not_attested_body()),
+            ("200 OK".to_string(), success_body),
+        ]);
+        let cfg = window_broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &["old.example.test"],
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let cooldown = dir.path().join("init-acme-cooldown");
+        let (wait, _clock) = fake_wait(cooldown.clone(), start, events.clone());
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        let posts = posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 2, "exactly one fallback attempt");
+        assert_eq!(
+            recorded_request_hostnames(&posts[1]),
+            vec![
+                "app.example.test".to_string(),
+                "www.example.test".to_string(),
+            ],
+            "the fallback requests the required set only"
+        );
+        assert!(cert_path(&persistent).exists());
+        assert!(!cooldown.exists());
+        assert!(!persistent.join(ACME_RETRY_RELATIVE_PATH).exists());
+    }
+
+    #[test]
+    fn droppable_code_without_retiring_names_stays_terminal() {
+        // R3-A4: with NO retiring names requested, a
+        // delegation-missing refusal keeps today's terminal discipline —
+        // no fallback attempt at all (dropping a name from a list the
+        // TOML calls required is unsafe).
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, _chain_pem, persistent) =
+            seed_retained_key_and_chain(dir.path(), TEST_HOSTNAMES);
+        let anchors = [root.anchor()];
+        let (base, _server, posts) = spawn_recording_scripted_broker(vec![(
+            "502 Bad Gateway".to_string(),
+            delegation_missing_body(),
+        )]);
+        let cfg = window_broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &[],
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let cooldown = dir.path().join("init-acme-cooldown");
+        let (wait, _clock) = fake_wait(cooldown.clone(), start, events.clone());
+
+        let error = provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap_err();
+
+        let posts = posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 1, "no fallback without retiring names");
+        let failure = error
+            .downcast_ref::<TlsBrokerFailure>()
+            .expect("the failure must stay the typed broker failure");
+        assert_eq!(
+            failure.diagnostic.code,
+            SafeDiagnosticCode::AcmeDelegationMissing
+        );
+        assert!(!cert_path(&persistent).exists());
+    }
+
+    #[test]
+    fn fallback_second_failure_is_terminal() {
+        // R3-A4: the fallback is EXACTLY ONE attempt — a second
+        // droppable-code failure is terminal with the typed code, and no
+        // third request is made.
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, _chain_pem, persistent) =
+            seed_retained_key_and_chain(dir.path(), TEST_HOSTNAMES);
+        let anchors = [root.anchor()];
+        let (base, _server, posts) = spawn_recording_scripted_broker(vec![
+            ("502 Bad Gateway".to_string(), delegation_missing_body()),
+            ("502 Bad Gateway".to_string(), delegation_missing_body()),
+        ]);
+        let cfg = window_broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &["old.example.test"],
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let cooldown = dir.path().join("init-acme-cooldown");
+        let (wait, _clock) = fake_wait(cooldown.clone(), start, events.clone());
+
+        let error = provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap_err();
+
+        let posts = posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 2, "exactly one fallback, never a third");
+        let failure = error
+            .downcast_ref::<TlsBrokerFailure>()
+            .expect("the second failure must stay the typed broker failure");
+        assert_eq!(
+            failure.diagnostic.code,
+            SafeDiagnosticCode::AcmeDelegationMissing
+        );
+        assert!(!cert_path(&persistent).exists());
+    }
+
+    #[test]
+    fn other_failure_codes_never_fall_back() {
+        // R3-A4: only the two droppable-name codes fall back; the generic
+        // issuance failure with retiring names requested keeps today's
+        // terminal discipline (no second POST).
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let (root, _chain_pem, persistent) =
+            seed_retained_key_and_chain(dir.path(), TEST_HOSTNAMES);
+        let anchors = [root.anchor()];
+        let (base, _server, posts) = spawn_recording_scripted_broker(vec![(
+            "502 Bad Gateway".to_string(),
+            generic_issuance_failure_body(),
+        )]);
+        let cfg = window_broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &["old.example.test"],
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let cooldown = dir.path().join("init-acme-cooldown");
+        let (wait, _clock) = fake_wait(cooldown.clone(), start, events.clone());
+
+        let error = provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap_err();
+
+        let posts = posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 1, "no fallback for a non-droppable code");
+        let failure = error
+            .downcast_ref::<TlsBrokerFailure>()
+            .expect("the failure must stay the typed broker failure");
+        assert_eq!(
+            failure.diagnostic.code,
+            SafeDiagnosticCode::AcmeCertificateIssuanceFailed
+        );
+    }
+
+    #[test]
+    fn retained_certificate_lacking_retiring_names_is_not_a_coverage_miss() {
+        // R3-D2 (test 6): with the split, the coverage invariant checks the
+        // REQUIRED list only — a retained certificate that covers the
+        // required set but not the retiring list is NOT a coverage miss,
+        // never forces a re-order, and provisioning succeeds with zero
+        // broker contact (the broker URL is unroutable: any request would
+        // fail the test).
+        let dir = tempdir().unwrap();
+        let (root, chain) = mint_test_chain(TEST_HOSTNAMES, |_| {});
+        let anchors = [root.anchor()];
+        let persistent = write_retained_state(
+            dir.path(),
+            &full_chain_pem(&[&chain.chain_pem, &root.cert.pem()]),
+            &chain.leaf_key_pem,
+        );
+        let cert_before = std::fs::read(cert_path(&persistent)).unwrap();
+        let cfg = window_broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &["old.example.test"],
+            "http://127.0.0.1:9/",
+            "http://127.0.0.1:8006/aa/token?token_type=kbs",
+        );
+
+        provision_with_trust_anchors(&cfg, &persistent, &anchors).unwrap();
+
+        assert_eq!(std::fs::read(cert_path(&persistent)).unwrap(), cert_before);
+    }
+
+    #[test]
+    fn renewal_fallback_keeps_the_workload_serving() {
+        // R3-D2 (test 9, the Devin 4815301757 scenario): the retained
+        // certificate covers {platform, old}; the TOML's required set is
+        // {platform, new} with retiring {old}; the delegation for old is
+        // gone. The coverage miss triggers the re-order; attempt 1 (the
+        // full set) is refused with acme_delegation_missing; the fallback
+        // issues {platform, new} — the workload keeps serving (no
+        // terminal, no forced outage), and no marker is left behind.
+        let dir = tempdir().unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = DateTime::from_timestamp(1789000000, 0).unwrap();
+        let root = mint_root("Enclava Test Root CA");
+        let retained_key = KeyPair::generate().unwrap();
+        let retained_hosts = ["app.example.test", "old.example.test"];
+        let retained_chain = full_chain_pem(&[
+            &mint_leaf_for_key(&root.params, &root.key, &retained_key, &retained_hosts),
+            &root.cert.pem(),
+        ]);
+        let persistent =
+            write_retained_state(dir.path(), &retained_chain, &retained_key.serialize_pem());
+        let anchors = [root.anchor()];
+        let renewed_hosts = ["app.example.test", "www.example.test"];
+        let renewed_pem = full_chain_pem(&[
+            &mint_leaf_for_key(&root.params, &root.key, &retained_key, &renewed_hosts),
+            &root.cert.pem(),
+        ]);
+        let success_body = json!({"certificate_chain_pem": renewed_pem}).to_string();
+        let (base, _server, posts) = spawn_recording_scripted_broker(vec![
+            ("502 Bad Gateway".to_string(), delegation_missing_body()),
+            ("200 OK".to_string(), success_body),
+        ]);
+        let cfg = window_broker_config_with_endpoints(
+            dir.path(),
+            TEST_HOSTNAMES,
+            &["old.example.test"],
+            &format!("{base}/broker"),
+            &format!("{base}/kbs-token"),
+        );
+        let cooldown = dir.path().join("init-acme-cooldown");
+        let (wait, _clock) = fake_wait(cooldown.clone(), start, events.clone());
+        let key_before = std::fs::read(key_path(&persistent)).unwrap();
+
+        provision_with_policy(&cfg, &persistent, &anchors, &wait).unwrap();
+
+        let posts = posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(
+            recorded_request_hostnames(&posts[0]),
+            vec![
+                "app.example.test".to_string(),
+                "www.example.test".to_string(),
+                "old.example.test".to_string(),
+            ],
+            "renewal attempt 1 always tries the full set first"
+        );
+        assert_eq!(
+            recorded_request_hostnames(&posts[1]),
+            vec![
+                "app.example.test".to_string(),
+                "www.example.test".to_string(),
+            ],
+            "the renewal fallback requests the required set only"
+        );
+        assert_eq!(
+            std::fs::read(cert_path(&persistent)).unwrap(),
+            renewed_pem.into_bytes(),
+            "the reduced certificate replaced the retained one"
+        );
+        assert_eq!(std::fs::read(key_path(&persistent)).unwrap(), key_before);
+        assert!(!cooldown.exists());
+        assert!(!persistent.join(ACME_RETRY_RELATIVE_PATH).exists());
     }
 
     #[test]

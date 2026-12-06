@@ -766,12 +766,15 @@ fn configured_anchors_render_into_both_guest_documents() {
 // --- cap#436 follow-up: the dual-host swap window (retiring hosts) ---
 
 #[test]
-fn tls_certificate_hostnames_claim_carries_retiring_hosts() {
-    // While a swap marker is live, the signed cc_init_data's
-    // tls_certificate_hostnames carries platform, incoming AND the retiring
-    // domain, so the signed input and the CSR list stay dual-host through
-    // the window. serde_json serializes the list; push_toml_string wraps
-    // it as a TOML string.
+fn tls_certificate_hostnames_claim_splits_required_and_retiring() {
+    // cap#517 round 3 (R3-D1): while a swap marker is live, the signed
+    // cc_init_data carries the REQUIRED list (platform + incoming custom,
+    // exactly what the descriptor covers) under
+    // tls_certificate_hostnames, and the retiring domain under its OWN
+    // tls_certificate_retiring_hostnames key. The retiring list still
+    // rides the signed TOML (D5: it still moves the signed digest), but
+    // the init can treat it as best-effort (R3-D2). serde_json serializes
+    // each list; push_toml_string wraps each as a TOML string.
     let mut app = sample_app();
     app.attestation.trustee_policy_read_available = true;
     app.attestation.tls_certificate_broker_url = Some(
@@ -782,9 +785,21 @@ fn tls_certificate_hostnames_claim_carries_retiring_hosts() {
     let toml = build_toml(&app);
     assert!(
         toml.contains(
+            "tls_certificate_hostnames = \"[\\\"test-app.abcd1234.enclava.dev\\\",\\\"new.example.com\\\"]\""
+        ),
+        "the required hostname claim must list platform and the incoming custom host only: {toml}"
+    );
+    assert!(
+        toml.contains("tls_certificate_retiring_hostnames = \"[\\\"old.example.com\\\"]\""),
+        "the retiring hostname claim must carry the outgoing host under its own key: {toml}"
+    );
+    // The unioned three-host line must NOT exist anywhere — the split is
+    // real, not additive.
+    assert!(
+        !toml.contains(
             "tls_certificate_hostnames = \"[\\\"test-app.abcd1234.enclava.dev\\\",\\\"new.example.com\\\",\\\"old.example.com\\\"]\""
         ),
-        "the signed hostname claim must list all three hosts in order: {toml}"
+        "the retiring host must not ride the required list: {toml}"
     );
 }
 

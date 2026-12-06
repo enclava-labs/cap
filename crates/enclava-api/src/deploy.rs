@@ -6415,21 +6415,27 @@ pub(crate) async fn pinned_retiring_hosts(
 }
 
 /// The retiring-host list an apply-job stage renders from (cap#517 round
-/// 2, R3.2/R4): the deployment's PIN when the key is present (`[]`
-/// included — a deployment admitted before the window opened renders the
-/// EMPTY list, never a fallback), and the LIVE markers only when the key
-/// is ABSENT (a deployment admitted before this change, or a rollback
-/// re-applying one). SHARED by the apply-job validator and the applier so
-/// the TOML half and the ingress half of one job render come from ONE
-/// list and cannot drift.
+/// 2, R3.2/R4; round 3, R3-A2): the deployment's PIN when the key is
+/// present (`[]` included — a deployment pinned before the window opened
+/// renders the EMPTY list), and the EMPTY list when the key is ABSENT —
+/// never the live markers. An absent pin means the deployment was
+/// admitted BEFORE the pin existed, by main's renderer, whose TOML
+/// carried NO retiring hosts: adding live retiring hosts to an
+/// already-signed render would fail it as `signed_artifact_mismatch`
+/// while a window is open. SHARED by the apply-job validator and the
+/// applier so the TOML half and the ingress half of one job render come
+/// from ONE list and cannot drift. The LIVE read stays only where D4's
+/// lazy drop needs it — the admission writers (which write the pin), the
+/// broker's absent-key fallback-free resolution, and
+/// `reapply_tenant_ingress`/`build_confidential_app`.
 pub(crate) async fn retiring_hosts_for_deployment(
     pool: &PgPool,
-    app_id: Uuid,
+    _app_id: Uuid,
     deployment_id: Uuid,
 ) -> Result<Vec<String>, DeployError> {
     match pinned_retiring_hosts(pool, deployment_id).await? {
         Some(pinned) => Ok(pinned),
-        None => retiring_hosts_for_app(pool, app_id).await,
+        None => Ok(Vec::new()),
     }
 }
 

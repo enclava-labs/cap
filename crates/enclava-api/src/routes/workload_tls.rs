@@ -178,7 +178,18 @@ async fn dns01_certificate_inner(
     if let Err(err) =
         validate_requested_hostnames(&row.descriptor_payload, &retiring_hosts, &body.hostnames)
     {
-        return (StatusCode::FORBIDDEN, Json(json!({"error": err}))).into_response();
+        // cap#517 round 3: the allowlist refusal carries the terminal
+        // failure-contract keys so the init's bounded parser can classify
+        // `hostname_not_attested` (one of the two droppable-name codes its
+        // required-only fallback consumes, R3-D2/A4). No new error code,
+        // no new contract — the same shape the 502 issuance failures use;
+        // older inits degrade the body to the generic safe failure exactly
+        // as they do today.
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": err, "terminal": true, "retry_after": null})),
+        )
+            .into_response();
     }
     let csr_der = match base64::engine::general_purpose::STANDARD.decode(&body.csr_der_base64) {
         Ok(bytes) if !bytes.is_empty() => bytes,
@@ -336,32 +347,59 @@ fn validate_requested_hostnames(
 }
 
 /// The retiring hosts the TLS broker admits for an ATTESTED deployment
-/// (cap#517 round 2, GAP A fix / plan A-D1): PREFERS the deployment's
-/// pinned list (`spec_snapshot->'retiring_hosts'`, R3) and only when that
-/// key is ABSENT falls back to the live markers — the same ordered,
-/// `validate_fqdn`-checked query `retiring_hosts_for_app` runs. A PRESENT
-/// pin governs, `[]` included: a deployment pinned before the window
-/// opened never admits a retiring host (the pin is what the TEE's attested
-/// init data actually carries, the authoritative statement of what hosts
-/// THIS deployment legitimately serves).
+/// (cap#517 round 2, GAP A fix / plan A-D1; round 3, R3-A2 + R3-D3): the
+/// deployment's PINNED list (`spec_snapshot->'retiring_hosts'`) — the pin
+/// is what the TEE's attested init data actually carries, the
+/// authoritative statement of what hosts THIS deployment legitimately
+/// serves. An ABSENT key resolves to the EMPTY list, never the live
+/// markers: a deployment admitted before the pin existed was rendered by
+/// main's renderer, whose TOML carried NO retiring hosts, so admitting
+/// live ones would issue a certificate for names the deployment never
+/// signed (and fail its re-render as `signed_artifact_mismatch` while a
+/// window is open). A PRESENT pin governs, `[]` included.
+///
+/// R3-D3 / R3-A1 (the freshness filter): the broker cannot DROP a name
+/// from an order (RFC 8555 §7.4 — the order's identifiers must equal the
+/// CSR's SAN set at finalization), so it FILTERS the admitted list
+/// instead: a retiring host is admitted only while NOT claimed by another
+/// app. The ONLY claim check is `apps.custom_domain = <host> AND
+/// apps.id <> <app_id>` — the apps row IS the verified claim (migration
+/// 0092's own comment; the custom_domain column was verified by the
+/// ACME-challenge swap). A `custom_domain_swaps` marker is (app_id,
+/// outgoing_domain) and records a RELEASE of that host by that app, not a
+/// claim — there is no incoming column — so it is deliberately NOT part
+/// of the predicate. A filtered host makes the CSR's request exceed the
+/// allowlist and yields the EXISTING 403 `hostname_not_attested`, which
+/// the init's required-only fallback consumes (R3-D2): with the split, a
+/// `hostname_not_attested` can only name a retiring host by construction.
 async fn deployment_retiring_hosts_for_broker(
     db: &sqlx::PgPool,
     app_id: Uuid,
     deploy_id: Uuid,
 ) -> Result<Vec<String>, BrokerRetiringHostsError> {
-    match crate::deploy::pinned_retiring_hosts(db, deploy_id).await {
-        Ok(Some(hosts)) => Ok(hosts),
-        Ok(None) => crate::deploy::retiring_hosts_for_app(db, app_id)
-            .await
-            .map_err(|error| match error {
-                DeployError::Validation(reason) => BrokerRetiringHostsError::Invalid(reason),
-                DeployError::Db(db_error) => BrokerRetiringHostsError::Lookup(db_error),
-                other => BrokerRetiringHostsError::Invalid(other.to_string()),
-            }),
-        Err(DeployError::Validation(reason)) => Err(BrokerRetiringHostsError::Invalid(reason)),
-        Err(DeployError::Db(db_error)) => Err(BrokerRetiringHostsError::Lookup(db_error)),
-        Err(other) => Err(BrokerRetiringHostsError::Invalid(other.to_string())),
+    let mut hosts = match crate::deploy::pinned_retiring_hosts(db, deploy_id).await {
+        Ok(Some(hosts)) => hosts,
+        Ok(None) => Vec::new(),
+        Err(DeployError::Validation(reason)) => {
+            return Err(BrokerRetiringHostsError::Invalid(reason));
+        }
+        Err(DeployError::Db(db_error)) => return Err(BrokerRetiringHostsError::Lookup(db_error)),
+        Err(other) => return Err(BrokerRetiringHostsError::Invalid(other.to_string())),
+    };
+    if !hosts.is_empty() {
+        // One bounded query: which of the pinned hosts are claimed as
+        // another app's live custom_domain. NULLs never match ANY.
+        let claimed: Vec<String> = sqlx::query_scalar(
+            "SELECT custom_domain FROM apps WHERE custom_domain = ANY($1) AND id <> $2",
+        )
+        .bind(&hosts)
+        .bind(app_id)
+        .fetch_all(db)
+        .await
+        .map_err(BrokerRetiringHostsError::Lookup)?;
+        hosts.retain(|host| !claimed.iter().any(|claimed| claimed == host));
     }
+    Ok(hosts)
 }
 
 #[derive(Debug)]
@@ -483,16 +521,17 @@ mod tests {
         );
     }
 
-    /// cap#517 round 2 (GAP A fix), units (i)(ii)(iv)(v): the broker's
-    /// retiring-host resolution — the pin is PREFERRED (a mid-flight
-    /// settlement that retired the marker cannot break the CSR, iv), the
-    /// live markers are the fallback only when the key is ABSENT (ii: a
-    /// deployment admitted before the pin existed, or a deleted deployment
-    /// row), and a PRESENT pin of `[]` governs — a deployment pinned
-    /// before the window opened never admits a retiring host even with the
-    /// marker live (v, the GAP C bug in its broker order).
+    /// cap#517 round 3 (R3-A2 + R3-D3/R3-A1), the broker's retiring-host
+    /// resolution: the deployment's PIN governs (a mid-flight settlement
+    /// that retired the marker cannot break the CSR, iv), a PRESENT `[]`
+    /// pin stays empty (v), and an ABSENT pin now resolves to the EMPTY
+    /// list — never the live markers (A2: a deployment admitted before the
+    /// pin existed was rendered by main's renderer, whose TOML carried no
+    /// retiring hosts, so a live marker would issue names the deployment
+    /// never signed). The F3 filter (A1) then removes every pinned host
+    /// claimed by ANOTHER app's live custom_domain.
     #[tokio::test]
-    async fn broker_retiring_hosts_prefer_the_pin_and_fall_back_only_when_absent() {
+    async fn broker_retiring_hosts_pin_governs_absent_is_empty_and_claims_filter() {
         let pool = crate::test_support::database_test_pool().await;
         let org_id = uuid::Uuid::new_v4();
         let suffix = org_id.simple().to_string();
@@ -531,6 +570,49 @@ mod tests {
         .await
         .unwrap();
 
+        // A SECOND app claiming one of the pinned retiring hosts as its
+        // live custom_domain (the F3 reassignment shape).
+        let claimer_id = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO apps (
+                 id, org_id, name, namespace, instance_id, tenant_id,
+                 service_account, bootstrap_owner_pubkey_hash,
+                 tenant_instance_identity_hash, unlock_mode, domain, tee_domain,
+                 custom_domain, status, egress_allowlist, egress_mode,
+                 created_at, updated_at
+             ) VALUES (
+                 $1, $2, $3, $4, $5, $6, $7, $8, $9, 'password',
+                 $10, $11, 'claimed.example.test', 'running', '[]'::jsonb,
+                 'restricted', clock_timestamp(), clock_timestamp()
+             )",
+        )
+        .bind(claimer_id)
+        .bind(org_id)
+        .bind(format!("claimer-{claimer_id}"))
+        .bind(format!("ns-c{suffix}"))
+        .bind(format!("c{suffix}"))
+        .bind(format!("claimer-{claimer_id}"))
+        .bind("cap-broker-claimer-sa")
+        .bind("33".repeat(32))
+        .bind("44".repeat(32))
+        .bind(format!("cns-{}.example.test", &suffix[..12]))
+        .bind(format!("cns-{suffix}.tee.example.test"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        // The OTHER app's OUTGOING marker for a second pinned host — a
+        // marker is (app_id, outgoing_domain) and records a RELEASE of
+        // that host by that app, NOT a claim, so it must NOT filter
+        // (R3-A1: the apps row is the only claim check).
+        sqlx::query(
+            "INSERT INTO custom_domain_swaps (app_id, outgoing_domain) VALUES ($1::uuid, $2)",
+        )
+        .bind(claimer_id)
+        .bind("released.example.test")
+        .execute(&pool)
+        .await
+        .unwrap();
+
         let deployment_id = uuid::Uuid::new_v4();
         let insert_deployment = |snapshot: String| {
             let pool = pool.clone();
@@ -550,7 +632,8 @@ mod tests {
             }
         };
 
-        // (ii) key ABSENT (the pre-pin shape '{}') -> the LIVE marker.
+        // (A2) key ABSENT (the pre-pin shape '{}') with a LIVE marker for
+        // this app -> the EMPTY list, never the live marker.
         insert_deployment("{}".to_string()).await;
         sqlx::query(
             "INSERT INTO custom_domain_swaps (app_id, outgoing_domain) VALUES ($1::uuid, $2)",
@@ -564,19 +647,24 @@ mod tests {
             deployment_retiring_hosts_for_broker(&pool, app_id, deployment_id)
                 .await
                 .unwrap(),
-            vec!["live-marker.example.test".to_string()],
-            "(ii) key absent: the live marker is the fallback"
+            Vec::<String>::new(),
+            "(A2) key absent: the EMPTY list, never the live marker"
         );
 
-        // (iv) the pin names the host, the marker RETIRED mid-flight -> the
-        // pin still resolves it.
+        // (iv) the pin names two hosts, the marker RETIRED mid-flight ->
+        // the pin still resolves them; one host is CLAIMED by another app
+        // (its apps.custom_domain) and the other carries the claimer's
+        // OUTGOING marker -> only the marker-released host survives the
+        // filter.
         sqlx::query("DELETE FROM custom_domain_swaps WHERE app_id = $1")
             .bind(app_id)
             .execute(&pool)
             .await
             .unwrap();
         sqlx::query("UPDATE deployments SET spec_snapshot = $1::jsonb WHERE id = $2")
-            .bind(r#"{"retiring_hosts": ["pinned.example.test"]}"#)
+            .bind(
+                r#"{"retiring_hosts": ["pinned.example.test", "claimed.example.test", "released.example.test"]}"#,
+            )
             .bind(deployment_id)
             .execute(&pool)
             .await
@@ -585,8 +673,11 @@ mod tests {
             deployment_retiring_hosts_for_broker(&pool, app_id, deployment_id)
                 .await
                 .unwrap(),
-            vec!["pinned.example.test".to_string()],
-            "(iv) pin preferred: the retired marker does not break the CSR"
+            vec![
+                "pinned.example.test".to_string(),
+                "released.example.test".to_string(),
+            ],
+            "(iv/F3) the pin governs; a host claimed by another app is              filtered; another app's outgoing marker does NOT block"
         );
 
         // (v) pin PRESENT and [], the marker live -> the pin governs: the
@@ -610,11 +701,11 @@ mod tests {
                 .await
                 .unwrap(),
             Vec::<String>::new(),
-            "(v) a present [] pin never falls back to the live marker"
+            "(v) a present [] pin never admits a retiring host"
         );
 
-        // (ii, the other order) the deployment row GONE -> key absent -> the
-        // live marker is the fallback again.
+        // (A2, the other order) the deployment row GONE -> key absent ->
+        // still the EMPTY list.
         sqlx::query("DELETE FROM deployments WHERE id = $1")
             .bind(deployment_id)
             .execute(&pool)
@@ -624,31 +715,36 @@ mod tests {
             deployment_retiring_hosts_for_broker(&pool, app_id, deployment_id)
                 .await
                 .unwrap(),
-            vec!["live-marker.example.test".to_string()],
-            "(ii) a deleted deployment row reads as key absent"
+            Vec::<String>::new(),
+            "(A2) a deleted deployment row reads as key absent: EMPTY"
         );
 
-        // A corrupt marker (not a valid FQDN) fails closed, never reaching
-        // an allowlist.
-        sqlx::query("DELETE FROM custom_domain_swaps WHERE app_id = $1")
-            .bind(app_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        // A corrupt pin (a non-string entry) still fails closed, never
+        // reaching an allowlist.
         sqlx::query(
-            "INSERT INTO custom_domain_swaps (app_id, outgoing_domain) VALUES ($1::uuid, $2)",
+            "INSERT INTO deployments
+                     (id, org_id, app_id, trigger, status, spec_snapshot)
+                 VALUES ($1, $2, $3, 'api', 'healthy', $4::jsonb)",
         )
+        .bind(uuid::Uuid::new_v4())
+        .bind(org_id)
         .bind(app_id)
-        .bind("not a fqdn")
+        .bind(r#"{"retiring_hosts": [42]}"#)
         .execute(&pool)
+        .await
+        .unwrap();
+        let corrupt_deployment_id: uuid::Uuid = sqlx::query_scalar(
+            "SELECT id FROM deployments WHERE spec_snapshot->'retiring_hosts' @> '42'::jsonb",
+        )
+        .fetch_one(&pool)
         .await
         .unwrap();
         assert!(
             matches!(
-                deployment_retiring_hosts_for_broker(&pool, app_id, deployment_id).await,
+                deployment_retiring_hosts_for_broker(&pool, app_id, corrupt_deployment_id).await,
                 Err(BrokerRetiringHostsError::Invalid(_))
             ),
-            "a corrupt marker fails closed instead of reaching the allowlist"
+            "a corrupt pin fails closed instead of reaching the allowlist"
         );
     }
 

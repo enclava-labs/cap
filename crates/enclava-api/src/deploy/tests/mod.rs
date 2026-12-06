@@ -11531,6 +11531,131 @@ async fn an_empty_pin_renders_the_empty_list_even_after_the_marker_lands() {
     );
 }
 
+/// cap#517 round 3 (R3-A2): a deployment with NO pin (admitted BEFORE the
+/// pin existed — main's renderer, whose TOML carried no retiring hosts)
+/// with a LIVE marker resolves to the EMPTY list at job time, so the
+/// re-render is byte-identical to the admission's marker-less render and
+/// the digest MATCHES (round 2's live-fallback-when-absent would have
+/// added live retiring hosts to an already-signed render and failed a
+/// main-admitted deployment still in the job queue as
+/// signed_artifact_mismatch while a window was open).
+#[tokio::test]
+async fn an_absent_pin_resolves_to_the_empty_list_never_the_live_marker() {
+    let pool = crate::test_support::database_test_pool().await;
+    let org_id = uuid::Uuid::new_v4();
+    let suffix = org_id.simple().to_string();
+    sqlx::query("INSERT INTO organizations (id, name, cust_slug) VALUES ($1, $2, $3)")
+        .bind(org_id)
+        .bind(format!("absent-pin-{org_id}"))
+        .bind(&suffix[..8])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let app_id = uuid::Uuid::new_v4();
+    let app_suffix = app_id.simple().to_string();
+    sqlx::query(
+        "INSERT INTO apps (
+             id, org_id, name, namespace, instance_id, tenant_id,
+             service_account, bootstrap_owner_pubkey_hash,
+             tenant_instance_identity_hash, unlock_mode, domain, tee_domain,
+             status, egress_allowlist, egress_mode, created_at, updated_at
+         ) VALUES (
+             $1, $2, $3, $4, $5, $6, $7, $8, $9, 'password',
+             $10, $11, 'running', '[]'::jsonb, 'restricted',
+             clock_timestamp(), clock_timestamp()
+         )",
+    )
+    .bind(app_id)
+    .bind(org_id)
+    .bind(format!("absent-pin-{}", &app_suffix[..12]))
+    .bind(format!("ns-{}", &app_suffix[..12]))
+    .bind(&app_suffix[..8])
+    .bind(format!("absent-pin-{app_suffix}"))
+    .bind("cap-absent-pin-sa")
+    .bind("11".repeat(32))
+    .bind("22".repeat(32))
+    .bind(format!("ns-{}.example.test", &app_suffix[..12]))
+    .bind(format!("ns-{}.tee.example.test", &app_suffix[..12]))
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The deployment carries NO retiring_hosts key (main's admission).
+    let deployment_id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO deployments
+                 (id, org_id, app_id, trigger, status, spec_snapshot)
+             VALUES ($1, $2, $3, 'api', 'healthy', $4::jsonb)",
+    )
+    .bind(deployment_id)
+    .bind(org_id)
+    .bind(app_id)
+    .bind(format!(
+        r#"{{"setup_state": "{}"}}"#,
+        crate::deployment_jobs::DEPLOYMENT_SETUP_DNS_PENDING
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // A window is open NOW for this app (a later swap marker is live).
+    sqlx::query("INSERT INTO custom_domain_swaps (app_id, outgoing_domain) VALUES ($1::uuid, $2)")
+        .bind(app_id)
+        .bind("late-marker.example.test")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // The main admission's render consumed NO retiring hosts.
+    let app = queued_apply_app();
+    let snapshot = queued_apply_snapshot('c');
+    let render = |retiring_hosts: Vec<String>| {
+        build_confidential_app_from_rows(
+            &app,
+            deployment_id,
+            &broker_mode_attestation_config(),
+            "api-signing-key",
+            "https://api.enclava.dev",
+            &snapshot.containers,
+            &snapshot.resources,
+            retiring_hosts,
+        )
+        .expect("render")
+    };
+    let admission = render(Vec::new());
+    let (_, admitted_hash) =
+        enclava_engine::manifest::cc_init_data::compute_cc_init_data(&admission);
+
+    // The shared resolution (R3-A2): the ABSENT pin resolves to EMPTY.
+    let resolved = crate::deploy::retiring_hosts_for_deployment(&pool, app_id, deployment_id)
+        .await
+        .expect("retiring hosts for deployment");
+    assert!(
+        resolved.is_empty(),
+        "(A2) an absent pin resolves to the EMPTY list, never the live marker"
+    );
+    let validated = render(resolved);
+    let (_, validated_hash) =
+        enclava_engine::manifest::cc_init_data::compute_cc_init_data(&validated);
+    assert_eq!(
+        admitted_hash, validated_hash,
+        "(A2) the job-time re-render is byte-identical to the main admission"
+    );
+
+    // The round-2 behavior this fixes: the live-fallback-when-absent read
+    // would pick the late marker up and MISMATCH the signed digest.
+    let live = crate::deploy::retiring_hosts_for_app(&pool, app_id)
+        .await
+        .expect("live read");
+    assert_eq!(live, vec!["late-marker.example.test".to_string()]);
+    let mismatched = render(live);
+    let (_, mismatched_hash) =
+        enclava_engine::manifest::cc_init_data::compute_cc_init_data(&mismatched);
+    assert_ne!(
+        admitted_hash, mismatched_hash,
+        "the live fallback is exactly the signed_artifact_mismatch A2 removes"
+    );
+}
+
 /// cap#517 round 2, unit (xvi): the render is app-keyed — another org's
 /// marker for a DIFFERENT app never renders into this app's render (the
 /// reader is keyed by app id, not by name).

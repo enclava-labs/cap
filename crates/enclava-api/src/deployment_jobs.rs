@@ -3772,19 +3772,16 @@ async fn validate_apply_artifacts(
     // reads the PINNED retiring-host list of the deployment row it is
     // validating — the exact Vec the admission's render consumed — so a
     // marker settling between sign and validation cannot reject an
-    // ACCEPTED deploy. The key ABSENT (a deployment admitted before this
-    // change, or a rollback re-applying one) falls back to the live list
-    // exactly as the round-1 build did (cap#436 follow-up: the same marker
-    // join the admission used); a PRESENT pin of `[]` renders the EMPTY
-    // list, never a fallback (R3.4).
+    // ACCEPTED deploy. Round 3 (R3-A2 + the round-2 review's NIT): the
+    // validator calls the SAME shared resolution the applier calls —
+    // `retiring_hosts_for_deployment` — whose absent-pin arm is the EMPTY
+    // list (never the live markers: a main-admitted deployment still in
+    // the job queue must validate byte-identical while a window is open),
+    // and a PRESENT pin of `[]` renders the EMPTY list (R3.4).
     let retiring_hosts =
-        match crate::deploy::pinned_retiring_hosts(&state.db, job.deployment_id).await {
-            Ok(Some(pinned)) => pinned,
-            Ok(None) => crate::deploy::retiring_hosts_for_app(&state.db, payload.app.id)
-                .await
-                .map_err(|_| DeploymentJobError::Artifact)?,
-            Err(_) => return Err(DeploymentJobError::Artifact),
-        };
+        crate::deploy::retiring_hosts_for_deployment(&state.db, payload.app.id, job.deployment_id)
+            .await
+            .map_err(|_| DeploymentJobError::Artifact)?;
     validate_signed_render(job, payload, &loaded, &mut binding, retiring_hosts)?;
     Ok(ValidatedApplyArtifacts {
         workload_artifact_binding: Some(binding),
