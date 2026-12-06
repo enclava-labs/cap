@@ -1581,6 +1581,24 @@ async fn deploy_app_candidate(
         .as_ref()
         .map(|artifacts| artifacts.descriptor.deploy_id)
         .unwrap_or_else(Uuid::new_v4);
+    // cap#517 round 2 (GAP C fix, plan C-D1, R3.1): the admission's
+    // retiring list, read ONCE here — the signed render below consumes the
+    // SAME Vec and the spec_snapshot pins it in the same INSERT, so the
+    // digest chain (validation and apply re-render the PIN, R3.2) cannot
+    // drift when a marker settles between sign and apply. ALWAYS written,
+    // `[]` when the live list is empty (R3.4: a deployment admitted before
+    // the window opens must validate against the EMPTY list even after the
+    // marker lands).
+    let admission_retiring_hosts = crate::deploy::retiring_hosts_for_app(&state.db, app.id)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "custom domain swap state could not be read"
+                })),
+            )
+        })?;
     let mut signed_policy_artifact = None;
     if let Some(artifacts) = signing_artifacts.as_ref() {
         let api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
@@ -1611,16 +1629,7 @@ async fn deploy_app_candidate(
             &state.api_url,
             &candidate_containers,
             &candidate_resources,
-            crate::deploy::retiring_hosts_for_app(&state.db, app.id)
-                .await
-                .map_err(|_| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({
-                            "error": "custom domain swap state could not be read"
-                        })),
-                    )
-                })?,
+            admission_retiring_hosts.clone(),
         )
         .map_err(|e| {
             (
@@ -1770,6 +1779,7 @@ async fn deploy_app_candidate(
         "workload_security_profile": workload_security_profile.as_str(),
         "log_encryption": &log_encryption,
         "setup_state": DEPLOYMENT_SETUP_DNS_PENDING,
+        "retiring_hosts": &admission_retiring_hosts,
     });
 
     // Fresh-volume floor: which sub-floor claims lack positive

@@ -79,17 +79,18 @@ pub async fn deployment_context(
     // mid-swap signer then fails admission with the ordinary hash-mismatch
     // diagnostic instead of getting context at all, which is the same
     // failure class an older CLI produces.
-    let custom_domain_swaps = match custom_domain_swap_entries(&state.db, auth.org_id).await {
-        Ok(entries) => entries,
-        Err(error) => {
-            tracing::error!(
-                org_id = %auth.org_id,
-                error = %error,
-                "deployment-context custom-domain swap listing failed"
-            );
-            Vec::new()
-        }
-    };
+    let custom_domain_swaps =
+        match custom_domain_swap_entries(&state.db, std::slice::from_ref(&auth.org_id)).await {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::error!(
+                    org_id = %auth.org_id,
+                    error = %error,
+                    "deployment-context custom-domain swap listing failed"
+                );
+                Vec::new()
+            }
+        };
 
     Ok(Json(deployment_context_response(
         &state,
@@ -99,18 +100,24 @@ pub async fn deployment_context(
 
 /// The caller's live swap markers, joined to app names, ordered by app name
 /// then outgoing domain (a stable sequence for both hash producers).
+///
+/// cap#517 round 2 (bug B fix): the caller is the ORG SET the mapped PaaS
+/// user holds memberships in (the internal route passes every org the
+/// user's mapping resolves to; the direct route passes its one
+/// `auth.org_id` as a one-element set). The marker rows are app-keyed, so
+/// extra orgs only widen the listing, never the render.
 pub(crate) async fn custom_domain_swap_entries(
     db: &sqlx::PgPool,
-    org_id: Uuid,
+    org_ids: &[Uuid],
 ) -> Result<Vec<CustomDomainSwapEntry>, sqlx::Error> {
     sqlx::query_as(
         "SELECT a.name AS app_name, s.outgoing_domain
            FROM custom_domain_swaps AS s
            JOIN apps AS a ON a.id = s.app_id
-          WHERE a.org_id = $1
+          WHERE a.org_id = ANY($1)
           ORDER BY a.name, s.outgoing_domain",
     )
-    .bind(org_id)
+    .bind(org_ids)
     .fetch_all(db)
     .await
 }
@@ -374,7 +381,9 @@ mod tests {
 
         // org 0 holds alpha-app with two markers: ordered by app name then
         // outgoing domain — the stable sequence both hash producers render.
-        let listed = custom_domain_swap_entries(&pool, orgs[0]).await.unwrap();
+        let listed = custom_domain_swap_entries(&pool, std::slice::from_ref(&orgs[0]))
+            .await
+            .unwrap();
         assert_eq!(
             listed
                 .iter()
@@ -387,7 +396,9 @@ mod tests {
         );
 
         // org 1 holds beta-app with one marker: org-scoped, never leaked.
-        let listed_one = custom_domain_swap_entries(&pool, orgs[1]).await.unwrap();
+        let listed_one = custom_domain_swap_entries(&pool, std::slice::from_ref(&orgs[1]))
+            .await
+            .unwrap();
         assert_eq!(
             listed_one
                 .iter()
@@ -399,10 +410,43 @@ mod tests {
         // an org with no swaps lists empty (the DTO stays skip-if-empty).
         let empty_org = uuid::Uuid::new_v4();
         assert!(
-            custom_domain_swap_entries(&pool, empty_org)
+            custom_domain_swap_entries(&pool, std::slice::from_ref(&empty_org))
                 .await
                 .unwrap()
                 .is_empty()
+        );
+
+        // cap#517 round 2 (bug B fix), units (xiv)/(xv): an org SET (the
+        // internal route's widened caller) lists the UNION of every org's
+        // markers, still stably ordered; a one-element set (the direct
+        // route's `auth.org_id`) keeps the exact org-scoped behavior of
+        // round 1.
+        let union = custom_domain_swap_entries(&pool, &[orgs[0], orgs[1]])
+            .await
+            .unwrap();
+        assert_eq!(
+            union
+                .iter()
+                .map(|entry| (entry.app_name.as_str(), entry.outgoing_domain.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("alpha-app", "old-a.example.test"),
+                ("alpha-app", "old-b.example.test"),
+                ("beta-app", "old-b.example.test"),
+            ],
+            "(xiv) the org set is the union, stably ordered"
+        );
+        let direct = custom_domain_swap_entries(&pool, &[orgs[0]]).await.unwrap();
+        assert_eq!(
+            direct
+                .iter()
+                .map(|entry| (entry.app_name.as_str(), entry.outgoing_domain.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("alpha-app", "old-a.example.test"),
+                ("alpha-app", "old-b.example.test"),
+            ],
+            "(xv) a one-element set (the direct route) is org-scoped exactly as round 1"
         );
     }
 

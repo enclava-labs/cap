@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::acme::IssuanceFailure;
+use crate::deploy::DeployError;
 use crate::state::AppState;
 use crate::workload_tls_timing::{Phase, RequestTiming};
+use uuid::Uuid;
 
 #[derive(Debug, Deserialize)]
 pub struct CertificateRequest {
@@ -25,6 +27,8 @@ struct CertificateResponse {
 #[derive(Debug, sqlx::FromRow)]
 struct DescriptorRow {
     descriptor_payload: Value,
+    app_id: Uuid,
+    deploy_id: Uuid,
 }
 
 pub async fn dns01_certificate(
@@ -106,7 +110,7 @@ async fn dns01_certificate_inner(
         .measure(
             Phase::ArtifactLookup,
             sqlx::query_as::<_, DescriptorRow>(
-                "SELECT descriptor_payload
+                "SELECT descriptor_payload, app_id, deploy_id
          FROM workload_artifacts
          WHERE descriptor_core_hash = $1",
             )
@@ -136,7 +140,44 @@ async fn dns01_certificate_inner(
         )
             .into_response();
     }
-    if let Err(err) = validate_requested_hostnames(&row.descriptor_payload, &body.hostnames) {
+    // cap#517 round 2 (GAP A fix, plan A-D1): the allowlist grows by the
+    // ATTESTED deployment's retiring hosts. The claims bind the descriptor
+    // core hash -> this workload_artifacts row -> this app and deployment,
+    // and the attested init data's tls_certificate_hostnames (rendered at
+    // deploy from the same marker join) is exactly what the CSR requests.
+    // The pin (spec_snapshot->'retiring_hosts', R3) is preferred; the live
+    // markers are the fallback only when the key is ABSENT (a deployment
+    // admitted before the pin existed, or a deleted deployment row). A
+    // hostile TEE can only obtain a retiring host its OWN app's marker or
+    // its OWN deployment's pin names — everything else in the broker is
+    // byte-identical (A-D4).
+    let retiring_hosts =
+        match deployment_retiring_hosts_for_broker(&state.db, row.app_id, row.deploy_id).await {
+            Ok(hosts) => hosts,
+            Err(err) => {
+                return match err {
+                    BrokerRetiringHostsError::Lookup(db_error) => {
+                        let (status, body) =
+                            crate::routes::workload::workload_artifacts_query_failed(&db_error);
+                        (status, body).into_response()
+                    }
+                    BrokerRetiringHostsError::Invalid(reason) => {
+                        tracing::error!(
+                            %reason,
+                            "retiring-hosts lookup for the tls broker failed closed"
+                        );
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"error": "retiring_hosts_lookup_failed"})),
+                        )
+                            .into_response()
+                    }
+                };
+            }
+        };
+    if let Err(err) =
+        validate_requested_hostnames(&row.descriptor_payload, &retiring_hosts, &body.hostnames)
+    {
         return (StatusCode::FORBIDDEN, Json(json!({"error": err}))).into_response();
     }
     let csr_der = match base64::engine::general_purpose::STANDARD.decode(&body.csr_der_base64) {
@@ -266,13 +307,25 @@ fn descriptor_init_hash_matches(descriptor: &Value, attested_init_data_hash: &[u
         == Some(attested_init_data_hash)
 }
 
-fn validate_requested_hostnames(descriptor: &Value, requested: &[String]) -> Result<(), String> {
+fn validate_requested_hostnames(
+    descriptor: &Value,
+    retiring_hosts: &[String],
+    requested: &[String],
+) -> Result<(), String> {
     if requested.is_empty() {
         return Err("hostnames_empty".into());
     }
-    let allowed = allowed_certificate_hostnames(descriptor);
+    let mut allowed = allowed_certificate_hostnames(descriptor);
     if allowed.is_empty() {
         return Err("descriptor_has_no_certificate_hostnames".into());
+    }
+    // cap#517 round 2 (GAP A fix): the ATTESTED deployment's retiring
+    // hosts join the allowlist (deduped, so a host already covered by the
+    // descriptor is unchanged).
+    for hostname in retiring_hosts {
+        if !hostname.is_empty() && !allowed.iter().any(|existing| existing == hostname) {
+            allowed.push(hostname.to_string());
+        }
     }
     for hostname in requested {
         if !allowed.iter().any(|allowed| allowed == hostname) {
@@ -280,6 +333,41 @@ fn validate_requested_hostnames(descriptor: &Value, requested: &[String]) -> Res
         }
     }
     Ok(())
+}
+
+/// The retiring hosts the TLS broker admits for an ATTESTED deployment
+/// (cap#517 round 2, GAP A fix / plan A-D1): PREFERS the deployment's
+/// pinned list (`spec_snapshot->'retiring_hosts'`, R3) and only when that
+/// key is ABSENT falls back to the live markers — the same ordered,
+/// `validate_fqdn`-checked query `retiring_hosts_for_app` runs. A PRESENT
+/// pin governs, `[]` included: a deployment pinned before the window
+/// opened never admits a retiring host (the pin is what the TEE's attested
+/// init data actually carries, the authoritative statement of what hosts
+/// THIS deployment legitimately serves).
+async fn deployment_retiring_hosts_for_broker(
+    db: &sqlx::PgPool,
+    app_id: Uuid,
+    deploy_id: Uuid,
+) -> Result<Vec<String>, BrokerRetiringHostsError> {
+    match crate::deploy::pinned_retiring_hosts(db, deploy_id).await {
+        Ok(Some(hosts)) => Ok(hosts),
+        Ok(None) => crate::deploy::retiring_hosts_for_app(db, app_id)
+            .await
+            .map_err(|error| match error {
+                DeployError::Validation(reason) => BrokerRetiringHostsError::Invalid(reason),
+                DeployError::Db(db_error) => BrokerRetiringHostsError::Lookup(db_error),
+                other => BrokerRetiringHostsError::Invalid(other.to_string()),
+            }),
+        Err(DeployError::Validation(reason)) => Err(BrokerRetiringHostsError::Invalid(reason)),
+        Err(DeployError::Db(db_error)) => Err(BrokerRetiringHostsError::Lookup(db_error)),
+        Err(other) => Err(BrokerRetiringHostsError::Invalid(other.to_string())),
+    }
+}
+
+#[derive(Debug)]
+enum BrokerRetiringHostsError {
+    Lookup(sqlx::Error),
+    Invalid(String),
 }
 
 fn allowed_certificate_hostnames(descriptor: &Value) -> Vec<String> {
@@ -326,11 +414,241 @@ mod tests {
             "custom_domains": ["custom.example.test"]
         });
 
-        assert!(validate_requested_hostnames(&descriptor, &["app.enclava.dev".into()]).is_ok());
-        assert!(validate_requested_hostnames(&descriptor, &["custom.example.test".into()]).is_ok());
+        assert!(
+            validate_requested_hostnames(&descriptor, &[], &["app.enclava.dev".into()]).is_ok()
+        );
+        assert!(
+            validate_requested_hostnames(&descriptor, &[], &["custom.example.test".into()]).is_ok()
+        );
         assert_eq!(
-            validate_requested_hostnames(&descriptor, &["other.example.test".into()]).unwrap_err(),
+            validate_requested_hostnames(&descriptor, &[], &["other.example.test".to_string()])
+                .unwrap_err(),
             "hostname_not_attested"
+        );
+    }
+
+    /// cap#517 round 2 (GAP A fix, plan A-D1), units (iii) and (vi): the
+    /// union allowlist — descriptor hosts PLUS the attested deployment's
+    /// retiring hosts — admits the full re-order set (the pure coverage
+    /// miss: platform + incoming + outgoing) while a host in NEITHER the
+    /// descriptor NOR the pin NOR the marker is still hostname_not_attested
+    /// (the security oracle, s1's target).
+    #[test]
+    fn broker_allowlist_admits_retiring_hosts_and_refuses_everything_else() {
+        let descriptor = json!({
+            "app_domain": "app.enclava.dev",
+            "tee_domain": "app.tee.enclava.dev",
+            "custom_domains": ["custom.example.test"]
+        });
+        let retiring = ["old-custom.example.test".to_string()];
+
+        // (vi) the full re-order set: platform + incoming + outgoing, with
+        // the outgoing admitted through the retiring list.
+        assert!(
+            validate_requested_hostnames(
+                &descriptor,
+                &retiring,
+                &[
+                    "app.enclava.dev".to_string(),
+                    "custom.example.test".to_string(),
+                    "old-custom.example.test".to_string(),
+                ]
+            )
+            .is_ok()
+        );
+        // A retiring host that the descriptor already covers is a dedupe,
+        // not a change.
+        assert!(
+            validate_requested_hostnames(
+                &descriptor,
+                &["app.enclava.dev".to_string()],
+                &["app.enclava.dev".to_string()]
+            )
+            .is_ok()
+        );
+        // (iii) a host in neither the descriptor nor the pin nor the
+        // marker is still refused — the whole-CSR rejection for genuinely
+        // unattested hosts stands.
+        assert_eq!(
+            validate_requested_hostnames(
+                &descriptor,
+                &retiring,
+                &[
+                    "app.enclava.dev".to_string(),
+                    "evil.example.test".to_string(),
+                ]
+            )
+            .unwrap_err(),
+            "hostname_not_attested"
+        );
+    }
+
+    /// cap#517 round 2 (GAP A fix), units (i)(ii)(iv)(v): the broker's
+    /// retiring-host resolution — the pin is PREFERRED (a mid-flight
+    /// settlement that retired the marker cannot break the CSR, iv), the
+    /// live markers are the fallback only when the key is ABSENT (ii: a
+    /// deployment admitted before the pin existed, or a deleted deployment
+    /// row), and a PRESENT pin of `[]` governs — a deployment pinned
+    /// before the window opened never admits a retiring host even with the
+    /// marker live (v, the GAP C bug in its broker order).
+    #[tokio::test]
+    async fn broker_retiring_hosts_prefer_the_pin_and_fall_back_only_when_absent() {
+        let pool = crate::test_support::database_test_pool().await;
+        let org_id = uuid::Uuid::new_v4();
+        let suffix = org_id.simple().to_string();
+        sqlx::query("INSERT INTO organizations (id, name, cust_slug) VALUES ($1, $2, $3)")
+            .bind(org_id)
+            .bind(format!("broker-retiring-{org_id}"))
+            .bind(&suffix[..8])
+            .execute(&pool)
+            .await
+            .unwrap();
+        let app_id = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO apps (
+                 id, org_id, name, namespace, instance_id, tenant_id,
+                 service_account, bootstrap_owner_pubkey_hash,
+                 tenant_instance_identity_hash, unlock_mode, domain, tee_domain,
+                 status, egress_allowlist, egress_mode, created_at, updated_at
+             ) VALUES (
+                 $1, $2, $3, $4, $5, $6, $7, $8, $9, 'password',
+                 $10, $11, 'running', '[]'::jsonb, 'restricted',
+                 clock_timestamp(), clock_timestamp()
+             )",
+        )
+        .bind(app_id)
+        .bind(org_id)
+        .bind(format!("broker-retiring-{org_id}"))
+        .bind(format!("ns-{suffix}"))
+        .bind(&suffix[..8])
+        .bind(format!("broker-retiring-{suffix}"))
+        .bind("cap-broker-retiring-sa")
+        .bind("11".repeat(32))
+        .bind("22".repeat(32))
+        .bind(format!("ns-{}.example.test", &suffix[..12]))
+        .bind(format!("ns-{suffix}.tee.example.test"))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let deployment_id = uuid::Uuid::new_v4();
+        let insert_deployment = |snapshot: String| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO deployments
+                             (id, org_id, app_id, trigger, status, spec_snapshot)
+                         VALUES ($1, $2, $3, 'api', 'healthy', $4::jsonb)",
+                )
+                .bind(deployment_id)
+                .bind(org_id)
+                .bind(app_id)
+                .bind(snapshot)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+
+        // (ii) key ABSENT (the pre-pin shape '{}') -> the LIVE marker.
+        insert_deployment("{}".to_string()).await;
+        sqlx::query(
+            "INSERT INTO custom_domain_swaps (app_id, outgoing_domain) VALUES ($1::uuid, $2)",
+        )
+        .bind(app_id)
+        .bind("live-marker.example.test")
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            deployment_retiring_hosts_for_broker(&pool, app_id, deployment_id)
+                .await
+                .unwrap(),
+            vec!["live-marker.example.test".to_string()],
+            "(ii) key absent: the live marker is the fallback"
+        );
+
+        // (iv) the pin names the host, the marker RETIRED mid-flight -> the
+        // pin still resolves it.
+        sqlx::query("DELETE FROM custom_domain_swaps WHERE app_id = $1")
+            .bind(app_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE deployments SET spec_snapshot = $1::jsonb WHERE id = $2")
+            .bind(r#"{"retiring_hosts": ["pinned.example.test"]}"#)
+            .bind(deployment_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            deployment_retiring_hosts_for_broker(&pool, app_id, deployment_id)
+                .await
+                .unwrap(),
+            vec!["pinned.example.test".to_string()],
+            "(iv) pin preferred: the retired marker does not break the CSR"
+        );
+
+        // (v) pin PRESENT and [], the marker live -> the pin governs: the
+        // retiring host is NOT admitted.
+        sqlx::query(
+            "INSERT INTO custom_domain_swaps (app_id, outgoing_domain) VALUES ($1::uuid, $2)",
+        )
+        .bind(app_id)
+        .bind("live-marker.example.test")
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE deployments SET spec_snapshot = $1::jsonb WHERE id = $2")
+            .bind(r#"{"retiring_hosts": []}"#)
+            .bind(deployment_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            deployment_retiring_hosts_for_broker(&pool, app_id, deployment_id)
+                .await
+                .unwrap(),
+            Vec::<String>::new(),
+            "(v) a present [] pin never falls back to the live marker"
+        );
+
+        // (ii, the other order) the deployment row GONE -> key absent -> the
+        // live marker is the fallback again.
+        sqlx::query("DELETE FROM deployments WHERE id = $1")
+            .bind(deployment_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            deployment_retiring_hosts_for_broker(&pool, app_id, deployment_id)
+                .await
+                .unwrap(),
+            vec!["live-marker.example.test".to_string()],
+            "(ii) a deleted deployment row reads as key absent"
+        );
+
+        // A corrupt marker (not a valid FQDN) fails closed, never reaching
+        // an allowlist.
+        sqlx::query("DELETE FROM custom_domain_swaps WHERE app_id = $1")
+            .bind(app_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO custom_domain_swaps (app_id, outgoing_domain) VALUES ($1::uuid, $2)",
+        )
+        .bind(app_id)
+        .bind("not a fqdn")
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                deployment_retiring_hosts_for_broker(&pool, app_id, deployment_id).await,
+                Err(BrokerRetiringHostsError::Invalid(_))
+            ),
+            "a corrupt marker fails closed instead of reaching the allowlist"
         );
     }
 

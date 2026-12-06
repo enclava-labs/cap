@@ -1115,6 +1115,16 @@ async fn commit_unlock_mode_transition(
     // Repeat the signed cc-init render from the exact locked rows that will be
     // stored in the durable job. This is the final validation before any
     // unlock transition row becomes commit-visible.
+    //
+    // cap#517 round 2 (GAP C fix, plan C-D1, R3.1): the transition
+    // admission's retiring list, read ONCE — the signed render below
+    // consumes the SAME Vec and the spec_snapshot pins it in the same
+    // INSERT, so the digest chain (validation and apply re-render the PIN,
+    // R3.2) cannot drift when a marker settles between sign and apply.
+    // ALWAYS written, `[]` when the live list is empty (R3.4).
+    let transition_retiring_hosts = crate::deploy::retiring_hosts_for_app(pool, updated_app.id)
+        .await
+        .map_err(|_| unlock_transition_conflict("stored workload runtime is invalid"))?;
     if let (Some(artifacts), Some(signed_policy_artifact)) =
         (request.signing_artifacts, request.signed_policy_artifact)
     {
@@ -1132,9 +1142,7 @@ async fn commit_unlock_mode_transition(
             request.api_url,
             &containers,
             &resources,
-            crate::deploy::retiring_hosts_for_app(pool, updated_app.id)
-                .await
-                .map_err(|_| unlock_transition_conflict("stored workload runtime is invalid"))?,
+            transition_retiring_hosts.clone(),
         )
         .map_err(|_| unlock_transition_conflict("stored workload runtime is invalid"))?;
         crate::deploy::set_primary_descriptor_runtime(&mut app_spec, &artifacts.descriptor);
@@ -1189,6 +1197,7 @@ async fn commit_unlock_mode_transition(
             .map(|artifacts| hex::encode(artifacts.descriptor_core_hash)),
         "log_encryption": request.log_encryption,
         "setup_state": crate::deployment_jobs::DEPLOYMENT_SETUP_ACCEPTED,
+        "retiring_hosts": &transition_retiring_hosts,
     });
 
     if let Some(client) = request.kube_client {
@@ -3890,6 +3899,108 @@ mod tests {
             sev_roots.len(),
             pinned.len(),
             "pin set and sev builtin root set have drifted"
+        );
+    }
+
+    /// cap#517 round 2 (GAP C fix, R3.1), unit (xvii): the unlock
+    /// transition admission's INSERT carries the `retiring_hosts` pin —
+    /// the exact list this admission's render consumed — so the digest
+    /// chain (validation and apply re-render the PIN, R3.2) cannot drift
+    /// across a settlement. Pinned with a live marker: the inserted row's
+    /// pin is the marker list.
+    #[tokio::test]
+    async fn unlock_transition_admission_pins_its_retiring_hosts_list() {
+        let pool = database_test_pool().await;
+        let UnlockTestFixture {
+            app,
+            user_id,
+            source_deployment_id,
+            authority,
+        } = insert_unlock_test_app(&pool).await;
+        let signing_key = SigningKey::from_bytes(&[23; 32]);
+        let quote_hash = "cd".repeat(32);
+        let receipt = signed_transition_receipt_for_app(
+            app.id,
+            "2026-07-17T10:00:00Z",
+            "auto",
+            "password",
+            &quote_hash,
+            &signing_key,
+        );
+        let verified_receipt = verify_transition_receipt(
+            &receipt,
+            &app,
+            RequestedUnlockMode::Auto,
+            RequestedUnlockMode::Password,
+        )
+        .expect("verify test transition receipt");
+        let attestation = transition_attestation_for_domain(
+            app.tee_domain.as_deref().expect("test TEE domain"),
+            &signing_key,
+            &quote_hash,
+        );
+        let receipt_json = serde_json::to_value(&receipt).expect("serialize receipt");
+        let deploy_id = Uuid::new_v4();
+        let image_digest =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        // A live swap marker on this app: the admission's render consumes
+        // it, and the pin must carry it.
+        sqlx::query(
+            "INSERT INTO custom_domain_swaps (app_id, outgoing_domain) VALUES ($1::uuid, $2)",
+        )
+        .bind(app.id)
+        .bind("unlock-old.example.test")
+        .execute(&pool)
+        .await
+        .expect("insert unlock transition marker");
+
+        let _committed = commit_unlock_mode_transition(
+            &pool,
+            UnlockModeCommitRequest {
+                org_id: app.org_id,
+                user_id,
+                app_name: &app.name,
+                observed_authority: &authority,
+                source_deployment_id,
+                verified_chip_id: [0x11; 64],
+                requested: RequestedUnlockMode::Password,
+                receipt: &receipt,
+                transition_attestation: &attestation,
+                verified_receipt: &verified_receipt,
+                receipt_json: &receipt_json,
+                deploy_id,
+                image_digest: Some(image_digest),
+                signed_workload_command: None,
+                signed_container_port: None,
+                signed_storage_paths: None,
+                signing_artifacts: None,
+                signed_policy_artifact: None,
+                descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                log_encryption: None,
+                api_signing_pubkey: "unused-without-signing-artifacts",
+                api_url: "https://api.example.test",
+                attestation_config: None,
+                signing_service_pubkey_hex: None,
+                signed_required: false,
+                fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+                kube_client: None,
+            },
+        )
+        .await
+        .expect("commit the unlock transition");
+
+        let pinned: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT spec_snapshot->'retiring_hosts' FROM deployments WHERE id = $1",
+        )
+        .bind(deploy_id)
+        .fetch_one(&pool)
+        .await
+        .expect("load the committed deployment pin");
+        assert_eq!(
+            pinned,
+            Some(serde_json::json!(["unlock-old.example.test"])),
+            "(xvii) the unlock transition INSERT carries the retiring_hosts pin"
         );
     }
 

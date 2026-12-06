@@ -35,6 +35,20 @@ fn test_attestation_config() -> AttestationConfig {
         }
 }
 
+/// cap#517 round 2: a Dns01Broker attestation config — the signed TOML
+/// only carries `tls_certificate_hostnames` (the list the retiring hosts
+/// ride) when the broker URL is set, so the digest-stability tests must
+/// render under the broker mode a real signed deployment uses.
+fn broker_mode_attestation_config() -> AttestationConfig {
+    let mut config = test_attestation_config();
+    config.caddy_tls_mode = enclava_engine::types::CaddyTlsMode::Dns01Broker;
+    config.tls_certificate_broker_url = Some(
+        "http://cap-api.cap-test01.svc.cluster.local/api/v1/workload/tls/dns01-certificate"
+            .to_string(),
+    );
+    config
+}
+
 fn queued_apply_app() -> App {
     let now = chrono::Utc::now();
     App {
@@ -11296,5 +11310,372 @@ async fn retiring_hosts_join_is_ordered_and_fails_closed_on_corruption() {
     assert!(
         matches!(refused, Err(crate::deploy::DeployError::Validation(_))),
         "a corrupted marker must fail closed as a validation error: {refused:?}"
+    );
+}
+
+/// Seed an org, an app, and a deployment row pinned with `retiring_hosts`
+/// (cap#517 round 2, R3.1's write shape) and return the ids.
+async fn seed_pinned_deployment(
+    pool: &sqlx::PgPool,
+    pin: &str,
+) -> (uuid::Uuid, uuid::Uuid, uuid::Uuid) {
+    let org_id = uuid::Uuid::new_v4();
+    let suffix = org_id.simple().to_string();
+    sqlx::query("INSERT INTO organizations (id, name, cust_slug) VALUES ($1, $2, $3)")
+        .bind(org_id)
+        .bind(format!("pin-digest-{org_id}"))
+        .bind(&suffix[..8])
+        .execute(pool)
+        .await
+        .unwrap();
+    let app_id = uuid::Uuid::new_v4();
+    let app_suffix = app_id.simple().to_string();
+    sqlx::query(
+        "INSERT INTO apps (
+             id, org_id, name, namespace, instance_id, tenant_id,
+             service_account, bootstrap_owner_pubkey_hash,
+             tenant_instance_identity_hash, unlock_mode, domain, tee_domain,
+             status, egress_allowlist, egress_mode, created_at, updated_at
+         ) VALUES (
+             $1, $2, $3, $4, $5, $6, $7, $8, $9, 'password',
+             $10, $11, 'running', '[]'::jsonb, 'restricted',
+             clock_timestamp(), clock_timestamp()
+         )",
+    )
+    .bind(app_id)
+    .bind(org_id)
+    .bind(format!("pin-digest-{}", &app_suffix[..12]))
+    .bind(format!("ns-{}", &app_suffix[..12]))
+    .bind(&app_suffix[..8])
+    .bind(format!("pin-digest-{app_suffix}"))
+    .bind("cap-pin-digest-sa")
+    .bind("11".repeat(32))
+    .bind("22".repeat(32))
+    .bind(format!("ns-{}.example.test", &app_suffix[..12]))
+    .bind(format!("ns-{}.tee.example.test", &app_suffix[..12]))
+    .execute(pool)
+    .await
+    .unwrap();
+    let deployment_id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO deployments
+                 (id, org_id, app_id, trigger, status, spec_snapshot)
+             VALUES ($1, $2, $3, 'api', 'healthy', $4::jsonb)",
+    )
+    .bind(deployment_id)
+    .bind(org_id)
+    .bind(app_id)
+    .bind(format!(
+        r#"{{"setup_state": "{}", "retiring_hosts": {pin}}}"#,
+        crate::deployment_jobs::DEPLOYMENT_SETUP_DNS_PENDING
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+    (org_id, app_id, deployment_id)
+}
+
+/// cap#517 round 2 (GAP C fix, plan C-D1), unit (vii) + (x): a deploy
+/// SIGNED during the window (the admission render consumed the marker)
+/// re-renders the PINNED list at validation and at apply after the marker
+/// settled — the cc_init_data digest MATCHES (today the live re-read
+/// mismatches and rejects an ACCEPTED deploy), and the Caddyfile half
+/// renders from the SAME pin (R4: one list feeds both halves), so the
+/// outgoing host keeps being served through that deploy's own apply.
+#[tokio::test]
+async fn the_pinned_retiring_list_keeps_the_signed_digest_stable_across_settlement() {
+    let pool = crate::test_support::database_test_pool().await;
+    let (_org_id, app_id, deployment_id) =
+        seed_pinned_deployment(&pool, r#"["old-custom.example.test"]"#).await;
+    // The marker the admission's render consumed.
+    sqlx::query("INSERT INTO custom_domain_swaps (app_id, outgoing_domain) VALUES ($1::uuid, $2)")
+        .bind(app_id)
+        .bind("old-custom.example.test")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let app = queued_apply_app();
+    let snapshot = queued_apply_snapshot('a');
+    let render = |retiring_hosts: Vec<String>| {
+        build_confidential_app_from_rows(
+            &app,
+            deployment_id,
+            &broker_mode_attestation_config(),
+            "api-signing-key",
+            "https://api.enclava.dev",
+            &snapshot.containers,
+            &snapshot.resources,
+            retiring_hosts,
+        )
+        .expect("render")
+    };
+
+    // The admission: the render consumed the live marker.
+    let admission = render(vec!["old-custom.example.test".to_string()]);
+    let (_, admitted_hash) =
+        enclava_engine::manifest::cc_init_data::compute_cc_init_data(&admission);
+
+    // Settlement: the marker retires; the PIN stays.
+    sqlx::query("DELETE FROM custom_domain_swaps WHERE app_id = $1")
+        .bind(app_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // The R3.2 reader (the shared resolution the validator and the
+    // applier call): the pin is PREFERRED, and the re-render runs over it.
+    let pinned = crate::deploy::retiring_hosts_for_deployment(&pool, app_id, deployment_id)
+        .await
+        .expect("retiring hosts for deployment");
+    assert_eq!(pinned, vec!["old-custom.example.test".to_string()]);
+    let validated = render(pinned);
+    let (_, validated_hash) =
+        enclava_engine::manifest::cc_init_data::compute_cc_init_data(&validated);
+    assert_eq!(
+        admitted_hash, validated_hash,
+        "(vii) the pinned re-render MATCHES the signed digest after settlement"
+    );
+
+    // (x) the Caddyfile half renders from the SAME pin: the deploy signed
+    // during the window still serves the outgoing host through its own
+    // apply (the window extends to its next redeploy, the D4 lazy drop).
+    let caddyfile = enclava_engine::manifest::ingress::render_caddyfile(&validated)
+        .expect("pinned caddyfile render");
+    assert!(
+        caddyfile.contains("old-custom.example.test"),
+        "(x) the applier's Caddyfile keeps the outgoing site block from the pin"
+    );
+
+    // The round-1 behavior (the GAP C bug, s2's target): the LIVE re-read
+    // after settlement renders marker-less and MISMATCHES the digest.
+    let live = crate::deploy::retiring_hosts_for_app(&pool, app_id)
+        .await
+        .expect("live read");
+    assert!(live.is_empty(), "the marker settled");
+    let mismatched = render(live);
+    let (_, mismatched_hash) =
+        enclava_engine::manifest::cc_init_data::compute_cc_init_data(&mismatched);
+    assert_ne!(
+        admitted_hash, mismatched_hash,
+        "the live re-render is exactly the mismatch that rejected accepted deploys"
+    );
+}
+
+/// cap#517 round 2 (GAP C fix), unit (viii): a deployment admitted with NO
+/// markers pins `[]` — after the marker LANDS, the validation renders the
+/// EMPTY pin and the digest still MATCHES (the GAP C bug in its other
+/// order: today the job-time live read picks the new marker up and
+/// rejects a deploy signed against the marker-less render). A present
+/// `[]` pin never falls back (s6's target).
+#[tokio::test]
+async fn an_empty_pin_renders_the_empty_list_even_after_the_marker_lands() {
+    let pool = crate::test_support::database_test_pool().await;
+    let (_org_id, app_id, deployment_id) = seed_pinned_deployment(&pool, r#"[]"#).await;
+
+    let app = queued_apply_app();
+    let snapshot = queued_apply_snapshot('b');
+    let render = |retiring_hosts: Vec<String>| {
+        build_confidential_app_from_rows(
+            &app,
+            deployment_id,
+            &broker_mode_attestation_config(),
+            "api-signing-key",
+            "https://api.enclava.dev",
+            &snapshot.containers,
+            &snapshot.resources,
+            retiring_hosts,
+        )
+        .expect("render")
+    };
+
+    // The admission: no markers, the render consumed the empty list.
+    let admission = render(Vec::new());
+    let (_, admitted_hash) =
+        enclava_engine::manifest::cc_init_data::compute_cc_init_data(&admission);
+
+    // The window opens for a LATER swap on the same app.
+    sqlx::query("INSERT INTO custom_domain_swaps (app_id, outgoing_domain) VALUES ($1::uuid, $2)")
+        .bind(app_id)
+        .bind("newly-retiring.example.test")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // The R3.2 reader (the shared resolution): a PRESENT `[]` pin renders
+    // the EMPTY list.
+    let pinned = crate::deploy::retiring_hosts_for_deployment(&pool, app_id, deployment_id)
+        .await
+        .expect("retiring hosts for deployment");
+    assert!(pinned.is_empty(), "the empty pin governs, no fallback");
+    let validated = render(pinned);
+    let (_, validated_hash) =
+        enclava_engine::manifest::cc_init_data::compute_cc_init_data(&validated);
+    assert_eq!(
+        admitted_hash, validated_hash,
+        "(viii) the empty pin renders the empty list and the digest MATCHES"
+    );
+
+    // The round-1 behavior: the LIVE read picks the new marker up and
+    // MISMATCHES the digest (today's bug in its other order).
+    let live = crate::deploy::retiring_hosts_for_app(&pool, app_id)
+        .await
+        .expect("live read");
+    assert_eq!(live, vec!["newly-retiring.example.test".to_string()]);
+    let mismatched = render(live);
+    let (_, mismatched_hash) =
+        enclava_engine::manifest::cc_init_data::compute_cc_init_data(&mismatched);
+    assert_ne!(
+        admitted_hash, mismatched_hash,
+        "the live re-render picks the landed marker up and mismatches"
+    );
+}
+
+/// cap#517 round 2, unit (xvi): the render is app-keyed — another org's
+/// marker for a DIFFERENT app never renders into this app's render (the
+/// reader is keyed by app id, not by name).
+#[tokio::test]
+async fn another_orgs_marker_for_a_different_app_never_enters_this_apps_render() {
+    let pool = crate::test_support::database_test_pool().await;
+    let (_, this_app, _) = seed_pinned_deployment(&pool, r#"[]"#).await;
+    let (_, other_app, _) = seed_pinned_deployment(&pool, r#"[]"#).await;
+    assert_ne!(this_app, other_app, "two distinct apps");
+    sqlx::query("INSERT INTO custom_domain_swaps (app_id, outgoing_domain) VALUES ($1::uuid, $2)")
+        .bind(other_app)
+        .bind("foreign.example.test")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let listing = crate::deploy::retiring_hosts_for_app(&pool, this_app)
+        .await
+        .expect("this app's reader");
+    assert!(
+        listing.is_empty(),
+        "the app-id-keyed reader never lists another app's marker: {listing:?}"
+    );
+}
+
+/// cap#517 round 2, tom-h's disclosed residual (proof (xvi) addition):
+/// the signer joins the context's `custom_domain_swaps` by app NAME, so
+/// with the org-set widening a SAME-NAMED app under another org of the
+/// same user (with a live marker) enters the signer's render while the
+/// admission renders app-id-keyed — the result is the existing
+/// hash-mismatch refusal at admission (fail-closed, the route's
+/// documented safety net), never a wrong deploy. Pinned here, not
+/// designed around: the two renders DIVERGE and the admission's hash
+/// check refuses.
+#[tokio::test]
+async fn same_named_app_marker_from_the_widened_org_set_diverges_and_refuses_at_admission() {
+    let pool = crate::test_support::database_test_pool().await;
+    let (org_a, _, _) = seed_pinned_deployment(&pool, r#"[]"#).await;
+    let (org_b, _, _) = seed_pinned_deployment(&pool, r#"[]"#).await;
+    // Two SAME-NAMED apps under the two orgs of one multi-org user: the
+    // signer's context (the org-set listing) carries org B's marker for
+    // the shared name; the admission's app-id-keyed reader does not.
+    let shared_name = "shared-name";
+    for org in [org_a, org_b] {
+        let app_id = uuid::Uuid::new_v4();
+        let suffix = app_id.simple().to_string();
+        sqlx::query(
+            "INSERT INTO apps (
+                 id, org_id, name, namespace, instance_id, tenant_id,
+                 service_account, bootstrap_owner_pubkey_hash,
+                 tenant_instance_identity_hash, unlock_mode, domain, tee_domain,
+                 status, egress_allowlist, egress_mode, created_at, updated_at
+             ) VALUES (
+                 $1, $2, $3, $4, $5, $6, $7, $8, $9, 'password',
+                 $10, $11, 'running', '[]'::jsonb, 'restricted',
+                 clock_timestamp(), clock_timestamp()
+             )",
+        )
+        .bind(app_id)
+        .bind(org)
+        .bind(shared_name)
+        .bind(format!("ns-{suffix}"))
+        .bind(&suffix[..8])
+        .bind(format!("shared-{suffix}"))
+        .bind("cap-shared-name-sa")
+        .bind("33".repeat(32))
+        .bind("44".repeat(32))
+        .bind(format!("shared-{suffix}.example.test"))
+        .bind(format!("shared-{suffix}.tee.example.test"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    // Org B's same-named app carries the live marker.
+    let org_b_app: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM apps WHERE org_id = $1 AND name = $2")
+            .bind(org_b)
+            .bind(shared_name)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO custom_domain_swaps (app_id, outgoing_domain) VALUES ($1::uuid, $2)")
+        .bind(org_b_app)
+        .bind("org-b-outgoing.example.test")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // The signer's view: the org-set listing (the widened join, R2) — the
+    // SAME-NAMED app's marker is visible under the shared name.
+    let signer_view = crate::routes::platform::custom_domain_swap_entries(&pool, &[org_a, org_b])
+        .await
+        .unwrap();
+    assert!(
+        signer_view.iter().any(|entry| entry.app_name == shared_name
+            && entry.outgoing_domain == "org-b-outgoing.example.test"),
+        "the name-keyed signer view sees the same-named app's marker"
+    );
+
+    // The admission's view: THIS app (org A's, same name) renders
+    // app-id-keyed — no retiring hosts.
+    let org_a_app: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM apps WHERE org_id = $1 AND name = $2")
+            .bind(org_a)
+            .bind(shared_name)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let admission_view = crate::deploy::retiring_hosts_for_app(&pool, org_a_app)
+        .await
+        .unwrap();
+    assert!(admission_view.is_empty(), "the admission is app-id-keyed");
+
+    // The two renders DIVERGE, so the admission's
+    // validate_and_pin_cc_init_data_hash check refuses with the
+    // hash-mismatch diagnostic (fail-closed, the safety net).
+    let app = queued_apply_app();
+    let snapshot = queued_apply_snapshot('c');
+    let render = |retiring_hosts: Vec<String>| {
+        build_confidential_app_from_rows(
+            &app,
+            org_a_app,
+            &broker_mode_attestation_config(),
+            "api-signing-key",
+            "https://api.enclava.dev",
+            &snapshot.containers,
+            &snapshot.resources,
+            retiring_hosts,
+        )
+        .expect("render")
+    };
+    let signer_render = render(
+        signer_view
+            .iter()
+            .filter(|entry| entry.app_name == shared_name)
+            .map(|entry| entry.outgoing_domain.clone())
+            .collect(),
+    );
+    let admission_render = render(admission_view);
+    let (_, signer_hash) =
+        enclava_engine::manifest::cc_init_data::compute_cc_init_data(&signer_render);
+    let (_, admission_hash) =
+        enclava_engine::manifest::cc_init_data::compute_cc_init_data(&admission_render);
+    assert_ne!(
+        signer_hash, admission_hash,
+        "the diverging renders are the hash-mismatch refusal at admission"
     );
 }

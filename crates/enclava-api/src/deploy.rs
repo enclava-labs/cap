@@ -6369,6 +6369,70 @@ pub(crate) async fn retiring_hosts_for_app(
     Ok(hosts)
 }
 
+/// The deployment's pinned retiring-host list (cap#517 round 2, GAP C fix,
+/// plan C-D1): the exact `Vec` the admission's render consumed, written
+/// into `deployments.spec_snapshot->'retiring_hosts'` by the same INSERT
+/// (R3.1) so the digest chain cannot drift across a settlement.
+///
+/// `Ok(None)` means the key is ABSENT — a deployment admitted before this
+/// change, a deleted deployment row, or a rollback re-applying an old
+/// deployment — and the caller falls back to the live list exactly as
+/// today (R3.2). `Ok(Some(list))` is the pin; `Some(vec![])` is a REAL pin
+/// of the empty list (a deployment admitted before the window opened must
+/// validate against the empty list even after the marker lands, R3.4) and
+/// must never fall back. A pin that is not a JSON array of strings is
+/// corruption and fails closed.
+pub(crate) async fn pinned_retiring_hosts(
+    pool: &PgPool,
+    deployment_id: Uuid,
+) -> Result<Option<Vec<String>>, DeployError> {
+    // Read the whole (NOT NULL) snapshot and take the key in serde: the
+    // row's `spec_snapshot->'retiring_hosts'` is SQL NULL when the key is
+    // absent, and a row missing entirely also reads as absent.
+    let snapshot: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT spec_snapshot FROM deployments WHERE id = $1")
+            .bind(deployment_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(value) = snapshot.and_then(|snapshot| snapshot.get("retiring_hosts").cloned()) else {
+        return Ok(None);
+    };
+    let Some(items) = value.as_array() else {
+        return Err(DeployError::Validation(format!(
+            "deployments.spec_snapshot.retiring_hosts for deployment {deployment_id} is not a JSON array"
+        )));
+    };
+    let mut hosts = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(host) = item.as_str() else {
+            return Err(DeployError::Validation(format!(
+                "deployments.spec_snapshot.retiring_hosts for deployment {deployment_id} holds a non-string entry"
+            )));
+        };
+        hosts.push(host.to_string());
+    }
+    Ok(Some(hosts))
+}
+
+/// The retiring-host list an apply-job stage renders from (cap#517 round
+/// 2, R3.2/R4): the deployment's PIN when the key is present (`[]`
+/// included — a deployment admitted before the window opened renders the
+/// EMPTY list, never a fallback), and the LIVE markers only when the key
+/// is ABSENT (a deployment admitted before this change, or a rollback
+/// re-applying one). SHARED by the apply-job validator and the applier so
+/// the TOML half and the ingress half of one job render come from ONE
+/// list and cannot drift.
+pub(crate) async fn retiring_hosts_for_deployment(
+    pool: &PgPool,
+    app_id: Uuid,
+    deployment_id: Uuid,
+) -> Result<Vec<String>, DeployError> {
+    match pinned_retiring_hosts(pool, deployment_id).await? {
+        Some(pinned) => Ok(pinned),
+        None => retiring_hosts_for_app(pool, app_id).await,
+    }
+}
+
 /// Build a ConfidentialApp spec from database state.
 /// This is the bridge between the API's data model and the engine's input type.
 pub async fn build_confidential_app(
@@ -8278,6 +8342,17 @@ pub async fn apply_deployment_manifests(
     } = request;
     let attestation_config = attestation_config.ok_or(DeployError::MissingAttestationConfig)?;
 
+    // cap#517 round 2 (GAP C fix, plan C-D1, R3.2): the applier renders
+    // from the PINNED retiring-host list of the deployment row it is
+    // applying — the exact Vec the admission's render consumed — so a
+    // marker settling between validation and apply cannot publish a
+    // ConfigMap whose outgoing site block dropped while the pinned TOML
+    // keeps the hostname (bytes the customer did not sign). The key ABSENT
+    // (a deployment admitted before this change) falls back to the live
+    // list exactly as today; a PRESENT pin of `[]` renders the EMPTY list
+    // (R3.4). reapply_tenant_ingress and build_confidential_app KEEP the
+    // live read (R3.3: the D4 lazy drop depends on it).
+    let apply_retiring_hosts = retiring_hosts_for_deployment(&pool, app.id, deployment_id).await?;
     let mut app_spec = build_confidential_app_from_rows(
         &app,
         deployment_id,
@@ -8286,7 +8361,7 @@ pub async fn apply_deployment_manifests(
         &api_url,
         &snapshot.containers,
         &snapshot.resources,
-        retiring_hosts_for_app(&pool, app.id).await?,
+        apply_retiring_hosts,
     )?;
     app_spec.workload_artifact_binding = workload_artifact_binding;
     app_spec.log_encryption = log_encryption;

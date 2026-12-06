@@ -369,51 +369,61 @@ pub async fn paas_deployment_context(
     // pre-change (empty) list — the hash-mismatch diagnostic is the
     // safety net, exactly as for an older CLI.
     let custom_domain_swaps = match actor_paas_user_id(&headers) {
-        Ok(paas_user_id) => match paas_org_for_deployment_context(&state.db, &paas_user_id).await {
-            Ok(Some(org_id)) => {
-                match crate::routes::platform::custom_domain_swap_entries(&state.db, org_id).await {
-                    Ok(entries) => entries,
-                    Err(error) => {
-                        tracing::error!(
-                            %paas_user_id,
-                            %error,
-                            "internal deployment-context custom-domain swap listing failed"
-                        );
-                        Vec::new()
+        Ok(paas_user_id) => {
+            match paas_orgs_for_deployment_context(&state.db, &paas_user_id).await {
+                Ok(org_ids) => {
+                    match crate::routes::platform::custom_domain_swap_entries(&state.db, &org_ids)
+                        .await
+                    {
+                        Ok(entries) => entries,
+                        Err(error) => {
+                            tracing::error!(
+                                %paas_user_id,
+                                %error,
+                                "internal deployment-context custom-domain swap listing failed"
+                            );
+                            Vec::new()
+                        }
                     }
                 }
+                Err(error) => {
+                    tracing::error!(
+                        %paas_user_id,
+                        %error,
+                        "internal deployment-context user mapping lookup failed"
+                    );
+                    Vec::new()
+                }
             }
-            Ok(None) => Vec::new(),
-            Err(error) => {
-                tracing::error!(
-                    %paas_user_id,
-                    %error,
-                    "internal deployment-context user mapping lookup failed"
-                );
-                Vec::new()
-            }
-        },
+        }
         Err(_) => Vec::new(),
     };
     Json(deployment_context_response(&state, custom_domain_swaps))
 }
 
-/// The cap organization of the mapped PaaS user, for scoping the internal
-/// deployment-context's swap listing. `Ok(None)` means the user is not
-/// mapped (kept on the pre-change empty list).
-async fn paas_org_for_deployment_context(
+/// The cap organizations the mapped PaaS user holds membership in, for
+/// scoping the internal deployment-context's swap listing (cap#517 round
+/// 2, bug B fix: the org lives on `memberships`, not on `users` — the
+/// round-1 query selected a `users.org_id` column that does not exist and
+/// the Err arm's degrade-to-empty masked it, so the hosted listing was
+/// silently always empty). The org SET: a user may hold several
+/// memberships; the marker rows are app-keyed, so the set only widens the
+/// listing. An empty set means the user is not mapped (or has no
+/// memberships) — kept on the pre-change empty list.
+async fn paas_orgs_for_deployment_context(
     db: &sqlx::PgPool,
     paas_user_id: &str,
-) -> Result<Option<Uuid>, sqlx::Error> {
+) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT u.org_id
-           FROM paas_external_mappings AS m
-           JOIN users AS u ON u.id = m.cap_id
-          WHERE m.resource_type = 'user'
-            AND m.paas_external_id = $1",
+        "SELECT DISTINCT m.org_id
+           FROM paas_external_mappings AS em
+           JOIN memberships AS m ON m.user_id = em.cap_id
+          WHERE em.resource_type = 'user'
+            AND em.paas_external_id = $1
+          ORDER BY m.org_id",
     )
     .bind(paas_user_id)
-    .fetch_optional(db)
+    .fetch_all(db)
     .await
 }
 
