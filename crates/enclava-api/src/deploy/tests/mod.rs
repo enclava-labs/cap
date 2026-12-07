@@ -11202,3 +11202,253 @@ async fn recover_unpublished_workload_spec_refuses_an_unreadable_in_flight_write
         .await
         .expect("delete unreadable publication fixture");
 }
+
+// ---------------------------------------------------------------------------
+// cap#385-1 T4: the BeforeSupersession candidate predicate — one
+// definition shared by `recovery_must_classify`, the pre-transaction
+// candidate set and the in-transaction re-check
+// (`unclassified_entered_deployments`).
+// ---------------------------------------------------------------------------
+
+/// T4 fixture: one org + one running app, returning (org_id, app_id).
+async fn t4_predicate_app(pool: &PgPool) -> (Uuid, Uuid) {
+    let org_id = Uuid::new_v4();
+    let app_id = Uuid::new_v4();
+    let suffix = app_id.simple().to_string();
+    sqlx::query("INSERT INTO organizations (id, name, cust_slug) VALUES ($1, $2, $3)")
+        .bind(org_id)
+        .bind(format!("t4-pred-{suffix}"))
+        .bind(&suffix[..8])
+        .execute(pool)
+        .await
+        .expect("insert t4 organization");
+    sqlx::query(
+        "INSERT INTO apps (
+             id, org_id, name, namespace, instance_id, tenant_id,
+             service_account, bootstrap_owner_pubkey_hash,
+             tenant_instance_identity_hash, domain, tee_domain, status
+         ) VALUES (
+             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+             'running'::app_status_enum
+         )",
+    )
+    .bind(app_id)
+    .bind(org_id)
+    .bind(format!("t4-app-{}", &suffix[..12]))
+    .bind(format!("cap-t4-{}", &suffix[..12]))
+    .bind(format!("instance-{suffix}"))
+    .bind(&suffix[..8])
+    .bind(format!("cap-t4-{}-sa", &suffix[..12]))
+    .bind("11".repeat(32))
+    .bind("22".repeat(32))
+    .bind(format!("t4-{}.enclava.dev", &suffix[..8]))
+    .bind(format!("t4-{}.tee.enclava.dev", &suffix[..8]))
+    .execute(pool)
+    .await
+    .expect("insert t4 app");
+    (org_id, app_id)
+}
+
+/// One deployment row with the exact (status, entered, published) shape the
+/// predicate reads: `entered` sets `apply_committed_at`, `published` sets
+/// `workload_spec_published_at`. Nonterminal rows carry their apply job in
+/// the same transaction (the schema's
+/// require_nonterminal_deployment_apply_job trigger); the job is left
+/// unleased (an unlocked row sits in the unlocked 'pending' state).
+async fn t4_predicate_deployment(
+    pool: &PgPool,
+    org_id: Uuid,
+    app_id: Uuid,
+    status: &'static str,
+    entered: bool,
+    published: bool,
+) -> Uuid {
+    let deployment_id = Uuid::new_v4();
+    let mut tx = pool.begin().await.expect("begin t4 deployment tx");
+    sqlx::query(
+        "INSERT INTO deployments (
+             id, org_id, app_id, trigger, status, spec_snapshot, image_digest,
+             apply_committed_at, workload_spec_published_at
+         ) VALUES (
+             $1, $2, $3, 'api'::trigger_enum, $4::deploy_status_enum, $5,
+             $6,
+             CASE WHEN $7 THEN clock_timestamp() ELSE NULL END,
+             CASE WHEN $8 THEN clock_timestamp() ELSE NULL END
+         )",
+    )
+    .bind(deployment_id)
+    .bind(org_id)
+    .bind(app_id)
+    .bind(status)
+    .bind(serde_json::json!({
+        "image": "ghcr.io/acme/app@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "image_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "setup_state": crate::deployment_jobs::DEPLOYMENT_SETUP_ACCEPTED,
+    }))
+    .bind("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    .bind(entered)
+    .bind(published)
+    .execute(&mut *tx)
+    .await
+    .expect("insert t4 deployment");
+    if status == "applying" || status == "pending" || status == "watching" {
+        sqlx::query(
+            "INSERT INTO deployment_apply_jobs (
+                 deployment_id, org_id, app_id, source_deployment_id,
+                 payload_version, payload, payload_sha256,
+                 cleanup_app_on_setup_failure, signed_required, state,
+                 locked_until, lock_token
+             ) VALUES (
+                 $1, $2, $3, $1, 1, $4::jsonb, $5,
+                 false, false, 'pending', NULL, NULL
+             )",
+        )
+        .bind(deployment_id)
+        .bind(org_id)
+        .bind(app_id)
+        .bind(serde_json::json!({
+            "version": 1,
+            "app_name": "t4-app",
+            "namespace": "cap-t4",
+            "image": "ghcr.io/acme/app@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "setup_state": crate::deployment_jobs::DEPLOYMENT_SETUP_ACCEPTED,
+            "log_encryption": serde_json::Value::Null,
+        }))
+        .bind([7u8; 32])
+        .execute(&mut *tx)
+        .await
+        .expect("insert t4 deployment job");
+    }
+    tx.commit().await.expect("commit t4 deployment tx");
+    deployment_id
+}
+
+#[tokio::test]
+async fn before_supersession_candidates_match_the_predicate_definition() {
+    let (_cleanup, pool) =
+        crate::test_support::isolated_database_test_pool("cap3851_t4_predicate").await;
+    let (org_id, app_id) = t4_predicate_app(&pool).await;
+
+    // A candidate: in-flight + StatefulSet-entered + unstamped.
+    let candidate = t4_predicate_deployment(&pool, org_id, app_id, "applying", true, false).await;
+    // Stamped (the probe classified and stamped it) -> not a candidate.
+    t4_predicate_deployment(&pool, org_id, app_id, "applying", true, true).await;
+    // Terminal status -> not in flight -> not a candidate.
+    t4_predicate_deployment(&pool, org_id, app_id, "failed", true, false).await;
+    // Never entered its StatefulSet step -> not a candidate.
+    t4_predicate_deployment(&pool, org_id, app_id, "applying", false, false).await;
+
+    let got = unclassified_entered_deployments(&pool, app_id)
+        .await
+        .expect("read the candidate set");
+    assert_eq!(got, vec![candidate], "one candidate row");
+
+    // recovery_must_classify reads the same one predicate in
+    // BeforeSupersession mode: refuse exactly when a candidate exists.
+    let rows = load_publication_recovery_rows(&pool, app_id)
+        .await
+        .expect("load the recovery rows");
+    assert!(recovery_must_classify(
+        &rows,
+        PublicationRecoveryMode::BeforeSupersession
+    ));
+    let stamped_only = rows.iter().filter(|r| r.published).count();
+    assert_eq!(stamped_only, 1, "the stamped row is published");
+}
+
+#[tokio::test]
+async fn the_pool_and_a_transaction_connection_return_the_same_candidate_set() {
+    let (_cleanup, pool) =
+        crate::test_support::isolated_database_test_pool("cap3851_t4_tx_pool").await;
+    let (org_id, app_id) = t4_predicate_app(&pool).await;
+    let first = t4_predicate_deployment(&pool, org_id, app_id, "applying", true, false).await;
+    let second = t4_predicate_deployment(&pool, org_id, app_id, "watching", true, false).await;
+    t4_predicate_deployment(&pool, org_id, app_id, "healthy", true, false).await;
+
+    let from_pool = unclassified_entered_deployments(&pool, app_id)
+        .await
+        .expect("pool read");
+    let mut tx = pool.begin().await.expect("begin tx read");
+    let from_tx = unclassified_entered_deployments(&mut *tx, app_id)
+        .await
+        .expect("transaction read");
+    tx.rollback().await.expect("rollback tx read");
+
+    let mut pool_set = from_pool;
+    let mut tx_set = from_tx;
+    pool_set.sort();
+    tx_set.sort();
+    assert_eq!(pool_set, tx_set, "pool and transaction agree");
+    assert!(pool_set.contains(&first) && pool_set.contains(&second));
+    assert_eq!(pool_set.len(), 2, "the healthy row is not in flight");
+}
+
+#[tokio::test]
+async fn a_second_recovery_leaves_the_published_stamp_byte_identical() {
+    // cap#385-1: the stamp's double-write collapse. Two recoveries over
+    // the same crash window (the pre-transaction probe and, say, a retry)
+    // must not rewrite `workload_spec_published_at`: the second run finds
+    // no unstamped candidate and never issues a write; the stamp's
+    // COALESCE guard holds the first write's bytes either way.
+    let pool = crate::test_support::database_test_pool().await;
+    let (app, deployment_id, _, _) = crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    sqlx::query(
+        "UPDATE deployments
+            SET status = 'applying',
+                apply_committed_at = clock_timestamp(),
+                manifest_hash = 'written',
+                namespace_fence_generations = ARRAY[4]::bigint[],
+                workload_spec_published_at = NULL
+          WHERE id = $1",
+    )
+    .bind(deployment_id)
+    .execute(&pool)
+    .await
+    .expect("mark the crash window");
+    let client = publication_statefulset_client(deployment_id, false);
+
+    recover_unpublished_workload_spec(
+        &pool,
+        &client,
+        app.id,
+        &app.namespace,
+        &app.name,
+        PublicationRecoveryMode::BeforeSupersession,
+    )
+    .await
+    .expect("the first recovery stamps the written spec");
+    let first: sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc> =
+        sqlx::query_scalar("SELECT workload_spec_published_at FROM deployments WHERE id = $1")
+            .bind(deployment_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the first stamp");
+    assert!(first.timestamp_micros() > 0, "the first stamp exists");
+
+    recover_unpublished_workload_spec(
+        &pool,
+        &client,
+        app.id,
+        &app.namespace,
+        &app.name,
+        PublicationRecoveryMode::BeforeSupersession,
+    )
+    .await
+    .expect("the second recovery is a no-op, never an error");
+    let second: sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc> =
+        sqlx::query_scalar("SELECT workload_spec_published_at FROM deployments WHERE id = $1")
+            .bind(deployment_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the second stamp");
+    assert_eq!(
+        first, second,
+        "the second classification must not rewrite the stamp"
+    );
+
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(app.org_id)
+        .execute(&pool)
+        .await
+        .expect("delete the double-write fixture");
+}

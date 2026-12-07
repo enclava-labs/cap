@@ -1,6 +1,7 @@
 pub mod acme;
 pub mod auth;
 pub mod clients;
+pub mod compensation_reconcile;
 pub mod cosign;
 pub mod db;
 pub mod deploy;
