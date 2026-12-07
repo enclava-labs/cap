@@ -115,6 +115,14 @@ pub struct ApplyEngine {
     /// the legacy evidence-preservation behavior, and every DELETION
     /// authority that matters lives in the API's ledger-gated cleanup.
     creation_ledger: Option<std::sync::Arc<super::creation_ledger::CreationLedgerBuffer>>,
+    /// Durable record of a create whose compensating DELETE did not resolve
+    /// (cap#254). Absent on engines outside the control-plane apply path;
+    /// those keep the log-and-return fallback.
+    compensation_sink: Option<std::sync::Arc<dyn super::compensation::UnresolvedCompensationSink>>,
+    /// Test-only scaled compensation budget (cap#254 tests). Production is
+    /// always `None`: `compensate_created_object` then uses generation.rs's
+    /// `COMPENSATE_TOTAL_TIMEOUT` as the one budget authority.
+    compensation_budget_override: Option<std::time::Duration>,
 }
 
 impl ApplyEngine {
@@ -124,6 +132,8 @@ impl ApplyEngine {
             client,
             config,
             creation_ledger: None,
+            compensation_sink: None,
+            compensation_budget_override: None,
         }
     }
 
@@ -135,6 +145,8 @@ impl ApplyEngine {
             client,
             config: ApplyConfig::default(),
             creation_ledger: None,
+            compensation_sink: None,
+            compensation_budget_override: None,
         })
     }
 
@@ -145,6 +157,8 @@ impl ApplyEngine {
             client,
             config,
             creation_ledger: None,
+            compensation_sink: None,
+            compensation_budget_override: None,
         })
     }
 
@@ -165,6 +179,39 @@ impl ApplyEngine {
         &self,
     ) -> Option<&std::sync::Arc<super::creation_ledger::CreationLedgerBuffer>> {
         self.creation_ledger.as_ref()
+    }
+
+    /// Attach the control-plane sink that persists unresolved post-create
+    /// compensations (cap#254). `compensate_created_object` writes the
+    /// POST-returned UID through it before each unresolved return.
+    pub fn with_compensation_sink(
+        mut self,
+        sink: std::sync::Arc<dyn super::compensation::UnresolvedCompensationSink>,
+    ) -> Self {
+        self.compensation_sink = Some(sink);
+        self
+    }
+
+    /// The attached compensation sink, when this engine persists unresolved
+    /// compensations.
+    pub fn compensation_sink(
+        &self,
+    ) -> Option<&std::sync::Arc<dyn super::compensation::UnresolvedCompensationSink>> {
+        self.compensation_sink.as_ref()
+    }
+
+    /// Test hook (cap#254): scale the compensation budget so timeout paths
+    /// are exercisable. Production callers never see this builder; the
+    /// production budget stays `COMPENSATE_TOTAL_TIMEOUT` in generation.rs.
+    #[cfg(test)]
+    pub fn with_test_compensation_budget(mut self, budget: std::time::Duration) -> Self {
+        self.compensation_budget_override = Some(budget);
+        self
+    }
+
+    /// The scaled test budget, when one was attached.
+    pub(super) fn compensation_budget_override(&self) -> Option<std::time::Duration> {
+        self.compensation_budget_override
     }
 
     /// Returns a reference to the underlying kube::Client.
