@@ -2495,6 +2495,10 @@ async fn ensure_password_storage_unlocked_for_config(
                         &state_paths,
                         app_name,
                         &org_id,
+                        // The deploy-time secret path exposes no --org
+                        // (cap#489): the ambiguity refusal's remedy is the
+                        // stale-record removal, like the foreign refusal.
+                        false,
                     )
                     .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
                     (

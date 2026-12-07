@@ -1783,6 +1783,34 @@ async fn deploy_app_candidate(
             })?
     };
 
+    // #402 (cap#385-1, D1): classify workload publication BEFORE the
+    // authority transaction opens — the probe's kube GET is bounded by
+    // WORKLOAD_PUBLICATION_PROBE_TIMEOUT (10 s), and under the old order it
+    // held the app deployment lane and the row locks for that whole window
+    // on the pool's second connection. The pre-tx app read (the one
+    // lock_and_verify_existing_app_authority re-verifies inside the
+    // transaction) is the probe's app identity. The error mapping is
+    // byte-identical to the old in-tx probe's.
+    let probed_publication = crate::deploy::recover_unpublished_workload_spec_for_supersession(
+        &state.db,
+        &state.kube_client,
+        app.id,
+        &app.namespace,
+        &app.name,
+    )
+    .await
+    .map_err(|error| {
+        tracing::warn!(
+            app_id = %app.id,
+            error = %error,
+            "refusing supersession until workload publication can be classified"
+        );
+        json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "live workload publication could not be verified; retry the deployment",
+        )
+    })?;
+
     // No requested app/container state has been persisted before this point.
     // Commit every accepted deployment row and its app/container changes as a
     // single unit so any database error rolls the candidate back completely.
@@ -2134,22 +2162,24 @@ async fn deploy_app_candidate(
                 ));
             }
         };
-    crate::deploy::recover_unpublished_workload_spec(
-        &state.db,
-        &state.kube_client,
-        app.id,
-        &app.namespace,
-        &app.name,
-        crate::deploy::PublicationRecoveryMode::BeforeSupersession,
-    )
-    .await
-    .map_err(|error| {
-        tracing::warn!(app_id = %app.id, error = %error, "refusing supersession until workload publication can be classified");
-        json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "live workload publication could not be verified; retry the deployment",
-        )
-    })?;
+    // #402 (cap#385-1, D2): the probe now runs before the transaction, so
+    // restore the original invariant at the supersession point: a
+    // generation that entered its StatefulSet step after the probe would be
+    // terminalized unstamped (supersede's own guard only covers live
+    // leases). Refuse with the probe's own 503 mapping, superseding nothing.
+    crate::deploy::refuse_unprobed_publication(&mut tx, app.id, &probed_publication)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                app_id = %app.id,
+                error = %error,
+                "refusing supersession until workload publication can be classified"
+            );
+            json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "live workload publication could not be verified; retry the deployment",
+            )
+        })?;
     crate::deploy::supersede_incomplete_deployments(&mut tx, app.id)
         .await
         .map_err(|error| match error {
