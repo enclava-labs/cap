@@ -32,6 +32,9 @@ pub struct ClaimArgs {
     /// Accept the TEE's deployment even when it is older than the newest deployment this machine recorded for the app (for example after a rollback performed from another machine or the console). The deployment must still be org-signed and bind the TEE, and the id must name exactly the TEE's deployment; accepting clears this machine's newest-deployment mark for the app.
     #[arg(long, value_name = "DEPLOY_ID")]
     pub accept_deployment: Option<String>,
+    /// Confirm the organization before any secret is sent. Must match the organization /users/me reports (a disagreement refuses, naming both). Also resolves the case where this machine holds deploy records for the app under more than one organization.
+    #[arg(long, value_name = "ORG_ID")]
+    pub org: Option<String>,
 }
 
 #[derive(Args)]
@@ -45,6 +48,9 @@ pub struct UnlockArgs {
     /// Accept the TEE's deployment even when it is older than the newest deployment this machine recorded for the app (for example after a rollback performed from another machine or the console). The deployment must still be org-signed and bind the TEE, and the id must name exactly the TEE's deployment; accepting clears this machine's newest-deployment mark for the app.
     #[arg(long, value_name = "DEPLOY_ID")]
     pub accept_deployment: Option<String>,
+    /// Confirm the organization before any secret is sent. Must match the organization /users/me reports (a disagreement refuses, naming both). Also resolves the case where this machine holds deploy records for the app under more than one organization.
+    #[arg(long, value_name = "ORG_ID")]
+    pub org: Option<String>,
 }
 
 #[derive(Args)]
@@ -61,6 +67,9 @@ pub struct RecoverArgs {
     /// Accept the TEE's deployment even when it is older than the newest deployment this machine recorded for the app (for example after a rollback performed from another machine or the console). The deployment must still be org-signed and bind the TEE, and the id must name exactly the TEE's deployment; accepting clears this machine's newest-deployment mark for the app.
     #[arg(long, value_name = "DEPLOY_ID")]
     pub accept_deployment: Option<String>,
+    /// Confirm the organization before any secret is sent. Must match the organization /users/me reports (a disagreement refuses, naming both). Also resolves the case where this machine holds deploy records for the app under more than one organization.
+    #[arg(long, value_name = "ORG_ID")]
+    pub org: Option<String>,
 }
 
 #[derive(Args)]
@@ -77,6 +86,9 @@ pub struct ChangePasswordArgs {
     /// Accept the TEE's deployment even when it is older than the newest deployment this machine recorded for the app (for example after a rollback performed from another machine or the console). The deployment must still be org-signed and bind the TEE, and the id must name exactly the TEE's deployment; accepting clears this machine's newest-deployment mark for the app.
     #[arg(long, value_name = "DEPLOY_ID")]
     pub accept_deployment: Option<String>,
+    /// Confirm the organization before any secret is sent. Must match the organization /users/me reports (a disagreement refuses, naming both). Also resolves the case where this machine holds deploy records for the app under more than one organization.
+    #[arg(long, value_name = "ORG_ID")]
+    pub org: Option<String>,
 }
 
 #[derive(Args)]
@@ -570,11 +582,20 @@ pub async fn claim(args: ClaimArgs) -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     let org_id = Uuid::parse_str(&me.active_org.id)?;
+    // cap#489: an explicit --org must agree with the organization
+    // /users/me reports before anything is sent (a disagreement is a
+    // refusal naming both orgs, never a silent override).
+    reconcile_org_flag(args.org.as_deref(), org_id)?;
     // The org this machine deployed the app under must agree with the org
     // `/users/me` reports before anything reaches the TEE (cap#465 gap 1).
-    let high_water =
-        crate::commands::deploy_binding::enforce_org_binding(&paths, &app_name, &org_id)
-            .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
+    // The flag (already reconciled) resolves the two-org ambiguity.
+    let high_water = crate::commands::deploy_binding::enforce_org_binding(
+        &paths,
+        &app_name,
+        &org_id,
+        args.org.is_some(),
+    )
+    .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
     let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
     let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
     let tee =
@@ -733,8 +754,11 @@ pub async fn export_mnemonic(args: ExportMnemonicArgs) -> Result<(), Box<dyn std
     // before the unlock password is read or sent. On the development-JSON
     // attestation path this refuses, exactly as it does for claims.
     let org_id = Uuid::parse_str(&me.active_org.id)?;
+    // export_mnemonic exposes no --org (cap#489): the ambiguity refusal
+    // fires with no flag to resolve it, so the remedy is the stale-record
+    // removal — the same recovery path the foreign-org refusal offers.
     let high_water =
-        crate::commands::deploy_binding::enforce_org_binding(&paths, &app_name, &org_id)
+        crate::commands::deploy_binding::enforce_org_binding(&paths, &app_name, &org_id, false)
             .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
     let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
     let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
@@ -1026,16 +1050,41 @@ pub(crate) fn ownership_committed_recovery_backup_incomplete(
 /// answers a different active org is refused before the endpoint is even
 /// read, naming both orgs. Apps without a local record keep today's
 /// behavior.
+/// cap#489: reconcile an explicit `--org <org-id>` with the organization
+/// `/users/me` reports. The flag never overrides the reported org — it is a
+/// confirmation, so a disagreement refuses before any secret is read or
+/// sent, naming both organizations.
+pub(crate) fn reconcile_org_flag(flag: Option<&str>, org_id: Uuid) -> Result<(), String> {
+    let Some(flag) = flag else {
+        return Ok(());
+    };
+    let flagged = flag
+        .parse::<Uuid>()
+        .map_err(|_| format!("--org expects an organization id (a UUID); got {flag}"))?;
+    if flagged != org_id {
+        return Err(format!(
+            "the --org flag names organization {flagged}, but the platform reports the active \
+             organization is {org_id}; nothing was sent to the TEE."
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn attest_org_bound_tee(
     api: &ApiClient,
     org_id: Uuid,
     app_name: &str,
     accept_deployment: Option<&str>,
+    org_selected: bool,
 ) -> Result<TeeClient, Box<dyn std::error::Error>> {
     let paths = enclava_cli::config::CliPaths::resolve()?;
-    let high_water =
-        crate::commands::deploy_binding::enforce_org_binding(&paths, app_name, &org_id)
-            .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
+    let high_water = crate::commands::deploy_binding::enforce_org_binding(
+        &paths,
+        app_name,
+        &org_id,
+        org_selected,
+    )
+    .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
     let endpoint = resolve_tee_endpoint(api, app_name).await?;
     let deployments = org_signed_deployments(org_id, app_name, &endpoint)?;
     let tee =
@@ -1059,8 +1108,18 @@ pub async fn unlock(args: UnlockArgs) -> Result<(), Box<dyn std::error::Error>> 
     let app_name = resolve_app_name(&args.app)?;
     let (api, _paths) = build_api_client()?;
     let org_id = super::app::resolve_current_user_org(&api).await?.org_id;
-    let tee =
-        attest_org_bound_tee(&api, org_id, &app_name, args.accept_deployment.as_deref()).await?;
+    // cap#489: the explicit --org must agree with /users/me before any
+    // password is read or sent; the flag also resolves the two-org
+    // ambiguity inside the org binding gate.
+    reconcile_org_flag(args.org.as_deref(), org_id)?;
+    let tee = attest_org_bound_tee(
+        &api,
+        org_id,
+        &app_name,
+        args.accept_deployment.as_deref(),
+        args.org.is_some(),
+    )
+    .await?;
 
     let password = secret_from_file_or_prompt(
         args.password_file.as_deref(),
@@ -1118,11 +1177,17 @@ pub async fn recover(args: RecoverArgs) -> Result<(), Box<dyn std::error::Error>
     let (api, paths) = build_api_client()?;
     let me = api.get_current_user().await?;
     let org_id = Uuid::parse_str(&me.active_org.id)?;
+    // cap#489: an explicit --org must agree with /users/me first.
+    reconcile_org_flag(args.org.as_deref(), org_id)?;
     // Same binding check as claim: the secret goes to the TEE only under
     // the org this machine deployed the app under (cap#465 gap 1).
-    let high_water =
-        crate::commands::deploy_binding::enforce_org_binding(&paths, &app_name, &org_id)
-            .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
+    let high_water = crate::commands::deploy_binding::enforce_org_binding(
+        &paths,
+        &app_name,
+        &org_id,
+        args.org.is_some(),
+    )
+    .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
     let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
     let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
     let tee =
@@ -1317,11 +1382,17 @@ pub async fn change_password(args: ChangePasswordArgs) -> Result<(), Box<dyn std
     let app_name = resolve_app_name(&args.app)?;
     let (api, paths) = build_api_client()?;
     let org_id = super::app::resolve_current_user_org(&api).await?.org_id;
+    // cap#489: an explicit --org must agree with /users/me first.
+    reconcile_org_flag(args.org.as_deref(), org_id)?;
     // Same binding check as unlock/claim (cap#465 gap 1): the current
     // password must not be sent under a different org's trust state.
-    let high_water =
-        crate::commands::deploy_binding::enforce_org_binding(&paths, &app_name, &org_id)
-            .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
+    let high_water = crate::commands::deploy_binding::enforce_org_binding(
+        &paths,
+        &app_name,
+        &org_id,
+        args.org.is_some(),
+    )
+    .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
     let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
     let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
     let tee = TeeClient::new_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
@@ -1409,9 +1480,13 @@ pub async fn auto_unlock(cmd: AutoUnlockCommand) -> Result<(), Box<dyn std::erro
             let org_id = super::app::resolve_current_user_org(&api).await?.org_id;
             // Same binding check as unlock (cap#465 gap 1): the password
             // sealed by this transition stays under the deploy-time org.
-            let high_water =
-                crate::commands::deploy_binding::enforce_org_binding(&paths, &app_name, &org_id)
-                    .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
+            // auto_unlock disable exposes no --org (cap#489), like its
+            // --accept-deployment: the ambiguity refusal's remedy is the
+            // stale-record removal.
+            let high_water = crate::commands::deploy_binding::enforce_org_binding(
+                &paths, &app_name, &org_id, false,
+            )
+            .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
             let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
             let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
             let tee = TeeClient::new_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
@@ -1672,6 +1747,41 @@ mod tests {
     /// cap#465 gap 1: a `/users/me` org that disagrees with the org this
     /// machine deployed the app under is refused before the endpoint is
     /// even read, naming both orgs and the recovery path.
+    /// cap#489: `--org <org-id>` is a confirmation, never an override: a
+    /// flag naming an organization /users/me does NOT report refuses before
+    /// any secret is read or sent, naming both; a flag that agrees passes
+    /// through to the ordinary checks; an absent flag changes nothing.
+    #[test]
+    fn the_org_flag_must_agree_with_the_org_users_me_reports() {
+        let org_reported = Uuid::new_v4();
+        let org_flagged = Uuid::new_v4();
+
+        // Disagreement: the refusal names both organizations.
+        let refusal = reconcile_org_flag(Some(&org_flagged.to_string()), org_reported)
+            .expect_err("a disagreeing --org must refuse");
+        assert!(
+            refusal.contains(&org_flagged.to_string())
+                && refusal.contains(&org_reported.to_string()),
+            "the refusal names both organizations: {refusal}"
+        );
+        assert!(
+            refusal.contains("nothing was sent"),
+            "the refusal states that nothing was sent: {refusal}"
+        );
+
+        // Agreement: passes.
+        assert!(reconcile_org_flag(Some(&org_reported.to_string()), org_reported).is_ok());
+        // Absent: changes nothing.
+        assert!(reconcile_org_flag(None, org_reported).is_ok());
+        // Not a UUID: a parse refusal, not a panic.
+        let parse = reconcile_org_flag(Some("not-a-uuid"), org_reported)
+            .expect_err("a non-UUID --org must refuse");
+        assert!(
+            parse.contains("organization id"),
+            "the parse refusal explains the expected form: {parse}"
+        );
+    }
+
     #[tokio::test]
     async fn unlock_refuses_a_users_me_org_that_disagrees_with_the_recorded_org() {
         use crate::commands::app::tests::{isolated_state_env, spawn_json_api_stub};
@@ -1715,6 +1825,7 @@ mod tests {
             app: Some("demo".to_string()),
             password_file: Some(password_file.path().to_path_buf()),
             accept_deployment: None,
+            org: None,
         })
         .await
         .expect_err("a disagreeing /users/me org must be refused");
@@ -1816,6 +1927,7 @@ mod tests {
             app: Some("demo".to_string()),
             password_file: Some(password_file.path().to_path_buf()),
             accept_deployment: None,
+            org: None,
         })
         .await
         .expect_err("a keyring below the trust floor must be refused");
@@ -2028,7 +2140,7 @@ mod tests {
         // (an advance to the older value would be a no-op — the mark never
         // moves backwards — that the user must repeat on every unlock).
         assert_eq!(
-            enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+            enforce_org_binding(&paths, "demo", &org_id, false).unwrap(),
             None,
             "after acceptance the app has no recorded high-water"
         );
@@ -2096,7 +2208,7 @@ mod tests {
         // Nothing was overridden, so the mark is STILL PRESENT: later
         // unlocks keep the age check that refuses much older deployments.
         assert_eq!(
-            enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+            enforce_org_binding(&paths, "demo", &org_id, false).unwrap(),
             Some(high_water),
             "a within-tolerance acceptance with a matching flag keeps the mark"
         );
@@ -2154,7 +2266,7 @@ mod tests {
         )
         .expect("a gap exactly at the tolerance is still within it");
         assert_eq!(
-            enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+            enforce_org_binding(&paths, "demo", &org_id, false).unwrap(),
             Some(mark.clone()),
             "the tolerance edge keeps the mark"
         );
@@ -2178,7 +2290,7 @@ mod tests {
         )
         .expect("one millisecond beyond the tolerance with a matching flag overrides");
         assert_eq!(
-            enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+            enforce_org_binding(&paths, "demo", &org_id, false).unwrap(),
             None,
             "one millisecond beyond the tolerance clears the mark through the override"
         );
@@ -2237,7 +2349,7 @@ mod tests {
         );
         // Refused means nothing moved: the mark is still there.
         assert_eq!(
-            enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+            enforce_org_binding(&paths, "demo", &org_id, false).unwrap(),
             Some(high_water),
             "a wrong id clears nothing"
         );
@@ -2356,7 +2468,8 @@ mod tests {
         // Acceptance arms the /users/me agreement but records no high-water:
         // the still-serving previous workload is not yet superseded.
         assert_eq!(
-            crate::commands::deploy_binding::enforce_org_binding(&paths, "demo", &org).unwrap(),
+            crate::commands::deploy_binding::enforce_org_binding(&paths, "demo", &org, false)
+                .unwrap(),
             None
         );
 
@@ -2374,7 +2487,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            crate::commands::deploy_binding::enforce_org_binding(&paths, "demo", &org).unwrap(),
+            crate::commands::deploy_binding::enforce_org_binding(&paths, "demo", &org, false)
+                .unwrap(),
             Some(high_water)
         );
 
@@ -2386,7 +2500,8 @@ mod tests {
         crate::commands::deploy_binding::advance_deploy_high_water(&paths, &org, "demo", &older)
             .unwrap();
         assert_eq!(
-            crate::commands::deploy_binding::enforce_org_binding(&paths, "demo", &org).unwrap(),
+            crate::commands::deploy_binding::enforce_org_binding(&paths, "demo", &org, false)
+                .unwrap(),
             Some(recorded)
         );
     }

@@ -76,6 +76,9 @@ pub struct UnlockAgentArgs {
     /// Seconds between lock checks of every app.
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(10..))]
     pub poll_interval: u64,
+    /// Confirm the organization before any password is sent. Must match the organization /users/me reports (a disagreement refuses at startup, naming both). Also resolves the case where this machine holds deploy records for a managed app under more than one organization.
+    #[arg(long, value_name = "ORG_ID")]
+    pub org: Option<String>,
 }
 
 fn parse_app_password(value: &str) -> Result<(String, PathBuf), String> {
@@ -141,6 +144,10 @@ pub async fn run(args: UnlockAgentArgs) -> Result<(), Box<dyn std::error::Error>
         &config::load_credentials(&paths)?,
     );
     let org = super::app::resolve_current_user_org(&api).await?;
+    // cap#489: an explicit --org must agree with the organization
+    // /users/me reports before any password file is read for an unlock;
+    // the flag also resolves a two-org ambiguity for the managed apps.
+    super::ownership::reconcile_org_flag(args.org.as_deref(), org.org_id)?;
     if enclava_cli::keyring::load_trusted_owner(&org.org_id)?.is_none() {
         return Err(format!(
             "org owner key is not trusted on this machine; run `enclava org keyring trust \
@@ -163,6 +170,7 @@ pub async fn run(args: UnlockAgentArgs) -> Result<(), Box<dyn std::error::Error>
         watchers.push(watch_app(
             &api,
             org.org_id,
+            args.org.is_some(),
             name,
             app,
             notice_rx,
@@ -208,6 +216,7 @@ pub async fn run(args: UnlockAgentArgs) -> Result<(), Box<dyn std::error::Error>
 async fn watch_app(
     api: &ApiClient,
     org_id: Uuid,
+    org_selected: bool,
     name: String,
     mut app: ManagedApp,
     mut notices: mpsc::Receiver<()>,
@@ -220,7 +229,7 @@ async fn watch_app(
             _ = ticker.tick() => false,
             Some(()) = notices.recv() => true,
         };
-        check_app(api, org_id, &name, &mut app, notified).await;
+        check_app(api, org_id, org_selected, &name, &mut app, notified).await;
     }
 }
 
@@ -303,16 +312,27 @@ async fn refresh_keyring_floor(
 async fn check_app(
     api: &ApiClient,
     org_id: Uuid,
+    org_selected: bool,
     name: &str,
     app: &mut ManagedApp,
     notified: bool,
 ) {
-    check_app_within(api, org_id, name, app, notified, PLATFORM_HINT_BUDGET).await
+    check_app_within(
+        api,
+        org_id,
+        org_selected,
+        name,
+        app,
+        notified,
+        PLATFORM_HINT_BUDGET,
+    )
+    .await
 }
 
 async fn check_app_within(
     api: &ApiClient,
     org_id: Uuid,
+    org_selected: bool,
     name: &str,
     app: &mut ManagedApp,
     notified: bool,
@@ -353,7 +373,14 @@ async fn check_app_within(
     let password_sent = std::cell::Cell::new(false);
     let outcome = match tokio::time::timeout(
         CHECK_BUDGET,
-        unlock_if_locked(api, org_id, name, &app.password_file, &password_sent),
+        unlock_if_locked(
+            api,
+            org_id,
+            org_selected,
+            name,
+            &app.password_file,
+            &password_sent,
+        ),
     )
     .await
     {
@@ -407,6 +434,7 @@ fn unlock_backoff(failures: u32) -> Duration {
 async fn unlock_if_locked(
     api: &ApiClient,
     org_id: Uuid,
+    org_selected: bool,
     name: &str,
     password_file: &std::path::Path,
     password_sent: &std::cell::Cell<bool>,
@@ -419,7 +447,7 @@ async fn unlock_if_locked(
     // guidance, and the override is exercised from the interactive
     // commands (unlock, claim, recover, change-password, auto-unlock
     // disable, deploy).
-    let tee = super::ownership::attest_org_bound_tee(api, org_id, name, None)
+    let tee = super::ownership::attest_org_bound_tee(api, org_id, name, None, org_selected)
         .await
         .map_err(before)?;
     let status = tee
@@ -680,7 +708,7 @@ mod tests {
                 retry_at: None,
             };
 
-            check_app(&api, Uuid::nil(), "shell", &mut app, false).await;
+            check_app(&api, Uuid::nil(), false, "shell", &mut app, false).await;
 
             let looked = requests
                 .lock()
@@ -842,6 +870,7 @@ mod tests {
         check_app_within(
             &api,
             Uuid::nil(),
+            false,
             "shell",
             &mut app,
             false,
