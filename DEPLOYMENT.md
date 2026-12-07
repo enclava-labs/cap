@@ -118,7 +118,7 @@ For production deploys with policy-read mode enabled:
 | `ACME_DIRECTORY_URL` | ACME directory for DNS-01 broker certificates. |
 | `ACME_ACCOUNT_CREDENTIALS_PATH` | Optional persisted ACME account credentials path. Account registration is single-flight per process and the credentials file is written atomically with 0600 permissions, so concurrent first issuances register one account; Let's Encrypt allows only 10 new accounts per IP per 3 hours. |
 | `ACME_DNS_PROPAGATION_SECONDS` | DNS propagation wait for the certificate broker. Defaults to `30`. |
-| `ACME_DNS_LOOKUP_PREFER_SYSTEM` | Broker TXT resolver preference: exactly `true` or `false` (default). `true` tries the pod system resolver first; either order falls back only on lookup error, never on successful empty/nonmatching TXT answers. |
+| `ACME_DNS_LOOKUP_PREFER_SYSTEM` | Broker TXT resolver preference: exactly `true` or `false` (default). `true` tries the pod system resolver first. A lookup error still falls back to the other resolver. Propagation also accepts the current challenge from the other resolver when the preferred one returns a successful non-matching TXT. If both miss, an HTTPS read of the TXT row this issuance just created (the same already-allowed Cloudflare API — not port 53 to a public or authoritative resolver) means that deletion is not absence. The read is not fulfillment. The broker waits a 30s settle (capped by `ACME_DNS_PROPAGATION_SECONDS`) before telling the CA to validate, and a short budget still lets that settle finish (at most one settle past the setting). A resolver still serving the previous challenge's TXT is not overridden by the settle; the broker keeps waiting until that answer expires or the budget ends. |
 | `ACME_DNS_LOOKUP_TIMEOUT_SECONDS` | Optional positive integer timeout for each complete broker TXT resolver lookup, including fallback (two attempts can consume twice this budget). Invalid/zero values fail startup. Unset preserves native resolver budgets; the historical unmerged branch's ten-second default is deliberately not introduced. No DNS egress policy changes are required. |
 | `CAP_ALLOW_PRODUCTION_ACME=true` | Required in release builds when `ACME_DIRECTORY_URL` or `TENANT_CADDY_ACME_CA` points at Let's Encrypt production. |
 | `CAP_EGRESS_ALLOW_INTERNAL_HOSTS=true` | Operator opt-out: tenant `egress_allowlist` hosts matching internal hostname patterns are accepted instead of rejected; each accepted host is audit-logged. Matched patterns include `localhost`/`*.localhost`, `*.svc`/`*.svc.cluster.local`, `*.cluster.local`, `*.internal`, `*.local`/`*.localdomain`, `metadata.*`, and rebinding helpers (`*.nip.io`, `*.sslip.io`, `*.localtest.me`, `*.lvh.me`) — see `egress_allowlist_host_audit_reasons` for the full set; this is a hostname-pattern check, not a DNS resolution check. When any allowlisted host on an app matches such a pattern, the app's generated Cilium policy shrinks its `egressDeny` CIDR list to metadata/link-local only for every allowlisted name on that app — all other non-public space (RFC1918, loopback, CGNAT, ULA) becomes reachable via any allowlisted FQDN, while metadata (169.254.0.0/16, fd00:ec2::254) and link-local stay denied. |
@@ -228,7 +228,7 @@ exhaustive reference: the source of truth is the startup code in
 | `SIGSTORE_TUF_ROOT_PATH` | unset | Path to the pinned Sigstore trusted root. Release images ship it at `/etc/enclava/sigstore/trusted_root.json`; an empty value fails closed. |
 | `TENANT_HAPROXY_NAMESPACE` | `tenant-envoy` | Namespace of the tenant edge HAProxy that CAP reconciles. |
 | `TENANT_HAPROXY_CONFIGMAP` | `haproxy-tenant` | ConfigMap holding the tenant edge HAProxy configuration. |
-| `TENANT_HAPROXY_DAEMONSET` | `haproxy-tenant` | DaemonSet restarted when the tenant edge configuration changes. |
+| `TENANT_HAPROXY_DAEMONSET` | `haproxy-tenant` | DaemonSet whose top-level `config.enclava.dev/haproxy-sha256` annotation CAP merge-patches after each tenant-edge config publication. The pod template is static: config changes reach the running HAProxy as in-place reloads driven by the in-pod watcher sidecar (see the haproxy-tenant substrate role in enclava-infra). **Upgrade order is forced:** the enclava-infra haproxy-tenant substrate change (init + watcher sidecar + RBAC) must be applied BEFORE this CAP image rolls - the in-pod watcher is what writes the per-pod `…-sha256-applied` stamps this CAP's rollout wait polls. The reverse order makes every route write time out. The RBAC keeps `update` alongside `patch` for the rollback window - an image-only rollback to a pre-patch CAP leaves the old binary PUTting (update) the DaemonSet, and without the verb its route writes would fail; it may be dropped once operators no longer support rollback to a pre-patch image. |
 | `TENANT_TEE_CA_CERT_PEM` or `TENANT_TEE_CA_CERT_PATH` | unset | Additional root certificates for the API's tenant TEE client. |
 | `TLS_CERTIFICATE_TRUST_ANCHORS_PEM` | unset | Fallback TLS trust anchors rendered into `cc_init_data` when the signed release installs none. Absent, the guest uses the public WebPKI roots. |
 | `CLUSTER_POD_CIDR`, `CLUSTER_SERVICE_CIDR` | unset | Comma-separated CIDRs added to the outbound-request blocklist, so tenant-chosen registry hosts cannot resolve into the cluster. |
@@ -565,6 +565,43 @@ key still has an active registration. The removed owner remains denied;
 fresh rotations still require the caller's own active signing-key
 registration.
 
+Directive byte contract v2 (issue #188): `owner_rotation_directive_bytes`
+(purpose `enclava-recovery-v2`) now covers the superseded keyring version
+and its creation witness (`base_keyring_version`,
+`base_keyring_created_at` = the stored `org_keyrings.created_at`) alongside
+the existing fields. `signed_at` is signer-chosen and cannot prove when a
+directive was created; the creation witness is server-assigned at version
+insertion, so a directive covering it provably post-dates the version it
+supersedes, and the insert-new-version lane path rejects any directive not
+bound to the exact latest version it would supersede. The witness alone is
+a low-entropy timestamp, so the argument also rests on the per-org
+presentation rate cap (50 distinct directives per rolling hour): a
+pre-signed directive over a guessed witness can only match on an exact
+microsecond guess, and the guesser gets a handful of tries. Keep the rate
+cap in place when touching this area. CROSS-REPO CONTRACTS (deploy in
+lockstep; until all three land, owner rotations fail closed at the first
+unupdated party):
+
+1. `policy-templates/signing-service` re-derives these bytes verbatim to
+   verify `rotate-owner` `signature_b64`: update it to re-derive over the
+   new `RotateOwnerRequest` fields `base_keyring_version` /
+   `base_keyring_created_at`.
+2. `enclava-paas`'s hosted CLI proxy allowlist must forward the two fields
+   (enclava-labs/enclava-paas#366); without it the proxy silently strips
+   them and hosted owner rotations fail with a misleading "upgrade
+   enclava-cli" error.
+3. `enclava-cli` produces the bytes and sends the pair; a pre-binding CLI
+   is rejected before anything persists with an actionable
+   `base_keyring_version` / `base_keyring_created_at are required` error.
+
+Retry-path semantics after the change: the same-version idempotent replay
+path and expired exact retries remain free of freshness and binding checks
+(as before). Receipt-bound recovery on the insert path does pass the
+`signed_at` floor and the binding equality before its recovery waiver is
+recomputed; it succeeds because an honest recovery implies the latest
+version is unchanged, so the binding naturally holds — there is no blanket
+exemption for it.
+
 Successor-version keyring writes are fenced on the live owner authority:
 after an org has a configured signing service or any recorded rotation
 history, a `PUT` keyring request for a new version requires the service to
@@ -662,7 +699,15 @@ terminal outcome.
 
 Cross-project rollout gate (AGENTS.md): the CAP internal API response shape
 changed, so update and test enclava-paas against this response **before**
-deploying CAP API. Retries must keep the original idempotency key:
+deploying CAP API. The shape change is not limited to the deferred-keyring
+endpoints above: `GET /internal/paas/orgs/{org}/keyring` (the internal
+keyring read, routes/internal.rs get_paas_keyring) and the keyring upload's
+response (`PUT /internal/paas/orgs/{org}/keyring`, routes/internal.rs
+put_paas_keyring) both now carry the `created_at` creation witness in the
+forwarded org-keyring response — the PaaS proxy must pass that field
+through untouched and the hosted CLI keyring read must tolerate its
+absence against older CAP pods (enclava-cli decodes it as optional).
+Retries must keep the original idempotency key:
 enclava-paas forwards a caller-supplied `Idempotency-Key` deterministically
 (namespaced `paas:{org}:sha256(key)`), but when the caller sends none it
 derives a per-attempt random key (`cli_cap_idempotency_key`), so a plain
@@ -723,6 +768,25 @@ claim fence does not make mixed-binary policy writers safe. Public
 login, config delivery, release, replacement HTTPS, and persistence must
 pass on the explicitly selected environment before rollout acceptance.
 
+## Rollout Compatibility: signed unlock evidence
+
+`GET /apps/{name}/unlock/endpoint` (and its PaaS-internal variant) relays
+`org_keyring`, `signed_deployments` and `signed_evidence_unavailable`. A CLI
+that binds the TEE to an org-signed deployment refuses to send an ownership
+secret without them, so sequence the rollout:
+
+1. Update and test enclava-paas for the response shape (it forwards the
+   body unchanged; its OpenAPI file and CLI API test carry the fields).
+2. Deploy this API.
+3. Release the CLI.
+
+A newer CLI against an older API fails closed: `enclava unlock`, `claim`,
+`recover`, `change-password` and `auto-unlock disable` send nothing. On a
+machine with the org owner key pinned they stop with "the platform relayed
+no organization keyring"; on a machine without the pin they stop earlier,
+with the instruction to pin it. An older CLI against a newer API ignores
+the fields.
+
 ## Rollout Compatibility: initdata uid/gid claims
 
 `cc_init_data` uid/gid claims (`app_uid`, `app_gid`, `caddy_uid`,
@@ -780,6 +844,21 @@ Normal deletion requires teardown whenever deployments or owner bindings show
 that a seed may exist, even if the app row is no longer `running`. An unreachable
 TEE fails closed; skipping erasure requires explicit `--abandon-teardown` and
 leaves the existing same-name recreation guard in force.
+
+### Workload namespace already deleted
+
+For a teardown-required app whose workload namespace is already gone, the destroy
+is refused and retrying never converges: the workload is not coming back, so its
+teardown endpoint cannot be reached. The vanished-namespace admission (PR #477)
+has landed: the live-pod probe admits a vanished namespace (its 404 reads as
+the absent-pod case), so the refusal surfaces at the teardown POST itself
+(`app_delete_teardown_unavailable`: the transport failure after admission), not
+at the probe's unreadable-cluster code. The supported recovery is `enclava
+destroy --app NAME --abandon-teardown`: it records a KBS owner-seed waiver on
+the app's owner binding, stamps the teardown completed, and enqueues a
+signed-policy revocation when one is active — while the same-name recreation
+guard stays in force until an operator erases the possibly-surviving owner seed
+and clears the recorded waiver.
 
 `AMD_KDS_BASE_URL` includes `/vcek/v1`; its default is
 `https://kdsintf.amd.com/vcek/v1`. An internal HTTP collateral relay is supported

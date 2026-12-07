@@ -75,6 +75,16 @@ pub(crate) async fn fetch_verified_platform_release(
             PlatformRelease::load_verified(api.origin())?
         }
     };
+    // cap#196: refuse to sign against a platform whose cc_init_data byte
+    // contract this CLI does not pin. Absence (older platform, or the hosted
+    // fallback that omits the field) is compatible — failing closed would
+    // brick every new CLI until the API rolls out. The hosted proxy forwards
+    // this JSON raw (`cli_deployment_context` returns the CAP body unchanged),
+    // so a published skew reaches hosted signers without a PaaS schema change.
+    enclava_engine::manifest::cc_init_data::require_compatible_cc_init_data_contract(
+        deployment_context.cc_init_data_contract_version,
+    )
+    .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
     Ok((deployment_context, release))
 }
 
@@ -333,6 +343,13 @@ pub(crate) fn confidential_app_for_cc_hash(
         workload_security_profile,
         log_encryption,
     } = params;
+    // cap#196: every producer of expected_cc_init_data_hash must refuse a
+    // published engine-contract skew before hashing. Sibling of the check in
+    // fetch_verified_platform_release, for callers that already hold a context.
+    enclava_engine::manifest::cc_init_data::require_compatible_cc_init_data_contract(
+        deployment_context.cc_init_data_contract_version,
+    )
+    .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
     // Trust-anchor parity (the seal-claim rule): the anchors are rendered
     // into cc_init_data from the platform's installed value, so install
     // the API's published value — absence included, the deployment context
@@ -642,6 +659,9 @@ pub(crate) struct SignedDeployBlobs {
     pub org_keyring_blob: String,
     pub signed_policy_artifact: String,
     pub log_encryption: Option<LogEncryptionConfig>,
+    /// The org this deploy was signed under (the `/users/me` org at signing
+    /// time). Recorded locally at deploy time as the app's org binding.
+    pub org_id: Uuid,
     /// Locally trusted deployment identity captured from the signed
     /// descriptor BEFORE the blobs are moved into the deploy request: the
     /// deploy id, the final launch (cc init data) hash, and the existing
@@ -957,6 +977,11 @@ pub(crate) async fn build_signed_deploy_blobs(
         signed_policy_artifact: serde_json::to_string(&signed_policy_artifact)?,
         log_encryption,
         deployment,
+        // The org this deploy was signed under, for the deploy-binding
+        // record (`commands::deploy_binding`): the org the platform
+        // reported at deploy time, against which a later unlock's
+        // `/users/me` answer is checked (cap#465 gap 1).
+        org_id,
     })
 }
 
@@ -994,6 +1019,7 @@ mod bootstrap_tests {
             "signature": envelope["signature"].clone(),
             "signing_pubkey": hex::encode(owner.public.to_bytes()),
             "fingerprint": hex::encode(owner.public.to_bytes()),
+            "created_at": Utc::now(),
         })
     }
 

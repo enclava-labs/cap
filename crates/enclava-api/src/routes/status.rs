@@ -52,6 +52,25 @@ pub(crate) const LAST_INIT_STAGES: [&str; 12] = [
     "marking ready",
 ];
 
+/// The exact fixed-vocabulary failing steps the init producer may report
+/// as `bootstrap_error.failed_step` (cap#428; the sibling of the
+/// `enclava_init_failed` code, never a replacement for it). Deliberately
+/// re-declared here rather than shared with the CLI's
+/// `TERMINAL_BOOTSTRAP_FAILED_STEPS` or the init producer's
+/// `InitFailedStep::as_str`: each trust boundary re-pins the vocabulary
+/// locally, so version skew at any boundary degrades to a dropped
+/// diagnostic, never an echoed unknown value.
+pub(crate) const LAST_INIT_FAILED_STEPS: [&str; 8] = [
+    "tls_decode_failed",
+    "tls_validate_failed",
+    "tls_write_failed",
+    "tls_handoff_failed",
+    "bind_sentinel_failed",
+    "bind_source_failed",
+    "bind_target_create_failed",
+    "bind_mount_failed",
+];
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LiveObservationState {
@@ -112,6 +131,13 @@ pub struct AppStatusResponse {
     /// it never influences status, readiness, or freshness semantics.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_init_stage: Option<&'static str>,
+    /// The init's failing step (cap#428), projected only from a generic
+    /// `enclava_init_failed` bootstrap error and exact-matched against
+    /// [`LAST_INIT_FAILED_STEPS`] at the probe trust boundary. Diagnostic
+    /// only: the key is omitted when absent, never `null`, and never a
+    /// fallback string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_step: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tee_error: Option<String>,
     pub observation: LiveObservation,
@@ -152,6 +178,7 @@ struct TeeEvidenceFields {
     storage_status: Option<String>,
     live_state: Option<String>,
     last_init_stage: Option<&'static str>,
+    failed_step: Option<&'static str>,
     tee_error: Option<String>,
     supplemental_fields_malformed: bool,
 }
@@ -172,6 +199,7 @@ pub(crate) struct ObservedAppStatus {
     storage_status: Option<String>,
     live_state: Option<String>,
     pub(crate) last_init_stage: Option<&'static str>,
+    pub(crate) failed_step: Option<&'static str>,
     tee_error: Option<String>,
     runtime_failure: Option<RuntimeFailureEvidence>,
 }
@@ -255,6 +283,7 @@ pub async fn app_status(
         tee_status: observed.tee_status,
         storage_status: observed.storage_status,
         last_init_stage: observed.last_init_stage,
+        failed_step: observed.failed_step,
         tee_error: observed.tee_error,
         observation: observed.observation,
         deployment,
@@ -780,6 +809,28 @@ fn tee_evidence_fields(body: &Value) -> TeeEvidenceFields {
                     .find(|known| **known == stage)
                     .copied()
             }),
+        // cap#428 follow-up: the failing init step, projected only from the
+        // nested `bootstrap_error` object and only for the generic
+        // `enclava_init_failed` code, exact-matched against the fixed
+        // vocabulary. The same trust-boundary rule as `last_init_stage`:
+        // an unknown, lookalike, prefixed, overlong, or non-string step
+        // is dropped (None), never echoed, and never marks the
+        // supplemental evidence malformed — readiness semantics are
+        // untouched.
+        failed_step: body
+            .get("bootstrap_error")
+            .filter(|value| value.is_object())
+            .filter(|value| {
+                value.get("error").and_then(Value::as_str) == Some("enclava_init_failed")
+            })
+            .and_then(|value| value.get("failed_step"))
+            .and_then(Value::as_str)
+            .and_then(|step| {
+                LAST_INIT_FAILED_STEPS
+                    .iter()
+                    .find(|known| **known == step)
+                    .copied()
+            }),
         tee_error: body
             .get("error")
             .and_then(Value::as_str)
@@ -817,6 +868,7 @@ fn classify_live_observation_for_deployment(
             None,
             None,
             None,
+            None,
         );
     };
     if !pod.found {
@@ -824,6 +876,7 @@ fn classify_live_observation_for_deployment(
             LiveObservationState::Partial,
             LiveObservationReason::PodNotFound,
             observed_at,
+            None,
             None,
             None,
             None,
@@ -841,6 +894,7 @@ fn classify_live_observation_for_deployment(
             observed_at,
             pod.deployment_id,
             pod.phase,
+            None,
             None,
             None,
             None,
@@ -865,6 +919,7 @@ fn classify_live_observation_for_deployment(
             None,
             None,
             None,
+            None,
             pod.runtime_failure,
         );
     }
@@ -878,6 +933,7 @@ fn classify_live_observation_for_deployment(
             observed_at,
             pod.deployment_id,
             pod.phase,
+            None,
             None,
             None,
             None,
@@ -899,6 +955,7 @@ fn classify_live_observation_for_deployment(
                 None,
                 None,
                 None,
+                None,
                 pod.runtime_failure,
             );
         }
@@ -909,6 +966,7 @@ fn classify_live_observation_for_deployment(
                 observed_at,
                 pod.deployment_id,
                 pod.phase,
+                None,
                 None,
                 None,
                 None,
@@ -936,6 +994,7 @@ fn classify_live_observation_for_deployment(
             fields.tee_status,
             fields.storage_status,
             fields.last_init_stage,
+            fields.failed_step,
             fields.tee_error,
             pod.runtime_failure,
         );
@@ -961,6 +1020,7 @@ fn classify_live_observation_for_deployment(
             fields.tee_status,
             fields.storage_status,
             fields.last_init_stage,
+            fields.failed_step,
             fields.tee_error,
             pod.runtime_failure,
         );
@@ -980,6 +1040,7 @@ fn classify_live_observation_for_deployment(
             fields.tee_status,
             fields.storage_status,
             fields.last_init_stage,
+            fields.failed_step,
             fields.tee_error,
             pod.runtime_failure,
         );
@@ -1000,6 +1061,7 @@ fn classify_live_observation_for_deployment(
             fields.tee_status,
             fields.storage_status,
             fields.last_init_stage,
+            fields.failed_step,
             fields.tee_error,
             pod.runtime_failure,
         );
@@ -1015,6 +1077,7 @@ fn classify_live_observation_for_deployment(
             fields.tee_status,
             fields.storage_status,
             fields.last_init_stage,
+            fields.failed_step,
             fields.tee_error,
             pod.runtime_failure,
         );
@@ -1038,6 +1101,7 @@ fn classify_live_observation_for_deployment(
             storage_status: fields.storage_status,
             live_state: fields.live_state,
             last_init_stage: fields.last_init_stage,
+            failed_step: fields.failed_step,
             tee_error: fields.tee_error,
             runtime_failure: pod.runtime_failure,
         };
@@ -1055,6 +1119,7 @@ fn classify_live_observation_for_deployment(
         storage_status: fields.storage_status,
         live_state: fields.live_state,
         last_init_stage: fields.last_init_stage,
+        failed_step: fields.failed_step,
         tee_error: fields.tee_error,
         runtime_failure: pod.runtime_failure,
     }
@@ -1081,6 +1146,7 @@ fn incomplete_observation(
     tee_status: Option<String>,
     storage_status: Option<String>,
     last_init_stage: Option<&'static str>,
+    failed_step: Option<&'static str>,
     tee_error: Option<String>,
     runtime_failure: Option<RuntimeFailureEvidence>,
 ) -> ObservedAppStatus {
@@ -1097,6 +1163,7 @@ fn incomplete_observation(
         storage_status,
         live_state: None,
         last_init_stage,
+        failed_step,
         tee_error,
         runtime_failure,
     }
@@ -1203,12 +1270,12 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        AppState, DEPLOYMENT_ID_LABEL, KubernetesEvidence, LiveObservationReason,
-        LiveObservationState, PodEvidence, RuntimeFailureEvidence, TeeEvidence,
-        bounded_kubernetes_probe, bounded_tee_probe, classify_live_observation,
-        classify_live_observation_for_deployment, clear_tee_probe_failure_state,
-        confidential_status_url, effective_app_status, pod_is_ready, probe_tee,
-        runtime_failure_evidence, select_runtime_failure, tee_evidence_fields,
+        AppState, AppStatusResponse, DEPLOYMENT_ID_LABEL, KubernetesEvidence,
+        LAST_INIT_FAILED_STEPS, LiveObservation, LiveObservationReason, LiveObservationState,
+        PodEvidence, RuntimeFailureEvidence, TeeEvidence, bounded_kubernetes_probe,
+        bounded_tee_probe, classify_live_observation, classify_live_observation_for_deployment,
+        clear_tee_probe_failure_state, confidential_status_url, effective_app_status, pod_is_ready,
+        probe_tee, runtime_failure_evidence, select_runtime_failure, tee_evidence_fields,
     };
     use axum::http::StatusCode;
     use std::net::SocketAddr;
@@ -1397,6 +1464,177 @@ mod tests {
             classify_live_observation(complete_pod(Uuid::new_v4()), complete_tee(), observed_at());
         assert_eq!(ready.observation.state, LiveObservationState::Fresh);
         assert_eq!(ready.last_init_stage, None);
+    }
+
+    #[test]
+    fn failed_steps_match_the_producer_contract() {
+        // Independent hand-written copy of the cap#428 producer contract
+        // (enclava-init's InitFailedStep::as_str, mirrored by the CLI's
+        // TERMINAL_BOOTSTRAP_FAILED_STEPS): pinned locally so drift at any
+        // boundary fails here instead of echoing an unknown step.
+        let producer_steps = [
+            "tls_decode_failed",
+            "tls_validate_failed",
+            "tls_write_failed",
+            "tls_handoff_failed",
+            "bind_sentinel_failed",
+            "bind_source_failed",
+            "bind_target_create_failed",
+            "bind_mount_failed",
+        ];
+        assert_eq!(LAST_INIT_FAILED_STEPS.len(), 8);
+        assert_eq!(LAST_INIT_FAILED_STEPS, producer_steps);
+        for (index, step) in LAST_INIT_FAILED_STEPS.iter().enumerate() {
+            assert!(
+                LAST_INIT_FAILED_STEPS
+                    .iter()
+                    .skip(index + 1)
+                    .all(|other| other != step),
+                "duplicate literal: {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn bootstrap_step_projected_only_for_generic_init_failure() {
+        // Trust boundary for the cap#428 step: Some ONLY when the nested
+        // bootstrap_error names the generic enclava_init_failed code AND
+        // the step is an exact fixed literal. Everything else drops to
+        // None, is never echoed, and leaves the stage, tee_error, and
+        // readiness evidence of the same body untouched.
+        let recognized = tee_evidence_fields(&json!({
+            "pod_status": "Running",
+            "tee_status": "not-ready",
+            "storage_status": "unlocked",
+            "state": "locked",
+            "bootstrap_error": {
+                "error": "enclava_init_failed",
+                "failed_step": "bind_mount_failed"
+            }
+        }));
+        assert_eq!(recognized.failed_step, Some("bind_mount_failed"));
+        assert!(!recognized.supplemental_fields_malformed);
+        assert_eq!(recognized.last_init_stage, None);
+        assert_eq!(recognized.tee_error, None);
+
+        // A recognized step under a non-generic code is not projected: the
+        // step rides only the generic enclava_init_failed diagnostic.
+        let acme = tee_evidence_fields(&json!({
+            "bootstrap_error": {
+                "error": "acme_rate_limited",
+                "failed_step": "bind_mount_failed"
+            }
+        }));
+        assert_eq!(acme.failed_step, None);
+
+        for rejected in [
+            "bind_mount_failed ",
+            " bind_mount_failed",
+            "BIND_MOUNT_FAILED",
+            "bind-mount-failed",
+            "tls_lookalike_failed",
+            "enclava_init_failed",
+            &"x".repeat(4096),
+        ] {
+            let fields = tee_evidence_fields(&json!({
+                "bootstrap_error": {
+                    "error": "enclava_init_failed",
+                    "failed_step": rejected
+                }
+            }));
+            assert_eq!(fields.failed_step, None, "{rejected}");
+            assert!(!fields.supplemental_fields_malformed, "{rejected}");
+        }
+
+        let non_string = tee_evidence_fields(&json!({
+            "bootstrap_error": {
+                "error": "enclava_init_failed",
+                "failed_step": 7
+            }
+        }));
+        assert_eq!(non_string.failed_step, None);
+
+        // Missing pieces, a non-object bootstrap_error, and a missing
+        // bootstrap_error all stay None.
+        let missing_step = tee_evidence_fields(&json!({
+            "bootstrap_error": { "error": "enclava_init_failed" }
+        }));
+        assert_eq!(missing_step.failed_step, None);
+        let not_an_object = tee_evidence_fields(&json!({
+            "bootstrap_error": "enclava_init_failed"
+        }));
+        assert_eq!(not_an_object.failed_step, None);
+        let absent = tee_evidence_fields(&json!({
+            "pod_status": "Running",
+            "state": "locked"
+        }));
+        assert_eq!(absent.failed_step, None);
+
+        // The step rides both the partial (non-ready TEE evidence) and the
+        // complete (fresh) observation unchanged — readiness semantics are
+        // untouched by the projection.
+        let observed = classify_live_observation(
+            complete_pod(Uuid::new_v4()),
+            TeeEvidence::Available(recognized),
+            observed_at(),
+        );
+        assert_eq!(observed.observation.state, LiveObservationState::Partial);
+        assert_eq!(observed.failed_step, Some("bind_mount_failed"));
+
+        let fresh_ready = tee_evidence_fields(&json!({
+            "pod_status": "Running",
+            "tee_status": "ready",
+            "storage_status": "unlocked",
+            "state": "unlocked",
+            "bootstrap_error": {
+                "error": "enclava_init_failed",
+                "failed_step": "tls_write_failed"
+            }
+        }));
+        let fresh = classify_live_observation(
+            complete_pod(Uuid::new_v4()),
+            TeeEvidence::Available(fresh_ready),
+            observed_at(),
+        );
+        assert_eq!(fresh.observation.state, LiveObservationState::Fresh);
+        assert_eq!(fresh.failed_step, Some("tls_write_failed"));
+    }
+
+    #[test]
+    fn status_response_omits_failed_step_when_absent() {
+        // Wire shape: the key is PRESENT only when Some - never `null`,
+        // never a fallback string. An old consumer that reads by key keeps
+        // working unchanged.
+        let mut response = AppStatusResponse {
+            app_name: "demo".to_string(),
+            status: "creating".to_string(),
+            recorded_status: "creating".to_string(),
+            domain: "demo.example".to_string(),
+            unlock_mode: "locked".to_string(),
+            pod_phase: None,
+            pod_status: None,
+            tee_status: None,
+            storage_status: None,
+            last_init_stage: None,
+            failed_step: None,
+            tee_error: None,
+            observation: LiveObservation {
+                state: LiveObservationState::Partial,
+                observed_at: observed_at(),
+                deployment_id: None,
+                reason: Some(LiveObservationReason::TeeEvidenceIncomplete),
+            },
+            deployment: None,
+        };
+        let absent = serde_json::to_value(&response).expect("serializes");
+        assert!(
+            absent.get("failed_step").is_none(),
+            "key must be omitted when None: {absent}"
+        );
+
+        response.failed_step = Some("bind_source_failed");
+        let present = serde_json::to_value(&response).expect("serializes");
+        assert_eq!(present["failed_step"], "bind_source_failed");
     }
 
     #[test]

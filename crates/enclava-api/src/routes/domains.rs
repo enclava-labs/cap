@@ -16,7 +16,7 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 use base64::Engine;
@@ -26,7 +26,8 @@ use hickory_resolver::config::{CLOUDFLARE, ResolverConfig, ResolverOpts};
 use hickory_resolver::net::NetError;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::RData;
-use rand::RngCore;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -95,7 +96,11 @@ async fn release_mutation(
 /// finish_in_tx fail inside it, so the release runs in its own
 /// transaction). This closes every post-claim error path with a SETTLED
 /// outcome: a stranded lease reported `idempotency_request_in_progress`
-/// until `reclaim_after` on dev.
+/// until `reclaim_after` on dev. cap#427 D1'' D2' doc: the edge write
+/// timeout (ProviderWriteTimeout) is the THIRD quarantined shape, not a
+/// settled one — a dead client deadline says nothing about the server's
+/// write — so that arm does not release here either; see the quarantine
+/// helper below for all three.
 async fn release_mutation_and_rollback_lane(
     state: &AppState,
     mutation: &mut crate::mutation_leases::AppMutationLease,
@@ -115,8 +120,9 @@ async fn release_mutation_and_rollback_lane(
 /// that window, so the fences are deliberately NOT released: the business
 /// lane is rolled back (no staged write survives) and the leases stay
 /// quarantined until reclaim, which frees them only after the quarantine
-/// bound. Used only on the guard's renewal-loss arms; provider failures
-/// that RETURNED (settled) release normally.
+/// bound. Used on the guard's renewal-loss arms and, since cap#427 D1'',
+/// on the route-removal write timeout; provider failures that RETURNED
+/// settled release normally.
 async fn quarantine_mutation_and_rollback_lane(
     // The mutation is accepted for call-site symmetry with the releasing
     // variant and deliberately untouched: every claimed row, the shared
@@ -128,19 +134,23 @@ async fn quarantine_mutation_and_rollback_lane(
     Ok(())
 }
 
-/// cap#422 R2 (review T1 + round 3): the no-edge-write arms of the
-/// renewal-loss path. The provider write in flight touches Postgres or
-/// the DNS provider only (the DNS-tracking record, a Cloudflare record
-/// deletion) -- no HAProxy/ConfigMap request was ever issued, so no
-/// later reconcile can adopt a poisoned base from it. The global
-/// `edge_config` fence is cross-app (deployment apply for UNRELATED apps
-/// needs it), so it is RELEASED here instead of idling through the
-/// reclaim quarantine. The app's own fences stay quarantined until
-/// reclaim_after. The edge-write arms (route publish, ingress ConfigMap,
-/// route removal) deliberately keep using
-/// `quarantine_mutation_and_rollback_lane`: an in-flight ConfigMap write
-/// can still land, and a freed edge_config fence would let an unrelated
-/// deployment's reconcile adopt the post-write config as its base.
+/// cap#422 R2 (review T1 + round 3): the renewal-loss arms whose provider
+/// write carries no SHARED edge request. Two shapes land here: writes
+/// that touch Postgres or the DNS provider only (the DNS-tracking
+/// record, a Cloudflare record deletion), and the APP-SCOPED
+/// tenant-ingress write (the reapply SSA-applies the app's own ConfigMap
+/// in its namespace and patches its own StatefulSet; no HAProxy route
+/// request was ever issued) — so no later reconcile can adopt a
+/// poisoned base from either. The global `edge_config` fence is
+/// cross-app (deployment apply for UNRELATED apps needs it), so it is
+/// RELEASED here instead of idling through the reclaim quarantine. The
+/// app's own fences stay quarantined until reclaim_after. The arms that
+/// stay FULLY quarantined (`quarantine_mutation_and_rollback_lane`) are
+/// the SHARED edge writes — route publish and route removal: an
+/// in-flight HAProxy write can still land, and a freed edge_config fence
+/// would let an unrelated deployment's reconcile adopt the post-write
+/// config as its base. (The tenant-ingress arm's call-site comment is
+/// the arm-level reference.)
 async fn quarantine_mutation_and_rollback_lane_releasing_edge_config(
     mutation: &crate::mutation_leases::AppMutationLease,
     app_lane: sqlx::Transaction<'static, sqlx::Postgres>,
@@ -300,15 +310,63 @@ fn validate_custom_domain(
     Ok(lower)
 }
 
-fn mint_challenge_token() -> String {
+fn mint_challenge_token() -> Result<String, rand::rngs::SysError> {
     let mut buf = [0u8; 24];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+    SysRng.try_fill_bytes(&mut buf)?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf))
 }
 
 #[derive(Debug, Deserialize)]
 pub struct CreateChallengeRequest {
     pub domain: String,
+    /// cap F1: the explicit replacement consent (the CLI's `--replace`).
+    /// Absent means `false`, so older clients (and the hosted relay)
+    /// keep the refusing behavior.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+/// Query parameters for POST .../domains/<domain>/verify. Additive: no
+/// parameters is the pre-F1 wire shape (`replace = false`).
+#[derive(Debug, Default, Deserialize)]
+pub struct VerifyParams {
+    #[serde(default)]
+    pub replace: bool,
+}
+
+/// cap F1: the one-custom-domain-per-app slot is occupied. Typed, stable,
+/// and shaped like the file's refusals (409 + `error` code + `message`):
+/// it names the current domain and the two honest ways forward. The
+/// app row is never touched on this refusal.
+fn custom_domain_slot_occupied(current_domain: &str) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": "custom_domain_slot_occupied",
+            "current_domain": current_domain,
+            "message": format!(
+                "this app already serves {current_domain}; remove it first, or pass --replace; the replacement's certificate arrives on the next deploy"
+            ),
+        })),
+    )
+}
+
+/// Whether a custom-domain action may proceed given the app's occupied
+/// slot: `None` = proceed; `Some(refusal)` = refuse. The same rule guards
+/// `domains add` (C1) and `domains verify` (C4): a domain that is not the
+/// app's current one is refused unless `replace` was explicitly passed;
+/// the current domain and a first domain always proceed.
+fn custom_domain_slot_refusal(
+    app: &App,
+    requested_domain: &str,
+    replace: bool,
+) -> Option<(StatusCode, Json<serde_json::Value>)> {
+    match app.custom_domain.as_deref() {
+        Some(current) if current != requested_domain && !replace => {
+            Some(custom_domain_slot_occupied(current))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -400,7 +458,19 @@ pub async fn create_challenge(
         )
     })?;
 
-    let token = mint_challenge_token();
+    // cap F1 (C1): the per-app slot is singular. A second domain is
+    // refused before anything is minted (the app row is never touched);
+    // `--replace` is the explicit swap.
+    if let Some(refusal) = custom_domain_slot_refusal(&app, &domain, body.replace) {
+        return Err(refusal);
+    }
+
+    let token = mint_challenge_token().map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "entropy_unavailable", "detail": err.to_string()})),
+        )
+    })?;
     let expires_at = Utc::now() + Duration::hours(CHALLENGE_LIFETIME_HOURS);
     let id = Uuid::new_v4();
 
@@ -516,6 +586,7 @@ pub async fn verify_challenge(
     auth: AuthContext,
     State(state): State<AppState>,
     Path((app_name, domain)): Path<(String, String)>,
+    Query(params): Query<VerifyParams>,
 ) -> Result<Json<VerifyResponse>, (StatusCode, Json<serde_json::Value>)> {
     scopes::require_app_write(&auth)?;
     crate::routes::apps::ensure_management_write_allowed(&state, &auth).await?;
@@ -538,6 +609,15 @@ pub async fn verify_challenge(
                 Json(serde_json::json!({"error": e.to_string()})),
             )
         })?;
+
+    // cap F1 (C4): verify must never silently re-bind the app row to a
+    // domain that is not the app's current one — the same rule as the add
+    // path. Refused before the mutation lease is claimed, so nothing
+    // persists and the row is untouched. Verifying the CURRENT domain
+    // (the repair flow) proceeds unchanged.
+    if let Some(refusal) = custom_domain_slot_refusal(&app, &domain, params.replace) {
+        return Err(refusal);
+    }
 
     type ChallengeRow = (
         Uuid,
@@ -1070,12 +1150,17 @@ pub async fn verify_challenge(
             ));
         }
     };
-    let app_backend = if ingress_scheduled {
+    if ingress_scheduled {
         // The restart is scheduled: the edge route publishes now (the
         // backend exists and serves once the rollout converges), while the
         // response's ingress_ready stays false so the client knows serving
         // is converging rather than established.
-        match mutation
+        //
+        // cap F1 (C3): only the INCOMING domain's route is published here.
+        // The outgoing domain's route stays in the desired set via the
+        // swap marker below until the rollout settles — never at verify
+        // time.
+        let route_publish = match mutation
             .guard_provider(ensure_custom_domain_haproxy_route(
                 &state,
                 auth.org_id,
@@ -1085,43 +1170,19 @@ pub async fn verify_challenge(
             ))
             .await
         {
-            Ok(Ok(backend)) => backend,
-            Ok(Err(response)) => {
-                release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
-                return Err(response);
-            }
+            Ok(result) => result,
             Err(_) => {
                 // Renewal lost mid-publish: the write may still land, so
                 // the fences stay quarantined (cap#422).
                 quarantine_mutation_and_rollback_lane(&mutation, app_lane).await?;
                 return Err(internal_error());
             }
+        };
+        if let Err(response) = route_publish {
+            release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
+            return Err(response);
         }
-    } else {
-        let org_slug: String =
-            match sqlx::query_scalar("SELECT cust_slug FROM organizations WHERE id = $1")
-                .bind(auth.org_id)
-                .fetch_one(&state.db)
-                .await
-            {
-                Ok(slug) => slug,
-                Err(_) => {
-                    release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane)
-                        .await?;
-                    return Err(internal_error());
-                }
-            };
-        match crate::edge::backend_name_for(&org_slug, &app.name, crate::edge::BackendTag::App) {
-            Ok(backend) => backend,
-            Err(e) => {
-                release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": format!("invalid app name: {e}")})),
-                ));
-            }
-        }
-    };
+    }
 
     if sqlx::query("UPDATE apps SET custom_domain = $1, updated_at = now() WHERE id = $2")
         .bind(&domain)
@@ -1134,60 +1195,44 @@ pub async fn verify_challenge(
         return Err(internal_error());
     }
 
-    if let Some(old) = previous_custom.as_deref()
-        && old != domain
+    // cap F1 (C3): a replacement keeps the OUTGOING domain served until
+    // the workload rollout settles with the new certificate — the swap
+    // settler deletes this marker then, and the HAProxy reconciler removes
+    // the outgoing route on its next pass. Without the marker the
+    // reconciler would drop the outgoing route within one pass (30 s),
+    // long before the replacement's certificate exists: a zero-domain
+    // window. Same transaction as the row swap, so the desired set flips
+    // from {outgoing} to {outgoing, incoming} atomically.
+    // A flip-back re-activates the incoming domain: a marker left for it
+    // (it was outgoing in an earlier swap) is stale by definition — the
+    // domain is the row's current one, not outgoing. Drop it so the
+    // settler can never treat the live serving record as outgoing
+    // (review: reactivated domain loses its reservation).
+    if sqlx::query("DELETE FROM custom_domain_swaps WHERE app_id = $1 AND outgoing_domain = $2")
+        .bind(app.id)
+        .bind(&domain)
+        .execute(&mut *app_lane)
+        .await
+        .is_err()
     {
-        let dns_delete = match mutation
-            .guard_provider(crate::dns::delete_dns_record(
-                &state.db,
-                &state.http_client,
-                state.dns.as_ref(),
-                app.id,
-                old,
-            ))
-            .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                // Renewal lost mid-delete: the Cloudflare deletion may
-                // still land, so the app's fences stay quarantined
-                // (cap#422). No edge request was issued on this arm, so
-                // the cross-app edge_config fence is released instead of
-                // idling through the reclaim quarantine.
-                quarantine_mutation_and_rollback_lane_releasing_edge_config(&mutation, app_lane)
-                    .await?;
-                return Err(internal_error());
-            }
-        };
-        if let Err(dns_error) = dns_delete {
-            release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
-            return Err(dns_error_response(dns_error));
-        }
-        let edge_removal = match mutation
-            .guard_provider(crate::edge::remove_haproxy_routes(
-                &state.kube_client,
-                &state.db,
-                &crate::edge::EdgeRouteConfig::from_env(),
-                Some(edge_config_generation),
-                &[(app_backend.clone(), old.to_string())],
-            ))
-            .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                // Renewal lost mid-removal: the route removal may still
-                // land, so the fences stay quarantined (cap#422).
-                quarantine_mutation_and_rollback_lane(&mutation, app_lane).await?;
-                return Err(internal_error());
-            }
-        };
-        if edge_removal.is_err() {
-            release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": "previous edge route reconciliation failed"})),
-            ));
-        }
+        release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
+        return Err(internal_error());
+    }
+
+    if let Some(outgoing) = previous_custom.as_deref()
+        && outgoing != domain.as_str()
+        && sqlx::query(
+            "INSERT INTO custom_domain_swaps (app_id, outgoing_domain)
+             VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(app.id)
+        .bind(outgoing)
+        .execute(&mut *app_lane)
+        .await
+        .is_err()
+    {
+        release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
+        return Err(internal_error());
     }
 
     mutation
@@ -1259,24 +1304,61 @@ pub async fn remove_custom_domain(
         }
         Err(_) => return Err(internal_error()),
     };
-    let edge_config_generation = mutation
-        .resource_generation(&crate::mutation_leases::ResourceFence::edge_config())
-        .ok_or_else(internal_error)?;
-    let mut app_lane = state.db.begin().await.map_err(|_| internal_error())?;
-    crate::entitlements::lock_org_entitlement_lane(&mut app_lane, auth.org_id)
+    // cap#427 (D5): every post-claim error return below is settled before
+    // its response leaves — the claimed set includes the cross-app
+    // `edge_config` fence every deployment apply needs, so one unsettled
+    // return would block apply for UNRELATED apps until `reclaim_after`.
+    // verify_challenge is the reference exemplar for each arm treatment.
+    let edge_config_generation =
+        match mutation.resource_generation(&crate::mutation_leases::ResourceFence::edge_config()) {
+            Some(generation) => generation,
+            None => {
+                // The generation read sits BEFORE db.begin, so there is no
+                // lane to roll back — release the claimed rows directly.
+                release_mutation(&state, &mut mutation, app.id).await?;
+                return Err(internal_error());
+            }
+        };
+    let mut app_lane = match state.db.begin().await {
+        Ok(lane) => lane,
+        Err(_) => {
+            // No lane exists yet: release without a rollback.
+            release_mutation(&state, &mut mutation, app.id).await?;
+            return Err(internal_error());
+        }
+    };
+    if crate::entitlements::lock_org_entitlement_lane(&mut app_lane, auth.org_id)
         .await
-        .map_err(|_| internal_error())?;
-    crate::deploy::lock_app_deployment_lane(&mut app_lane, app.id)
+        .is_err()
+    {
+        release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
+        return Err(internal_error());
+    }
+    if crate::deploy::lock_app_deployment_lane(&mut app_lane, app.id)
         .await
-        .map_err(|_| internal_error())?;
-    let current_role = crate::auth::scopes::lock_and_read_active_membership_role_in_tx(
+        .is_err()
+    {
+        release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
+        return Err(internal_error());
+    }
+    let current_role = match crate::auth::scopes::lock_and_read_active_membership_role_in_tx(
         &mut app_lane,
         auth.org_id,
         auth.user_id,
     )
-    .await?;
-    crate::auth::scopes::require_admin_role(current_role)?;
-    let current: bool = sqlx::query_scalar(
+    .await
+    {
+        Ok(role) => role,
+        Err(response) => {
+            release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
+            return Err(response);
+        }
+    };
+    if let Err(response) = crate::auth::scopes::require_admin_role(current_role) {
+        release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
+        return Err(response);
+    }
+    let current: bool = match sqlx::query_scalar(
         "SELECT EXISTS(
              SELECT 1 FROM apps
               WHERE id = $1
@@ -1290,7 +1372,13 @@ pub async fn remove_custom_domain(
     .bind(&domain)
     .fetch_one(&mut *app_lane)
     .await
-    .map_err(|_| internal_error())?;
+    {
+        Ok(current) => current,
+        Err(_) => {
+            release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
+            return Err(internal_error());
+        }
+    };
     if !current {
         mutation
             .finish_in_tx(&mut app_lane)
@@ -1303,7 +1391,37 @@ pub async fn remove_custom_domain(
         ));
     }
 
-    mutation
+    // cap F1: a pending swap keeps the OUTGOING domain served. Removing
+    // the app's (current) domain is an explicit user action that ends the
+    // swap too: the outgoing markers go, their routes go with the removed
+    // domain's, and their DNS records are cleaned like the current one's.
+    // An outgoing-only domain cannot be removed directly — it is not the
+    // app's domain (the `custom_domain = $3` authority check above refuses
+    // it); removing the current domain or waiting for the swap to settle
+    // ends its service.
+    let swap_outgoing: Vec<String> = match sqlx::query_scalar(
+        "SELECT outgoing_domain FROM custom_domain_swaps WHERE app_id = $1 ORDER BY outgoing_domain",
+    )
+    .bind(app.id)
+    .fetch_all(&mut *app_lane)
+    .await
+    {
+        Ok(outgoing) => outgoing,
+        Err(_) => {
+            // cap#427 D5-NEW (cap#436 addition): a Postgres-only read in
+            // the lane — settle like every other staged read.
+            release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
+            return Err(internal_error());
+        }
+    };
+
+    // cap#427 D1' site 1 (the current domain's DNS delete) and site 2
+    // (the per-outgoing loop) carry verify_challenge's exact arm
+    // treatment: renewal lost mid-DNS-write (a provider-only write — no
+    // edge request was issued) quarantines the app-scoped fences,
+    // releases the cross-app edge_config fence and rolls the lane back;
+    // a provider-RETURNED failure (settled) releases every row.
+    let dns_delete = match mutation
         .guard_provider(crate::dns::delete_dns_record(
             &state.db,
             &state.http_client,
@@ -1312,48 +1430,155 @@ pub async fn remove_custom_domain(
             &domain,
         ))
         .await
-        .map_err(|_| internal_error())?
-        .map_err(dns_error_response)?;
+    {
+        Ok(result) => result,
+        Err(_) => {
+            // Renewal lost mid-DNS-delete: the record deletion may still
+            // land server-side, so the app's fences stay quarantined
+            // (cap#422); no edge request was issued on this arm, so the
+            // cross-app edge_config fence is released instead of idling
+            // through the reclaim quarantine.
+            quarantine_mutation_and_rollback_lane_releasing_edge_config(&mutation, app_lane)
+                .await?;
+            return Err(internal_error());
+        }
+    };
+    if let Err(dns_error) = dns_delete {
+        release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
+        return Err(dns_error_response(dns_error));
+    }
 
-    let org_slug: String = sqlx::query_scalar("SELECT cust_slug FROM organizations WHERE id = $1")
-        .bind(auth.org_id)
-        .fetch_one(&state.db)
-        .await
-        .map_err(|_| internal_error())?;
+    for outgoing in &swap_outgoing {
+        let dns_delete = match mutation
+            .guard_provider(crate::dns::delete_dns_record(
+                &state.db,
+                &state.http_client,
+                state.dns.as_ref(),
+                app.id,
+                outgoing,
+            ))
+            .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                // cap#427 D1' site 2 (an outgoing swap domain): the same
+                // arm treatment as the current domain's guard above.
+                quarantine_mutation_and_rollback_lane_releasing_edge_config(&mutation, app_lane)
+                    .await?;
+                return Err(internal_error());
+            }
+        };
+        if let Err(dns_error) = dns_delete {
+            release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
+            return Err(dns_error_response(dns_error));
+        }
+    }
+
+    let org_slug: String =
+        match sqlx::query_scalar("SELECT cust_slug FROM organizations WHERE id = $1")
+            .bind(auth.org_id)
+            .fetch_one(&state.db)
+            .await
+        {
+            Ok(slug) => slug,
+            Err(_) => {
+                release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
+                return Err(internal_error());
+            }
+        };
     let app_backend =
-        crate::edge::backend_name_for(&org_slug, &app.name, crate::edge::BackendTag::App).map_err(
-            |e| {
-                (
+        match crate::edge::backend_name_for(&org_slug, &app.name, crate::edge::BackendTag::App) {
+            Ok(backend) => backend,
+            Err(e) => {
+                release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
+                return Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(serde_json::json!({"error": format!("invalid app name: {e}")})),
-                )
-            },
-        )?;
+                ));
+            }
+        };
     let edge_config = crate::edge::EdgeRouteConfig::from_env();
-    if mutation
+    let mut route_pairs = vec![(app_backend.clone(), domain.clone())];
+    for outgoing in &swap_outgoing {
+        route_pairs.push((app_backend.clone(), outgoing.clone()));
+    }
+    // cap#427 D1' site 3 (D1'' rework): the route removal is a SHARED
+    // edge write — the renewal-loss arm keeps EVERY claimed row
+    // quarantined (the cap#422 edge-write arm), and so does the write
+    // TIMEOUT: bounded_kube_write maps the 30 s client deadline to
+    // ProviderWriteTimeout, an INDETERMINATE outcome (the server may
+    // still apply the replacement), so an indeterminate write is
+    // quarantined like a renewal loss. A confirmed rejection — every
+    // other provider-RETURNED failure, settled — releases every row.
+    let edge_removal = match mutation
         .guard_provider(crate::edge::remove_haproxy_routes(
             &state.kube_client,
             &state.db,
             &edge_config,
             Some(edge_config_generation),
-            &[(app_backend, domain.clone())],
+            &route_pairs,
         ))
         .await
-        .map_err(|_| internal_error())?
-        .is_err()
     {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({"error": "edge route reconciliation failed"})),
-        ));
+        Ok(result) => result,
+        Err(_) => {
+            // Renewal lost mid-route-removal: the HAProxy write may still
+            // land server-side, so the fences stay quarantined (cap#422)
+            // — the shared edge_config fence included.
+            quarantine_mutation_and_rollback_lane(&mutation, app_lane).await?;
+            return Err(internal_error());
+        }
+    };
+    if let Err(err) = &edge_removal {
+        match err {
+            crate::edge::EdgeRouteError::ProviderWriteTimeout => {
+                // D1''(b): the Kubernetes write exceeded its client
+                // deadline, so its outcome is indeterminate — the server
+                // may still apply the replacement. Quarantine every
+                // claimed row, the shared edge_config fence included,
+                // exactly like a renewal loss, with the same 502 the
+                // settled arm returns.
+                quarantine_mutation_and_rollback_lane(&mutation, app_lane).await?;
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({"error": "edge route reconciliation failed"})),
+                ));
+            }
+            _ => {
+                // D1''(c): the provider RETURNED a settled failure —
+                // release, with the same 502 (as built).
+                release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({"error": "edge route reconciliation failed"})),
+                ));
+            }
+        }
     }
 
-    sqlx::query("UPDATE apps SET custom_domain = NULL, updated_at = now() WHERE id = $1 AND custom_domain = $2")
+    if sqlx::query("UPDATE apps SET custom_domain = NULL, updated_at = now() WHERE id = $1 AND custom_domain = $2")
         .bind(app.id)
         .bind(&domain)
         .execute(&mut *app_lane)
         .await
-        .map_err(|_| internal_error())?;
+        .is_err()
+    {
+        release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
+        return Err(internal_error());
+    }
+
+    // The swap markers die with the slot they were keeping warm.
+    // cap#427 D5-NEW (cap#436 addition): a staged Postgres-only write in
+    // the lane — settle like the UPDATE above it.
+    if sqlx::query("DELETE FROM custom_domain_swaps WHERE app_id = $1")
+        .bind(app.id)
+        .execute(&mut *app_lane)
+        .await
+        .is_err()
+    {
+        release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
+        return Err(internal_error());
+    }
 
     mutation
         .finish_in_tx(&mut app_lane)
@@ -1502,6 +1727,73 @@ mod tests {
             validate_custom_domain("enclava.dev", "enclava.dev", "tee.enclava.dev"),
             Err(DomainError::InsidePlatformZone(_))
         ));
+    }
+
+    fn test_app(custom_domain: Option<&str>) -> App {
+        let app_id = Uuid::new_v4();
+        let mut app = crate::deployment_jobs::tests::test_app(Uuid::new_v4(), app_id);
+        app.custom_domain = custom_domain.map(str::to_string);
+        app
+    }
+
+    #[test]
+    fn second_domain_is_refused_with_the_slot_occupied_shape() {
+        // cap F1 (C6 i): the fixed-shape refusal — typed code, names the
+        // current domain, says both honest ways forward and when the
+        // replacement's certificate arrives. The app row is never touched:
+        // the decision is made from the row alone, before any write.
+        let app = test_app(Some("d1.example.com"));
+        let refusal =
+            custom_domain_slot_refusal(&app, "d2.example.com", false).expect("must refuse");
+        let (status, body) = refusal;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let body = body.0;
+        assert_eq!(body["error"], "custom_domain_slot_occupied");
+        assert_eq!(body["current_domain"], "d1.example.com");
+        let message = body["message"].as_str().expect("message is a string");
+        assert!(
+            message.contains("d1.example.com"),
+            "names the current domain: {message}"
+        );
+        assert!(message.contains("remove it first"), "{message}");
+        assert!(message.contains("--replace"), "{message}");
+        assert!(
+            message.contains("the replacement's certificate arrives on the next deploy"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn slot_refusal_allows_the_current_domain_a_first_domain_and_replace() {
+        // cap F1 (C4/C2): the current domain is the repair flow (no flag);
+        // an empty slot always proceeds; --replace is the explicit swap.
+        let occupied = test_app(Some("d1.example.com"));
+        assert!(custom_domain_slot_refusal(&occupied, "d1.example.com", false).is_none());
+        assert!(custom_domain_slot_refusal(&occupied, "d2.example.com", true).is_none());
+        let empty = test_app(None);
+        assert!(custom_domain_slot_refusal(&empty, "d2.example.com", false).is_none());
+        assert!(custom_domain_slot_refusal(&empty, "d2.example.com", true).is_none());
+    }
+
+    #[test]
+    fn verify_params_default_to_no_replace() {
+        // The query parameter is additive: the pre-F1 wire shape (no
+        // parameters) deserializes to the refusing behavior.
+        assert!(
+            !serde_json::from_str::<VerifyParams>("{}")
+                .expect("empty object deserializes")
+                .replace
+        );
+        assert!(
+            serde_json::from_str::<VerifyParams>(r#"{"replace":true}"#)
+                .expect("replace deserializes")
+                .replace
+        );
+        assert!(
+            !serde_json::from_str::<VerifyParams>(r#"{"replace":false}"#)
+                .expect("explicit false deserializes")
+                .replace
+        );
     }
 
     #[test]
@@ -1999,7 +2291,8 @@ mod tests {
         state.db = pool.clone();
         let (app, _deployment_id, _lease, _payload) =
             crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
-        let (kube, _kube_task, writes_in_flight) = hanging_ingress_kube(&app.name).await;
+        let (kube, _kube_task, writes_in_flight) =
+            hanging_ingress_kube(&app.name, "", FakeKubeWrite::Hang).await;
         state.kube_client = kube;
 
         let old_domain = "tenant-ingress-old.example-test.com";
@@ -2060,6 +2353,10 @@ mod tests {
                 auth,
                 State(task_state),
                 Path((app_name, domain.to_string())),
+                // cap F1: the app already serves a different custom domain,
+                // so the domain change rides the explicit replacement
+                // consent — the silent replace this row removed.
+                axum::extract::Query(crate::routes::domains::VerifyParams { replace: true }),
             )
             .await
         });
@@ -2141,6 +2438,15 @@ mod tests {
             verified_at.is_none(),
             "the staged verified_at write must roll back with the lane"
         );
+        // cap#427 D3': pin that the settlement arm fired inside the
+        // mid-write window this test claims to exercise. The fake's
+        // counter is monotonic (fetch_add on accept, never decremented
+        // — the write never completes), so a zero here means a
+        // DIFFERENT arm settled, not a timing miss.
+        assert!(
+            writes_in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the settlement arm must fire inside the mid-write window the test claims to exercise"
+        );
 
         // The APP-SCOPED fences stay quarantined until reclaim_after: the
         // app's own namespace and dns/edge for BOTH the old and the new
@@ -2220,7 +2526,8 @@ mod tests {
         state.db = pool.clone();
         let (app, _deployment_id, _lease, _payload) =
             crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
-        let (kube, _kube_task, writes_in_flight) = hanging_ingress_kube(&app.name).await;
+        let (kube, _kube_task, writes_in_flight) =
+            hanging_ingress_kube(&app.name, "", FakeKubeWrite::Hang).await;
         state.kube_client = kube;
         let domain = "route-publish-loss.example-test.com";
         sqlx::query("UPDATE apps SET custom_domain = $1 WHERE id = $2")
@@ -2276,6 +2583,7 @@ mod tests {
                 auth,
                 State(task_state),
                 Path((app_name, domain.to_string())),
+                axum::extract::Query(Default::default()),
             )
             .await
         });
@@ -2352,6 +2660,15 @@ mod tests {
         assert!(
             verified_at.is_none(),
             "the staged verified_at write must roll back with the lane"
+        );
+        // cap#427 D3': pin that the settlement arm fired inside the
+        // mid-write window this test claims to exercise. The fake's
+        // counter is monotonic (fetch_add on accept, never decremented
+        // — the write never completes), so a zero here means a
+        // DIFFERENT arm settled, not a timing miss.
+        assert!(
+            writes_in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the settlement arm must fire inside the mid-write window the test claims to exercise"
         );
 
         // THE ROUND-4 KEEP PROPERTY: the edge write is in flight, so the
@@ -2447,14 +2764,29 @@ mod tests {
         );
     }
 
+    /// What the fake does with a ConfigMap WRITE: hold the connection
+    /// open forever (the hanging-rewrite default, for the renewal-loss
+    /// arms) or answer HTTP 500 (the settled provider-error arm).
+    #[derive(Clone, Copy)]
+    enum FakeKubeWrite {
+        Hang,
+        Error500,
+    }
+
     /// A minimal kube API stand-in for driving the REAL verify path past
     /// the restart-admission gate and INTO a provider call (round 4): the
     /// StatefulSet GET answers 200 (admission verdict: Ready), the PVC
     /// list answers empty, and the tenant-ingress ConfigMap apply is
     /// never answered -- the provider future hangs mid-write, exactly
-    /// where a lost renewal must abort it.
+    /// where a lost renewal must abort it. `edge_config_extra` is served
+    /// as extra content of the shared edge ConfigMap (the remove path
+    /// only writes when a route to remove exists); `write_behavior`
+    /// picks the hanging default or a settled 500.
+    #[allow(clippy::type_complexity)]
     async fn hanging_ingress_kube(
         workload: &str,
+        edge_config_extra: &str,
+        write_behavior: FakeKubeWrite,
     ) -> (
         kube::Client,
         tokio::task::JoinHandle<()>,
@@ -2465,6 +2797,7 @@ mod tests {
             .expect("bind the fake kube listener");
         let port = listener.local_addr().unwrap().port();
         let workload = workload.to_string();
+        let edge_config_extra = edge_config_extra.to_string();
         let writes_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = writes_in_flight.clone();
         let task = tokio::spawn(async move {
@@ -2473,6 +2806,7 @@ mod tests {
                     return;
                 };
                 let workload = workload.clone();
+                let edge_config_extra = edge_config_extra.clone();
                 let counter = counter.clone();
                 tokio::spawn(async move {
                     let mut stream = stream;
@@ -2557,12 +2891,18 @@ mod tests {
                             && path.contains("tenant-envoy")
                         {
                             // The SHARED edge config exists and parses as
-                            // an empty HAProxy config; the route publish's
-                            // write to it is what hangs below.
-                            Some(respond(
-                                "200 OK",
-                                "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"haproxy-tenant\",\"namespace\":\"tenant-envoy\"},\"data\":{\"haproxy.cfg\":\"global\\n\"}}",
-                            ))
+                            // an empty HAProxy config (plus whatever
+                            // routes the caller staged); the write to it
+                            // is what hangs (or 500s) below. The newline
+                            // is embedded as a JSON escape, never a raw
+                            // control byte.
+                            let cfg = format!("global\n{edge_config_extra}");
+                            let cfg = cfg.trim_end_matches('\n');
+                            let body = format!(
+                                "{{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{{\"name\":\"haproxy-tenant\",\"namespace\":\"tenant-envoy\"}},\"data\":{{\"haproxy.cfg\":\"{}\"}}}}",
+                                cfg.replace('\n', "\\n")
+                            );
+                            Some(respond("200 OK", &body))
                         } else if path.contains("configmaps") && method == "GET" {
                             Some(respond(
                                 "404 Not Found",
@@ -2570,13 +2910,18 @@ mod tests {
                             ))
                         } else if path.contains("configmaps") {
                             // The tenant-ingress ConfigMap SSA apply (or
-                            // the shared edge config write): never answer.
-                            // The provider future stays in flight until
-                            // the renewal loss aborts it. The counter lets
-                            // the test PROVE the write is in flight before
-                            // it kills the renewal (review 4703559887).
+                            // the shared edge config write): the counter
+                            // lets the test PROVE the write is in flight
+                            // before it kills the renewal (review
+                            // 4703559887).
                             counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            None
+                            match write_behavior {
+                                FakeKubeWrite::Hang => None,
+                                FakeKubeWrite::Error500 => Some(respond(
+                                    "500 Internal Server Error",
+                                    "{\"apiVersion\":\"v1\",\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"InternalError\",\"code\":500,\"message\":\"injected\"}",
+                                )),
+                            }
                         } else {
                             Some(respond("200 OK", "{}"))
                         };
@@ -2706,6 +3051,7 @@ mod tests {
                 auth,
                 State(task_state),
                 Path((app_name, domain.to_string())),
+                axum::extract::Query(Default::default()),
             )
             .await
         });
@@ -2916,5 +3262,1510 @@ mod tests {
         .await
         .expect("read the app mutation lease");
         assert!(app_lease_held, "the app mutation lease stays quarantined");
+    }
+
+    // cap#415 test-debt follow-up (review SHOULD-FIX 1 + Devin e2, the
+    // "Fresh-domain regression skips verification handler" thread): the
+    // response-replay contract is pinned through the REAL internal verify
+    // route the hosted caller drives, not through the admission probes
+    // called directly.
+
+    /// Headers for the internal PaaS verify route: the idempotency key and
+    /// the acting PaaS user id.
+    fn paas_verify_headers(idempotency_key: &str, paas_user_id: &str) -> axum::http::HeaderMap {
+        use axum::http::HeaderValue;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "idempotency-key",
+            HeaderValue::from_str(idempotency_key).expect("valid idempotency key"),
+        );
+        headers.insert(
+            "x-enclava-paas-user-id",
+            HeaderValue::from_str(paas_user_id).expect("valid paas user id"),
+        );
+        headers
+    }
+
+    /// Map the org and a user for the internal actor context: a PaaS
+    /// organization mapping, a PaaS user mapping, and an owner membership.
+    async fn insert_paas_actor(pool: &sqlx::PgPool, org_id: Uuid) -> (String, String, Uuid) {
+        let user_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, display_name) VALUES ($1, 'paas verify tester')")
+            .bind(user_id)
+            .execute(pool)
+            .await
+            .expect("insert the paas verify user");
+        sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')")
+            .bind(user_id)
+            .bind(org_id)
+            .execute(pool)
+            .await
+            .expect("insert the owner membership");
+        let paas_org_id = format!("paas-org-{}", Uuid::new_v4().simple());
+        let paas_user_id = format!("paas-user-{}", Uuid::new_v4().simple());
+        sqlx::query(
+            "INSERT INTO paas_external_mappings
+                 (resource_type, paas_external_id, cap_id, org_id)
+             VALUES ('organization', $1, $2, $2)",
+        )
+        .bind(&paas_org_id)
+        .bind(org_id)
+        .execute(pool)
+        .await
+        .expect("map the paas organization");
+        sqlx::query(
+            "INSERT INTO paas_external_mappings
+                 (resource_type, paas_external_id, cap_id)
+             VALUES ('user', $1, $2)",
+        )
+        .bind(&paas_user_id)
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .expect("map the paas user");
+        (paas_org_id, paas_user_id, user_id)
+    }
+
+    /// A response-map kube fake for the restart-admission probes: the
+    /// StatefulSet exists, BOTH claims were created at 00:00:00Z, and the
+    /// ordinal-0 pod (mounting both claims) was created in the SAME whole
+    /// second — the fresh first-deploy shape whose strict verdict is
+    /// Unproven. `pod_ready` decides whether the relaxed
+    /// inspect_ready_pod_mounts_all_claims probe would admit.
+    fn restart_admission_kube(app: &App, pod_ready: bool) -> kube::Client {
+        use axum::http::{Request, Response};
+        use http_body_util::BodyExt;
+        use kube::client::Body;
+        use tower::service_fn;
+
+        let namespace = app.namespace.clone();
+        let workload = app.name.clone();
+        let ready = if pod_ready { "True" } else { "False" };
+        let claim = enclava_engine::manifest::volumes::provisioned_claim_name("state", &workload);
+        let tls_claim =
+            enclava_engine::manifest::volumes::provisioned_claim_name("tls-state", &workload);
+        let pod = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": format!("{workload}-0"),
+                "namespace": namespace,
+                "creationTimestamp": "2025-01-01T00:00:00Z",
+            },
+            "spec": {
+                "containers": [],
+                "volumes": [
+                    {"name": "state", "persistentVolumeClaim": {"claimName": claim}},
+                    {"name": "tls-state", "persistentVolumeClaim": {"claimName": tls_claim}},
+                ],
+            },
+            "status": {"conditions": [{"type": "Ready", "status": ready}]},
+        });
+        let statefulset = serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "StatefulSet",
+            "metadata": {"name": workload, "namespace": namespace},
+        });
+        let state_claim = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {
+                "name": claim,
+                "namespace": namespace,
+                "creationTimestamp": "2025-01-01T00:00:00Z",
+            },
+        });
+        let tls_state_claim = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {
+                "name": tls_claim,
+                "namespace": namespace,
+                "creationTimestamp": "2025-01-01T00:00:00Z",
+            },
+        });
+        let mut responses: std::collections::HashMap<String, (u16, serde_json::Value)> =
+            std::collections::HashMap::new();
+        responses.insert(
+            format!("/apis/apps/v1/namespaces/{namespace}/statefulsets/{workload}"),
+            (200, statefulset),
+        );
+        responses.insert(
+            format!("/api/v1/namespaces/{namespace}/persistentvolumeclaims/{claim}"),
+            (200, state_claim),
+        );
+        responses.insert(
+            format!("/api/v1/namespaces/{namespace}/persistentvolumeclaims/{tls_claim}"),
+            (200, tls_state_claim),
+        );
+        responses.insert(
+            format!("/api/v1/namespaces/{namespace}/pods"),
+            (
+                200,
+                serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "PodList",
+                    "items": [pod],
+                }),
+            ),
+        );
+        kube::Client::new(
+            service_fn(move |request: Request<Body>| {
+                let responses = responses.clone();
+                async move {
+                    let path = request.uri().path().to_string();
+                    let _ = request.into_body().collect().await;
+                    let (status, body) = responses.get(&path).cloned().unwrap_or_else(|| {
+                        (
+                            404,
+                            serde_json::json!({
+                                "apiVersion": "v1",
+                                "kind": "Status",
+                                "status": "Failure",
+                                "reason": "NotFound",
+                                "code": 404,
+                                "message": format!("{path} not found"),
+                            }),
+                        )
+                    });
+                    Ok::<_, std::io::Error>(
+                        Response::builder()
+                            .status(status)
+                            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                            .unwrap(),
+                    )
+                }
+            }),
+            "default",
+        )
+    }
+
+    /// Stage a pending custom-domain challenge and its hermetic TXT answer.
+    /// Returns the TXT name (the caller must deregister it before
+    /// returning).
+    async fn stage_verify_challenge(pool: &sqlx::PgPool, app_id: Uuid, domain: &str) -> String {
+        let token = format!("token-{}", Uuid::new_v4().simple());
+        sqlx::query(
+            "INSERT INTO custom_domain_challenges
+                 (id, app_id, domain, challenge_token, expires_at)
+             VALUES ($1, $2, $3, $4, now() + interval '1 hour')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(app_id)
+        .bind(domain)
+        .bind(&token)
+        .execute(pool)
+        .await
+        .expect("insert the domain challenge");
+        let txt_name = format!("{CHALLENGE_PREFIX}{domain}");
+        TXT_TEST_ANSWERS.lock().expect("txt answers lock").push((
+            txt_name.clone(),
+            vec![format!("enclava-domain-verification={token}")],
+        ));
+        txt_name
+    }
+
+    /// Drive the REAL internal PaaS verify route (the route the hosted
+    /// caller hits, with its idempotency wrapper) once.
+    async fn drive_paas_verify(
+        state: &crate::state::AppState,
+        paas_org_id: &str,
+        paas_user_id: &str,
+        app_name: &str,
+        domain: &str,
+        idempotency_key: &str,
+        replace: Option<bool>,
+    ) -> Result<(StatusCode, serde_json::Value), (StatusCode, serde_json::Value)> {
+        crate::routes::internal::verify_paas_domain_challenge(
+            crate::routes::internal::InternalAuth {
+                client_san: "spiffe://paas.example.test/enclava-paas".to_string(),
+            },
+            axum::extract::State(state.clone()),
+            axum::extract::Path((
+                paas_org_id.to_string(),
+                app_name.to_string(),
+                domain.to_string(),
+            )),
+            paas_verify_headers(idempotency_key, paas_user_id),
+            Json(match replace {
+                Some(replace) => serde_json::json!({ "replace": replace }),
+                // The omitted-flag form pins the relay's documented default
+                // (absent means false) that pre-F1 callers rely on.
+                None => serde_json::json!({}),
+            }),
+        )
+        .await
+        .map(|(status, Json(body))| (status, body))
+        .map_err(|(status, Json(body))| (status, body))
+    }
+
+    fn paas_managed_state(pool: &sqlx::PgPool, kube: kube::Client) -> crate::state::AppState {
+        let mut state = crate::test_support::lazy_state();
+        state.management_mode = crate::state::CapManagementMode::PaasManaged;
+        state.side_effect_admission = crate::state::side_effect_admission_for_pool(pool);
+        state.db = pool.clone();
+        state.kube_client = kube;
+        state
+    }
+
+    #[sqlx::test]
+    async fn paas_verify_first_domain_volume_init_refusal_surfaces_and_replays(pool: sqlx::PgPool) {
+        // Review cap#415 SHOULD-FIX 1 / Devin e2: a first custom-domain add
+        // on a fresh deployment whose ingress restart is refused must carry
+        // the code-shaped 409 (code AND the reviewed recovery message) on
+        // the FIRST response AND replay the same code + message on a
+        // same-key idempotency retry — driven through the REAL internal
+        // verify route, never through the probes called directly.
+        let (app, deployment_id, _lease, _payload) =
+            crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+        // A settled deployment: the only refusal on this path is restart
+        // admission.
+        sqlx::query("UPDATE deployments SET status = 'healthy'::deploy_status_enum WHERE id = $1")
+            .bind(deployment_id)
+            .execute(&pool)
+            .await
+            .expect("settle the deployment phase");
+        // Fresh first-deploy shape: both claims and the pod share the same
+        // whole second (strict verdict Unproven), and the pod is NOT Ready
+        // (first-boot still formatting), so the relaxed probe refuses too.
+        let state = paas_managed_state(&pool, restart_admission_kube(&app, false));
+        let (paas_org_id, paas_user_id, _cap_user) = insert_paas_actor(&pool, app.org_id).await;
+        let domain = "first-add.example-test.com";
+        let txt_name = stage_verify_challenge(&pool, app.id, domain).await;
+
+        let idempotency_key = format!("verify-first-{}", Uuid::new_v4().simple());
+        let first = drive_paas_verify(
+            &state,
+            &paas_org_id,
+            &paas_user_id,
+            &app.name,
+            domain,
+            &idempotency_key,
+            None,
+        )
+        .await;
+        let (first_status, first_body) = first.expect_err(
+            "the first-domain refusal must surface as the code-shaped 409, not a success",
+        );
+        assert_eq!(first_status, StatusCode::CONFLICT);
+        assert_eq!(
+            first_body["error"], "volume_init_unproven",
+            "the refusal must be code-shaped: {first_body}"
+        );
+        assert_eq!(
+            first_body["message"],
+            "volume initialization has not proven complete; recover the deployment before changing domains",
+            "the reviewed recovery message must reach the caller on the FIRST response: {first_body}"
+        );
+        assert_eq!(first_body["idempotency_disposition"], "completed");
+        assert_eq!(
+            first_body["retryable"], false,
+            "the surfaced refusal must advertise itself as non-retryable: {first_body}"
+        );
+
+        // The same-key retry REPLAYS the cached refusal: the same status,
+        // the same code, and the same message — the caller never has to
+        // re-prove DNS or re-run the probe to see the recovery guidance.
+        let second = drive_paas_verify(
+            &state,
+            &paas_org_id,
+            &paas_user_id,
+            &app.name,
+            domain,
+            &idempotency_key,
+            None,
+        )
+        .await;
+        let (second_status, second_body) = second
+            .expect("a replayed completed refusal surfaces as the cached response, not a success");
+        assert_eq!(second_status, StatusCode::CONFLICT);
+        assert_eq!(
+            second_body["error"], "volume_init_unproven",
+            "the replay must carry the same code: {second_body}"
+        );
+        assert_eq!(
+            second_body["message"],
+            "volume initialization has not proven complete; recover the deployment before changing domains",
+            "the replay must carry the same recovery message: {second_body}"
+        );
+        assert_eq!(
+            second_body, first_body,
+            "the replay is byte-equal to the first response"
+        );
+
+        TXT_TEST_ANSWERS
+            .lock()
+            .expect("txt answers lock")
+            .retain(|(name, _)| name != &txt_name);
+    }
+
+    #[sqlx::test]
+    async fn paas_verify_deployment_in_progress_re_executes_on_same_key_retry(pool: sqlx::PgPool) {
+        // The other code-shaped refusal: deployment_in_progress is a
+        // waitable pre-mutation conflict, so a same-key retry must
+        // RE-EXECUTE the handler instead of replaying the refusal. Proven
+        // by changing the blocking state between the calls: the retry then
+        // runs the verification again and reaches the NEXT refusal
+        // (restart admission), which a replay could never produce.
+        let (app, deployment_id, _lease, _payload) =
+            crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+        sqlx::query("UPDATE deployments SET status = 'applying'::deploy_status_enum WHERE id = $1")
+            .bind(deployment_id)
+            .execute(&pool)
+            .await
+            .expect("stage an in-progress deployment");
+        let state = paas_managed_state(&pool, restart_admission_kube(&app, false));
+        let (paas_org_id, paas_user_id, _cap_user) = insert_paas_actor(&pool, app.org_id).await;
+        let domain = "reexec.example-test.com";
+        let txt_name = stage_verify_challenge(&pool, app.id, domain).await;
+
+        let idempotency_key = format!("verify-reexec-{}", Uuid::new_v4().simple());
+        let first = drive_paas_verify(
+            &state,
+            &paas_org_id,
+            &paas_user_id,
+            &app.name,
+            domain,
+            &idempotency_key,
+            None,
+        )
+        .await;
+        let (first_status, first_body) = first.expect_err("the in-progress conflict must 409");
+        assert_eq!(first_status, StatusCode::CONFLICT);
+        assert_eq!(
+            first_body["idempotency_disposition"], "deferred",
+            "a waitable conflict defers, never caches: {first_body}"
+        );
+
+        // The deployment settles between the two calls.
+        sqlx::query("UPDATE deployments SET status = 'healthy'::deploy_status_enum WHERE id = $1")
+            .bind(deployment_id)
+            .execute(&pool)
+            .await
+            .expect("settle the deployment phase");
+        let second = drive_paas_verify(
+            &state,
+            &paas_org_id,
+            &paas_user_id,
+            &app.name,
+            domain,
+            &idempotency_key,
+            None,
+        )
+        .await;
+        let (second_status, second_body) =
+            second.expect_err("the re-executed verify reaches the restart-admission refusal");
+        assert_eq!(second_status, StatusCode::CONFLICT);
+        assert_eq!(
+            second_body["error"], "volume_init_unproven",
+            "the retry RE-EXECUTED (a replay would repeat the deferred body): {second_body}"
+        );
+        assert_eq!(
+            second_body["message"],
+            "volume initialization has not proven complete; recover the deployment before changing domains",
+            "the re-executed refusal carries the reviewed recovery message: {second_body}"
+        );
+
+        TXT_TEST_ANSWERS
+            .lock()
+            .expect("txt answers lock")
+            .retain(|(name, _)| name != &txt_name);
+    }
+
+    #[sqlx::test]
+    async fn domain_change_keeps_the_strict_restart_rule_not_the_relaxed_probe(pool: sqlx::PgPool) {
+        // Review cap#415 SHOULD-FIX 2: a domain CHANGE
+        // (previous_custom.is_some()) always takes the strict rule; the
+        // relaxed probe (inspect_ready_pod_mounts_all_claims) is never
+        // consulted for a change. The kube fake stages the exact shape the
+        // relaxed probe ADMITS (a same-second Ready pod mounting both
+        // claims — the fresh first-deploy shape): if the route ever widened
+        // the relaxed admission to changes, this verify would be ADMITTED
+        // instead of refused.
+        let (app, deployment_id, _lease, _payload) =
+            crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+        sqlx::query("UPDATE deployments SET status = 'healthy'::deploy_status_enum WHERE id = $1")
+            .bind(deployment_id)
+            .execute(&pool)
+            .await
+            .expect("settle the deployment phase");
+        // The app already owns a custom domain: the verify below is a
+        // CHANGE, not a first add.
+        let old_domain = "old.example-test.com";
+        sqlx::query("UPDATE apps SET custom_domain = $1 WHERE id = $2")
+            .bind(old_domain)
+            .bind(app.id)
+            .execute(&pool)
+            .await
+            .expect("pin the app to the old domain");
+        let kube = restart_admission_kube(&app, true);
+        // Self-verifying premise: on THIS cluster shape the relaxed probe
+        // itself would admit (a Ready same-second pod mounting both claims),
+        // while the strict whole-second rule stays Unproven.
+        {
+            let engine = enclava_engine::apply::engine::ApplyEngine::new(
+                kube.clone(),
+                enclava_engine::apply::types::ApplyConfig::default(),
+            );
+            assert_eq!(
+                crate::deploy::ingress_restart_verdict(&engine, &app.namespace, &app.name)
+                    .await
+                    .expect("verdict must resolve"),
+                crate::deploy::IngressRestartVerdict::Unproven,
+                "premise: the strict verdict for a same-second pod is Unproven"
+            );
+            assert!(
+                enclava_engine::apply::orchestrator::inspect_ready_pod_mounts_all_claims(
+                    &engine,
+                    &app.namespace,
+                    &app.name,
+                )
+                .await
+                .expect("relaxed probe must resolve"),
+                "premise: the relaxed probe WOULD admit this shape"
+            );
+        }
+        let state = paas_managed_state(&pool, kube);
+        let (paas_org_id, paas_user_id, _cap_user) = insert_paas_actor(&pool, app.org_id).await;
+        let domain = "changed.example-test.com";
+        let txt_name = stage_verify_challenge(&pool, app.id, domain).await;
+
+        // cap#436's F1 contract fronts every differing-domain action with
+        // the per-app slot refusal, so the reconcile pins BOTH behaviours:
+        // (1) the slot refusal for the differing domain without replace
+        // consent, and (2) the strict restart rule the test was written
+        // for, reached through the explicit replace consent that is the
+        // only sanctioned way past the slot.
+        let idempotency_key = format!("verify-change-slot-{}", Uuid::new_v4().simple());
+        let result = drive_paas_verify(
+            &state,
+            &paas_org_id,
+            &paas_user_id,
+            &app.name,
+            domain,
+            &idempotency_key,
+            // Omitted consent: the relay's default for an absent flag is
+            // false, so this drive also pins that default.
+            None,
+        )
+        .await;
+        let (status, body) =
+            result.expect_err("a differing domain without replace consent is refused by the slot");
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body["error"], "custom_domain_slot_occupied",
+            "the cap#436 F1 slot refusal fronts the domain change: {body}"
+        );
+        assert_eq!(
+            body["current_domain"], old_domain,
+            "the refusal names the occupied slot's domain: {body}"
+        );
+
+        // (2) With `replace` consent the slot admits the change and the
+        // verify reaches the restart admission, where the strict rule for
+        // a change (previous_custom.is_some()) still applies: the
+        // same-second pod cannot admit it, exactly as cap#415 review
+        // SHOULD-FIX 2 pinned.
+        let idempotency_key = format!("verify-change-{}", Uuid::new_v4().simple());
+        let result = drive_paas_verify(
+            &state,
+            &paas_org_id,
+            &paas_user_id,
+            &app.name,
+            domain,
+            &idempotency_key,
+            Some(true),
+        )
+        .await;
+        let (status, body) = result.expect_err(
+            "a domain change must keep the strict rule: the same-second pod cannot admit it",
+        );
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body["error"], "volume_init_unproven",
+            "the strict refusal for a domain change: {body}"
+        );
+        assert_eq!(
+            body["message"],
+            "volume initialization has not proven complete; recover the deployment before changing domains",
+            "the reviewed recovery message: {body}"
+        );
+
+        TXT_TEST_ANSWERS
+            .lock()
+            .expect("txt answers lock")
+            .retain(|(name, _)| name != &txt_name);
+    }
+
+    #[sqlx::test]
+    async fn first_domain_add_on_admissible_fresh_pod_is_admitted_past_restart_admission(
+        pool: sqlx::PgPool,
+    ) {
+        // Devin 4723916888: the refusal tests alone cannot tell whether the
+        // relaxed first-add admission still exists - dropping the relaxed
+        // rule entirely (always refuse an Unproven verdict) would also pass
+        // them. This is the positive case: a FIRST add whose pod has the
+        // exact admissible shape (a same-second Ready pod mounting both
+        // claims - the fresh first-deploy shape, verdict Unproven) must get
+        // PAST restart admission. The observable: the verify is not refused
+        // with volume_init_unproven; it proceeds to the tenant-ingress
+        // step, which with no attestation config staged fails
+        // deterministically with the code-shaped 500 below.
+        let (app, deployment_id, _lease, _payload) =
+            crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+        sqlx::query("UPDATE deployments SET status = 'healthy'::deploy_status_enum WHERE id = $1")
+            .bind(deployment_id)
+            .execute(&pool)
+            .await
+            .expect("settle the deployment phase");
+        // The admissible shape: same-second claims + a READY pod mounting
+        // both (premise asserted in the change-routing test; the verdict is
+        // Unproven and the relaxed probe admits).
+        let state = paas_managed_state(&pool, restart_admission_kube(&app, true));
+        let (paas_org_id, paas_user_id, _cap_user) = insert_paas_actor(&pool, app.org_id).await;
+        let domain = "admitted.example-test.com";
+        let txt_name = stage_verify_challenge(&pool, app.id, domain).await;
+
+        let idempotency_key = format!("verify-admit-{}", Uuid::new_v4().simple());
+        let result = drive_paas_verify(
+            &state,
+            &paas_org_id,
+            &paas_user_id,
+            &app.name,
+            domain,
+            &idempotency_key,
+            None,
+        )
+        .await;
+        let (status, body) = result.expect_err("no attestation config is staged");
+        assert_ne!(
+            body["error"], "volume_init_unproven",
+            "the first add on the admissible shape must NOT be refused: {body}"
+        );
+        // The tenant-ingress step fails (no attestation config staged),
+        // and a 5xx surfaces through the internal route's fail-closed
+        // receipt: 409 idempotency_recovery_required carrying the upstream
+        // cause. That receipt is the PROOF the verify was admitted and ran
+        // past restart admission — a refusal would carry volume_init_
+        // unproven with no outcome_cause.
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body["error"], "idempotency_recovery_required",
+            "the 5xx from the admitted path surfaces as the fail-closed receipt: {body}"
+        );
+        assert_eq!(
+            body["outcome_cause"]["error"], "tenant_ingress_update_failed",
+            "the admitted verify reached the tenant-ingress step: {body}"
+        );
+        assert_eq!(
+            body["outcome_cause"]["status"], 500,
+            "the recorded upstream status: {body}"
+        );
+
+        TXT_TEST_ANSWERS
+            .lock()
+            .expect("txt answers lock")
+            .retain(|(name, _)| name != &txt_name);
+    }
+
+    #[tokio::test]
+    async fn paas_verify_route_is_registered_on_the_production_router() {
+        // Devin 4723916973: the handler-level tests bypass the router, so a
+        // removed or misrouted registration would pass them. The production
+        // router (test_router = build_router_inner) must route the internal
+        // PaaS verify POST: an unauthenticated request must be answered by
+        // the route's auth layer (401), never fall through as 404.
+        use tower::ServiceExt;
+
+        let state = {
+            let mut state = crate::test_support::lazy_state();
+            state.management_mode = crate::state::CapManagementMode::PaasManaged;
+            state.internal_auth = Some(
+                crate::state::InternalAuthConfig::from_plaintext_tokens_with_proxy_secret(
+                    &["cap-internal-current"],
+                    &["spiffe://paas.example.test/enclava-paas"],
+                    Some("cap-internal-proxy-secret"),
+                ),
+            );
+            state
+        };
+        let app = crate::test_router(state);
+        let uri =
+            "/internal/paas/orgs/paas-org-x/apps/some-app/domains/dom.example-test.com/verify";
+        let request = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(uri)
+            .body(axum::body::Body::from("{}"))
+            .expect("build the verify request");
+        let response = app.oneshot(request).await.expect("the router answers");
+        assert_ne!(
+            response.status(),
+            axum::http::StatusCode::NOT_FOUND,
+            "the internal PaaS verify route must be registered: {uri}"
+        );
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::UNAUTHORIZED,
+            "an unauthenticated request is rejected by the route's internal auth layer"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_challenge_slot_refusal_writes_nothing_end_to_end() {
+        // cap#436 review follow-up (1): drive verify_challenge into the
+        // one-slot refusal through the route on a live DB, and assert the
+        // app row and the edge desired set are unchanged — nothing
+        // minted, no lease claimed, no swap marker written. The gate
+        // (custom_domain_slot_refusal, C4) fires before any of those
+        // writes; this pins it mechanically end-to-end.
+        let pool = crate::test_support::database_test_pool().await;
+        let (app, _deployment_id, _lease, _payload) =
+            crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+        // Unique per-run domains: the lease-table assertion below must
+        // see only this fixture's fences, never another test's leftovers.
+        let suffix = Uuid::new_v4().simple().to_string();
+        let occupied_domain = format!("old-{suffix}.example.com");
+        let foreign_domain = format!("new-{suffix}.example.com");
+        sqlx::query("UPDATE apps SET custom_domain = $2 WHERE id = $1")
+            .bind(app.id)
+            .bind(&occupied_domain)
+            .execute(&pool)
+            .await
+            .expect("occupy the app's custom-domain slot");
+
+        let state = {
+            let mut state = crate::test_support::lazy_state();
+            state.db = pool.clone();
+            state
+        };
+        use crate::auth::middleware::ManagementOrigin;
+        use crate::models::Role;
+        let auth = AuthContext {
+            user_id: Uuid::new_v4(),
+            org_id: app.org_id,
+            org_name: "verify-refusal-org".to_string(),
+            role: Role::Owner,
+            api_key: None,
+            management_origin: ManagementOrigin::Public,
+        };
+
+        let refusal = verify_challenge(
+            auth,
+            State(state),
+            Path((app.name.clone(), foreign_domain.clone())),
+            Query(VerifyParams { replace: false }),
+        )
+        .await
+        .expect_err("a foreign domain must be refused while the slot is occupied");
+        assert_eq!(refusal.0, StatusCode::CONFLICT);
+        assert_eq!(refusal.1["error"], "custom_domain_slot_occupied");
+        assert_eq!(refusal.1["current_domain"], occupied_domain);
+        assert_eq!(
+            refusal.1["message"],
+            format!(
+                "this app already serves {occupied_domain}; remove it first, or pass --replace; the replacement's certificate arrives on the next deploy"
+            )
+        );
+
+        // The app row is untouched: the slot keeps its domain and the
+        // recorded status.
+        let row: (Option<String>, crate::models::AppStatus) =
+            sqlx::query_as("SELECT custom_domain, status FROM apps WHERE id = $1")
+                .bind(app.id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the app row back");
+        assert_eq!(row.0.as_deref(), Some(occupied_domain.as_str()));
+        assert_eq!(row.1, app.status, "the recorded status must be untouched");
+
+        // The desired set is unchanged: no challenge was minted for the
+        // foreign domain, no swap marker exists, and no mutation lease or
+        // fence was claimed.
+        let challenges: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM custom_domain_challenges WHERE app_id = $1")
+                .bind(app.id)
+                .fetch_one(&pool)
+                .await
+                .expect("count challenges");
+        assert_eq!(challenges, 0, "nothing may be minted before the gate");
+        let swaps: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM custom_domain_swaps WHERE app_id = $1")
+                .bind(app.id)
+                .fetch_one(&pool)
+                .await
+                .expect("count swap markers");
+        assert_eq!(swaps, 0, "the desired set may not change before the gate");
+        // No mutation lease or fence was claimed for THIS app's unique
+        // resources (the shared edge_config fence is not app-scoped in
+        // the table, so the assertion covers the domains and the
+        // namespace, which are unique to this fixture).
+        let leases: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM external_resource_mutation_leases
+              WHERE resource_key = ANY($1)",
+        )
+        .bind(vec![
+            format!("dns:{foreign_domain}"),
+            format!("edge:{foreign_domain}"),
+            format!("dns:{occupied_domain}"),
+            format!("edge:{occupied_domain}"),
+            format!("kubernetes_namespace:{}", app.namespace),
+        ])
+        .fetch_one(&pool)
+        .await
+        .expect("count verify leases");
+        assert_eq!(
+            leases, 0,
+            "no mutation lease may be claimed before the gate"
+        );
+
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(app.org_id)
+            .execute(&pool)
+            .await
+            .expect("clean up the refusal fixture");
+    }
+    // --- cap#427: the remove path's settlement tests (T1'a/T1'b/T2/T3/T6) ---
+
+    /// A minimal Cloudflare stand-in for the remove path's DNS deletes:
+    /// the DELETE whose path contains `hang_record_id` is accepted and
+    /// NEVER answered (the provider future hangs mid-write — exactly
+    /// where a lost renewal must abort it); a DELETE whose path contains
+    /// `fail_record_id` answers the Cloudflare failure shape (the
+    /// settled provider-error arm); every other DELETE answers success.
+    async fn dns_delete_fake(
+        hang_record_id: &str,
+        fail_record_id: &str,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the fake DNS listener");
+        let port = listener.local_addr().unwrap().port();
+        let hang_record_id = hang_record_id.to_string();
+        let fail_record_id = fail_record_id.to_string();
+        let writes_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = writes_in_flight.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let hang_record_id = hang_record_id.clone();
+                let fail_record_id = fail_record_id.clone();
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut stream = stream;
+                    loop {
+                        let mut head = Vec::new();
+                        let mut byte = [0u8; 1];
+                        loop {
+                            match stream.readable().await {
+                                Ok(()) => {}
+                                Err(_) => return,
+                            }
+                            match stream.try_read(&mut byte) {
+                                Ok(0) => return,
+                                Ok(1) => {
+                                    head.push(byte[0]);
+                                    if head.ends_with(b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    continue;
+                                }
+                                Err(_) => return,
+                            }
+                        }
+                        let head_text = String::from_utf8_lossy(&head).to_string();
+                        let mut lines = head_text.lines();
+                        let request_line = lines.next().unwrap_or_default().to_string();
+                        let mut content_length = 0usize;
+                        for line in lines {
+                            if let Some(value) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                content_length = value.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut body = vec![0u8; content_length];
+                        if content_length > 0 {
+                            use tokio::io::AsyncReadExt;
+                            let _ = stream.read_exact(&mut body).await;
+                        }
+                        let parts: Vec<&str> = request_line.split_whitespace().collect();
+                        let method = parts.first().copied().unwrap_or("");
+                        let path = parts.get(1).copied().unwrap_or("");
+                        fn cloudflare_response(status: &str, body: &str) -> String {
+                            format!(
+                                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nconnection: keep-alive\r\ncontent-length: {}\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        if method != "DELETE" {
+                            // Not a record delete (e.g. a zone lookup):
+                            // answer the Cloudflare success shape.
+                            use tokio::io::AsyncWriteExt;
+                            let response = cloudflare_response(
+                                "200 OK",
+                                "{\"result\":{},\"success\":true,\"errors\":[],\"messages\":[]}",
+                            );
+                            if stream.write_all(response.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if !hang_record_id.is_empty() && path.contains(&hang_record_id) {
+                            // Hold the connection open without responding
+                            // until the client goes away: the provider
+                            // future stays in flight until the renewal
+                            // loss aborts it.
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                            }
+                        }
+                        use tokio::io::AsyncWriteExt;
+                        let response = if !fail_record_id.is_empty()
+                            && path.contains(&fail_record_id)
+                        {
+                            cloudflare_response(
+                                "500 Internal Server Error",
+                                "{\"success\":false,\"errors\":[{\"code\":1001,\"message\":\"injected dns failure\"}],\"messages\":[]}",
+                            )
+                        } else {
+                            cloudflare_response(
+                                "200 OK",
+                                "{\"result\":{},\"success\":true,\"errors\":[],\"messages\":[]}",
+                            )
+                        };
+                        if stream.write_all(response.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), task, writes_in_flight)
+    }
+
+    fn remove_test_dns_config(base_url: &str) -> crate::dns::DnsConfig {
+        crate::dns::DnsConfig {
+            cloudflare_api_token: "test-token".to_string(),
+            cloudflare_api_base_url: base_url.to_string(),
+            cloudflare_zone_id: None,
+            cloudflare_zone_name: "example-test.com".to_string(),
+            target: "192.0.2.10".to_string(),
+            required: false,
+        }
+    }
+
+    async fn insert_dns_delete_row(
+        pool: &sqlx::PgPool,
+        app_id: Uuid,
+        hostname: &str,
+        record_id: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO dns_records (id, app_id, hostname, zone_id, record_id, record_type, target)
+             VALUES ($1, $2, $3, 'zone-1', $4, 'TXT', '192.0.2.10')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(app_id)
+        .bind(hostname)
+        .bind(record_id)
+        .execute(pool)
+        .await
+        .expect("insert the dns tracking row");
+    }
+
+    /// Drive the REAL remove path with an owner auth over a fixture app
+    /// whose slot holds `domain`.
+    async fn remove_test_fixture(
+        pool: &sqlx::PgPool,
+        domain: &str,
+    ) -> (AuthContext, String, String) {
+        use crate::auth::middleware::ManagementOrigin;
+        use crate::models::Role;
+        let (app, _deployment_id, _lease, _payload) =
+            crate::deployment_jobs::tests::insert_job_fixture(pool).await;
+        sqlx::query("UPDATE apps SET custom_domain = $2 WHERE id = $1")
+            .bind(app.id)
+            .bind(domain)
+            .execute(pool)
+            .await
+            .expect("occupy the app's custom-domain slot");
+        let user_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, display_name) VALUES ($1, 'remove settlement tester')")
+            .bind(user_id)
+            .execute(pool)
+            .await
+            .expect("insert the removing user");
+        sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')")
+            .bind(user_id)
+            .bind(app.org_id)
+            .execute(pool)
+            .await
+            .expect("insert the owner membership");
+        let auth = AuthContext {
+            user_id,
+            org_id: app.org_id,
+            org_name: format!("remove-{}", app.org_id),
+            role: Role::Owner,
+            api_key: None,
+            management_origin: ManagementOrigin::Public,
+        };
+        (auth, app.name.clone(), app.namespace.clone())
+    }
+
+    async fn fence_owner(pool: &sqlx::PgPool, scope: &str, key: &str) -> Option<Uuid> {
+        sqlx::query_scalar(
+            "SELECT owner_token FROM external_resource_mutation_leases
+              WHERE resource_scope = $1 AND resource_key = $2",
+        )
+        .bind(scope)
+        .bind(key)
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|_| panic!("read the {scope}/{key} fence row"))
+    }
+
+    /// T1'a (D1' site 1): renewal lost mid-DNS-delete of the CURRENT
+    /// domain -> 500, the cross-app edge_config fence RELEASED, the
+    /// app-scoped fences QUARANTINED, the lane rolled back.
+    #[sqlx::test]
+    async fn remove_current_domain_dns_renewal_loss_releases_the_cross_app_fence(
+        pool: sqlx::PgPool,
+    ) {
+        let domain = "t1a-remove.example-test.com";
+        let (auth, app_name, _namespace) = remove_test_fixture(&pool, domain).await;
+        let app_id: Uuid = sqlx::query_scalar("SELECT id FROM apps WHERE name = $1")
+            .bind(&app_name)
+            .fetch_one(&pool)
+            .await
+            .expect("read the fixture app id");
+        let (dns_base, _dns_task, writes_in_flight) = dns_delete_fake("rec-current", "").await;
+        insert_dns_delete_row(&pool, app_id, domain, "rec-current").await;
+
+        let mut state = crate::test_support::lazy_state();
+        state.side_effect_admission = crate::state::side_effect_admission_for_pool(&pool);
+        state.db = pool.clone();
+        state.dns = Some(remove_test_dns_config(&dns_base));
+
+        let task = tokio::spawn(async move {
+            remove_custom_domain(auth, State(state), Path((app_name, domain.to_string()))).await
+        });
+
+        // PROVE the DNS delete is in flight before the renewal is lost.
+        let write_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while writes_in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < write_deadline,
+                "the current domain's DNS delete never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        {
+            let mut renewal_blocker = pool.begin().await.expect("begin the renewal blocker");
+            sqlx::query("UPDATE app_mutation_leases SET updated_at = updated_at WHERE app_id = $1")
+                .bind(app_id)
+                .execute(&mut *renewal_blocker)
+                .await
+                .expect("lock the app mutation lease row");
+            tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+            renewal_blocker
+                .rollback()
+                .await
+                .expect("release the renewal blocker");
+        }
+
+        let response = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+            .await
+            .expect("the remove must settle within the test deadline")
+            .expect("the remove task must join")
+            .expect_err("the renewal loss must fail the remove");
+        assert_eq!(response.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            writes_in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the settlement arm must fire inside the mid-write window the test claims to exercise"
+        );
+
+        // The lane rolled back: the staged UPDATE apps never ran, so the
+        // slot still holds the domain.
+        let custom: Option<String> =
+            sqlx::query_scalar("SELECT custom_domain FROM apps WHERE id = $1")
+                .bind(app_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the app row");
+        assert_eq!(custom.as_deref(), Some(domain));
+
+        // The app-scoped fences stay quarantined until reclaim_after.
+        for (scope, key) in [
+            ("dns_hostname", domain.to_string()),
+            ("edge_route", domain.to_string()),
+        ] {
+            let owner = fence_owner(&pool, scope, &key).await;
+            assert!(owner.is_some(), "{scope}/{key} must stay quarantined");
+        }
+        // THE CROSS-APP PROPERTY: the edge_config fence is RELEASED, so an
+        // unrelated deployment apply can proceed.
+        let edge_owner = fence_owner(&pool, "edge_config", "global").await;
+        assert!(
+            edge_owner.is_none(),
+            "the cross-app edge_config fence must be released after the DNS renewal loss"
+        );
+    }
+
+    /// T1'b (D1' site 2): the per-outgoing swap loop's DNS delete hangs
+    /// while the CURRENT domain's delete settled first -> 500 with the
+    /// same settlement.
+    #[sqlx::test]
+    async fn remove_outgoing_swap_dns_renewal_loss_releases_the_cross_app_fence(
+        pool: sqlx::PgPool,
+    ) {
+        let domain = "t1b-remove.example-test.com";
+        let outgoing = "t1b-outgoing.example-test.com";
+        let (auth, app_name, _namespace) = remove_test_fixture(&pool, domain).await;
+        let app_id: Uuid = sqlx::query_scalar("SELECT id FROM apps WHERE name = $1")
+            .bind(&app_name)
+            .fetch_one(&pool)
+            .await
+            .expect("read the fixture app id");
+        sqlx::query("INSERT INTO custom_domain_swaps (app_id, outgoing_domain) VALUES ($1, $2)")
+            .bind(app_id)
+            .bind(outgoing)
+            .execute(&pool)
+            .await
+            .expect("stage the outgoing swap marker");
+        // The current domain's tracking row: its delete settles (the fake
+        // answers success). The outgoing domain's: hangs.
+        let (dns_base, _dns_task, writes_in_flight) = dns_delete_fake("rec-outgoing", "").await;
+        insert_dns_delete_row(&pool, app_id, domain, "rec-current").await;
+        insert_dns_delete_row(&pool, app_id, outgoing, "rec-outgoing").await;
+
+        let mut state = crate::test_support::lazy_state();
+        state.side_effect_admission = crate::state::side_effect_admission_for_pool(&pool);
+        state.db = pool.clone();
+        state.dns = Some(remove_test_dns_config(&dns_base));
+
+        let task = tokio::spawn(async move {
+            remove_custom_domain(auth, State(state), Path((app_name, domain.to_string()))).await
+        });
+
+        // The first (settled) delete plus the hanging second: wait for the
+        // SECOND delete to be in flight before blocking the renewal.
+        let write_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while writes_in_flight.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < write_deadline,
+                "the outgoing domain's DNS delete never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        {
+            let mut renewal_blocker = pool.begin().await.expect("begin the renewal blocker");
+            sqlx::query("UPDATE app_mutation_leases SET updated_at = updated_at WHERE app_id = $1")
+                .bind(app_id)
+                .execute(&mut *renewal_blocker)
+                .await
+                .expect("lock the app mutation lease row");
+            tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+            renewal_blocker
+                .rollback()
+                .await
+                .expect("release the renewal blocker");
+        }
+
+        let response = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+            .await
+            .expect("the remove must settle within the test deadline")
+            .expect("the remove task must join")
+            .expect_err("the renewal loss must fail the remove");
+        assert_eq!(response.0, StatusCode::INTERNAL_SERVER_ERROR);
+
+        // The lane rolled back (the staged swap-marker DELETE never ran).
+        let markers: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM custom_domain_swaps WHERE app_id = $1")
+                .bind(app_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count swap markers");
+        assert_eq!(
+            markers, 1,
+            "the staged swap-marker delete must roll back with the lane"
+        );
+
+        // The app-scoped fences stay quarantined until reclaim_after. The
+        // claim set covers the CURRENT domain's dns/edge plus the
+        // cross-app edge_config fence — the OUTGOING domains' fences
+        // belong to the swap machinery (claimed at the swap's verify), so
+        // only the current domain's rows are this handler's quarantine.
+        for (scope, key) in [
+            ("dns_hostname", domain.to_string()),
+            ("edge_route", domain.to_string()),
+        ] {
+            let owner = fence_owner(&pool, scope, &key).await;
+            assert!(owner.is_some(), "{scope}/{key} must stay quarantined");
+        }
+        let edge_owner = fence_owner(&pool, "edge_config", "global").await;
+        assert!(
+            edge_owner.is_none(),
+            "the cross-app edge_config fence must be released after the loop's DNS renewal loss"
+        );
+    }
+
+    /// T2 (D1' site 3): renewal lost mid-route-removal (the SHARED edge
+    /// write) -> 500 and EVERY claimed fence quarantined, edge_config
+    /// included.
+    #[sqlx::test]
+    async fn remove_edge_renewal_loss_keeps_every_fence_quarantined(pool: sqlx::PgPool) {
+        let domain = "t2-remove.example-test.com";
+        let (auth, app_name, _namespace) = remove_test_fixture(&pool, domain).await;
+        let app_id: Uuid = sqlx::query_scalar("SELECT id FROM apps WHERE name = $1")
+            .bind(&app_name)
+            .fetch_one(&pool)
+            .await
+            .expect("read the fixture app id");
+        let org_slug: String =
+            sqlx::query_scalar("SELECT cust_slug FROM organizations WHERE id = (SELECT org_id FROM apps WHERE id = $1)")
+                .bind(app_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the org slug");
+        let app_backend =
+            crate::edge::backend_name_for(&org_slug, &app_name, crate::edge::BackendTag::App)
+                .expect("derive the app backend name");
+        // The served edge config carries the route being removed, so the
+        // removal actually writes (and hangs mid-write).
+        let route_line = format!("use_backend {app_backend} if {{ req.ssl_sni -i {domain} }}");
+        let (kube, _kube_task, writes_in_flight) =
+            hanging_ingress_kube(&app_name, &route_line, FakeKubeWrite::Hang).await;
+
+        let mut state = crate::test_support::lazy_state();
+        state.side_effect_admission = crate::state::side_effect_admission_for_pool(&pool);
+        state.db = pool.clone();
+        state.kube_client = kube;
+
+        let task = tokio::spawn(async move {
+            remove_custom_domain(auth, State(state), Path((app_name, domain.to_string()))).await
+        });
+
+        let write_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while writes_in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < write_deadline,
+                "the edge route removal write never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        {
+            let mut renewal_blocker = pool.begin().await.expect("begin the renewal blocker");
+            sqlx::query("UPDATE app_mutation_leases SET updated_at = updated_at WHERE app_id = $1")
+                .bind(app_id)
+                .execute(&mut *renewal_blocker)
+                .await
+                .expect("lock the app mutation lease row");
+            tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+            renewal_blocker
+                .rollback()
+                .await
+                .expect("release the renewal blocker");
+        }
+
+        let response = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+            .await
+            .expect("the remove must settle within the test deadline")
+            .expect("the remove task must join")
+            .expect_err("the renewal loss must fail the remove");
+        assert_eq!(response.0, StatusCode::INTERNAL_SERVER_ERROR);
+
+        // The lane rolled back.
+        let custom: Option<String> =
+            sqlx::query_scalar("SELECT custom_domain FROM apps WHERE id = $1")
+                .bind(app_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the app row");
+        assert_eq!(custom.as_deref(), Some(domain));
+
+        // EVERY claimed fence stays quarantined until reclaim_after — the
+        // shared edge write is exactly what the full quarantine guards.
+        for (scope, key) in [
+            ("dns_hostname", domain.to_string()),
+            ("edge_route", domain.to_string()),
+            ("edge_config", "global".to_string()),
+        ] {
+            let owner = fence_owner(&pool, scope, &key).await;
+            assert!(owner.is_some(), "{scope}/{key} must stay quarantined");
+        }
+    }
+
+    /// T8 (cap#427 D1'' rework): the Kubernetes write exceeds its CLIENT
+    /// deadline with the lease renewal HEALTHY — bounded_kube_write maps
+    /// the 30 s deadline to ProviderWriteTimeout, an INDETERMINATE
+    /// outcome (the server may still apply the replacement) — so the
+    /// remove returns the SAME 502 body as the settled arm and EVERY
+    /// claimed fence, the shared edge_config fence included, stays
+    /// quarantined: an indeterminate write is quarantined like a renewal
+    /// loss, never released. The write is the fake's Hang shape (never
+    /// answered), so the write's own 30 s deadline is what fires — no
+    /// renewal blocker is taken and the lease renewal keeps succeeding
+    /// throughout.
+    #[sqlx::test]
+    async fn remove_edge_write_timeout_quarantines_every_fence(pool: sqlx::PgPool) {
+        let domain = "t8-remove.example-test.com";
+        let (auth, app_name, _namespace) = remove_test_fixture(&pool, domain).await;
+        let app_id: Uuid = sqlx::query_scalar("SELECT id FROM apps WHERE name = $1")
+            .bind(&app_name)
+            .fetch_one(&pool)
+            .await
+            .expect("read the fixture app id");
+        let org_slug: String =
+            sqlx::query_scalar("SELECT cust_slug FROM organizations WHERE id = (SELECT org_id FROM apps WHERE id = $1)")
+                .bind(app_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the org slug");
+        let app_backend =
+            crate::edge::backend_name_for(&org_slug, &app_name, crate::edge::BackendTag::App)
+                .expect("derive the app backend name");
+        // The served edge config carries the route being removed, so the
+        // removal actually writes (and hangs mid-write past the client
+        // deadline).
+        let route_line = format!("use_backend {app_backend} if {{ req.ssl_sni -i {domain} }}");
+        let (kube, _kube_task, writes_in_flight) =
+            hanging_ingress_kube(&app_name, &route_line, FakeKubeWrite::Hang).await;
+
+        let mut state = crate::test_support::lazy_state();
+        state.side_effect_admission = crate::state::side_effect_admission_for_pool(&pool);
+        state.db = pool.clone();
+        state.kube_client = kube;
+
+        let task = tokio::spawn(async move {
+            remove_custom_domain(auth, State(state), Path((app_name, domain.to_string()))).await
+        });
+
+        // The write must be IN FLIGHT (the client deadline is running), and
+        // no renewal blocker is ever taken: the heartbeat renewal succeeds
+        // on its own schedule while the write hangs.
+        let write_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while writes_in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < write_deadline,
+                "the edge route removal write never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // 30 s + margin: the write's own 30 s client deadline fires
+        // (bounded_kube_write -> ProviderWriteTimeout) while the renewal
+        // stays healthy.
+        let response = tokio::time::timeout(std::time::Duration::from_secs(40), task)
+            .await
+            .expect("the remove must settle within the test deadline")
+            .expect("the remove task must join")
+            .expect_err("the write timeout must fail the remove");
+        assert_eq!(response.0, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            serde_json::to_string(&*response.1).expect("serialize the 502 body"),
+            r#"{"error":"edge route reconciliation failed"}"#
+        );
+
+        // The lane rolled back.
+        let custom: Option<String> =
+            sqlx::query_scalar("SELECT custom_domain FROM apps WHERE id = $1")
+                .bind(app_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the app row");
+        assert_eq!(custom.as_deref(), Some(domain));
+
+        // EVERY claimed fence stays quarantined until reclaim_after — the
+        // write's outcome is indeterminate, so nothing is released, the
+        // shared edge_config fence included.
+        for (scope, key) in [
+            ("dns_hostname", domain.to_string()),
+            ("edge_route", domain.to_string()),
+            ("edge_config", "global".to_string()),
+        ] {
+            let owner = fence_owner(&pool, scope, &key).await;
+            assert!(owner.is_some(), "{scope}/{key} must stay quarantined");
+        }
+    }
+
+    /// T3a (D1' the settled DNS provider failure): the provider RETURNED
+    /// an error -> the typed 502, the lane rolled back, ALL rows
+    /// released.
+    #[sqlx::test]
+    async fn remove_dns_provider_error_releases_every_fence(pool: sqlx::PgPool) {
+        let domain = "t3a-remove.example-test.com";
+        let (auth, app_name, _namespace) = remove_test_fixture(&pool, domain).await;
+        let app_id: Uuid = sqlx::query_scalar("SELECT id FROM apps WHERE name = $1")
+            .bind(&app_name)
+            .fetch_one(&pool)
+            .await
+            .expect("read the fixture app id");
+        let (dns_base, _dns_task, _writes_in_flight) = dns_delete_fake("", "rec-current").await;
+        insert_dns_delete_row(&pool, app_id, domain, "rec-current").await;
+
+        let mut state = crate::test_support::lazy_state();
+        state.side_effect_admission = crate::state::side_effect_admission_for_pool(&pool);
+        state.db = pool.clone();
+        state.dns = Some(remove_test_dns_config(&dns_base));
+
+        let response =
+            remove_custom_domain(auth, State(state), Path((app_name, domain.to_string())))
+                .await
+                .expect_err("the provider failure must fail the remove");
+        assert_eq!(response.0, StatusCode::BAD_GATEWAY);
+        assert!(
+            response.1["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("delete record"),
+            "the typed DNS error body must name the failed delete: {}",
+            response.1["error"]
+        );
+
+        // The lane rolled back: the staged UPDATE never ran.
+        let custom: Option<String> =
+            sqlx::query_scalar("SELECT custom_domain FROM apps WHERE id = $1")
+                .bind(app_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the app row");
+        assert_eq!(custom.as_deref(), Some(domain));
+
+        // ALL rows released — a settled provider failure leaves no
+        // quarantine at all.
+        for (scope, key) in [
+            ("dns_hostname", domain.to_string()),
+            ("edge_route", domain.to_string()),
+            ("edge_config", "global".to_string()),
+        ] {
+            let owner = fence_owner(&pool, scope, &key).await;
+            assert!(owner.is_none(), "{scope}/{key} must be released");
+        }
+    }
+
+    /// T3b (D1' the settled edge provider failure): remove_haproxy_routes
+    /// RETURNED an error -> the same 502 body, the lane rolled back, ALL
+    /// rows released.
+    #[sqlx::test]
+    async fn remove_edge_provider_error_releases_every_fence(pool: sqlx::PgPool) {
+        let domain = "t3b-remove.example-test.com";
+        let (auth, app_name, _namespace) = remove_test_fixture(&pool, domain).await;
+        let app_id: Uuid = sqlx::query_scalar("SELECT id FROM apps WHERE name = $1")
+            .bind(&app_name)
+            .fetch_one(&pool)
+            .await
+            .expect("read the fixture app id");
+        let org_slug: String =
+            sqlx::query_scalar("SELECT cust_slug FROM organizations WHERE id = (SELECT org_id FROM apps WHERE id = $1)")
+                .bind(app_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the org slug");
+        let app_backend =
+            crate::edge::backend_name_for(&org_slug, &app_name, crate::edge::BackendTag::App)
+                .expect("derive the app backend name");
+        let route_line = format!("use_backend {app_backend} if {{ req.ssl_sni -i {domain} }}");
+        let (kube, _kube_task, _writes_in_flight) =
+            hanging_ingress_kube(&app_name, &route_line, FakeKubeWrite::Error500).await;
+
+        let mut state = crate::test_support::lazy_state();
+        state.side_effect_admission = crate::state::side_effect_admission_for_pool(&pool);
+        state.db = pool.clone();
+        state.kube_client = kube;
+
+        let response =
+            remove_custom_domain(auth, State(state), Path((app_name, domain.to_string())))
+                .await
+                .expect_err("the edge provider failure must fail the remove");
+        assert_eq!(response.0, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            response.1["error"], "edge route reconciliation failed",
+            "the settled edge failure keeps its body: {}",
+            response.1["error"]
+        );
+
+        // The lane rolled back.
+        let custom: Option<String> =
+            sqlx::query_scalar("SELECT custom_domain FROM apps WHERE id = $1")
+                .bind(app_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the app row");
+        assert_eq!(custom.as_deref(), Some(domain));
+
+        // ALL rows released.
+        for (scope, key) in [
+            ("dns_hostname", domain.to_string()),
+            ("edge_route", domain.to_string()),
+            ("edge_config", "global".to_string()),
+        ] {
+            let owner = fence_owner(&pool, scope, &key).await;
+            assert!(owner.is_none(), "{scope}/{key} must be released");
+        }
+    }
+
+    /// T6 (D5' the role re-check): a stale admin (the membership read in
+    /// the lane returns a non-admin role) -> the 403 AND the lease
+    /// released.
+    #[sqlx::test]
+    async fn remove_stale_admin_releases_the_lease(pool: sqlx::PgPool) {
+        let domain = "t6-remove.example-test.com";
+        let (mut auth, app_name, _namespace) = remove_test_fixture(&pool, domain).await;
+        let app_id: Uuid = sqlx::query_scalar("SELECT id FROM apps WHERE name = $1")
+            .bind(&app_name)
+            .fetch_one(&pool)
+            .await
+            .expect("read the fixture app id");
+        // The lane re-reads the role from the DB: demote it after the
+        // request's auth context was built (a stale admin session).
+        sqlx::query("UPDATE memberships SET role = 'member' WHERE user_id = $1")
+            .bind(auth.user_id)
+            .execute(&pool)
+            .await
+            .expect("demote the membership");
+        // The entry checks pass with the stale (admin) context...
+        auth.role = crate::models::Role::Owner;
+
+        let mut state = crate::test_support::lazy_state();
+        state.side_effect_admission = crate::state::side_effect_admission_for_pool(&pool);
+        state.db = pool.clone();
+
+        let response =
+            remove_custom_domain(auth, State(state), Path((app_name, domain.to_string())))
+                .await
+                .expect_err("the stale admin must be refused");
+        assert_eq!(response.0, StatusCode::FORBIDDEN);
+        assert_eq!(response.1["error"], "admin role required");
+
+        // The lane rolled back (nothing was staged) and the lease is
+        // RELEASED — the RED symptom of this arm is a still-claimed lease.
+        let custom: Option<String> =
+            sqlx::query_scalar("SELECT custom_domain FROM apps WHERE id = $1")
+                .bind(app_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the app row");
+        assert_eq!(custom.as_deref(), Some(domain));
+        for (scope, key) in [
+            ("dns_hostname", domain.to_string()),
+            ("edge_route", domain.to_string()),
+            ("edge_config", "global".to_string()),
+        ] {
+            let owner = fence_owner(&pool, scope, &key).await;
+            assert!(
+                owner.is_none(),
+                "{scope}/{key} must be released after the 403"
+            );
+        }
     }
 }

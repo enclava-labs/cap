@@ -11,7 +11,9 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::rng;
+use rand::rngs::SysRng;
+use rand::{Rng, TryRng};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::WebPkiSupportedAlgorithms;
@@ -144,14 +146,16 @@ pub struct ChallengeResponse {
     pub ttl_seconds: u64,
 }
 
-/// Response from the claim endpoint.
+/// Response from the claim endpoint and the mnemonic re-export endpoint.
 #[derive(Debug, serde::Deserialize)]
 pub struct ClaimResponse {
     pub status: String,
-    /// BIP39 mnemonic backup (emitted exactly once; persisted to the protected
-    /// local keystore after a successful claim — never printed; deliberate
-    /// export happens via `enclava key backup`). The TEE emits this under the
-    /// `owner_seed_mnemonic` key.
+    /// BIP39 mnemonic backup (persisted to the protected local keystore after
+    /// a successful claim — never printed; deliberate export happens via
+    /// `enclava key backup`). The TEE emits this under the
+    /// `owner_seed_mnemonic` key at claim time and again — the same value,
+    /// re-derived — on an attested re-export
+    /// ([`TeeClient::bootstrap_mnemonic_export`]).
     #[serde(rename = "owner_seed_mnemonic")]
     pub mnemonic: Option<String>,
 }
@@ -166,11 +170,62 @@ pub struct TeeStatusResponse {
 
 /// Stable, recognized terminal bootstrap failure codes the attestation proxy
 /// may report under `/status`'s optional `bootstrap_error` field.
-pub const TERMINAL_BOOTSTRAP_ERROR_CODES: [&str; 3] = [
+pub const TERMINAL_BOOTSTRAP_ERROR_CODES: [&str; 4] = [
     "acme_rate_limited",
     "acme_certificate_issuance_failed",
+    "tls_broker_transport_failed",
     "enclava_init_failed",
 ];
+
+/// The exact fixed-vocabulary failing steps the init may report on the
+/// `bootstrap_error.failed_step` sibling (cap#428). The step is a SIBLING
+/// of the code, never a replacement for it: recognition stays keyed on the
+/// `error` code alone, so an unknown step can never turn a recognized
+/// diagnostic into `None`. PAIRED COPIES of this contract: the producer's
+/// `InitFailedStep::as_str` (enclava-labs/cap#433,
+/// crates/enclava-init/src/safe_diagnostics.rs) and the proxy's
+/// `INIT_FAILED_STEPS` (enclava-labs/attestation-proxy#21, src/handlers.rs)
+/// — the same deliberate trust-boundary rule as the other vocabularies,
+/// pinned across the three copies by the contract tests in each repo.
+pub const TERMINAL_BOOTSTRAP_FAILED_STEPS: [&str; 8] = [
+    "tls_decode_failed",
+    "tls_validate_failed",
+    "tls_write_failed",
+    "tls_handoff_failed",
+    "bind_sentinel_failed",
+    "bind_source_failed",
+    "bind_target_create_failed",
+    "bind_mount_failed",
+];
+
+/// The exact fixed-vocabulary init phases the attestation proxy may report
+/// inside `bootstrap_error.last_init_stage` (enclava-init `record_stage`, in
+/// boot order). Duplicated from cap-api's `routes::status::LAST_INIT_STAGES`
+/// and enclava-paas's `hosted_snapshot::LAST_INIT_STAGES` by the same
+/// deliberate rule as [`TERMINAL_BOOTSTRAP_ERROR_CODES`]: each trust boundary
+/// revalidates the literal vocabulary locally, so an unknown, malformed, or
+/// overlong remote stage is dropped here and can never reach operator
+/// plaintext as part of a terminal diagnostic.
+pub const LAST_INIT_STAGES: [&str; 12] = [
+    "loading config",
+    "validating signed config",
+    "verifying trustee policy",
+    "waiting for owner seed",
+    "opening luks volumes",
+    "preparing mount ownership",
+    "provisioning static tls certificate",
+    "writing component seeds",
+    "waiting for workload containers",
+    "binding workload mount namespaces",
+    "seeding caddy runtime handoff",
+    "marking ready",
+];
+
+/// The init stage whose terminal failure is the plain-path storage-contract
+/// failure mode: enclava-init cannot create a `[storage]` `paths` entry that
+/// the image does not already contain, because the restricted profile runs a
+/// read-only root filesystem at that bind stage.
+pub const BIND_MOUNT_NAMESPACES_STAGE: &str = "binding workload mount namespaces";
 
 /// Upper bound on `/status` bodies accepted by the safe bootstrap-status read.
 const MAX_BOOTSTRAP_STATUS_BODY_BYTES: usize = 64 * 1024;
@@ -188,14 +243,23 @@ const TERMINAL_BOOTSTRAP_RETRY_AFTER_MAX_FUTURE_SECONDS: i64 = 365 * 24 * 60 * 6
 /// A terminal bootstrap failure diagnostic recognized in the TEE's `/status`
 /// response.
 ///
-/// Carries only the stable error code and an optional validated retry
-/// deadline -- never arbitrary provider detail. A `retry_after` that has
-/// already elapsed is preserved: it means a retry may now be attempted
-/// separately, not that the terminal failure is erased.
+/// Carries only the stable error code, an optional validated retry
+/// deadline, and the optional fixed-vocabulary init stage -- never arbitrary
+/// provider detail. A `retry_after` that has already elapsed is preserved: it
+/// means a retry may now be attempted separately, not that the terminal
+/// failure is erased.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalBootstrapError {
     code: &'static str,
     retry_after: Option<DateTime<Utc>>,
+    stage: Option<&'static str>,
+    step: Option<&'static str>,
+    /// Bounded retry statistics for `tls_broker_transport_failed`
+    /// (cap#471): parsed from the `transport_attempts`/
+    /// `transport_elapsed_ms` siblings when present and in range;
+    /// `None` otherwise (older producers never send them).
+    transport_attempts: Option<u32>,
+    transport_elapsed_ms: Option<u64>,
 }
 
 impl TerminalBootstrapError {
@@ -207,18 +271,55 @@ impl TerminalBootstrapError {
         self.retry_after
     }
 
+    /// The init stage the proxy reported inside `bootstrap_error`, when it
+    /// is an exact [`LAST_INIT_STAGES`] match; unknown or malformed stages
+    /// never reach here.
+    pub fn last_init_stage(&self) -> Option<&'static str> {
+        self.stage
+    }
+
+    /// The instrumented failing step the proxy reported on the
+    /// `failed_step` sibling, when it is an exact
+    /// [`TERMINAL_BOOTSTRAP_FAILED_STEPS`] match; unknown or malformed
+    /// steps never reach here and never affect recognition.
+    pub fn failed_step(&self) -> Option<&'static str> {
+        self.step
+    }
+
     /// Stable, safe-to-print summary: the recognized code plus the validated
-    /// deadline, re-serialized as UTC RFC3339 seconds (`Z`) rather than echoed
-    /// from the response body.
+    /// deadline and init stage, re-serialized as UTC RFC3339 seconds (`Z`)
+    /// rather than echoed from the response body.
     pub fn stable_summary(&self) -> String {
-        match self.retry_after {
-            Some(deadline) => format!(
-                "{} (retry_after {})",
-                self.code,
-                deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            ),
-            None => self.code.to_string(),
+        let mut summary = self.code.to_string();
+        // cap#471: the transport-retry exhaustion names how many attempts
+        // were made and over how long, when the producer sent the counts.
+        // The code stays immediately after the colon either way, so the
+        // PaaS prefix match on `terminal bootstrap failure for app X:
+        // <code>` is unchanged.
+        if self.code == "tls_broker_transport_failed"
+            && self.transport_attempts.is_some()
+            && self.transport_elapsed_ms.is_some()
+        {
+            let attempts = self.transport_attempts.unwrap_or(0);
+            let elapsed_ms = self.transport_elapsed_ms.unwrap_or(0);
+            let elapsed_secs = elapsed_ms.div_ceil(1000);
+            summary.push_str(&format!(
+                " (certificate broker unreachable - retried {attempts} times over {elapsed_secs} s)"
+            ));
         }
+        if let Some(deadline) = self.retry_after {
+            summary.push_str(&format!(
+                " (retry_after {})",
+                deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ));
+        }
+        if let Some(stage) = self.stage {
+            summary.push_str(&format!(" (init stage: {stage})"));
+        }
+        if let Some(step) = self.step {
+            summary.push_str(&format!(" (failed step: {step})"));
+        }
+        summary
     }
 }
 
@@ -238,9 +339,14 @@ pub struct TeeBootstrapStatus {
 /// Recognizes a diagnostic only when the `error` code is exactly one of
 /// [`TERMINAL_BOOTSTRAP_ERROR_CODES`], `terminal` is exactly `true`, and
 /// `retry_after` is absent, `null`, or a strictly valid UTC RFC3339 deadline
-/// within the broker's 365-day bound. Absent, unknown, or malformed fields
-/// yield no diagnostic, so pre-existing retry deadlines keep governing and no
-/// raw response text ever reaches the console.
+/// within the broker's 365-day bound. The optional `failed_step` sibling is
+/// carried only on an exact [`TERMINAL_BOOTSTRAP_FAILED_STEPS`] match and
+/// never influences recognition. The optional `last_init_stage` the
+/// proxy merges into the same object (attestation-proxy
+/// `bootstrap_diagnostics_for_status`) is carried only on an exact
+/// [`LAST_INIT_STAGES`] match. Absent, unknown, or malformed fields yield
+/// no diagnostic or no stage respectively, so pre-existing retry deadlines
+/// keep governing and no raw response text ever reaches the console.
 pub fn parse_terminal_bootstrap_error(body: &serde_json::Value) -> Option<TerminalBootstrapError> {
     let field = body.get("bootstrap_error")?;
     if !field.is_object() {
@@ -267,7 +373,49 @@ pub fn parse_terminal_bootstrap_error(body: &serde_json::Value) -> Option<Termin
         }
         _ => return None,
     };
-    Some(TerminalBootstrapError { code, retry_after })
+    let stage = field
+        .get("last_init_stage")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|stage| {
+            LAST_INIT_STAGES
+                .iter()
+                .find(|known| **known == stage)
+                .copied()
+        });
+
+    // cap#471 sibling fields: bounded integers, absent on older producers.
+    // Anything out of range or the wrong type degrades to `None` (the
+    // summary renders without the counts), never fails the parse.
+    let bounded_u32 = |value: &serde_json::Value| {
+        value
+            .as_u64()
+            .and_then(|raw| u32::try_from(raw).ok())
+            .filter(|bounded| *bounded <= 10_000)
+    };
+    let bounded_u64 =
+        |value: &serde_json::Value| value.as_u64().filter(|bounded| *bounded <= 3_600_000);
+    let transport_attempts = field.get("transport_attempts").and_then(&bounded_u32);
+    let transport_elapsed_ms = field.get("transport_elapsed_ms").and_then(&bounded_u64);
+    // The failing step (cap#428): a sibling read AFTER recognition, so an
+    // unknown, malformed, or missing step can never turn a recognized
+    // diagnostic into None — the fast terminal path is preserved.
+    let step = field
+        .get("failed_step")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|step| {
+            TERMINAL_BOOTSTRAP_FAILED_STEPS
+                .iter()
+                .find(|known| **known == step)
+                .copied()
+        });
+    Some(TerminalBootstrapError {
+        code,
+        retry_after,
+        stage,
+        step,
+        transport_attempts,
+        transport_elapsed_ms,
+    })
 }
 
 /// Launch identity verified during attestation: the SNP HOST_DATA (launch
@@ -441,13 +589,18 @@ impl TeeClient {
         self.verified_launch_identity
     }
 
-    /// Unit-test-only (lib tests): pin a synthetic verified launch identity
-    /// onto a client, standing in for a completed `attest_receipt_key()`
-    /// verification. Compiled only under `cfg(test)`, so no production build
-    /// -- debug or release -- can construct synthetic trust; only
-    /// `attest_receipt_key()` produces a trustworthy identity outside tests.
-    #[cfg(test)]
-    pub(crate) fn with_verified_launch_identity_for_tests(
+    /// Bin-test-only (the `enclava` binary's command-layer tests): pin a
+    /// synthetic verified launch identity onto a client, standing in for a
+    /// completed `attest_receipt_key()` verification. The lib's own unit
+    /// tests use it too. Compiled only under `cfg(debug_assertions)`, so no
+    /// release build -- the shipped binaries -- can construct synthetic
+    /// trust (the same line the `cfg(test)` gate drew, widened only as far
+    /// as the bin's test target needs: debug builds already gate every
+    /// debug-only trust bypass in `main.rs`); outside tests only
+    /// `attest_receipt_key()` produces a trustworthy identity.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn with_verified_launch_identity_for_tests(
         mut self,
         host_data: [u8; 32],
         firmware_measurement: [u8; 48],
@@ -623,6 +776,21 @@ impl TeeClient {
         Ok(resp.json().await?)
     }
 
+    /// Request a bootstrap challenge for the recovery-mnemonic re-export.
+    /// The purpose tag keeps this nonce single-scope: it can only be consumed
+    /// by [`TeeClient::bootstrap_mnemonic_export`], never by a claim.
+    pub async fn bootstrap_mnemonic_challenge(&self) -> Result<ChallengeResponse, TeeError> {
+        let body = serde_json::json!({ "purpose": "export-mnemonic" });
+        let resp = self
+            .http
+            .post(self.url("/bootstrap/challenge"))
+            .json(&body)
+            .send()
+            .await?;
+        let resp = self.check_response(resp).await?;
+        Ok(resp.json().await?)
+    }
+
     /// Claim ownership of the app (first-time setup, password mode).
     pub async fn bootstrap_claim(
         &self,
@@ -640,6 +808,34 @@ impl TeeClient {
         let resp = self
             .http
             .post(self.url("/bootstrap/claim"))
+            .json(&body)
+            .send()
+            .await?;
+        let resp = self.check_response(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    /// Re-export the one-time recovery mnemonic to a caller that repeats the
+    /// claim-time ownership proof (a fresh challenge signed by the bootstrap
+    /// key pinned in the workload identity) and presents the unlock password
+    /// (enclava-labs/cap#404). The TEE re-derives the SAME mnemonic from its
+    /// escrowed owner-seed envelope; nothing is minted or rewrapped.
+    pub async fn bootstrap_mnemonic_export(
+        &self,
+        challenge_nonce: &str,
+        bootstrap_pubkey: &str,
+        signature: &str,
+        password: &str,
+    ) -> Result<ClaimResponse, TeeError> {
+        let body = serde_json::json!({
+            "challenge": challenge_nonce,
+            "bootstrap_pubkey": bootstrap_pubkey,
+            "signature": signature,
+            "password": password,
+        });
+        let resp = self
+            .http
+            .post(self.url("/bootstrap/mnemonic"))
             .json(&body)
             .send()
             .await?;
@@ -808,7 +1004,9 @@ impl TeeClient {
         )?;
 
         let mut nonce = [0u8; 32];
-        OsRng.fill_bytes(&mut nonce);
+        SysRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|err| TeeError::Attestation(format!("nonce entropy unavailable: {err}")))?;
         let nonce_b64 = URL_SAFE_NO_PAD.encode(nonce);
         let leaf_spki_hex = hex::encode(leaf_spki_sha256);
         let mut attestation_url = reqwest::Url::parse(&self.url("/attestation"))
@@ -1358,7 +1556,7 @@ fn amd_kds_vcek_sleep_duration(attempt: usize, retry_after: Option<Duration>) ->
     if let Some(delay) = retry_after {
         return delay.min(AMD_KDS_VCEK_RETRY_AFTER_CAP);
     }
-    let jitter = (OsRng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+    let jitter = (rng().next_u64() >> 11) as f64 / (1u64 << 53) as f64;
     amd_kds_vcek_retry_delay(attempt).mul_f64(0.5 + jitter)
 }
 
@@ -1991,7 +2189,7 @@ fn verify_transition_quote_revocation(
     quote: &crate::api_types::TransitionSnpQuote,
     crl_der: &[u8],
     now_unix_seconds: u64,
-) -> Result<(), TeeError> {
+) -> Result<enclava_verifier::RevocationEvidence, TeeError> {
     let decode = |field: &str| {
         B64_STANDARD
             .decode(field)

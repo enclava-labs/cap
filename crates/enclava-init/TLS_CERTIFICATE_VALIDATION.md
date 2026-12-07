@@ -123,3 +123,20 @@ for a 90-day Let's Encrypt certificate).
   in about 45 s (≤10 s check cadence + 5 s handshake deadline + the
   Kubernetes probe's 30 s threshold) while a failed probe retries every
   5 s, letting a not-yet-listening caddy at boot recover within seconds.
+
+### Failed re-order backoff
+
+When a *coverage re-order* — the retained certificate is still valid but
+the configured hostname set grew — fails for a non-waitable reason (broker
+5xx, ACME rejection, delegation CNAME removed after verify), init persists
+a 30-minute backoff deadline in the same `certificates/acme-retry.json`
+marker the rate-limit cooldown uses, keyed by the same request
+fingerprint. Until the deadline passes, every later attempt — pod restart
+*or* renewal tick — defers instead of re-ordering, logging
+`coverage re-order failed; bounding re-orders with a persisted backoff`
+with the `retry_after` deadline: the workload keeps booting and serving on
+the retained certificate. The backoff costs at most one broker order per
+30-minute window per app. Any change to the hostname set changes the
+fingerprint and bypasses the marker immediately, and the first successful
+order clears it; a failed marker write is only a warning — it never masks
+the broker failure.

@@ -37,6 +37,33 @@ reordered, oversized, truncated, unsupported-version, or trailing input is inval
 SHA-256 of the exact response bytes. The creation time is informational and never establishes
 freshness.
 
+### Proof-bundle admission
+
+The proof endpoint admits a bounded number of bundle requests per proxy deployment: at most
+**120 per minute for each publicly-routable client source address**, and at most **600 per minute
+in total**. Both windows are 60 seconds wide. A request that exceeds either limit is refused with
+`429 {"error": "rate_limited"}` and a `Retry-After` header holding the whole seconds until the
+refusing window has room again, rounded up and never less than 1; the header is exposed to
+cross-origin verifier pages. A client that honors `Retry-After` and resends is admitted at that
+boundary.
+
+Requests that arrive through an intermediary whose address is not publicly routable — a
+passthrough edge proxy that does not forward the client address, so the serving process reports
+the proxy's cluster-internal address for every client — count only against the global window and
+never as one source. Such a shared address therefore cannot lock every client behind it out of
+the per-source window.
+
+An admitted request that reaches the endpoint while another bundle is being generated waits up
+to **5 seconds** for the single generation slot. A waiter holds no proof material while it waits,
+and the global window bounds how many requests can be waiting at once. A request that is still
+waiting when those 5 seconds elapse is refused with `429 {"error": "quote_busy"}` and **no
+`Retry-After` header**: the slot frees when the in-flight generation finishes, which is not known
+in advance, and this request has already waited the bounded time.
+
+Bundle generation itself is bounded at **20 seconds**. A generation that does not finish within
+that time fails with `504 {"error": "proof_generation_timeout"}`; a client may retry such a
+request subject to the same admission windows above.
+
 ## Trust policy
 
 Policy is separately supplied JSON with `schema_version: "enclava-trust-policy-v1"`, optional
@@ -88,6 +115,17 @@ are CE-v1 check records with explicit presence bits for both optional fields), t
 `FAIL`; no policy, insufficient policy, or an unavailable required context fact is `INCONCLUSIVE`.
 `transport.tls_channel_spki` is `SKIPPED` with `CHANNEL_SPKI_UNAVAILABLE` when the verifier did not
 observe the live TLS connection. A policy requiring it cannot pass in that context.
+
+`amd.revocation.freshness` carries its verified evidence deadline: on `PASS`, `observed` is the
+earliest expiry (unix seconds, string) among the verified inputs — the CRL `nextUpdate`, the
+ARK/ASK/VCEK certificate `notAfter` values, and `thisUpdate` plus the policy's revocation maximum
+age — and `expected` is the verification instant plus that same maximum age, so `observed <=
+expected` on every `PASS`. On `FAIL` both fields are null and `reason_code` names the rejection.
+Clients bound any cache of the verdict by `min(configured_ttl, observed - now - skew)` and refuse
+to cache below their own skew allowance; when the client's clock reads later than the verifier's
+(`observed - now` would go negative), the subtraction saturates at zero and the same
+refuse-to-cache rule applies — it is never a negative TTL. The TLS-leaf binding is key-binding (SPKI), not a
+validity-window check.
 
 Machine-readable appraiser/result schemas are in `schema/`; stable codes are listed in
 `reason-codes-v1.md`. The canonical Rust receipt verifier is `verify_appraisal_response`.

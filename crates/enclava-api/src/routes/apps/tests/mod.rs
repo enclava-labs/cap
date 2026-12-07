@@ -4,8 +4,8 @@ use super::{
     delete_tenant_namespace_with_timeouts, derive_identity, egress_allowlist_host_audit_reasons,
     issue_signer_rotation_token_route, list_apps, post_workload_teardown,
     request_workload_teardown, requires_workload_teardown, rotate_signer,
-    validate_egress_allowlist, validate_egress_mode, workload_teardown_http_failure,
-    workload_teardown_instance_id,
+    teardown_live_pod_failure, validate_egress_allowlist, validate_egress_mode,
+    workload_teardown_http_failure, workload_teardown_instance_id,
 };
 use crate::auth::jwt::SignerRotationTokenInput;
 use crate::auth::middleware::{AuthContext, ManagementOrigin};
@@ -790,6 +790,34 @@ async fn locked_running_workload_teardown_http_status_fails_destroy() {
 }
 
 #[test]
+fn teardown_live_pod_unavailable_body_is_untouched_by_the_probe_cause() {
+    // tom-h's D2: the 403's status class rides the WARN line only. The wire
+    // answer stays byte-identical to the pre-change refusal — same 502, same
+    // {"error": "app_delete_teardown_live_pod_unavailable"} body — because
+    // the stop-signal code set is closed on its consumers.
+    let app_id = uuid::Uuid::new_v4();
+    let (logs, guard) = captured_warn_logs();
+    let (status, Json(body)) = teardown_live_pod_failure(
+        app_id,
+        crate::kbs::TeardownLivePodError::KubernetesUnavailable {
+            cause: crate::kbs::KubeProbeCause::Forbidden,
+        },
+    );
+    drop(guard);
+
+    assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        serde_json::to_string(&body).expect("delete error response serializes"),
+        r#"{"error":"app_delete_teardown_live_pod_unavailable"}"#
+    );
+    let diagnostics = captured_log_text(&logs);
+    assert!(
+        diagnostics.contains("kube_cause") && diagnostics.contains("forbidden"),
+        "the refusal WARN names the kube read's status class: {diagnostics}"
+    );
+}
+
+#[test]
 fn app_delete_failure_discards_secret_source_diagnostics() {
     const SECRET: &str = "upstream-secret-error-sentinel";
 
@@ -1134,6 +1162,7 @@ fn test_kbs_policy_config() -> crate::kbs::KbsPolicyConfig {
         required: true,
         signed_policy_retention: 6,
         signed_policy_max_bytes: 900 * 1024,
+        policy_probe: None,
     }
 }
 
@@ -3645,6 +3674,7 @@ async fn delete_admission_does_not_autocommit_a_recovered_publication_stamp() {
         required: false,
         signed_policy_retention: 6,
         signed_policy_max_bytes: 1,
+        policy_probe: None,
     });
 
     let app_name: String = sqlx::query_scalar("SELECT name FROM apps WHERE id = $1")
@@ -3714,6 +3744,461 @@ async fn delete_admission_does_not_autocommit_a_recovered_publication_stamp() {
     );
 
     crate::test_support::drop_isolated_database("cap_delete_recovery_stamp", pool).await;
+}
+
+/// A fake kube client for the destroy-classifier admission path (cap piece
+/// i of the silent-destroy fix): serves the namespaced pods LIST (the
+/// field-selected point query the live-pod probe uses) with one ordinal-0
+/// pod owned by the statefulset and labeled with the live deployment id,
+/// and the statefulset GET with the publication identity (label, mutation
+/// generation 4, manifest hash "written") plus the uid the pod's owner
+/// reference carries. Every other request fails closed with a 404.
+async fn classifier_kube_client(
+    namespace: &str,
+    app_name: &str,
+    statefulset_uid: &str,
+    live_deployment_id: uuid::Uuid,
+) -> kube::Client {
+    use axum::http::{Request, Response};
+    use http_body_util::BodyExt;
+    use kube::client::Body;
+    use tower::service_fn;
+
+    let pod_list = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "PodList",
+        "items": [{
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": format!("{app_name}-0"),
+                "namespace": namespace,
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "StatefulSet",
+                    "name": app_name,
+                    "uid": statefulset_uid,
+                    "controller": true,
+                }],
+                "labels": {
+                    "enclava.dev/deployment-id": live_deployment_id.to_string(),
+                },
+            },
+            "spec": { "containers": [{ "name": "app" }] },
+        }],
+    });
+    let statefulset = serde_json::json!({
+        "apiVersion": "apps/v1",
+        "kind": "StatefulSet",
+        "metadata": {
+            "name": app_name,
+            "namespace": namespace,
+            "uid": statefulset_uid,
+            "annotations": {
+                "enclava.dev/cap-provider-mutation-generation": "4",
+                "enclava.dev/manifest-hash": "written",
+            },
+        },
+        "spec": {
+            "replicas": 1,
+            "template": {
+                "metadata": {
+                    "labels": {
+                        (enclava_engine::manifest::DEPLOYMENT_ID_LABEL):
+                            live_deployment_id.to_string(),
+                    },
+                },
+            },
+        },
+    });
+    let pods_path = format!("/api/v1/namespaces/{namespace}/pods");
+    let sets_path = format!("/apis/apps/v1/namespaces/{namespace}/statefulsets/{app_name}");
+    kube::Client::new(
+        service_fn(move |request: Request<Body>| {
+            let pod_list = pod_list.clone();
+            let statefulset = statefulset.clone();
+            let pods_path = pods_path.clone();
+            let sets_path = sets_path.clone();
+            async move {
+                let path = request.uri().path().to_string();
+                let _ = request.into_body().collect().await;
+                let (status, body) = if path == pods_path {
+                    (200, pod_list)
+                } else if path == sets_path {
+                    (200, statefulset)
+                } else {
+                    (404, serde_json::json!({"kind": "Status", "code": 404}))
+                };
+                Ok::<_, std::io::Error>(
+                    Response::builder()
+                        .status(status)
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+            }
+        }),
+        "default",
+    )
+}
+
+/// Seed one already-deleting app with the destroy-classifier's diagnosed
+/// shape: a PUBLISHED label row whose manifest hash agrees with the live
+/// object, plus an unpublished competitor claiming the live generation.
+/// `competitor_entered` opens the crash window (apply_committed_at set);
+/// leaving it false is the diagnosed fixture — the competitor completed
+/// out of band WITHOUT the pod ever running its spec.
+#[allow(clippy::too_many_arguments)]
+async fn seed_classifier_wedge(
+    pool: &sqlx::PgPool,
+    competitor_status: &str,
+    competitor_job_state: &str,
+    competitor_entered: bool,
+) -> (AuthContext, uuid::Uuid, uuid::Uuid, uuid::Uuid) {
+    let (org_id, app_id) = crate::kbs::tests::insert_test_app(pool, "deleting").await;
+    let mut auth = unique_admin_auth();
+    auth.org_id = org_id;
+    sqlx::query("INSERT INTO users (id, display_name) VALUES ($1, 'Classifier Test')")
+        .bind(auth.user_id)
+        .execute(pool)
+        .await
+        .expect("insert classifier user");
+    sqlx::query(
+        "INSERT INTO memberships (user_id, org_id, role, removed_at)
+         VALUES ($1, $2, 'admin'::role_enum, NULL)",
+    )
+    .bind(auth.user_id)
+    .bind(org_id)
+    .execute(pool)
+    .await
+    .expect("insert classifier membership");
+    sqlx::query("UPDATE apps SET workload_teardown_required = true WHERE id = $1")
+        .bind(app_id)
+        .execute(pool)
+        .await
+        .expect("mark workload teardown pending");
+
+    let now = chrono::Utc::now();
+    // Unsigned apply jobs throughout (artifact columns null): the fixture
+    // needs no workload_artifacts rows, which keeps the signed-policy
+    // revocation enqueue inactive so the admission can run its teardown
+    // stage against the unreachable TEE.
+
+    // The intermediate-publication ladder the teardown pin probe keys on:
+    // a completed generation 1, then the label watching at generation 2,
+    // then a newer published generation 3. The live pod runs the label.
+    let completed_old = uuid::Uuid::new_v4();
+    crate::kbs::tests::insert_test_deployment(pool, org_id, app_id, completed_old, "healthy", now)
+        .await;
+    crate::kbs::tests::insert_test_job(pool, org_id, app_id, completed_old, completed_old, None)
+        .await;
+    crate::kbs::tests::mark_test_workload_published(pool, completed_old).await;
+
+    // The label: the recorded writer. Published, hash agreeing with the
+    // live object, fence 2 (the live generation 4 is the competitor's
+    // claim).
+    let label = uuid::Uuid::new_v4();
+    crate::kbs::tests::insert_test_deployment(pool, org_id, app_id, label, "healthy", now).await;
+    crate::kbs::tests::insert_test_job(pool, org_id, app_id, label, label, None).await;
+    sqlx::query(
+        "UPDATE deployments
+            SET manifest_hash = 'written',
+                namespace_fence_generations = ARRAY[2]::bigint[]
+          WHERE id = $1",
+    )
+    .bind(label)
+    .execute(pool)
+    .await
+    .expect("seed the label row");
+    crate::kbs::tests::mark_test_workload_published(pool, label).await;
+
+    // A newer published generation, so the label is an intermediate
+    // publication (completed gen 1 < label gen 2 < newest gen 3): the pin
+    // probe must read the live pod and pin the generation it runs.
+    let newer = uuid::Uuid::new_v4();
+    crate::kbs::tests::insert_test_deployment(
+        pool,
+        org_id,
+        app_id,
+        newer,
+        "healthy",
+        now + chrono::Duration::seconds(1),
+    )
+    .await;
+    crate::kbs::tests::insert_test_job(pool, org_id, app_id, newer, newer, None).await;
+    crate::kbs::tests::mark_test_workload_published(pool, newer).await;
+
+    // The competitor: a redeploy whose CLI call dropped mid-flight. Claims
+    // the live generation 4; unpublished; entered only when the fixture
+    // asks for the crash window. A nonterminal status needs its durable
+    // apply job to exist first (the require_nonterminal trigger), so the
+    // row lands terminal and the pending fixture flips it after the job.
+    let competitor = uuid::Uuid::new_v4();
+    crate::kbs::tests::insert_test_deployment(
+        pool,
+        org_id,
+        app_id,
+        competitor,
+        "failed",
+        now + chrono::Duration::seconds(2),
+    )
+    .await;
+    crate::kbs::tests::insert_test_job(pool, org_id, app_id, competitor, competitor, None).await;
+    sqlx::query(
+        "UPDATE deployments
+            SET manifest_hash = NULL,
+                namespace_fence_generations = ARRAY[4]::bigint[]
+          WHERE id = $1",
+    )
+    .bind(competitor)
+    .execute(pool)
+    .await
+    .expect("seed the competitor row");
+    if competitor_entered {
+        sqlx::query(
+            "UPDATE deployments
+                SET apply_committed_at = clock_timestamp()
+              WHERE id = $1",
+        )
+        .bind(competitor)
+        .execute(pool)
+        .await
+        .expect("open the crash window on the competitor");
+    }
+
+    // The apply jobs' identity generations follow the insertion ladder
+    // (the column is GENERATED ALWAYS): 1 completed, the label pending at
+    // 2, the newer published pending at 3, and the competitor at 4 in the
+    // given terminal/in-flight state. A pending (never completed) job is
+    // exactly the intermediate-publication shape the pin probe exists for.
+    for (deployment_id, state) in [
+        (completed_old, "completed"),
+        (label, "pending"),
+        (newer, "pending"),
+        (competitor, competitor_job_state),
+    ] {
+        sqlx::query(
+            "UPDATE deployment_apply_jobs
+                SET state = $2
+              WHERE deployment_id = $1",
+        )
+        .bind(deployment_id)
+        .bind(state)
+        .execute(pool)
+        .await
+        .expect("space the apply job ladder");
+    }
+    // Flip the competitor's deployment to its in-flight status only now:
+    // the nonterminal trigger requires its durable apply job (the ladder
+    // above set it) to exist first.
+    if competitor_status != "failed" {
+        sqlx::query("UPDATE deployments SET status = $2::deploy_status_enum WHERE id = $1")
+            .bind(competitor)
+            .bind(competitor_status)
+            .execute(pool)
+            .await
+            .expect("flip the competitor to its in-flight status");
+    }
+
+    (auth, app_id, label, competitor)
+}
+
+/// The admission path of the destroy-classifier override (cap piece i of
+/// the silent-destroy fix). The diagnosed shape — a published label whose
+/// hash agrees with the live object, plus a competitor that completed out
+/// of band without ever entering the StatefulSet step — must PROCEED past
+/// the publication recovery: the phase transaction commits, the teardown
+/// pin selects the label's artifact, and supersede_incomplete_deployments
+/// terminalizes only a pending competitor (a completed one is untouched).
+/// A competitor that DID enter still gets the 503, now carrying the
+/// machine-readable sibling code.
+#[tokio::test]
+async fn delete_admission_admits_the_diagnosed_wedge_and_pins_the_label() {
+    let (_db_cleanup, pool) =
+        crate::test_support::isolated_database_test_pool("cap_destroy_classifier").await;
+
+    // Fixture A: the diagnosed shape, the competitor completed out of band.
+    let (auth, app_id, label, competitor) =
+        seed_classifier_wedge(&pool, "failed", "failed", false).await;
+    let app_name: String = sqlx::query_scalar("SELECT name FROM apps WHERE id = $1")
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read fixture app name");
+    let namespace: String = sqlx::query_scalar("SELECT namespace FROM apps WHERE id = $1")
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read fixture namespace");
+    let statefulset_uid = format!("uid-{}", uuid::Uuid::new_v4().simple());
+    let mut state = unreachable_tee_state();
+    state.db = pool.clone();
+    state.kube_client =
+        classifier_kube_client(&namespace, &app_name, &statefulset_uid, label).await;
+
+    // The admission proceeds past the publication recovery into the
+    // teardown stage against the unreachable TEE: whatever THAT stage
+    // answers — Ok, or its own teardown refusal — is never the
+    // publication-recovery 503 that wedged the destroy forever.
+    let publication_refusal = "live workload publication could not be verified; retry deletion. abandon_teardown skips this check and selects teardown authority without a classified live spec";
+    match crate::routes::apps::delete_app_before(
+        auth,
+        State(state.clone()),
+        Path(app_name.clone()),
+        None,
+        false,
+    )
+    .await
+    {
+        Ok(status) => assert_ne!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "an admitted delete never answers the publication 503"
+        ),
+        Err((status, body)) => assert!(
+            !(status == StatusCode::SERVICE_UNAVAILABLE && body.0["error"] == publication_refusal),
+            "the diagnosed shape must not 503 on publication: {status} {:?}",
+            body.0
+        ),
+    }
+    // The phase transaction committed: the teardown pin selects the LABEL's
+    // artifact (the live pod still runs the label's spec — the competitor
+    // never wrote).
+    let pinned: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT deployment_id FROM teardown_live_deployment_pins WHERE app_id = $1",
+    )
+    .bind(app_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read the teardown pin");
+    assert_eq!(
+        pinned,
+        Some(label),
+        "the teardown pin must select the label's artifact"
+    );
+    // The completed-but-unpublished competitor is untouched: supersede only
+    // terminalizes in-flight rows, and the completed one already is.
+    let competitor_status: String =
+        sqlx::query_scalar("SELECT status::text FROM deployments WHERE id = $1")
+            .bind(competitor)
+            .fetch_one(&pool)
+            .await
+            .expect("read competitor status");
+    assert_eq!(
+        competitor_status, "failed",
+        "the completed competitor is untouched by supersede"
+    );
+
+    // Fixture B: the competitor is PENDING (in flight) — same admission,
+    // and supersede_incomplete_deployments terminalizes it failed.
+    let (auth_b, app_id_b, label_b, competitor_b) =
+        seed_classifier_wedge(&pool, "pending", "pending", false).await;
+    let app_name_b: String = sqlx::query_scalar("SELECT name FROM apps WHERE id = $1")
+        .bind(app_id_b)
+        .fetch_one(&pool)
+        .await
+        .expect("read fixture b app name");
+    let namespace_b: String = sqlx::query_scalar("SELECT namespace FROM apps WHERE id = $1")
+        .bind(app_id_b)
+        .fetch_one(&pool)
+        .await
+        .expect("read fixture b namespace");
+    let statefulset_uid_b = format!("uid-{}", uuid::Uuid::new_v4().simple());
+    let mut state_b = unreachable_tee_state();
+    state_b.db = pool.clone();
+    state_b.kube_client =
+        classifier_kube_client(&namespace_b, &app_name_b, &statefulset_uid_b, label_b).await;
+    match crate::routes::apps::delete_app_before(
+        auth_b,
+        State(state_b),
+        Path(app_name_b),
+        None,
+        false,
+    )
+    .await
+    {
+        Ok(status_b) => assert_ne!(
+            status_b,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "an admitted delete never answers the publication 503"
+        ),
+        Err((status_b, body_b)) => assert!(
+            !(status_b == StatusCode::SERVICE_UNAVAILABLE
+                && body_b.0["error"] == publication_refusal),
+            "the pending-competitor shape must not 503 on publication: {status_b} {:?}",
+            body_b.0
+        ),
+    }
+    let (pinned_b, superseded_b): (Option<uuid::Uuid>, i64) = sqlx::query_as(
+        "SELECT (SELECT deployment_id FROM teardown_live_deployment_pins WHERE app_id = $2),
+                (SELECT COUNT(*) FROM deployments
+                  WHERE id = $1 AND status::text = 'failed')",
+    )
+    .bind(competitor_b)
+    .bind(app_id_b)
+    .fetch_one(&pool)
+    .await
+    .expect("read fixture b pin and supersede");
+    assert_eq!(
+        pinned_b,
+        Some(label_b),
+        "fixture b pins the label's artifact"
+    );
+    assert_eq!(
+        superseded_b, 1,
+        "the pending competitor is terminalized failed by supersede"
+    );
+}
+
+/// The competing-ENTERED fixture: a competitor that DID enter the
+/// StatefulSet step keeps the ambiguous answer, and the 503 carries BOTH
+/// keys — the byte-identical error sentence and the machine-readable
+/// sibling code the PaaS sanitizer forwards.
+#[tokio::test]
+async fn delete_admission_refuses_a_competing_entered_row_with_both_keys() {
+    let (_db_cleanup, pool) =
+        crate::test_support::isolated_database_test_pool("cap_destroy_classifier_refused").await;
+    let (auth, app_id, label, _competitor) =
+        seed_classifier_wedge(&pool, "failed", "failed", true).await;
+    let app_name: String = sqlx::query_scalar("SELECT name FROM apps WHERE id = $1")
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read fixture app name");
+    let namespace: String = sqlx::query_scalar("SELECT namespace FROM apps WHERE id = $1")
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read fixture namespace");
+    let statefulset_uid = format!("uid-{}", uuid::Uuid::new_v4().simple());
+    let mut state = unreachable_tee_state();
+    state.db = pool.clone();
+    state.kube_client =
+        classifier_kube_client(&namespace, &app_name, &statefulset_uid, label).await;
+
+    let (status, body) =
+        crate::routes::apps::delete_app_before(auth, State(state), Path(app_name), None, false)
+            .await
+            .expect_err("a competing ENTERED row must keep the 503 refusal");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body.0["error"],
+        "live workload publication could not be verified; retry deletion. abandon_teardown skips this check and selects teardown authority without a classified live spec",
+        "the error sentence stays byte-identical"
+    );
+    assert_eq!(
+        body.0["code"],
+        crate::deploy::DeployError::PublicationUnclassified.public_code(),
+        "the sibling code is the refusal's own public code"
+    );
+    // The refusal rolled the phase transaction back: no pin was written.
+    let pinned: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT deployment_id FROM teardown_live_deployment_pins WHERE app_id = $1",
+    )
+    .bind(app_id)
+    .fetch_optional(&pool)
+    .await
+    .expect("read the teardown pin");
+    assert_eq!(pinned, None, "the refusal writes no pin");
 }
 
 #[tokio::test]
@@ -3879,6 +4364,7 @@ async fn non_running_app_with_seed_evidence_requires_teardown_on_destroy() {
     let fresh_app_id = uuid::Uuid::new_v4();
     let app_suffix = fresh_app_id.simple().to_string();
     let app_name = format!("seed-nv-{}", &app_suffix[..8]);
+    let fresh_domain = format!("{}-nv.example.test", &app_suffix[..8]);
     sqlx::query(
         "INSERT INTO apps (
              id, org_id, name, namespace, instance_id, tenant_id,
@@ -3894,7 +4380,7 @@ async fn non_running_app_with_seed_evidence_requires_teardown_on_destroy() {
     .bind(&app_name)
     .bind(format!("cap-{}", &app_suffix[..8]))
     .bind(&app_suffix)
-    .bind(format!("{}-nv.example.test", &app_suffix[..8]))
+    .bind(&fresh_domain)
     .bind(format!("{}-nv.tee.example.test", &app_suffix[..8]))
     .execute(&pool)
     .await
@@ -3913,6 +4399,24 @@ async fn non_running_app_with_seed_evidence_requires_teardown_on_destroy() {
         teardown_state(fresh_app_id).await,
         (false, None),
         "never-deployed apps keep teardown_required=false"
+    );
+    // The stranded DNS fence reconciler (cap#438) resolves a fence's owning
+    // app by `operation_id`. Its own fixtures stage that shape by hand, so
+    // pin it on the real route: a destroy that stops at a provider step
+    // leaves its hostname fence owned as `app_delete` with the app id.
+    let dns_fence_owner: (Option<String>, Option<uuid::Uuid>) = sqlx::query_as(
+        "SELECT operation_kind, operation_id
+           FROM external_resource_mutation_leases
+          WHERE resource_scope = 'dns_hostname' AND resource_key = $1",
+    )
+    .bind(&fresh_domain)
+    .fetch_one(&pool)
+    .await
+    .expect("read the destroy's dns_hostname fence");
+    assert_eq!(
+        dns_fence_owner,
+        (Some("app_delete".to_string()), Some(fresh_app_id)),
+        "the delete route must claim its DNS fences as app_delete with the app id"
     );
 
     crate::test_support::drop_isolated_database("cap_seed_evidence_delete", pool).await;

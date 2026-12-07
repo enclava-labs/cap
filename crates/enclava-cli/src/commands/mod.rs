@@ -1,6 +1,7 @@
 pub mod app;
 pub mod auth;
 pub mod config;
+pub mod deploy_binding;
 pub mod describe;
 pub mod descriptor;
 pub mod domains;
@@ -11,6 +12,8 @@ pub mod org;
 pub mod ownership;
 pub mod prepare;
 pub mod template;
+pub mod unlock_agent;
+pub mod unlock_status;
 pub mod update;
 pub mod verify;
 
@@ -94,10 +97,16 @@ pub enum Command {
     Claim(ownership::ClaimArgs),
     /// Unlock storage on restart (password mode)
     Unlock(ownership::UnlockArgs),
+    /// Keep password-mode apps unlocked: re-unlock on restart from a local password file
+    UnlockAgent(unlock_agent::UnlockAgentArgs),
+    /// Show which apps are locked and whether this machine can verify it
+    UnlockStatus(unlock_status::UnlockStatusArgs),
     /// Recover with BIP39 mnemonic (password mode)
     Recover(ownership::RecoverArgs),
     /// Change unlock password (password mode)
     ChangePassword(ownership::ChangePasswordArgs),
+    /// Re-export the one-time recovery mnemonic over the attested ownership channel (password mode)
+    ExportMnemonic(ownership::ExportMnemonicArgs),
     /// Manage auto-unlock
     #[command(subcommand)]
     AutoUnlock(ownership::AutoUnlockCommand),
@@ -108,6 +117,9 @@ pub enum Command {
     /// Manage the per-app cosign Fulcio signer identity
     #[command(subcommand)]
     Signer(app::SignerCommand),
+    /// Manage the app's pinned TEE chip (cap#379)
+    #[command(subcommand)]
+    TeeChipPin(app::TeeChipPinCommand),
     /// Manage organizations
     #[command(subcommand)]
     Org(org::OrgCommand),
@@ -137,6 +149,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Create(args) => app::create(args).await,
         Command::Deploy(args) => app::deploy(args).await,
         Command::Status(args) => app::status(args).await,
+        Command::TeeChipPin(cmd) => app::tee_chip_pin(cmd).await,
         Command::Logs(args) => app::logs(args).await,
         Command::LogKey(cmd) => app::log_key(cmd).await,
         Command::Config(cmd) => config::run(cmd).await,
@@ -144,8 +157,11 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Domains(cmd) => domains::run(cmd).await,
         Command::Claim(args) => ownership::claim(args).await,
         Command::Unlock(args) => ownership::unlock(args).await,
+        Command::UnlockAgent(args) => unlock_agent::run(args).await,
+        Command::UnlockStatus(args) => unlock_status::run(args).await,
         Command::Recover(args) => ownership::recover(args).await,
         Command::ChangePassword(args) => ownership::change_password(args).await,
+        Command::ExportMnemonic(args) => ownership::export_mnemonic(args).await,
         Command::AutoUnlock(cmd) => ownership::auto_unlock(cmd).await,
         Command::Rollback(args) => app::rollback(args).await,
         Command::Destroy(args) => app::destroy(args).await,

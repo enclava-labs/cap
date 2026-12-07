@@ -125,6 +125,28 @@ recompute it from later pod or volume state — and release worker slots after
 each 90-second observation slice. Password owner wait remains separately
 nonterminal.
 
+### The init-error file contract
+
+A failed bootstrap writes one bounded single-line JSON object to the
+init-error file (and the termination log): `error` is one of
+`acme_rate_limited`, `acme_certificate_issuance_failed`, or
+`enclava_init_failed` — never any other value, so downstream allowlists keep
+matching; `failed_stage` names the last stage reached; and `failed_step`
+(cap#428) names the instrumented failing step — one of
+`tls_decode_failed`, `tls_validate_failed`, `tls_write_failed`,
+`tls_handoff_failed`, `bind_sentinel_failed`, `bind_source_failed`,
+`bind_target_create_failed`, `bind_mount_failed` — or `null` when the failing
+site is not instrumented. The step is a sibling of the code, never a
+replacement for it: old readers that ignore unknown keys are unaffected, and
+no paths, errno text, or provider text ever appear.
+
+The bind child (`--bind-mount-into-ns`) runs in a separate process, so its
+typed step crosses the boundary through a fixed exit-code table instead:
+`3` = `bind_source_failed`, `4` = `bind_target_create_failed`,
+`5` = `bind_mount_failed`, and exit `1` for every untyped failure (a signal
+death has no code). The parent maps the child's exit code back into the same
+typed step; the child's stdout/stderr stays inside the parent's error chain.
+
 ### Numeric volume profiling
 
 `/run/enclava/init-stats.json` retains its version-1 boot fields and adds
@@ -249,6 +271,23 @@ That fail-closed state is deliberate: no on-disk marker may authorize
 re-running wipe or mkfs, since a replayed marker over a populated volume
 would destroy data. Operator recovery is to delete and recreate the
 never-ready volume.
+
+## Shutdown flush
+
+Pod delete sends SIGTERM and then destroys the Kata VM. The guest page
+cache is not written back on process exit, so a file created on the
+persistent home without `fsync` can come back as a zero-length inode:
+ext4 journals the new directory entry, and the data blocks never land.
+On SIGTERM, `enclava-init` calls `sync(2)` immediately (so a later
+SIGKILL still keeps those pages), waits up to 15 seconds for workload
+processes to exit, then `syncfs`es the state and tls-state mounts and
+`sync`s again. While workload processes remain (a workload that ignores
+SIGTERM), it keeps waiting and re-flushing every 5 seconds until shortly
+before the 30s grace deadline, so writes made during the grace period
+keep landing. The flush runs on a dedicated monitor thread, so a slow
+background operation in the stay-alive loop cannot delay it. Workloads
+that keep writing after SIGTERM until the grace period expires should
+still `fsync` data they cannot afford to lose.
 
 ## Tests
 

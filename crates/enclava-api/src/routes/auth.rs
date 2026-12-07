@@ -1,12 +1,13 @@
 use axum::{Json, extract::State, http::StatusCode};
 use chrono::{DateTime, Duration, Utc};
 use hmac::{Hmac, Mac};
-use rand::{Rng, RngCore, rngs::OsRng};
+use rand::TryRng;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::auth::api_key;
+use crate::auth::api_key::{self, ApiKeyError};
 use crate::auth::email;
 use crate::auth::jwt::issue_session_token;
 use crate::auth::middleware::AuthContext;
@@ -241,21 +242,25 @@ fn default_approve() -> bool {
     true
 }
 
-fn random_device_code() -> String {
+fn random_device_code() -> Result<String, rand::rngs::SysError> {
     let mut bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut bytes);
-    hex::encode(bytes)
+    SysRng.try_fill_bytes(&mut bytes)?;
+    Ok(hex::encode(bytes))
 }
 
-fn random_user_code() -> String {
+fn random_user_code() -> Result<String, rand::rngs::SysError> {
     const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut rng = OsRng;
-    let mut chars = [0u8; 8];
-    for ch in &mut chars {
-        let idx = rng.gen_range(0..ALPHABET.len());
-        *ch = ALPHABET[idx];
-    }
-    format!(
+    // 32 symbols: masking the low 5 bits of an unbiased byte is an exact,
+    // bias-free alphabet index. The `& 31` mask is exactly uniform ONLY
+    // while ALPHABET stays at 32 symbols, so prove that at compile time:
+    // an editor adding or removing a symbol breaks the build here instead
+    // of silently skewing the code space (the mask cannot exceed the
+    // alphabet).
+    const _: () = assert!(ALPHABET.len() == 32);
+    let mut bytes = [0u8; 8];
+    SysRng.try_fill_bytes(&mut bytes)?;
+    let chars: [u8; 8] = bytes.map(|byte| ALPHABET[(byte & 31) as usize]);
+    Ok(format!(
         "{}{}{}{}-{}{}{}{}",
         chars[0] as char,
         chars[1] as char,
@@ -265,7 +270,7 @@ fn random_user_code() -> String {
         chars[5] as char,
         chars[6] as char,
         chars[7] as char
-    )
+    ))
 }
 
 fn normalize_user_code(code: &str) -> String {
@@ -371,8 +376,18 @@ pub async fn start_device_login(
     State(state): State<AppState>,
     Json(body): Json<DeviceLoginStartRequest>,
 ) -> Result<Json<DeviceLoginStartResponse>, (StatusCode, Json<serde_json::Value>)> {
-    let device_code = random_device_code();
-    let user_code = random_user_code();
+    let device_code = random_device_code().map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "entropy_unavailable", "detail": err.to_string()})),
+        )
+    })?;
+    let user_code = random_user_code().map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "entropy_unavailable", "detail": err.to_string()})),
+        )
+    })?;
     let normalized_user_code = normalize_user_code(&user_code);
     let verification_uri = format!(
         "{}/cli/login",
@@ -918,10 +933,13 @@ pub async fn create_api_key_route(
     )
     .await
     .map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
+        // Entropy exhaustion is a server-side failure: valid input must not
+        // be answered with a client-error class.
+        let status = match &e {
+            ApiKeyError::Entropy(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        (status, Json(serde_json::json!({"error": e.to_string()})))
     })?;
 
     Ok((

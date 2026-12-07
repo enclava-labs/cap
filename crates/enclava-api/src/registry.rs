@@ -393,6 +393,36 @@ mod tests {
         );
     }
 
+    /// cap#376: the URL round-trip re-check. A repository that is literal by
+    /// grammar (no `.`/`..`/empty segments) but whose `format!`-built manifest
+    /// URL re-parses to a different path or query must be refused — a prefix
+    /// allowlist cannot authorize the retargeted GET. `\\` becomes a path
+    /// separator for special schemes; `?` turns the tail into a query. The
+    /// registry host is deliberately NOT allowlisted: the refusal fires
+    /// before `check_url`, and if the guard were removed the flow would stop
+    /// at `HostNotAllowed` instead of reaching the network.
+    #[tokio::test]
+    async fn tag_resolution_rejects_urls_that_reparse_to_a_different_path() {
+        for (repository, note) in [
+            ("team\\app", "backslash becomes a path separator"),
+            ("team/app?scope=evil", "question mark starts a query"),
+        ] {
+            let err = resolve_tag_to_digest(
+                &registry_client(),
+                "roundtrip-376.invalid",
+                repository,
+                "v1",
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("does not round-trip to a literal manifest URL"),
+                "{note} must be refused by the round-trip guard: {err}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn tag_resolution_rejects_path_rewriting_tags_before_network() {
         // url 2.5.8 would rewrite the manifest path for these tags to

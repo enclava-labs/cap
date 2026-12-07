@@ -46,6 +46,21 @@ fn internal_server_error() -> (StatusCode, Json<serde_json::Value>) {
 /// uncertain mutation failure.
 pub(crate) const SIGNER_ROTATION_PUBLICATION_PENDING_CODE: &str =
     "signer_rotation_publication_pending";
+/// cap#438 part 3: the destroy pre-flight's authority-changed 409. It fires
+/// before any resource teardown is applied, so it is a known-not-applied
+/// outcome for idempotency; receipts terminalized before that reclassification
+/// (the completion-stamped shape) are revivable by a same-key delete retry.
+pub(crate) const APP_DELETE_AUTHORITY_CHANGED_MESSAGE: &str =
+    "app resource authority changed; retry deletion";
+
+/// Whether a (possibly completion-stamped) cached receipt body carries the
+/// destroy authority-changed code. Message-only on purpose: the stamp adds
+/// `idempotency_disposition` / `retryable`, and future additive fields must
+/// not break the revive.
+pub(crate) fn is_app_delete_authority_changed_receipt(body: &serde_json::Value) -> bool {
+    body.get("error").and_then(serde_json::Value::as_str)
+        == Some(APP_DELETE_AUTHORITY_CHANGED_MESSAGE)
+}
 
 /// Terminal disposition for a committed rotation whose identity a later
 /// authority replaced before publication was confirmed: the app's live
@@ -247,7 +262,15 @@ fn teardown_live_pod_failure(
         crate::kbs::TeardownLivePodError::Db(_) | crate::kbs::TeardownLivePodError::Projection => {
             return internal_server_error();
         }
-        crate::kbs::TeardownLivePodError::KubernetesUnavailable => {
+        crate::kbs::TeardownLivePodError::KubernetesUnavailable { cause } => {
+            // The cause rides the log only: the 502 code and body stay
+            // byte-identical, and the stop-signal code set stays closed on
+            // its consumers (tom-h's D2).
+            tracing::warn!(
+                app_id = %app_id,
+                kube_cause = %cause,
+                "teardown live pod probe failed: the kube read's status class"
+            );
             AppDeleteFailure::TeardownLivePodUnavailable
         }
         crate::kbs::TeardownLivePodError::Unnamed => AppDeleteFailure::TeardownLivePodUnnamed,
@@ -495,6 +518,10 @@ async fn request_workload_teardown(
                 .attestation
                 .as_ref()
                 .and_then(|config| config.amd_kds_base_url.as_deref()),
+            // cap#474: the decommission channel binds the possibly-serving
+            // generation's identity even after a rotation withdrew the
+            // artifact, so a rotated app stays destroyable.
+            crate::tee_attestation::TeeAdmission::Teardown,
         )
         .await
         {
@@ -1992,7 +2019,7 @@ pub(crate) async fn delete_app_before(
             .map_err(|_| internal_server_error())?;
         return Err((
             StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": "app resource authority changed; retry deletion" })),
+            Json(serde_json::json!({ "error": APP_DELETE_AUTHORITY_CHANGED_MESSAGE })),
         ));
     }
     let pre_delete_teardown_required = teardown_required_pre_delete(&mut phase_tx, &phase_app)
@@ -2056,7 +2083,15 @@ pub(crate) async fn delete_app_before(
                 return Err((
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(serde_json::json!({
-                        "error": "live workload publication could not be verified; retry deletion. abandon_teardown skips this check and selects teardown authority without a classified live spec"
+                        // The sibling code is the machine-readable half of
+                        // this refusal: the PaaS sanitizer forwards
+                        // code-shaped tokens and collapses the free-text
+                        // sentence, so the CLI (and pieces ii/iii of the
+                        // silent-destroy fix) can key on the code. Valued
+                        // from the refusal's own DeployError variant, never
+                        // retyped.
+                        "error": "live workload publication could not be verified; retry deletion. abandon_teardown skips this check and selects teardown authority without a classified live spec",
+                        "code": crate::deploy::DeployError::PublicationUnclassified.public_code(),
                     })),
                 ));
             }
@@ -2658,12 +2693,20 @@ pub(crate) async fn delete_app_before(
         .await
         .map_err(|_| internal_server_error())?;
 
-    if state.dns.is_some() {
-        delete_mutation
-            .arm_resource_scope_until_reconciled("dns_hostname")
-            .await
-            .map_err(|_| internal_server_error())?;
-    }
+    let mut dns_arm_guard = if state.dns.is_some() {
+        // cap#438: this pre-arm commits `reclaim_after='infinity'` before the
+        // provider delete. The guard bounds it back to the ordinary reclaim
+        // quarantine if this request is dropped mid-call; explicit success and
+        // the deliberate retain branches disarm it below.
+        Some(
+            delete_mutation
+                .arm_dns_scope_cancel_safe("dns_hostname")
+                .await
+                .map_err(|_| internal_server_error())?,
+        )
+    } else {
+        None
+    };
     let tracked_dns_cleanup = delete_mutation
         .guard_provider(crate::dns::delete_all_dns_records_for_app(
             &state.db,
@@ -2682,6 +2725,9 @@ pub(crate) async fn delete_app_before(
             .commit()
             .await
             .map_err(|_| internal_server_error())?;
+        if let Some(guard) = dns_arm_guard.take() {
+            guard.disarm();
+        }
         return Err(app_delete_dns_failure(deleting_app.id, error));
     }
     let expected_dns_cleanup = delete_mutation
@@ -2707,6 +2753,9 @@ pub(crate) async fn delete_app_before(
             .commit()
             .await
             .map_err(|_| internal_server_error())?;
+        if let Some(guard) = dns_arm_guard.take() {
+            guard.disarm();
+        }
         return Err(app_delete_dns_failure(deleting_app.id, error));
     }
     // Keep the app lane held, but commit reconciled DNS fences independently
@@ -2726,6 +2775,11 @@ pub(crate) async fn delete_app_before(
         .commit()
         .await
         .map_err(|_| internal_server_error())?;
+    // The DNS scope is durably released (or deliberately retained above);
+    // the cancellation fallback must not fire on the normal path.
+    if let Some(guard) = dns_arm_guard.take() {
+        guard.disarm();
+    }
     let kubernetes_mutation_generation =
         enclava_engine::apply::generation::MutationGeneration::new(kubernetes_mutation_generation)
             .map_err(|_| internal_server_error())?;

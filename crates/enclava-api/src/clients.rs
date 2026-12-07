@@ -528,6 +528,80 @@ mod tests {
             .unwrap();
     }
 
+    /// cap#376: the registry client ignores environment proxies. With
+    /// `HTTPS_PROXY` pointing at an unreachable proxy, a client that honored
+    /// the environment would fail CONNECTING TO THE PROXY (`127.0.0.1:9`);
+    /// the registry client instead goes direct, so the platform pull
+    /// credential can never transit a proxy (issue #228). Runs in a child
+    /// process so ambient proxy variables cannot leak in or out and the
+    /// proxy detection cache is fresh.
+    #[test]
+    fn registry_client_ignores_environment_proxies() {
+        const CHILD: &str = "CAP_376_PROXY_CHILD";
+        if std::env::var(CHILD).ok().as_deref() == Some("1") {
+            let client = RegistryClient::new(
+                cfg(),
+                AllowList::from_env_or_default(Some("localhost".into())),
+            )
+            .unwrap();
+            let err = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    client
+                        .get_text("https://localhost:9/v2/team/app/manifests/v1")
+                        .await
+                })
+                .unwrap_err();
+            // Collect the whole source chain: the direct path must be
+            // refused by the GuardedResolver (a blocked loopback answer),
+            // never by a connection attempt against the configured proxy.
+            let mut chain = err.to_string();
+            let mut source = std::error::Error::source(&err);
+            while let Some(error) = source {
+                chain.push('\n');
+                chain.push_str(&error.to_string());
+                source = error.source();
+            }
+            assert!(
+                chain.contains("refused to resolve"),
+                "the request must be refused by the guarded resolver, not the proxy: {chain}"
+            );
+            assert!(
+                !chain.contains("127.0.0.1:9"),
+                "the request must never attempt the environment proxy: {chain}"
+            );
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "clients::tests::registry_client_ignores_environment_proxies",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env("https_proxy", "http://127.0.0.1:9")
+            .env("HTTP_PROXY", "http://127.0.0.1:9")
+            .env("http_proxy", "http://127.0.0.1:9")
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env("all_proxy", "http://127.0.0.1:9")
+            .env_remove("GHCR_USERNAME")
+            .env_remove("GHCR_TOKEN")
+            .env_remove("TENANT_IMAGE_PULL_ALLOWED_REPOSITORIES")
+            .env_remove("REGISTRY_ALLOWLIST")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
     #[test]
     fn registry_client_rejects_http_scheme() {
         let client = RegistryClient::new(cfg(), AllowList::from_env_or_default(None)).unwrap();
