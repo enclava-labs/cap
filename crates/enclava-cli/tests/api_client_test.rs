@@ -1169,7 +1169,9 @@ fn invoke_issue_signer_rotation_token(client: &ApiClient) -> MutationInvocation<
 }
 
 fn invoke_delete_app(client: &ApiClient) -> MutationInvocation<'_> {
-    Box::pin(async move { client.delete_app("shell").await })
+    // The destroy call returns the optional 202 `accepted` body (#460,
+    // OPS-01 PR-2); the idempotency-key matrix only needs the outcome.
+    Box::pin(async move { client.delete_app("shell").await.map(|_| ()) })
 }
 
 fn invoke_rollback(client: &ApiClient) -> MutationInvocation<'_> {

@@ -348,15 +348,28 @@ impl ApiClient {
         read_bounded_json(resp).await
     }
 
-    pub async fn delete_app(&self, name: &str) -> Result<(), ApiError> {
+    pub async fn delete_app(&self, name: &str) -> Result<Option<DestroyAccepted>, ApiError> {
         self.delete_app_with_options(name, false).await
     }
 
+    /// Destroy an app, optionally waiving the TEE teardown (`--abandon-teardown`).
+    ///
+    /// #460, OPS-01 PR-2: the hosted platform's destroy lane is re-anchored
+    /// here over the #292-era "2xx means nothing to report" reading. A
+    /// destroy that lands while another op holds the app's mutation lane is
+    /// deliberately delete-wins on the server (a stuck deploy must never
+    /// prevent cleanup): it answers 202 `accepted` with the durable
+    /// operation's id, and the app is removed when the in-flight predecessor
+    /// settles, bounded by the park grace (paas#474). The 202 body is read
+    /// into `DestroyAccepted` so the command layer can tell the operator the
+    /// queue truth instead of a silent success. An older platform still
+    /// answers 204 with no body: that stays the silent success it always was
+    /// (`Ok(None)`).
     pub async fn delete_app_with_options(
         &self,
         name: &str,
         abandon_teardown: bool,
-    ) -> Result<(), ApiError> {
+    ) -> Result<Option<DestroyAccepted>, ApiError> {
         let idempotency_key = hosted_mutation_idempotency_key("delete-app");
         let mut request = self.http.delete(self.url(&format!("/apps/{name}")));
         if abandon_teardown {
@@ -367,8 +380,17 @@ impl ApiClient {
             .header("Idempotency-Key", &idempotency_key)
             .send()
             .await?;
-        self.check_response(resp).await?;
-        Ok(())
+        let resp = self.check_response(resp).await?;
+        // Only the 202 is the accepted-and-queued answer. Every other 2xx
+        // is a confirmed destroy and stays the silent success it always
+        // was: an older platform answers 204 with no body, and the settled
+        // relay answers 200 with a `{"status": "deleted"}`-shaped body
+        // that is not the accepted shape (paas `cap_delete_relay_body`).
+        if resp.status() != reqwest::StatusCode::ACCEPTED {
+            return Ok(None);
+        }
+        let accepted: DestroyAccepted = read_bounded_json(resp).await?;
+        Ok(Some(accepted))
     }
 
     // --- Deployments ---
@@ -1485,6 +1507,109 @@ mod tests {
             matches!(error, ApiError::Api { status: 0, code: Some(code), .. } if code == "request_timeout")
         );
         assert!(started.elapsed() < Duration::from_secs(API_REQUEST_TIMEOUT_SECONDS * 2));
+    }
+
+    /// Serve exactly one HTTP request on `listener`, answering with
+    /// `response`, then close. The destroy tests below use raw sockets so
+    /// the status line and body bytes are exactly what the test asserts on.
+    async fn serve_once(listener: tokio::net::TcpListener, response: Vec<u8>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap() != 0 {
+            if line == "\r\n" {
+                break;
+            }
+            line.clear();
+        }
+        let mut stream = reader.into_inner();
+        stream.write_all(&response).await.unwrap();
+    }
+
+    async fn delete_test_client() -> (ApiClient, tokio::net::TcpListener) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let client = ApiClient::new(&base_url, Some("test-session".to_string()));
+        (client, listener)
+    }
+
+    /// #460: the 202 accepted body the hosted paas answers for a queued
+    /// destroy (field names verbatim from `hosted_operation_accepted_response`).
+    async fn answer_delete(
+        client: ApiClient,
+        listener: tokio::net::TcpListener,
+        status_and_body: Vec<u8>,
+    ) -> Result<Option<DestroyAccepted>, ApiError> {
+        let server = tokio::spawn(serve_once(listener, status_and_body));
+        let result = client.delete_app("test-app").await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn delete_reads_the_202_destroy_body() {
+        let (client, listener) = delete_test_client().await;
+        let body = concat!(
+            "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+            "{\"status\":\"accepted\",\"operation_id\":\"op_202\",\"operation_kind\":\"app_delete\",",
+            "\"app_name\":\"test-app\",\"message\":\"Hosted operation accepted and is still settling; ",
+            "the app's status read reports its progress, and retrying the same request after it settles replays the settled outcome\"}"
+        );
+        let accepted = answer_delete(client, listener, body.bytes().collect())
+            .await
+            .expect("the 202 body must decode")
+            .expect("the 202 answer carries the operation body");
+        assert_eq!(accepted.status, "accepted");
+        assert_eq!(accepted.operation_id, "op_202");
+        assert_eq!(accepted.operation_kind, "app_delete");
+        assert_eq!(accepted.app_name, "test-app");
+        assert_eq!(
+            accepted.message,
+            "Hosted operation accepted and is still settling; the app's status read reports its progress, and retrying the same request after it settles replays the settled outcome"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_treats_the_204_of_an_older_platform_as_a_silent_success() {
+        let (client, listener) = delete_test_client().await;
+        let response = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec();
+        let accepted = answer_delete(client, listener, response)
+            .await
+            .expect("the 204 must succeed");
+        assert!(accepted.is_none(), "the 204 carries no body to report");
+    }
+
+    #[tokio::test]
+    async fn delete_treats_the_settled_200_relay_as_a_silent_success() {
+        let (client, listener) = delete_test_client().await;
+        let body = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+            "{\"status\":\"deleted\"}"
+        );
+        let accepted = answer_delete(client, listener, body.bytes().collect())
+            .await
+            .expect("the settled 200 must succeed");
+        assert!(
+            accepted.is_none(),
+            "the settled relay body is not the accepted shape: nothing to queue-report"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_parses_a_202_body_with_unknown_extra_fields() {
+        let (client, listener) = delete_test_client().await;
+        let body = concat!(
+            "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+            "{\"status\":\"accepted\",\"operation_id\":\"op_9\",\"operation_kind\":\"app_delete\",",
+            "\"app_name\":\"test-app\",\"message\":\"queued\",\"queue_position\":7}"
+        );
+        let accepted = answer_delete(client, listener, body.bytes().collect())
+            .await
+            .expect("unknown fields must not reject the body")
+            .expect("the 202 answer carries the operation body");
+        assert_eq!(accepted.operation_id, "op_9");
+        assert_eq!(accepted.message, "queued");
     }
 
     #[test]

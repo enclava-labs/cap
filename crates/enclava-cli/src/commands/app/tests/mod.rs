@@ -186,6 +186,25 @@ fn optional_app_name_uses_loaded_config() {
 }
 
 #[test]
+fn destroy_queued_report_prints_the_message_verbatim_then_the_operation_id() {
+    // #460, OPS-01 PR-2: the 202 answer's queue message travels to the
+    // operator verbatim, and the operation id follows on its own line for
+    // the status read.
+    let accepted = enclava_cli::api_types::DestroyAccepted {
+        status: "accepted".to_string(),
+        operation_id: "op_202".to_string(),
+        operation_kind: "app_delete".to_string(),
+        app_name: "demo".to_string(),
+        message: "Hosted operation accepted and is still settling; the app's status read reports its progress, and retrying the same request after it settles replays the settled outcome".to_string(),
+    };
+    let report = super::destroy_queued_report(&accepted);
+    assert_eq!(
+        report,
+        "Hosted operation accepted and is still settling; the app's status read reports its progress, and retrying the same request after it settles replays the settled outcome\noperation id: op_202"
+    );
+}
+
+#[test]
 fn optional_app_name_suppresses_only_missing_enclava_toml() {
     let app_name = optional_app_name_from_config_result(Err(AppConfigError::ReadFile {
         path: "/tmp/project/enclava.toml".to_string(),

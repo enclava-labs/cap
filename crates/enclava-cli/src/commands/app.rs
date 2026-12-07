@@ -4482,7 +4482,7 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
             )
             .await;
             if outcome == LostDestroyOutcome::Gone {
-                Ok(())
+                Ok(None)
             } else {
                 spinner.finish_with_message(format!(
                     "Destroy of '{app_name}' was sent, but its outcome is unknown."
@@ -4494,6 +4494,10 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
         other => other,
     };
     let already_gone = matches!(&result, Err(ApiError::Api { status: 404, .. }));
+    // #460, OPS-01 PR-2: keep the 202 body for the queue report below.
+    // Every Err path below returns inside its own block, so the clone here
+    // is only paid on the success path.
+    let queued = result.as_ref().ok().cloned().flatten();
     if let Err(error) = result {
         if !already_gone {
             return Err(error.into());
@@ -4548,13 +4552,41 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
         spinner.suspend(|| eprintln!("{warning}"));
     }
 
-    spinner.finish_with_message(format!("App '{app_name}' destroyed."));
+    // #460, OPS-01 PR-2: a 202 answer means the destroy is accepted and
+    // queued, not done -- the app is removed when the in-flight predecessor
+    // settles, bounded by the park grace. The 204 answer (older platforms)
+    // stays the silent success it always was.
+    if let Some(accepted) = &queued {
+        spinner.finish_with_message(format!(
+            "Destroy of '{app_name}' queued (operation {}).",
+            accepted.operation_id
+        ));
+    } else {
+        spinner.finish_with_message(format!("App '{app_name}' destroyed."));
+    }
 
     if args.abandon_teardown {
         println!("{}", abandon_teardown_success_note(&app_name));
     }
 
+    if let Some(accepted) = queued {
+        // The queue message, verbatim from the accepted body, then the
+        // operation id the status read keys on.
+        println!("{}", destroy_queued_report(&accepted));
+    }
+
     Ok(())
+}
+
+/// #460, OPS-01 PR-2: the queue report for a 202-accepted destroy -- the
+/// platform's queue message verbatim, then the operation id the status read
+/// keys on. Kept as one pure function so the printed contract is pinned by
+/// a unit test.
+fn destroy_queued_report(accepted: &DestroyAccepted) -> String {
+    format!(
+        "{}\noperation id: {}",
+        accepted.message, accepted.operation_id
+    )
 }
 
 #[cfg(test)]
