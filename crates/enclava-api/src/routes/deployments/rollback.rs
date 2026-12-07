@@ -349,6 +349,34 @@ pub(crate) async fn rollback_with_operation_id(
                 )
             })?;
 
+    // #402 (cap#385-1, D1): classify workload publication BEFORE the
+    // authority transaction opens — the probe's kube GET is bounded by
+    // WORKLOAD_PUBLICATION_PROBE_TIMEOUT (10 s), and under the old order it
+    // held the app deployment lane and the target row locks for that whole
+    // window on the pool's second connection. The pre-tx app read (the one
+    // every later in-tx step re-verifies via
+    // lock_and_verify_existing_app_authority) is the probe's app identity.
+    // The error mapping is byte-identical to the old in-tx probe's.
+    let probed_publication = crate::deploy::recover_unpublished_workload_spec_for_supersession(
+        &state.db,
+        &state.kube_client,
+        app.id,
+        &app.namespace,
+        &app.name,
+    )
+    .await
+    .map_err(|error| {
+        tracing::warn!(
+            app_id = %app.id,
+            error = %error,
+            "refusing rollback supersession until workload publication can be classified"
+        );
+        json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "live workload publication could not be verified; retry the rollback",
+        )
+    })?;
+
     let mut tx = state.db.begin().await.map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -566,26 +594,24 @@ pub(crate) async fn rollback_with_operation_id(
     }
 
     let deploy_id = Uuid::new_v4();
-    crate::deploy::recover_unpublished_workload_spec(
-        &state.db,
-        &state.kube_client,
-        app.id,
-        &app.namespace,
-        &app.name,
-        crate::deploy::PublicationRecoveryMode::BeforeSupersession,
-    )
-    .await
-    .map_err(|error| {
-        tracing::warn!(
-            app_id = %app.id,
-            error = %error,
-            "refusing rollback supersession until workload publication can be classified"
-        );
-        json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "live workload publication could not be verified; retry the rollback",
-        )
-    })?;
+    // #402 (cap#385-1, D2): the probe now runs before the transaction, so
+    // restore the original invariant at the supersession point: a
+    // generation that entered its StatefulSet step after the probe would be
+    // terminalized unstamped (supersede's own guard only covers live
+    // leases). Refuse with the probe's own 503 mapping, superseding nothing.
+    crate::deploy::refuse_unprobed_publication(&mut tx, app.id, &probed_publication)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                app_id = %app.id,
+                error = %error,
+                "refusing rollback supersession until workload publication can be classified"
+            );
+            json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "live workload publication could not be verified; retry the rollback",
+            )
+        })?;
     crate::deploy::supersede_incomplete_deployments(&mut tx, app.id)
         .await
         .map_err(|error| match error {
@@ -1436,6 +1462,438 @@ mod exact_snapshot_tests {
         .await
         .expect("complete cap424 target job");
         tx.commit().await.expect("commit cap424 signed target");
+    }
+
+    /// A mock Kubernetes API server whose StatefulSet GET parks until
+    /// released (cap#385-1 T1/T2): the probe's bounded kube read is exactly
+    /// what the reorder moves out of the authority transaction.
+    async fn parked_statefulset_kube_mock() -> (
+        kube::Client,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<tokio::sync::Notify>,
+    ) {
+        use axum::response::IntoResponse;
+
+        let arrived = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let handler_arrived = std::sync::Arc::clone(&arrived);
+        let handler_release = std::sync::Arc::clone(&release);
+        let mock = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let arrived = std::sync::Arc::clone(&handler_arrived);
+            let release = std::sync::Arc::clone(&handler_release);
+            async move {
+                if request.uri().path().contains("/statefulsets/") {
+                    arrived.store(true, std::sync::atomic::Ordering::SeqCst);
+                    release.notified().await;
+                }
+                (axum::http::StatusCode::NOT_FOUND, "not found").into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind parked statefulset mock");
+        let address = listener
+            .local_addr()
+            .expect("parked statefulset mock address");
+        tokio::spawn(async move {
+            axum::serve(listener, mock)
+                .await
+                .expect("serve parked statefulset mock");
+        });
+        let uri: http::Uri = format!("http://{address}")
+            .parse()
+            .expect("parked statefulset mock URL parses");
+        (
+            kube::Client::try_from(kube::Config::new(uri)).expect("parked statefulset mock client"),
+            arrived,
+            release,
+        )
+    }
+
+    /// Seed an in-flight, StatefulSet-entered, unstamped deployment row for
+    /// the publication probe to classify (cap#385-1): the reason the probe
+    /// issues its live StatefulSet GET. `lease` optionally seeds a running
+    /// job row whose lease expires the given interval in the past.
+    async fn insert_entered_unstamped_generation(
+        pool: &sqlx::PgPool,
+        app: &App,
+        lease: Option<&str>,
+    ) -> Uuid {
+        // A nonterminal deployment requires its durable apply job (the
+        // schema's require_nonterminal_deployment_apply_job trigger), so
+        // both rows land in one transaction. `lease` is a raw SQL interval
+        // for the job's locked_until: None leaves it NULL (an unleased
+        // queued job), "-2 hours" seeds a lease expired two hours ago,
+        // "1 minute" seeds a live one.
+        let mut tx = pool.begin().await.expect("begin entered generation tx");
+        let deployment_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO deployments (
+                 id, org_id, app_id, trigger, status, spec_snapshot,
+                 image_digest, apply_committed_at
+             ) VALUES (
+                 $1, $2, $3, 'api'::trigger_enum, 'applying'::deploy_status_enum, $4, $5,
+                 clock_timestamp()
+             )",
+        )
+        .bind(deployment_id)
+        .bind(app.org_id)
+        .bind(app.id)
+        .bind(serde_json::json!({
+            "image": "ghcr.io/acme/app@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "image_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "setup_state": crate::deployment_jobs::DEPLOYMENT_SETUP_ACCEPTED,
+        }))
+        .bind("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .execute(&mut *tx)
+        .await
+        .expect("insert entered unstamped generation");
+        sqlx::query(
+            "INSERT INTO deployment_apply_jobs (
+                 deployment_id, org_id, app_id, source_deployment_id,
+                 payload_version, payload, payload_sha256,
+                 cleanup_app_on_setup_failure, signed_required, state,
+                 locked_until, lock_token
+             ) VALUES (
+                 $1, $2, $3, $1, 1, $4::jsonb, $5,
+                 false, false,
+                 -- An unlocked row must sit in an unlocked state: the
+                 -- (state, lock_token) pairing check requires 'running'
+                 -- to carry a lock.
+                 CASE WHEN $6::text IS NULL THEN 'pending' ELSE 'running' END,
+                 CASE WHEN $6::text IS NULL THEN NULL
+                      ELSE clock_timestamp() + ($6::text)::interval END,
+                 -- (lock_token IS NULL) = (locked_until IS NULL)
+                 CASE WHEN $6::text IS NULL THEN NULL ELSE $7 END
+             )",
+        )
+        .bind(deployment_id)
+        .bind(app.org_id)
+        .bind(app.id)
+        .bind(serde_json::json!({
+            "version": 1,
+            "app_name": &app.name,
+            "namespace": &app.namespace,
+            "image": "ghcr.io/acme/app@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "setup_state": crate::deployment_jobs::DEPLOYMENT_SETUP_ACCEPTED,
+            "log_encryption": serde_json::Value::Null,
+        }))
+        .bind([7u8; 32])
+        .bind(lease)
+        .bind(Uuid::new_v4())
+        .execute(&mut *tx)
+        .await
+        .expect("insert the entered generation's job row");
+        tx.commit().await.expect("commit entered generation tx");
+        deployment_id
+    }
+
+    /// cap#385-1 T1: with the probe's StatefulSet GET parked, a second
+    /// connection acquires the app deployment lane while the rollback is
+    /// mid-request — the probe no longer holds the lane and the target row
+    /// locks for its whole bounded kube read.
+    #[tokio::test]
+    async fn rollback_publication_probe_does_not_hold_the_deployment_lane() {
+        let _gate_lock = crate::test_support::POD_SUPPLEMENTAL_GROUPS_GATE_LOCK
+            .lock()
+            .await;
+        let _gate = crate::test_support::PodSupplementalGroupsGateGuard::enable();
+
+        let (kube_client, arrived, release) = parked_statefulset_kube_mock().await;
+        let (_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap3851_rollback_lane").await;
+        let (app, source_id, _lease, mut payload) =
+            crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.kube_client = kube_client;
+        payload.api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
+        payload.api_url = state.api_url.clone();
+        mark_group_bearing_signed_healthy_target(&pool, source_id, payload, &mut state).await;
+        sqlx::query("UPDATE apps SET status = 'running' WHERE id = $1")
+            .bind(app.id)
+            .execute(&pool)
+            .await
+            .expect("mark cap3851 app running");
+        // The probe's reason to read the live StatefulSet at all.
+        insert_entered_unstamped_generation(&pool, &app, None).await;
+
+        let auth_user_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, display_name) VALUES ($1, 'cap3851 caller')")
+            .bind(auth_user_id)
+            .execute(&pool)
+            .await
+            .expect("insert cap3851 caller user");
+        sqlx::query(
+            "INSERT INTO memberships (user_id, org_id, role)
+             VALUES ($1, $2, 'owner'::role_enum)",
+        )
+        .bind(auth_user_id)
+        .bind(app.org_id)
+        .execute(&pool)
+        .await
+        .expect("insert cap3851 caller membership");
+
+        let lane_pool = pool.clone();
+        let lane_app_id = app.id;
+        let task_app_name = app.name.clone();
+        let task_org_id = app.org_id;
+        let task_app_id = app.id;
+        let task_source_id = source_id;
+        let rollback_task = tokio::spawn(async move {
+            super::rollback(
+                crate::auth::middleware::AuthContext {
+                    user_id: auth_user_id,
+                    org_id: task_org_id,
+                    org_name: "cap3851-rollback-lane-test".to_string(),
+                    role: crate::models::Role::Owner,
+                    api_key: None,
+                    management_origin: crate::auth::middleware::ManagementOrigin::Public,
+                },
+                axum::extract::State(state),
+                axum::extract::Path(task_app_name),
+                axum::Json(super::RollbackRequest {
+                    deployment_id: Some(task_source_id),
+                }),
+            )
+            .await
+        });
+        let _ = task_app_id;
+        // Wait until the probe's GET has actually parked on the mock.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !arrived.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the rollback probe must reach its live StatefulSet GET"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // T1's assertion: the app deployment lane is acquirable from a
+        // second connection while the route is mid-request at the parked
+        // probe. Under the old order (probe inside the transaction, after
+        // the lane lock) this blocks until the probe's 10 s budget ends.
+        let lane_acquired = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut lane_tx = lane_pool.begin().await.expect("begin lane check tx");
+            crate::deploy::lock_app_deployment_lane(&mut lane_tx, lane_app_id)
+                .await
+                .expect("lock the app deployment lane from a second connection");
+            lane_tx.rollback().await.expect("roll the lane check back");
+        })
+        .await;
+        if let Err(elapsed) = lane_acquired {
+            release.notify_waiters();
+            rollback_task.abort();
+            panic!(
+                "the app deployment lane must be acquirable while the probe is parked, blocked {elapsed:?}"
+            );
+        }
+
+        release.notify_waiters();
+        let outcome = rollback_task
+            .await
+            .expect("the rollback task must not panic")
+            .expect("the rollback must complete after the probe is released");
+        assert_eq!(outcome.0, axum::http::StatusCode::CREATED);
+    }
+
+    /// cap#385-1 T2: a generation that enters its StatefulSet step after
+    /// the pre-transaction probe is refused, not terminalized unstamped —
+    /// D2's re-check under the lane.
+    #[tokio::test]
+    async fn rollback_refuses_when_a_generation_enters_statefulset_after_the_probe() {
+        let _gate_lock = crate::test_support::POD_SUPPLEMENTAL_GROUPS_GATE_LOCK
+            .lock()
+            .await;
+        let _gate = crate::test_support::PodSupplementalGroupsGateGuard::enable();
+
+        let (kube_client, arrived, release) = parked_statefulset_kube_mock().await;
+        let (_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap3851_rollback_stale").await;
+        let (app, source_id, _lease, mut payload) =
+            crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.kube_client = kube_client;
+        payload.api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
+        payload.api_url = state.api_url.clone();
+        mark_group_bearing_signed_healthy_target(&pool, source_id, payload, &mut state).await;
+        sqlx::query("UPDATE apps SET status = 'running' WHERE id = $1")
+            .bind(app.id)
+            .execute(&pool)
+            .await
+            .expect("mark cap3851 stale app running");
+        let probed_generation = insert_entered_unstamped_generation(&pool, &app, None).await;
+
+        let auth_user_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, display_name) VALUES ($1, 'cap3851 stale caller')")
+            .bind(auth_user_id)
+            .execute(&pool)
+            .await
+            .expect("insert cap3851 stale caller user");
+        sqlx::query(
+            "INSERT INTO memberships (user_id, org_id, role)
+             VALUES ($1, $2, 'owner'::role_enum)",
+        )
+        .bind(auth_user_id)
+        .bind(app.org_id)
+        .execute(&pool)
+        .await
+        .expect("insert cap3851 stale caller membership");
+
+        let task_app_name = app.name.clone();
+        let task_org_id = app.org_id;
+        let task_source_id = source_id;
+        let rollback_task = tokio::spawn(async move {
+            super::rollback(
+                crate::auth::middleware::AuthContext {
+                    user_id: auth_user_id,
+                    org_id: task_org_id,
+                    org_name: "cap3851-rollback-stale-test".to_string(),
+                    role: crate::models::Role::Owner,
+                    api_key: None,
+                    management_origin: crate::auth::middleware::ManagementOrigin::Public,
+                },
+                axum::extract::State(state),
+                axum::extract::Path(task_app_name),
+                axum::Json(super::RollbackRequest {
+                    deployment_id: Some(task_source_id),
+                }),
+            )
+            .await
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !arrived.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the rollback probe must reach its live StatefulSet GET"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // The late generation: StatefulSet-entered, unstamped, in-flight,
+        // with an EXPIRED job lease — exactly the worker-died-after-write
+        // shape supersede's own live-lease guard does not cover. It entered
+        // AFTER the probe classified its candidate set.
+        let late_generation =
+            insert_entered_unstamped_generation(&pool, &app, Some("-2 hours")).await;
+
+        release.notify_waiters();
+        let (status, axum::Json(body)) = rollback_task
+            .await
+            .expect("the rollback task must not panic")
+            .expect_err("the stale classification must refuse the rollback");
+        assert_eq!(
+            status,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "the refusal carries the site's existing 503 mapping: {body}"
+        );
+        assert_eq!(
+            body["error"], "live workload publication could not be verified; retry the rollback",
+            "the refusal text is byte-identical to the probe's own mapping: {body}"
+        );
+        for (label, generation) in [("probed", probed_generation), ("late", late_generation)] {
+            let row_status: Option<String> =
+                sqlx::query_scalar("SELECT status::text FROM deployments WHERE id = $1")
+                    .bind(generation)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read the {label} generation status");
+            assert_eq!(
+                row_status.as_deref(),
+                Some("applying"),
+                "the {label} generation must not be terminalized unstamped"
+            );
+        }
+    }
+
+    /// cap#385-1 T3: supersede's own live-lease Busy answer is unchanged by
+    /// the reorder — a non-entered in-flight row with a live job lease
+    /// still yields the 409 Busy conflict, not a supersession.
+    #[tokio::test]
+    async fn rollback_still_answers_busy_when_a_leased_mutation_is_in_flight() {
+        let _gate_lock = crate::test_support::POD_SUPPLEMENTAL_GROUPS_GATE_LOCK
+            .lock()
+            .await;
+        let _gate = crate::test_support::PodSupplementalGroupsGateGuard::enable();
+
+        let (_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap3851_rollback_busy").await;
+        let (app, source_id, _lease, mut payload) =
+            crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        payload.api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
+        payload.api_url = state.api_url.clone();
+        mark_group_bearing_signed_healthy_target(&pool, source_id, payload, &mut state).await;
+        sqlx::query("UPDATE apps SET status = 'running' WHERE id = $1")
+            .bind(app.id)
+            .execute(&pool)
+            .await
+            .expect("mark cap3851 busy app running");
+
+        // A NON-entered in-flight row guarded by a LIVE job lease: the
+        // probe short-circuits (nothing to classify), and supersede's own
+        // active-mutation guard must still answer Busy.
+        let deployment_id =
+            insert_entered_unstamped_generation(&pool, &app, Some("1 minute")).await;
+        // The live-leased row must NOT be StatefulSet-entered (no
+        // apply_committed_at) so the probe has nothing to classify.
+        sqlx::query("UPDATE deployments SET apply_committed_at = NULL WHERE id = $1")
+            .bind(deployment_id)
+            .execute(&pool)
+            .await
+            .expect("clear the leased row's StatefulSet entry");
+
+        let auth_user_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, display_name) VALUES ($1, 'cap3851 busy caller')")
+            .bind(auth_user_id)
+            .execute(&pool)
+            .await
+            .expect("insert cap3851 busy caller user");
+        sqlx::query(
+            "INSERT INTO memberships (user_id, org_id, role)
+             VALUES ($1, $2, 'owner'::role_enum)",
+        )
+        .bind(auth_user_id)
+        .bind(app.org_id)
+        .execute(&pool)
+        .await
+        .expect("insert cap3851 busy caller membership");
+
+        let (status, axum::Json(body)) = super::rollback(
+            crate::auth::middleware::AuthContext {
+                user_id: auth_user_id,
+                org_id: app.org_id,
+                org_name: "cap3851-rollback-busy-test".to_string(),
+                role: crate::models::Role::Owner,
+                api_key: None,
+                management_origin: crate::auth::middleware::ManagementOrigin::Public,
+            },
+            axum::extract::State(state),
+            axum::extract::Path(app.name.clone()),
+            axum::Json(super::RollbackRequest {
+                deployment_id: Some(source_id),
+            }),
+        )
+        .await
+        .expect_err("a live-leased in-flight mutation must answer Busy");
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(
+            body["error"], "deployment mutation is still in progress; retry rollback",
+            "the Busy answer is byte-identical to the pre-reorder contract: {body}"
+        );
+        let row_status: Option<String> =
+            sqlx::query_scalar("SELECT status::text FROM deployments WHERE id = $1")
+                .bind(deployment_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the leased generation status");
+        assert_eq!(
+            row_status.as_deref(),
+            Some("applying"),
+            "the live-leased generation must not be superseded"
+        );
     }
 
     #[tokio::test]
