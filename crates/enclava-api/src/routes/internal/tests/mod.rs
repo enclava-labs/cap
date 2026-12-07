@@ -3445,7 +3445,7 @@ async fn whitelisted_known_not_applied_outcomes_preserve_binding_and_re_execute(
     let messages: Vec<&str> = TRANSIENT_RETRY_CONFLICT_MESSAGES.to_vec();
     assert_eq!(
         messages.len(),
-        9,
+        12,
         "whitelist drift: update this count when editing the constant"
     );
     // Hand-written literals pinning BOTH directions against the hosted
@@ -3530,6 +3530,104 @@ async fn whitelisted_known_not_applied_outcomes_preserve_binding_and_re_execute(
             IdempotencyBegin::Execute(_) => { /* re-executed as intended */ }
             IdempotencyBegin::Replay((status, body)) => {
                 panic!("same-key retry should re-execute, not replay {status}: {body}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn publication_refusal_503_defers_and_same_key_reexecutes() {
+    // cap#512's probe-before-transaction refuses supersession with a 503 at
+    // three sites (deployment create, rollback, unlock) and at each site's
+    // in-transaction re-check, always BEFORE any mutation is accepted: the
+    // probe runs outside the authority transaction and the re-check refuses
+    // ahead of `supersede_incomplete_deployments`, so the apply job holds
+    // nothing. The refusal is therefore known-not-applied in the same sense
+    // as the delete pre-flight's authority re-check (cap#438 part 3): a
+    // same-key retry must RE-EXECUTE once publication can be classified,
+    // never answer the recovery_required receipt that the 5xx default would
+    // otherwise terminalize (poisoning every same-key retry afterwards).
+    let refusal_texts = [
+        "live workload publication could not be verified; retry the deployment",
+        "live workload publication could not be verified; retry the rollback",
+        "live workload publication could not be verified; retry",
+    ];
+    for message in refusal_texts {
+        assert_eq!(
+            idempotency_error_disposition(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &serde_json::json!({"error": message}),
+            ),
+            IdempotencyErrorDisposition::KnownNotApplied,
+            "{message}: fires before any mutation, so it is known-not-applied"
+        );
+    }
+    // The 5xx default is unchanged for everything not on the exact list.
+    assert_eq!(
+        idempotency_error_disposition(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &serde_json::json!({"error": "database error"}),
+        ),
+        IdempotencyErrorDisposition::OutcomeUnknown,
+        "an unlisted 5xx stays outcome-unknown: fail closed"
+    );
+
+    let pool = database_test_pool().await;
+    let state = idempotency_test_state(pool.clone());
+    let suffix = Uuid::new_v4().simple().to_string();
+    for (i, message) in refusal_texts.iter().enumerate() {
+        let key = format!("publication-refusal-{suffix}-{i}");
+        let path = format!("/internal/test/publication-refusal-{suffix}/{i}");
+        let hash =
+            Sha256::digest(format!("publication-refusal-body-{suffix}-{i}").as_bytes()).to_vec();
+        let lease = expect_idempotency_execution(
+            begin_idempotent_request(&state, &key, "POST", &path, &hash)
+                .await
+                .expect("reserve the publication-refusal handler"),
+        );
+        let result: Result<IdempotencyResponse, InternalRouteError> = async {
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": message})),
+            ))
+        }
+        .await;
+        let deferred = complete_idempotent_result(lease, result)
+            .await
+            .expect_err("a publication-refusal 503 releases and returns the deferred body");
+        assert_eq!(deferred.0, StatusCode::CONFLICT);
+        assert_eq!(deferred.1["idempotency_disposition"], "deferred");
+        assert_eq!(deferred.1["retryable"], true);
+
+        // No fail-closed receipt exists: the reservation is released with
+        // the known-not-applied marker and the row stays open.
+        let marker: (bool, bool) = sqlx::query_as(
+            "SELECT known_not_applied, completed_at IS NOT NULL
+               FROM cap_internal_idempotency
+              WHERE idempotency_key = $1",
+        )
+        .bind(&key)
+        .fetch_one(&pool)
+        .await
+        .expect("inspect the released row");
+        assert!(
+            marker.0,
+            "the known-not-applied authority marker must persist"
+        );
+        assert!(
+            !marker.1,
+            "no terminal receipt: a same-key retry re-executes"
+        );
+
+        match begin_idempotent_request(&state, &key, "POST", &path, &hash)
+            .await
+            .expect("re-begin the released exact request")
+        {
+            IdempotencyBegin::Execute(_) => {}
+            IdempotencyBegin::Replay((status, body)) => {
+                panic!(
+                    "same-key retry after a publication-refusal 503 must re-execute, not replay {status}: {body}"
+                );
             }
         }
     }
