@@ -186,6 +186,25 @@ fn optional_app_name_uses_loaded_config() {
 }
 
 #[test]
+fn destroy_queued_report_prints_the_message_verbatim_then_the_operation_id() {
+    // #460, OPS-01 PR-2: the 202 answer's queue message travels to the
+    // operator verbatim, and the operation id follows on its own line for
+    // the status read.
+    let accepted = enclava_cli::api_types::DestroyAccepted {
+        status: "accepted".to_string(),
+        operation_id: "op_202".to_string(),
+        operation_kind: "app_delete".to_string(),
+        app_name: "demo".to_string(),
+        message: "Hosted operation accepted and is still settling; the app's status read reports its progress, and retrying the same request after it settles replays the settled outcome".to_string(),
+    };
+    let report = super::destroy_queued_report(&accepted);
+    assert_eq!(
+        report,
+        "Hosted operation accepted and is still settling; the app's status read reports its progress, and retrying the same request after it settles replays the settled outcome\noperation id: op_202"
+    );
+}
+
+#[test]
 fn optional_app_name_suppresses_only_missing_enclava_toml() {
     let app_name = optional_app_name_from_config_result(Err(AppConfigError::ReadFile {
         path: "/tmp/project/enclava.toml".to_string(),
@@ -1304,7 +1323,7 @@ async fn destroy_removes_the_orgs_deploy_binding_record_after_a_confirmed_destro
     .await
     .expect_err("the platform refused this destroy");
     assert_eq!(
-        enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+        enforce_org_binding(&paths, "demo", &org_id, false).unwrap(),
         Some(high_water),
         "a refused destroy must not remove the deploy record"
     );
@@ -1321,7 +1340,7 @@ async fn destroy_removes_the_orgs_deploy_binding_record_after_a_confirmed_destro
     .await
     .expect("the platform destroyed the app");
     assert_eq!(
-        enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+        enforce_org_binding(&paths, "demo", &org_id, false).unwrap(),
         None,
         "a confirmed destroy must remove the deploy record"
     );
@@ -1346,6 +1365,96 @@ async fn destroy_removes_the_orgs_deploy_binding_record_after_a_confirmed_destro
     assert!(
         !record_path.exists(),
         "an already-gone destroy must remove the deploy record too"
+    );
+}
+
+/// cap#489 round 2 (tom-h's ruling on the round-1 review finding
+/// 4814634977): the foreign-org scan must not read a record the ruling
+/// says it must not. Under a matching `--org` with a valid own record the
+/// own record governs BEFORE any scan — a damaged foreign record cannot
+/// block a confirmed unlock, exactly like main; without the flag (or
+/// without an own record) the scan still runs and a damaged record still
+/// refuses naming the file, so the #485 never-quietly-absent discipline
+/// stands there.
+#[test]
+fn an_org_selected_unlock_reads_the_own_record_before_the_foreign_scan() {
+    use crate::commands::deploy_binding::{
+        advance_deploy_high_water, enforce_org_binding, record_org_binding,
+    };
+
+    let _env = isolated_state_env("http://127.0.0.1:1", false);
+    let paths = CliPaths::resolve().unwrap();
+    let org = Uuid::new_v4();
+    let foreign_org = Uuid::new_v4();
+    record_org_binding(&paths, &org, "demo").unwrap();
+    let high_water = enclava_cli::descriptor::DeployHighWater {
+        deploy_id: "33333333-3333-3333-3333-333333333333".to_string(),
+        created_at: chrono::Utc::now(),
+    };
+    advance_deploy_high_water(&paths, &org, "demo", &high_water).unwrap();
+
+    let foreign_path = paths
+        .root
+        .join("state")
+        .join(foreign_org.to_string())
+        .join("apps")
+        .join("demo.json");
+    std::fs::create_dir_all(foreign_path.parent().unwrap()).unwrap();
+
+    // (a) Own record valid + a DAMAGED foreign record + --org: the own
+    // record governs, the scan never reads the damaged file — Ok with the
+    // own high-water, no error.
+    std::fs::write(&foreign_path, "{ not json").unwrap();
+    assert_eq!(
+        enforce_org_binding(&paths, "demo", &org, true).unwrap(),
+        Some(high_water.clone()),
+        "(a) a confirmed unlock must not read a damaged foreign record at all"
+    );
+
+    // (b) Own record valid + the damaged foreign record + NO flag: the
+    // ambiguity scan runs, reads it, and refuses naming the file (the
+    // never-quietly-absent discipline is unchanged).
+    let refusal = enforce_org_binding(&paths, "demo", &org, false)
+        .expect_err("(b) the no-flag scan must still read and refuse the damaged record");
+    assert!(
+        refusal.contains(&foreign_path.display().to_string()) && refusal.contains("damaged"),
+        "(b) the refusal names the damaged file: {refusal}"
+    );
+
+    // (c) Own record ABSENT + a damaged foreign record + --org: the scan
+    // still runs (there is no own record to govern), and the damaged
+    // record refuses naming the file. A second app name keeps demo's own
+    // record out of the case.
+    let moved_damaged = paths
+        .root
+        .join("state")
+        .join(foreign_org.to_string())
+        .join("apps")
+        .join("moved.json");
+    std::fs::write(&moved_damaged, "{ not json").unwrap();
+    let refusal = enforce_org_binding(&paths, "moved", &org, true)
+        .expect_err("(c) with no own record the scan runs even under --org");
+    assert!(
+        refusal.contains(&moved_damaged.display().to_string()),
+        "(c) the refusal names the damaged file: {refusal}"
+    );
+
+    // (d) Own record valid + a VALID foreign record + --org: Ok with the
+    // own high-water (the ambiguity is resolved by the flag, so the other
+    // org's record does not refuse). The damaged foreign file from (a) is
+    // replaced by a valid record first.
+    std::fs::remove_file(&foreign_path).unwrap();
+    record_org_binding(&paths, &foreign_org, "demo").unwrap();
+    assert_eq!(
+        enforce_org_binding(&paths, "demo", &org, true).unwrap(),
+        Some(high_water),
+        "(d) a confirmed two-org machine keeps the own record's high-water"
+    );
+    // And without the flag the ambiguity refusal still stands on this
+    // machine (round 1's behavior, unchanged).
+    assert!(
+        enforce_org_binding(&paths, "demo", &org, false).is_err(),
+        "round 1's ambiguity refusal is unchanged without the flag"
     );
 }
 
@@ -5464,6 +5573,261 @@ fn assert_valid_reexport_proof(recorded: &[String]) {
     );
 }
 
+/// QA S6 on cap#404/#405: the never-printed invariant. An `eprintln!` of the
+/// re-exported mnemonic (or the unlock password, or the bootstrap key) passes
+/// every other test in the crate - they only prove the keystore write. Each
+/// pin runs the flow in a CHILD harness process whose stdout/stderr are
+/// pipes owned by the parent test: the test harness's in-process output
+/// capture cannot reach a child process (proved by a probe on this toolchain:
+/// with capture on, even threads spawned inside the test are swallowed), so
+/// every `println!`/`eprintln!` of the flow is observed verbatim on the
+/// pipes. The child is the test binary itself - the only build that carries
+/// the debug-only launch-identity pin the stub TEE needs - so this is the
+/// "subprocess whose stdout/stderr you own" shape the row names, disclosed
+/// in the PR body.
+#[cfg(unix)]
+fn run_stdio_worker(worker: &str) -> (String, String, bool) {
+    use std::io::Read as _;
+
+    let exe = std::env::current_exe().expect("the test binary path");
+    let mut child = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("--ignored")
+        .arg("--nocapture")
+        .arg("--test-threads=1")
+        .arg(worker)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn the stdio worker harness");
+    // Drain both pipes concurrently while waiting, so the child can never
+    // block on a full pipe.
+    let mut child_stdout = child.stdout.take().expect("piped stdout");
+    let mut child_stderr = child.stderr.take().expect("piped stderr");
+    let stdout_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = child_stdout.read_to_string(&mut text);
+        text
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = child_stderr.read_to_string(&mut text);
+        text
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll the stdio worker") {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("the stdio worker did not finish within 180s: {worker}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let stdout = stdout_reader.join().expect("read the worker's stdout");
+    let stderr = stderr_reader.join().expect("read the worker's stderr");
+    (stdout, stderr, status.success())
+}
+
+/// The S6 clean-room: neither the re-exported mnemonic, the unlock password,
+/// nor the app bootstrap key may appear anywhere in the worker's owned
+/// stdout/stderr. Whitespace-flattened on both sides: a wrapped print of the
+/// 12-word mnemonic (newlines between words) is still a print of the mnemonic.
+#[cfg(unix)]
+fn assert_no_secret_material_on_stdio(stdout: &str, stderr: &str) {
+    let combined = format!("{stdout}{stderr}");
+    let flattened: String = combined.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mnemonic: String = REEXPORT_TEST_MNEMONIC
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !flattened.contains(&mnemonic),
+        "QA S6: the recovery mnemonic must never be printed to stdout/stderr: {combined}"
+    );
+    assert!(
+        !combined.contains("storage-password"),
+        "QA S6: the unlock password must never be printed to stdout/stderr: {combined}"
+    );
+    let bootstrap_key_hex = hex::encode([7u8; 32]);
+    assert!(
+        !combined.contains(&bootstrap_key_hex),
+        "QA S6: the app bootstrap key must never be printed to stdout/stderr: {combined}"
+    );
+}
+
+/// The full re-export fixture stack (stub TEE + API + keyring + bootstrap
+/// key + password file) shared by the two S6 stdio workers.
+#[cfg(unix)]
+struct ReexportStdioFixture {
+    tee_requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    tee_address: std::net::SocketAddr,
+    reexport_org: uuid::Uuid,
+    paths: enclava_cli::config::CliPaths,
+    /// Held alive for the fixture's lifetime so the isolated environment
+    /// (env vars and their restore) outlives the flow; never read directly.
+    #[allow(dead_code)]
+    env: IsolatedStateEnv,
+    password_file: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+async fn reexport_stdio_fixture() -> ReexportStdioFixture {
+    let tee_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tee_address =
+        spawn_local_tls_server(tee_requests.clone(), reexport_tee_stub(500, 200)).await;
+    let (reexport_org, reexport_owner) = reexport_org_fixture();
+    let relayed = reexport_relayed_keyring(reexport_org, &reexport_owner);
+    let (descriptor_payload, descriptor_signature) =
+        reexport_signed_deployment(reexport_org, &reexport_owner);
+    let reexport_signed = serde_json::json!({
+        "descriptor_payload": descriptor_payload,
+        "descriptor_signature": descriptor_signature,
+    });
+    let api_address = spawn_json_api_stub(
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        reexport_api_stub(
+            format!("https://localhost:{}", tee_address.port()),
+            relayed,
+            reexport_signed,
+        ),
+    )
+    .await;
+
+    let env = pinned_tee_env(&format!("http://{api_address}"));
+    let paths = env.paths();
+    enclava_cli::keyring::store_trusted_owner(&reexport_org, &reexport_owner.public)
+        .expect("org owner trust fixture");
+    enclava_cli::config::save_bootstrap_key(&paths, "test-org", "shell", &hex::encode([7u8; 32]))
+        .expect("bootstrap key fixture");
+    let password_file = paths.keys_dir.join("claim-password.txt");
+    std::fs::write(&password_file, "storage-password\n").unwrap();
+    ReexportStdioFixture {
+        tee_requests,
+        tee_address,
+        reexport_org,
+        paths,
+        env,
+        password_file,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn export_mnemonic_reexport_prints_no_secret_material_on_stdio() {
+    // S6, export arm: `export-mnemonic` re-obtains the one-time mnemonic and
+    // persists it - and neither the mnemonic, the unlock password, nor the
+    // bootstrap key may ever reach stdout/stderr on that path.
+    let (stdout, stderr, worker_passed) =
+        run_stdio_worker("commands::app::tests::export_mnemonic_stdio_worker");
+    assert!(
+        worker_passed,
+        "the worker must pass its own functional gates: {stdout}{stderr}"
+    );
+    assert_no_secret_material_on_stdio(&stdout, &stderr);
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("Re-exporting the recovery mnemonic"),
+        "the worker's real operator prose must appear on the owned pipes          (the window is live): {combined}"
+    );
+}
+
+/// The S6 export-arm worker: runs in a child harness (--nocapture, pipes
+/// owned by the parent test) so its prints are observable. Drives the full
+/// post-binding flow with the same stub TEE, SPKI-pinned client and
+/// debug-only launch identity pin as the neighboring tests, and passes only
+/// if the re-export completes and persists.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "driven by export_mnemonic_reexport_prints_no_secret_material_on_stdio"]
+async fn export_mnemonic_stdio_worker() {
+    let fixture = reexport_stdio_fixture().await;
+
+    let tee = reexport_launch_bound_tee_client(fixture.tee_address).await;
+    crate::commands::ownership::export_mnemonic_over_launch_bound_tee(
+        &tee,
+        &fixture.paths,
+        "test-org",
+        fixture.reexport_org,
+        "shell",
+        Some(&fixture.password_file),
+    )
+    .await
+    .expect("the standalone re-export must complete under the stdio pins");
+
+    assert_eq!(
+        enclava_cli::keys::load_app_mnemonic(&fixture.paths, "test-org", "shell").unwrap(),
+        Some(REEXPORT_TEST_MNEMONIC.to_string()),
+        "the re-exported mnemonic must be persisted to the protected keystore"
+    );
+    let recorded = fixture.tee_requests.lock().unwrap().clone();
+    assert!(
+        !recorded
+            .iter()
+            .any(|request| request.starts_with("POST /.well-known/confidential/bootstrap/claim ")),
+        "export-mnemonic must never send a claim: {recorded:?}"
+    );
+    assert_valid_reexport_proof(&recorded);
+}
+
+#[cfg(unix)]
+#[test]
+fn claim_recovery_reexport_prints_no_secret_material_on_stdio() {
+    // S6, lost-claim recovery arm: when the claim response is lost after the
+    // TEE committed ownership, the mnemonic is re-obtained over the attested
+    // re-export and persisted - and neither the mnemonic, the unlock
+    // password, nor the bootstrap key may ever reach stdout/stderr on that
+    // path either.
+    let (stdout, stderr, worker_passed) =
+        run_stdio_worker("commands::app::tests::claim_recovery_stdio_worker");
+    assert!(
+        worker_passed,
+        "the worker must pass its own functional gates: {stdout}{stderr}"
+    );
+    assert_no_secret_material_on_stdio(&stdout, &stderr);
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("The claim response was lost after the TEE committed"),
+        "the worker's real recovery prose must appear on the owned pipes          (the window is live): {combined}"
+    );
+}
+
+/// The S6 lost-claim recovery-arm worker: same child-harness shape as the
+/// export worker. Drives the claim whose response is lost after the TEE
+/// commits ownership, so the mnemonic arrives through the attested
+/// re-export, and passes only if the recovery completes and persists.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "driven by claim_recovery_reexport_prints_no_secret_material_on_stdio"]
+async fn claim_recovery_stdio_worker() {
+    let fixture = reexport_stdio_fixture().await;
+
+    let tee = reexport_launch_bound_tee_client(fixture.tee_address).await;
+    crate::commands::ownership::claim_over_launch_bound_tee(
+        &tee,
+        &fixture.paths,
+        "test-org",
+        fixture.reexport_org,
+        "shell",
+        Some(&fixture.password_file),
+    )
+    .await
+    .expect("a lost claim response must be recovered through the attested re-export");
+
+    assert_eq!(
+        enclava_cli::keys::load_app_mnemonic(&fixture.paths, "test-org", "shell").unwrap(),
+        Some(REEXPORT_TEST_MNEMONIC.to_string()),
+        "the recovered mnemonic must be persisted to the protected keystore"
+    );
+    let recorded = fixture.tee_requests.lock().unwrap().clone();
+    event_position(
+        &recorded,
+        "POST /.well-known/confidential/bootstrap/challenge {\"purpose\":\"export-mnemonic\"}",
+    );
+    assert_valid_reexport_proof(&recorded);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn export_mnemonic_refuses_on_an_unbound_development_json_tee() {
@@ -6873,7 +7237,7 @@ async fn rollback_clears_the_deploy_high_water_and_keeps_the_org_binding() {
     .await
     .expect_err("the platform refused this rollback");
     assert_eq!(
-        enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+        enforce_org_binding(&paths, "demo", &org_id, false).unwrap(),
         Some(high_water),
         "a refused rollback must not clear the mark"
     );
@@ -6888,13 +7252,13 @@ async fn rollback_clears_the_deploy_high_water_and_keeps_the_org_binding() {
     .await
     .expect("the platform accepted this rollback");
     assert_eq!(
-        enforce_org_binding(&paths, "demo", &org_id).unwrap(),
+        enforce_org_binding(&paths, "demo", &org_id, false).unwrap(),
         None,
         "an accepted rollback must clear the mark"
     );
     // The org binding is kept: another org reported by /users/me is still
     // refused for this app.
-    let refusal = enforce_org_binding(&paths, "demo", &other_org)
+    let refusal = enforce_org_binding(&paths, "demo", &other_org, false)
         .expect_err("the org binding must survive the rollback");
     assert!(
         refusal.contains(&org_id.to_string()) && refusal.contains(&other_org.to_string()),

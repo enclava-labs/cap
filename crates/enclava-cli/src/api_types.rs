@@ -246,6 +246,28 @@ pub struct DeployResponse {
     pub app_domain: String,
 }
 
+/// The hosted platform's 202 `accepted` answer for a destroy whose durable
+/// delete operation is still settling (#460, OPS-01 PR-2). The field names
+/// are copied verbatim from the live body the paas sends
+/// (`hosted_operation_accepted_response`, `server/src/http/cap_proxy.rs`):
+/// `status`, `operation_id`, `operation_kind`, `app_name`, `message`. A body
+/// carrying extra fields the struct does not know yet still parses (serde's
+/// default), so the contract stays additive; `ApiClient::delete_app`
+/// returns `None` for the 204 an older platform still answers.
+///
+/// Lane contract, re-anchored from the #292-era "destroy behind an in-flight
+/// op refuses synchronously" wording: destroy during an in-flight op is
+/// ACCEPTED (202) and the operator is told; the app is removed when the
+/// predecessor settles, bounded by the park grace (paas#474).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DestroyAccepted {
+    pub status: String,
+    pub operation_id: String,
+    pub operation_kind: String,
+    pub app_name: String,
+    pub message: String,
+}
+
 // --- Hosted Templates ---
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
