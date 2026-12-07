@@ -145,9 +145,8 @@ async fn dns01_certificate_inner(
     // core hash -> this workload_artifacts row -> this app and deployment,
     // and the attested init data's tls_certificate_hostnames (rendered at
     // deploy from the same marker join) is exactly what the CSR requests.
-    // The pin (spec_snapshot->'retiring_hosts', R3) is preferred; the live
-    // markers are the fallback only when the key is ABSENT (a deployment
-    // admitted before the pin existed, or a deleted deployment row). A
+    // The pin (spec_snapshot->'retiring_hosts', R3) governs; an ABSENT key
+    // resolves to the EMPTY list, never the live markers (R3-A2). A
     // hostile TEE can only obtain a retiring host its OWN app's marker or
     // its OWN deployment's pin names — everything else in the broker is
     // byte-identical (A-D4).

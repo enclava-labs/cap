@@ -6376,8 +6376,8 @@ pub(crate) async fn retiring_hosts_for_app(
 ///
 /// `Ok(None)` means the key is ABSENT — a deployment admitted before this
 /// change, a deleted deployment row, or a rollback re-applying an old
-/// deployment — and the caller falls back to the live list exactly as
-/// today (R3.2). `Ok(Some(list))` is the pin; `Some(vec![])` is a REAL pin
+/// deployment — and the callers resolve an ABSENT key to the EMPTY list,
+/// never the live markers (R3-A2). `Ok(Some(list))` is the pin; `Some(vec![])` is a REAL pin
 /// of the empty list (a deployment admitted before the window opened must
 /// validate against the empty list even after the marker lands, R3.4) and
 /// must never fall back. A pin that is not a JSON array of strings is
@@ -8443,9 +8443,9 @@ pub async fn apply_deployment_manifests(
     // marker settling between validation and apply cannot publish a
     // ConfigMap whose outgoing site block dropped while the pinned TOML
     // keeps the hostname (bytes the customer did not sign). The key ABSENT
-    // (a deployment admitted before this change) falls back to the live
-    // list exactly as today; a PRESENT pin of `[]` renders the EMPTY list
-    // (R3.4). reapply_tenant_ingress and build_confidential_app KEEP the
+    // (a deployment admitted before this change) resolves to the EMPTY list,
+    // never the live markers (R3-A2); a PRESENT pin of `[]` renders the EMPTY
+    // list (R3.4). reapply_tenant_ingress and build_confidential_app KEEP the
     // live read (R3.3: the D4 lazy drop depends on it).
     let apply_retiring_hosts = retiring_hosts_for_deployment(&pool, app.id, deployment_id).await?;
     let mut app_spec = build_confidential_app_from_rows(
