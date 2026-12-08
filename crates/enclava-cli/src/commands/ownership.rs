@@ -568,6 +568,10 @@ fn load_or_derive_bootstrap_private_key(
 
 pub async fn claim(args: ClaimArgs) -> Result<(), Box<dyn std::error::Error>> {
     let app_name = resolve_app_name(&args.app)?;
+    // cap#466 D2: one fold at entry (see deploy_binding::ownership_app_key): the
+    // resolved key is the only name the gates and the record key see below
+    // (messages keep the user's input).
+    let app_key = crate::commands::deploy_binding::ownership_app_key(&app_name);
     let capture = mnemonic_capture_from_flags(args.no_store_mnemonic);
     let (api, paths) = build_api_client()?;
     let me = api.get_current_user().await?;
@@ -591,13 +595,13 @@ pub async fn claim(args: ClaimArgs) -> Result<(), Box<dyn std::error::Error>> {
     // The flag (already reconciled) resolves the two-org ambiguity.
     let high_water = crate::commands::deploy_binding::enforce_org_binding(
         &paths,
-        &app_name,
+        &app_key,
         &org_id,
         args.org.is_some(),
     )
     .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
-    let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
-    let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
+    let endpoint = resolve_tee_endpoint(&api, &app_key).await?;
+    let deployments = org_signed_deployments(org_id, &app_key, &endpoint)?;
     let tee =
         TeeClient::new_for_ownership_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
@@ -608,7 +612,7 @@ pub async fn claim(args: ClaimArgs) -> Result<(), Box<dyn std::error::Error>> {
         Some(&LaunchBinding {
             paths: &paths,
             org_id: &org_id,
-            app_name: &app_name,
+            app_name: &app_key,
             accept_deployment: args.accept_deployment.as_deref(),
         }),
     )?;
@@ -735,6 +739,10 @@ pub(crate) async fn claim_over_launch_bound_tee(
 /// claim's, so `enclava key backup` can back it up.
 pub async fn export_mnemonic(args: ExportMnemonicArgs) -> Result<(), Box<dyn std::error::Error>> {
     let app_name = resolve_app_name(&args.app)?;
+    // cap#466 D2: one fold at entry (see deploy_binding::ownership_app_key): the
+    // resolved key is the only name the gates and the record key see below
+    // (messages keep the user's input).
+    let app_key = crate::commands::deploy_binding::ownership_app_key(&app_name);
     let (api, paths) = build_api_client()?;
     let me = api.get_current_user().await?;
 
@@ -758,10 +766,10 @@ pub async fn export_mnemonic(args: ExportMnemonicArgs) -> Result<(), Box<dyn std
     // fires with no flag to resolve it, so the remedy is the stale-record
     // removal — the same recovery path the foreign-org refusal offers.
     let high_water =
-        crate::commands::deploy_binding::enforce_org_binding(&paths, &app_name, &org_id, false)
+        crate::commands::deploy_binding::enforce_org_binding(&paths, &app_key, &org_id, false)
             .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
-    let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
-    let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
+    let endpoint = resolve_tee_endpoint(&api, &app_key).await?;
+    let deployments = org_signed_deployments(org_id, &app_key, &endpoint)?;
     let tee =
         TeeClient::new_for_ownership_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
@@ -772,7 +780,7 @@ pub async fn export_mnemonic(args: ExportMnemonicArgs) -> Result<(), Box<dyn std
         Some(&LaunchBinding {
             paths: &paths,
             org_id: &org_id,
-            app_name: &app_name,
+            app_name: &app_key,
             // export_mnemonic exposes no --accept-deployment: the re-export
             // of a lost mnemonic never overrides the high-water gate, so an
             // old org-signed deployment still refuses, exactly as a claim
@@ -1106,6 +1114,10 @@ pub(crate) async fn attest_org_bound_tee(
 
 pub async fn unlock(args: UnlockArgs) -> Result<(), Box<dyn std::error::Error>> {
     let app_name = resolve_app_name(&args.app)?;
+    // cap#466 D2: one fold at entry (see deploy_binding::ownership_app_key): the
+    // resolved key is the only name the gates and the record key see below
+    // (messages keep the user's input).
+    let app_key = crate::commands::deploy_binding::ownership_app_key(&app_name);
     let (api, _paths) = build_api_client()?;
     let org_id = super::app::resolve_current_user_org(&api).await?.org_id;
     // cap#489: the explicit --org must agree with /users/me before any
@@ -1115,7 +1127,7 @@ pub async fn unlock(args: UnlockArgs) -> Result<(), Box<dyn std::error::Error>> 
     let tee = attest_org_bound_tee(
         &api,
         org_id,
-        &app_name,
+        &app_key,
         args.accept_deployment.as_deref(),
         args.org.is_some(),
     )
@@ -1174,6 +1186,10 @@ pub(crate) async fn wait_for_unlock_completion(
 
 pub async fn recover(args: RecoverArgs) -> Result<(), Box<dyn std::error::Error>> {
     let app_name = resolve_app_name(&args.app)?;
+    // cap#466 D2: one fold at entry (see deploy_binding::ownership_app_key): the
+    // resolved key is the only name the gates and the record key see below
+    // (messages keep the user's input).
+    let app_key = crate::commands::deploy_binding::ownership_app_key(&app_name);
     let (api, paths) = build_api_client()?;
     let me = api.get_current_user().await?;
     let org_id = Uuid::parse_str(&me.active_org.id)?;
@@ -1183,13 +1199,13 @@ pub async fn recover(args: RecoverArgs) -> Result<(), Box<dyn std::error::Error>
     // the org this machine deployed the app under (cap#465 gap 1).
     let high_water = crate::commands::deploy_binding::enforce_org_binding(
         &paths,
-        &app_name,
+        &app_key,
         &org_id,
         args.org.is_some(),
     )
     .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
-    let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
-    let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
+    let endpoint = resolve_tee_endpoint(&api, &app_key).await?;
+    let deployments = org_signed_deployments(org_id, &app_key, &endpoint)?;
     let tee =
         TeeClient::new_for_ownership_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
@@ -1200,7 +1216,7 @@ pub async fn recover(args: RecoverArgs) -> Result<(), Box<dyn std::error::Error>
         Some(&LaunchBinding {
             paths: &paths,
             org_id: &org_id,
-            app_name: &app_name,
+            app_name: &app_key,
             accept_deployment: args.accept_deployment.as_deref(),
         }),
     )?;
@@ -1380,6 +1396,10 @@ fn prompt_recovery_mnemonic() -> Result<String, Box<dyn std::error::Error>> {
 
 pub async fn change_password(args: ChangePasswordArgs) -> Result<(), Box<dyn std::error::Error>> {
     let app_name = resolve_app_name(&args.app)?;
+    // cap#466 D2: one fold at entry (see deploy_binding::ownership_app_key): the
+    // resolved key is the only name the gates and the record key see below
+    // (messages keep the user's input).
+    let app_key = crate::commands::deploy_binding::ownership_app_key(&app_name);
     let (api, paths) = build_api_client()?;
     let org_id = super::app::resolve_current_user_org(&api).await?.org_id;
     // cap#489: an explicit --org must agree with /users/me first.
@@ -1388,13 +1408,13 @@ pub async fn change_password(args: ChangePasswordArgs) -> Result<(), Box<dyn std
     // password must not be sent under a different org's trust state.
     let high_water = crate::commands::deploy_binding::enforce_org_binding(
         &paths,
-        &app_name,
+        &app_key,
         &org_id,
         args.org.is_some(),
     )
     .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
-    let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
-    let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
+    let endpoint = resolve_tee_endpoint(&api, &app_key).await?;
+    let deployments = org_signed_deployments(org_id, &app_key, &endpoint)?;
     let tee = TeeClient::new_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
     require_org_signed_launch(
@@ -1404,7 +1424,7 @@ pub async fn change_password(args: ChangePasswordArgs) -> Result<(), Box<dyn std
         Some(&LaunchBinding {
             paths: &paths,
             org_id: &org_id,
-            app_name: &app_name,
+            app_name: &app_key,
             accept_deployment: args.accept_deployment.as_deref(),
         }),
     )?;
@@ -1446,6 +1466,10 @@ pub async fn auto_unlock(cmd: AutoUnlockCommand) -> Result<(), Box<dyn std::erro
             accept_deployment,
         } => {
             let app_name = resolve_app_name(&app)?;
+            // cap#466 D2: one fold at entry (see deploy_binding::ownership_app_key): the
+            // resolved key is the only name the gates and the record key see below
+            // (messages keep the user's input).
+            let app_key = crate::commands::deploy_binding::ownership_app_key(&app_name);
             let (api, paths) = build_api_client()?;
             ensure_unlock_mode_change_supported(&api, &app_name).await?;
             let cli_config = config::load_config(&paths)?;
@@ -1484,11 +1508,11 @@ pub async fn auto_unlock(cmd: AutoUnlockCommand) -> Result<(), Box<dyn std::erro
             // --accept-deployment: the ambiguity refusal's remedy is the
             // stale-record removal.
             let high_water = crate::commands::deploy_binding::enforce_org_binding(
-                &paths, &app_name, &org_id, false,
+                &paths, &app_key, &org_id, false,
             )
             .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
-            let endpoint = resolve_tee_endpoint(&api, &app_name).await?;
-            let deployments = org_signed_deployments(org_id, &app_name, &endpoint)?;
+            let endpoint = resolve_tee_endpoint(&api, &app_key).await?;
+            let deployments = org_signed_deployments(org_id, &app_key, &endpoint)?;
             let tee = TeeClient::new_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
             let (mut transition_attestation, tee) = tee.attest_receipt_key().await?;
             require_org_signed_launch(
@@ -1498,7 +1522,7 @@ pub async fn auto_unlock(cmd: AutoUnlockCommand) -> Result<(), Box<dyn std::erro
                 Some(&LaunchBinding {
                     paths: &paths,
                     org_id: &org_id,
-                    app_name: &app_name,
+                    app_name: &app_key,
                     accept_deployment: accept_deployment.as_deref(),
                 }),
             )?;
@@ -3042,6 +3066,150 @@ mod tests {
                     && request.contains("__capability_probe__")
             ),
             "the command probes once and stops: no app lookup, no manifest, no TEE seal — {recorded:?}"
+        );
+    }
+
+    /// cap#466 D6(a): the QA symptom end to end on the gate chain, with a
+    /// mixed-case `--app` naming the lowercase record the platform name
+    /// implies. The mixed-case name must BIND (the record is found and its
+    /// mark governs), a much older org-signed deployment must still be
+    /// refused past the mark (the cap#373/#488 rollback case), and a
+    /// descriptor from another org must still be refused. RED before the
+    /// fix: the gates read "no record" for the mixed-case name and went
+    /// OFF (left None / right Some(mark)).
+    #[test]
+    fn mixed_case_app_binds_the_lowercase_record_and_keeps_the_mark_and_org_gates() {
+        use crate::commands::deploy_binding::{
+            advance_deploy_high_water, enforce_org_binding, record_org_binding,
+        };
+        use enclava_cli::keyring::{Member, OrgKeyring, Role, sign_keyring, store_trusted_owner};
+        use enclava_cli::keys::UserSigningKey;
+        use enclava_cli::tee_client::TeeClient;
+
+        let _env = crate::commands::app::tests::isolated_state_env("http://127.0.0.1:1", false);
+        let tee = TeeClient::from_config_url("https://tee.example.test/config")
+            .with_verified_launch_identity_for_tests([0x22; 32], [0x11; 48]);
+        let at =
+            |seconds: i64| chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = enclava_cli::config::CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+
+        // The record the platform name implies: lowercase (the platform
+        // lowercases app names), plus its mark.
+        let mut descriptor = crate::commands::app::tests::pod_groups_descriptor_fixture();
+        descriptor.app_name = "cd466s5path".to_string();
+        let org_id = descriptor.org_id;
+        record_org_binding(&paths, &org_id, "cd466s5path").unwrap();
+        let mark = enclava_cli::descriptor::DeployHighWater {
+            deploy_id: "22222222-2222-2222-2222-222222222222".to_string(),
+            created_at: at(2000),
+        };
+        advance_deploy_high_water(&paths, &org_id, "cd466s5path", &mark).unwrap();
+
+        // (i) the mixed-case name BINDS the lowercase record: the gate is
+        // ON and the record's mark governs (red: Ok(None) - gates off).
+        assert_eq!(
+            enforce_org_binding(&paths, "Cd466S5Path", &org_id, false).unwrap(),
+            Some(mark.clone()),
+            "a mixed-case --app binds the lowercase record; the mark governs (left/right)"
+        );
+
+        // (ii) the mark is enforced through the same mixed-case name: a
+        // much older org-signed deployment is refused (cap#373/#488).
+        let older = TrustedDeploymentExpectation {
+            deploy_id: "11111111-1111-1111-1111-111111111111".to_string(),
+            expected_cc_init_data_hash: [0x22; 32],
+            expected_firmware_measurement: enclava_common::descriptor::FirmwareMeasurement::Full(
+                [0x11; 48],
+            ),
+            created_at: at(1000),
+        };
+        let binding = LaunchBinding {
+            paths: &paths,
+            org_id: &org_id,
+            app_name: "Cd466S5Path",
+            accept_deployment: None,
+        };
+        let refused = require_org_signed_launch(
+            &tee,
+            std::slice::from_ref(&older),
+            Some(&mark),
+            Some(&binding),
+        )
+        .expect_err("an older deployment is refused past the mark")
+        .to_string();
+        assert!(
+            refused.contains("22222222-2222-2222-2222-222222222222"),
+            "the refusal names the recorded mark: {refused}"
+        );
+
+        // (iii) the org-signed deployments the unlock looks up under the
+        // mixed-case name: OUR descriptor binds (QA symptom reversed: "1
+        // offered" becomes a binding), and a descriptor from another org is
+        // still refused under the same name.
+        let owner = UserSigningKey::generate(Uuid::new_v4());
+        let deployer = UserSigningKey::generate(Uuid::new_v4());
+        store_trusted_owner(&org_id, &owner.public).unwrap();
+        let now = chrono::Utc::now();
+        let keyring = sign_keyring(
+            &owner,
+            OrgKeyring {
+                org_id,
+                version: 1,
+                members: [(&owner, Role::Owner), (&deployer, Role::Deployer)]
+                    .into_iter()
+                    .map(|(key, role)| Member {
+                        user_id: key.user_id,
+                        pubkey: key.public,
+                        role,
+                        added_at: now,
+                    })
+                    .collect(),
+                updated_at: now,
+            },
+        );
+        let endpoint = |descriptor: &enclava_cli::descriptor::DeploymentDescriptor| {
+            let signed = enclava_cli::descriptor::sign(
+                &deployer,
+                descriptor.clone(),
+                "cli:test".to_string(),
+            );
+            serde_json::from_value::<enclava_cli::api_types::UnlockEndpointResponse>(
+                serde_json::json!({
+                    "tee_url": "https://tee.example.test",
+                    "unlock_endpoint": "https://tee.example.test/unlock",
+                    "claim_endpoint": "https://tee.example.test/bootstrap/claim",
+                    "org_keyring": {
+                        "keyring_payload": keyring.keyring,
+                        "signature": hex::encode(keyring.signature.to_bytes()),
+                    },
+                    "signed_deployments": [{
+                        "descriptor_payload": signed.descriptor,
+                        "descriptor_signature": hex::encode(signed.signature.to_bytes()),
+                        "descriptor_signing_key_id": "cli:test",
+                    }],
+                }),
+            )
+            .unwrap()
+        };
+        let bound = org_signed_deployments(org_id, "Cd466S5Path", &endpoint(&descriptor)).unwrap();
+        assert_eq!(
+            bound,
+            vec![
+                enclava_cli::descriptor::trusted_deployment_expectation_from_descriptor(
+                    &descriptor
+                )
+            ],
+            "the mixed-case name binds the org-signed descriptor (left/right)"
+        );
+        let mut foreign = descriptor.clone();
+        foreign.org_id = Uuid::new_v4();
+        let refused = org_signed_deployments(org_id, "Cd466S5Path", &endpoint(&foreign))
+            .expect_err("a descriptor from another org is refused")
+            .to_string();
+        assert!(
+            refused.contains("no deployment for Cd466S5Path"),
+            "the refusal names the app and the offered deployments: {refused}"
         );
     }
 }

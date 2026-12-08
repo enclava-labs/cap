@@ -2469,7 +2469,11 @@ async fn ensure_password_storage_unlocked_for_config(
     storage_password: &StoragePasswordInput,
     accept_deployment: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let endpoint = api.get_unlock_endpoint(app_name).await?;
+    // cap#466 D2: one fold at entry (see deploy_binding::ownership_app_key): the
+    // resolved key is the only name the API lookup, the descriptor comparison and
+    // the record key see below (messages keep the user's input).
+    let app_key = crate::commands::deploy_binding::ownership_app_key(app_name);
+    let endpoint = api.get_unlock_endpoint(&app_key).await?;
     let tee =
         TeeClient::new_for_ownership_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
@@ -2493,7 +2497,7 @@ async fn ensure_password_storage_unlocked_for_config(
                     let state_paths = CliPaths::resolve()?;
                     let high_water = crate::commands::deploy_binding::enforce_org_binding(
                         &state_paths,
-                        app_name,
+                        &app_key,
                         &org_id,
                         // The deploy-time secret path exposes no --org
                         // (cap#489): the ambiguity refusal's remedy is the
@@ -2503,7 +2507,7 @@ async fn ensure_password_storage_unlocked_for_config(
                     .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
                     (
                         crate::commands::ownership::org_signed_deployments(
-                            org_id, app_name, &endpoint,
+                            org_id, &app_key, &endpoint,
                         )?,
                         high_water,
                         Some((state_paths, org_id)),
@@ -2518,7 +2522,7 @@ async fn ensure_password_storage_unlocked_for_config(
                 crate::commands::ownership::LaunchBinding {
                     paths: state_paths,
                     org_id,
-                    app_name,
+                    app_name: &app_key,
                     accept_deployment,
                 }
             });

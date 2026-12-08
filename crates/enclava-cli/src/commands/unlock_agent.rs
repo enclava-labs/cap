@@ -447,7 +447,12 @@ async fn unlock_if_locked(
     // guidance, and the override is exercised from the interactive
     // commands (unlock, claim, recover, change-password, auto-unlock
     // disable, deploy).
-    let tee = super::ownership::attest_org_bound_tee(api, org_id, name, None, org_selected)
+
+    // cap#466 D2: one fold at entry (see deploy_binding::ownership_app_key): the
+    // resolved key is the only name the API lookup, the descriptor comparison and
+    // the record key see below (messages keep the user's input).
+    let app_key = crate::commands::deploy_binding::ownership_app_key(name);
+    let tee = super::ownership::attest_org_bound_tee(api, org_id, &app_key, None, org_selected)
         .await
         .map_err(before)?;
     let status = tee

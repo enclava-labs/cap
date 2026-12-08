@@ -316,6 +316,20 @@ pub(crate) fn binding_path(
     app_binding_path(&state_root, org_id, app_name)
 }
 
+/// cap#466: the ONE key an ownership command resolves its `--app` through
+/// before any lookup - the CASE STEP of `normalize_slug` (trim + ASCII
+/// lower) and NOT its shape rules. The shape rules are excluded
+/// deliberately: they refuse single-character and all-digit names at
+/// template admission, but a name that already names an app must still
+/// resolve through the ownership gates - folding must never be the step
+/// that fails a lookup. The key is lowercase by construction, so the API
+/// lookup, the descriptor comparison and the record key cannot disagree
+/// on casing; `validate_app_name` (init admission) and
+/// `validate_app_name_legacy` (rendering) keep their roles unchanged.
+pub(crate) fn ownership_app_key(name: &str) -> String {
+    name.trim().to_ascii_lowercase()
+}
+
 fn app_binding_path(
     state_root: &std::path::Path,
     org_id: &Uuid,
@@ -332,10 +346,60 @@ fn app_binding_path(
             "invalid app name for a local deploy record: {app_name}"
         ));
     }
-    Ok(state_root
-        .join(org_id.to_string())
-        .join("apps")
-        .join(format!("{app_name}.json")))
+    let apps_dir = state_root.join(org_id.to_string()).join("apps");
+    let exact = apps_dir.join(format!("{app_name}.json"));
+    // cap#466 D3: existing-state tolerance at the record lookup, never a
+    // rename. The exact path is the record this machine writes. When it is
+    // absent, ONE read of the org's `apps` directory looks for entries
+    // whose file name, ASCII-folded, is the key's record file name - the
+    // record under a differently-cased name an older version (or a
+    // pre-fold write) may have left. Exactly one match is the record, read
+    // in place (nothing is renamed, rewritten or migrated); zero matches
+    // is today's "no record" behaviour (every gate stays off); two
+    // distinct matches are refused by name: the gate must never pick one
+    // on its own.
+    if exact.exists() {
+        return Ok(exact);
+    }
+    let want = format!("{app_name}.json").to_ascii_lowercase();
+    let mut matches: Vec<PathBuf> = Vec::new();
+    match std::fs::read_dir(&apps_dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().to_ascii_lowercase() == want {
+                    matches.push(entry.path());
+                }
+            }
+        }
+        // No `apps` directory at all is the everyday "no record" case;
+        // anything else is an obstruction, not an absent record (the
+        // never-quietly-absent discipline: the gates must not read a
+        // record that exists but cannot be seen as "no record").
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot read the deploy record directory {}: {error} (remove the \
+                 obstruction; nothing was sent to the TEE)",
+                apps_dir.display()
+            ));
+        }
+    }
+    match matches.len() {
+        0 => Ok(exact),
+        1 => Ok(matches.remove(0)),
+        _ => {
+            let listed = matches
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "ambiguous deploy record for app {app_name}: {listed} all name this app's \
+                 record on this machine; remove the one(s) you know are stale before re-running \
+                 (nothing was sent to the TEE)"
+            ))
+        }
+    }
 }
 
 /// Read and validate one binding file.
@@ -523,6 +587,311 @@ mod tests {
                 && warning.contains(&high_water.deploy_id)
                 && warning.contains(&apps_dir.display().to_string()),
             "the warning names the deployment and the file: {warning}"
+        );
+    }
+
+    /// cap#466 D6(b): existing state - a record under a MIXED-CASE file
+    /// name - is found by the folded key and the gates are ON. The record
+    /// is read in place: nothing is renamed, rewritten or migrated.
+    #[test]
+    fn a_mixed_case_record_on_disk_is_found_and_the_gates_are_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = enclava_cli::config::CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+        let org_id = Uuid::new_v4();
+        record_org_binding(&paths, &org_id, "Demo").unwrap();
+        let at =
+            |seconds: i64| chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0).unwrap();
+        let mark = enclava_cli::descriptor::DeployHighWater {
+            deploy_id: "22222222-2222-2222-2222-222222222222".to_string(),
+            created_at: at(2000),
+        };
+        advance_deploy_high_water(&paths, &org_id, "Demo", &mark).unwrap();
+        let record = binding_path(&paths, &org_id, "Demo").unwrap();
+        let before = std::fs::read(&record).unwrap();
+
+        // The folded key finds the mixed-case record: the gates are ON and
+        // the mark governs.
+        assert_eq!(
+            enforce_org_binding(&paths, "demo", &org_id, false).unwrap(),
+            Some(mark.clone()),
+            "the folded key binds the mixed-case record (left/right)"
+        );
+        // The raw mixed-case name binds it too (the lookup folds both
+        // sides on disk), and NOTHING was renamed or rewritten.
+        assert_eq!(
+            enforce_org_binding(&paths, "DeMo", &org_id, false).unwrap(),
+            Some(mark),
+            "the raw mixed-case name binds the same record (left/right)"
+        );
+        assert!(record.exists(), "the record stays at its own path");
+        assert_eq!(
+            std::fs::read(&record).unwrap(),
+            before,
+            "the record is read in place: never a rename, rewrite or migration"
+        );
+    }
+
+    /// cap#466 D6(c): two distinct files folding to the same key are
+    /// refused by name - the gate must never pick one on its own.
+    #[test]
+    fn two_record_files_folding_to_one_key_are_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = enclava_cli::config::CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+        let org_id = Uuid::new_v4();
+        record_org_binding(&paths, &org_id, "Demo").unwrap();
+        let apps_dir = dir
+            .path()
+            .join("state")
+            .join(org_id.to_string())
+            .join("apps");
+        std::fs::copy(apps_dir.join("Demo.json"), apps_dir.join("DEMO.json")).unwrap();
+
+        for key in ["demo", "DeMo"] {
+            let refusal = enforce_org_binding(&paths, key, &org_id, false)
+                .expect_err("two distinct files folding to one key refuse")
+                .to_string();
+            assert!(refusal.contains("ambiguous deploy record"), "{refusal}");
+            assert!(refusal.contains("Demo.json"), "{refusal}");
+            assert!(refusal.contains("DEMO.json"), "{refusal}");
+        }
+    }
+
+    /// cap#466 D6(d): no record under any case - the gates stay off,
+    /// unchanged.
+    #[test]
+    fn no_record_under_any_case_keeps_the_gates_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = enclava_cli::config::CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+        let org_id = Uuid::new_v4();
+        assert_eq!(
+            enforce_org_binding(&paths, "ghost", &org_id, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            enforce_org_binding(&paths, "Ghost", &org_id, false).unwrap(),
+            None
+        );
+    }
+
+    /// cap#466 D6(f): the key is the CASE STEP only - a single-character
+    /// and an all-digit name resolve (normalize_slug's shape rules would
+    /// refuse both at template admission, and that is not this function's
+    /// job).
+    #[test]
+    fn single_character_and_all_digit_names_still_resolve_through_the_key() {
+        assert_eq!(ownership_app_key("a"), "a");
+        assert_eq!(ownership_app_key("123"), "123");
+        assert_eq!(ownership_app_key(" DeMo "), "demo");
+        assert_eq!(ownership_app_key("Cd466S5Path"), "cd466s5path");
+    }
+
+    /// cap#466 D6(g): the path-escape refusal is unchanged.
+    #[test]
+    fn the_path_escape_refusal_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = enclava_cli::config::CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+        let org_id = Uuid::new_v4();
+        for hostile in ["../evil", "a/b", "a\\b", ""] {
+            let refusal = binding_path(&paths, &org_id, hostile)
+                .expect_err("a path escape is refused")
+                .to_string();
+            assert!(
+                refusal.contains("invalid app name for a local deploy record"),
+                "{refusal}"
+            );
+        }
+    }
+
+    /// cap#466 D6(h): one source-text pin per D2 call site - the resolved
+    /// key (never the raw argument) reaches `enforce_org_binding`,
+    /// `get_unlock_endpoint`, `org_signed_deployments` (whose chain ends
+    /// in `verify_signed_deployments`) and the `LaunchBinding` record key,
+    /// at claim, export-mnemonic, recover, change-password, auto-unlock,
+    /// unlock, unlock status, the unlock agent's `name`
+    /// (unlock_agent.rs:450) and the deploy-time secret path (app.rs:2505).
+    #[test]
+    fn ownership_app_key_reaches_every_d2_call_site() {
+        fn region<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
+            let from = src
+                .find(start)
+                .unwrap_or_else(|| panic!("missing region start: {start}"));
+            let len = src[from..]
+                .find(end)
+                .unwrap_or_else(|| panic!("missing region end: {end}"));
+            &src[from..from + len]
+        }
+        fn no_ws(text: &str) -> String {
+            text.chars().filter(|c| !c.is_whitespace()).collect()
+        }
+        // Pins every gate call inside `scope` takes the key, and none takes
+        // the raw argument.
+        fn site(scope: &str, label: &str, needles: &[&str], raw: &str) {
+            let scope = no_ws(scope);
+            for needle in needles {
+                let needle = no_ws(needle);
+                assert!(
+                    scope.contains(&needle),
+                    "D2 call site {label}: the resolved key must reach `{needle}`"
+                );
+            }
+            assert!(
+                !scope.contains(&no_ws(raw)),
+                "D2 call site {label}: the raw argument must NOT reach `{raw}`"
+            );
+        }
+
+        let ownership = include_str!("ownership.rs");
+        let app = include_str!("app.rs");
+        let unlock_agent = include_str!("unlock_agent.rs");
+        let unlock_status = include_str!("unlock_status.rs");
+
+        // 1. claim.
+        site(
+            region(
+                ownership,
+                "pub async fn claim(",
+                "claim_over_launch_bound_tee(",
+            ),
+            "claim",
+            &[
+                "ownership_app_key(&app_name)",
+                "enforce_org_binding(&paths, &app_key,",
+                "resolve_tee_endpoint(&api, &app_key)",
+                "org_signed_deployments(org_id, &app_key, &endpoint)",
+                "app_name: &app_key",
+            ],
+            "enforce_org_binding(&paths, &app_name,",
+        );
+        // 2. export-mnemonic.
+        site(
+            region(
+                ownership,
+                "pub async fn export_mnemonic(",
+                "export_mnemonic_over_launch_bound_tee(",
+            ),
+            "export-mnemonic",
+            &[
+                "ownership_app_key(&app_name)",
+                "enforce_org_binding(&paths, &app_key, &org_id, false)",
+                "resolve_tee_endpoint(&api, &app_key)",
+                "org_signed_deployments(org_id, &app_key, &endpoint)",
+                "app_name: &app_key",
+            ],
+            "enforce_org_binding(&paths, &app_name,",
+        );
+        // 3. recover.
+        site(
+            region(
+                ownership,
+                "pub async fn recover(",
+                "let is_tty = super::interactive::stdin_interactive();",
+            ),
+            "recover",
+            &[
+                "ownership_app_key(&app_name)",
+                "enforce_org_binding(&paths, &app_key,",
+                "resolve_tee_endpoint(&api, &app_key)",
+                "org_signed_deployments(org_id, &app_key, &endpoint)",
+                "app_name: &app_key",
+            ],
+            "enforce_org_binding(&paths, &app_name,",
+        );
+        // 4. change-password.
+        site(
+            region(
+                ownership,
+                "pub async fn change_password(",
+                "let current = secret_from_file_or_prompt(",
+            ),
+            "change-password",
+            &[
+                "ownership_app_key(&app_name)",
+                "enforce_org_binding(&paths, &app_key,",
+                "resolve_tee_endpoint(&api, &app_key)",
+                "org_signed_deployments(org_id, &app_key, &endpoint)",
+                "app_name: &app_key",
+            ],
+            "enforce_org_binding(&paths, &app_name,",
+        );
+        // 5. auto-unlock.
+        site(
+            region(
+                ownership,
+                "let app_name = resolve_app_name(&app)?;",
+                "tee.complete_transition_quote_crl",
+            ),
+            "auto-unlock",
+            &[
+                "ownership_app_key(&app_name)",
+                "enforce_org_binding(&paths, &app_key, &org_id, false,",
+                "resolve_tee_endpoint(&api, &app_key)",
+                "org_signed_deployments(org_id, &app_key, &endpoint)",
+                "app_name: &app_key",
+            ],
+            "enforce_org_binding(&paths, &app_name,",
+        );
+        // 6. unlock (the shared attest path holds the gates; unlock hands
+        //    it the key).
+        site(
+            region(ownership, "pub async fn unlock(", "pub async fn recover("),
+            "unlock",
+            &[
+                "ownership_app_key(&app_name)",
+                "attest_org_bound_tee(&api, org_id, &app_key,",
+            ],
+            "attest_org_bound_tee(&api, org_id, &app_name,",
+        );
+        // 7. unlock status: the fold at entry, and the key the descriptor
+        //    comparison receives through the chain.
+        site(
+            region(
+                unlock_status,
+                "pub async fn run(",
+                "async fn app_lock_status(",
+            ),
+            "unlock status (entry)",
+            &[
+                "ownership_app_key(name)",
+                "app_lock_status(api, org.org_id, owner_key_trusted, name)",
+            ],
+            "ownership_app_key(args.apps",
+        );
+        site(
+            region(unlock_status, "fn org_binding(", "fn launch_binding("),
+            "unlock status (descriptor comparison)",
+            &["verify_signed_deployments(&endpoint.signed_deployments, &keyring, app,"],
+            "verify_signed_deployments(&endpoint.signed_deployments, &keyring, raw",
+        );
+        // 8. the unlock agent's `name` (unlock_agent.rs:450).
+        site(
+            region(
+                unlock_agent,
+                "async fn unlock_if_locked(",
+                "fn parse_webhook_secret(",
+            ),
+            "unlock agent",
+            &[
+                "ownership_app_key(name)",
+                "attest_org_bound_tee(api, org_id, &app_key, None, org_selected)",
+            ],
+            "attest_org_bound_tee(api, org_id, name, None, org_selected)",
+        );
+        // 9. the deploy-time secret path (app.rs:2505 and its companions).
+        site(
+            region(
+                app,
+                "async fn ensure_password_storage_unlocked_for_config(",
+                "wait_for_deploy_unlock_completion(api",
+            ),
+            "deploy-time secret path",
+            &[
+                "ownership_app_key(app_name)",
+                "get_unlock_endpoint(&app_key)",
+                "enforce_org_binding(&state_paths, &app_key,",
+                "org_signed_deployments(org_id, &app_key, &endpoint,",
+                "app_name: &app_key",
+            ],
+            "enforce_org_binding(&state_paths, app_name,",
         );
     }
 }

@@ -138,10 +138,17 @@ pub async fn run(args: UnlockStatusArgs) -> Result<(), Box<dyn std::error::Error
         .map(|app| app.name)
         .collect();
     known.sort();
+    // cap#466 D2: one fold at entry (see deploy_binding::ownership_app_key): the
+    // resolved key is the only name the lookup, the descriptor comparison and
+    // the record key see; the report labels use it too (ownership's own output).
     let names = if args.apps.is_empty() {
         known
     } else {
-        let mut names = args.apps;
+        let mut names: Vec<String> = args
+            .apps
+            .iter()
+            .map(|name| crate::commands::deploy_binding::ownership_app_key(name))
+            .collect();
         names.sort();
         names.dedup();
         if let Some(missing) = names.iter().find(|name| !known.contains(name)) {
