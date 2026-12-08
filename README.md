@@ -247,7 +247,11 @@ enclava partner config-set --keys-dir D --org-id ORG --app NAME --deployment unl
 
 - `init-keys` creates the key material and refuses to replace existing keys.
   The owner key, which also signs deploys, and each instance's bootstrap key
-  are derived from it, as they are for a human owner.
+  are derived from it, as they are for a human owner. A keys directory is
+  bound to its first organization: because every key derives from the one
+  recovery seed, a second organization in the same directory is refused, so
+  one leaked seed exposes at most that organization. Run `init-keys` in a
+  new directory per organization.
 - `keyring` writes the keyring registration body
   (`version`, `keyring_payload`, `signature`, `signing_pubkey`) with the
   service user as the only owner. It is stored on first use and written

@@ -207,10 +207,36 @@ fn init_keys(keys_dir: &Path) -> CommandResult<serde_json::Value> {
         "recovery_seed": paths.recovery_seed.display().to_string(),
     }))
 }
+/// One keys directory serves one organization. Every key that matters here
+/// (the owner key that signs deploys, each instance's bootstrap key) derives
+/// from the directory's recovery seed, so a second organization would put
+/// both behind that one seed and one leak would expose both. The first
+/// command that uses the directory for an organization binds it; any other
+/// organization is refused (partner API security review, finding 2).
+fn bind_keys_dir(paths: &CliPaths, org_id: Uuid) -> CommandResult<()> {
+    let marker = paths.root.join("partner-org");
+    match std::fs::read_to_string(&marker) {
+        Ok(bound) if bound.trim() == org_id.to_string() => Ok(()),
+        Ok(bound) => Err(format!(
+            "{} is bound to organization {}; create a new directory with \
+             `enclava partner init-keys` for organization {}",
+            paths.root.display(),
+            bound.trim(),
+            org_id
+        )
+        .into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(keys::write_secret_file(
+            &marker,
+            org_id.to_string().as_bytes(),
+        )?),
+        Err(error) => Err(error.into()),
+    }
+}
 
 /// The organization's owner key, which also signs its deploys.
 fn owner_key(paths: &CliPaths, org_id: Uuid, user_id: Uuid) -> CommandResult<UserSigningKey> {
     let seed = keys::load_recovery_seed(paths)?.ok_or(NO_KEYS)?;
+    bind_keys_dir(paths, org_id)?;
     Ok(keys::derive_org_owner_key(user_id, org_id, &seed)?)
 }
 
@@ -268,12 +294,15 @@ fn keyring_body(args: &KeyringArgs) -> CommandResult<serde_json::Value> {
 
 /// The instance's bootstrap key seed, kept under `keys/<org id>/`.
 fn bootstrap_seed(paths: &CliPaths, org_id: Uuid, app: &str) -> CommandResult<[u8; 32]> {
+    bind_keys_dir(paths, org_id)?;
     // `--app` becomes a file name.
     enclava_common::validate::validate_app_name_legacy(app)
         .map_err(|error| format!("invalid --app: {error}"))?;
     let org = org_id.to_string();
     let seed = load_or_derive_bootstrap_private_key(paths, &org, org_id, app)?;
-    Ok(seed.ok_or(NO_KEYS)?)
+    let seed = seed.ok_or(NO_KEYS)?;
+    bind_keys_dir(paths, org_id)?;
+    Ok(seed)
 }
 
 fn bootstrap_key(args: &BootstrapKeyArgs) -> CommandResult<serde_json::Value> {
@@ -858,6 +887,43 @@ mod tests {
         assert!(refused.contains("refusing to overwrite"), "{refused}");
         assert_eq!(std::fs::read(keys.paths().recovery_seed).unwrap(), seed);
         keys.assert_no_secret(&refused);
+    }
+
+    #[test]
+    fn one_keys_directory_serves_one_organization() {
+        let keys = KeysDir::new();
+        // First use binds the directory, so one leaked recovery seed can
+        // only ever expose the single organization made from it.
+        assert_eq!(
+            std::fs::read_to_string(keys.dir().join("partner-org")).unwrap(),
+            ORG_ID.to_string()
+        );
+        let other = Uuid::from_u128(0x99999999_9999_9999_9999_999999999999);
+        let refused = keyring_body(&KeyringArgs {
+            org: OrgKeysArgs {
+                keys_dir: keys.dir(),
+                org_id: other,
+            },
+            service_user_id: SERVICE_USER_ID,
+            out: keys.dir().join("other-org.json"),
+        })
+        .expect_err("a second organization must not share a keys directory")
+        .to_string();
+        assert!(refused.contains("is bound to organization"), "{refused}");
+        let refused_bootstrap = bootstrap_seed(&keys.paths(), other, APP)
+            .expect_err("bootstrap keys stay with the bound organization")
+            .to_string();
+        assert!(
+            refused_bootstrap.contains("is bound to organization"),
+            "{refused_bootstrap}"
+        );
+        assert!(!keys.dir().join("other-org.json").exists());
+
+        // The bound organization keeps working, and no secret was printed.
+        let printed = keys.write_keyring().unwrap().to_string();
+        keys.assert_no_secret(&refused);
+        keys.assert_no_secret(&refused_bootstrap);
+        keys.assert_no_secret(&printed);
     }
 
     #[test]
