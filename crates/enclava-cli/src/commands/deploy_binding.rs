@@ -366,7 +366,14 @@ fn app_binding_path(
     match std::fs::read_dir(&apps_dir) {
         Ok(entries) => {
             for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().to_ascii_lowercase() == want {
+                // `want` is built from a `&str`, so a record name is UTF-8:
+                // a non-UTF-8 entry can never be this record, and a lossy
+                // conversion could make one falsely fold to it.
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.to_ascii_lowercase() == want)
+                {
                     matches.push(entry.path());
                 }
             }
