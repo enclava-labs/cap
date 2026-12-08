@@ -1,6 +1,7 @@
 //! cap#525 (paas#460 decision 4): after a 202-accepted destroy, wait for the
 //! queued delete to settle instead of returning right after the queue
-//! report, with two exits and one flag.
+//! report, with two exits and one flag. Every read is bounded by the window,
+//! so the wait never outlives it.
 //!
 //! The wait is the deploy settle-replay's shape: one bounded window
 //! (`api_client::DEPLOY_SETTLE_RETRY_WINDOW`, 300 s) read on the deploy
@@ -11,10 +12,9 @@
 //! a slow teardown must not fail a script that already handles it.
 //! `--no-wait` keeps today's behaviour for scripts that poll themselves.
 
-use std::{
-    future::Future,
-    time::{Duration, Instant},
-};
+use std::{future::Future, time::Duration};
+
+use tokio::time::Instant;
 
 use enclava_cli::api_client::ApiError;
 use enclava_cli::api_types::{AppResponse, HostedOperation};
@@ -53,7 +53,17 @@ where
     }
     let deadline = Instant::now() + window;
     loop {
-        match get_app().await {
+        // Every read is bounded by the window (review round on #527): the
+        // client's own request timeout is far longer than the window, so a
+        // read begun just before the deadline would otherwise carry the
+        // command past it. A read that answers at the deadline is still an
+        // answer; one still pending there ends the wait.
+        let read = tokio::time::timeout_at(deadline, get_app()).await;
+        let read = match read {
+            Ok(read) => read,
+            Err(_elapsed) => return QueuedDestroyVerdict::StillQueued,
+        };
+        match read {
             Err(ApiError::Api { status: 404, .. }) => return QueuedDestroyVerdict::Destroyed,
             Ok(app) => {
                 if let Some(operation) = app.operation

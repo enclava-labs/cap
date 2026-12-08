@@ -397,3 +397,55 @@ fn t8_operation_object_parses_unknown_keys() {
     let status: AppStatus = serde_json::from_value(status_body(None)).expect("parses");
     assert!(status.operation.is_none());
 }
+
+// t9 (review round on #527). A read that stalls never carries the wait past
+// the window: each read is bounded by the deadline, and no read is awaited
+// once the budget is spent. Virtual time: the runtime advances the clock to
+// the next timer, so a 900 s stall costs nothing here.
+#[tokio::test(start_paused = true)]
+async fn t9_queued_destroy_wait_is_bounded_by_the_window_even_when_a_read_stalls() {
+    // The API client's own request timeout, far longer than the window.
+    const CLIENT_TIMEOUT: Duration = Duration::from_secs(900);
+    let started = tokio::time::Instant::now();
+    let verdict = queued_destroy::await_queued_destroy(false, WINDOW, INTERVAL, || async {
+        tokio::time::sleep(CLIENT_TIMEOUT).await;
+        gone()
+    })
+    .await;
+    assert_eq!(
+        verdict,
+        queued_destroy::QueuedDestroyVerdict::StillQueued,
+        "a stalled read never becomes a late verdict"
+    );
+    assert_eq!(started.elapsed(), WINDOW, "the wait ends at the deadline");
+
+    // No budget left: nothing is awaited.
+    let started = tokio::time::Instant::now();
+    let verdict = queued_destroy::await_queued_destroy(false, Duration::ZERO, INTERVAL, || async {
+        tokio::time::sleep(CLIENT_TIMEOUT).await;
+        gone()
+    })
+    .await;
+    assert_eq!(verdict, queued_destroy::QueuedDestroyVerdict::StillQueued);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+
+    // A read that answers inside the window, then one that stalls: the
+    // wait still ends at the deadline, not 900 s later.
+    let started = tokio::time::Instant::now();
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let verdict = queued_destroy::await_queued_destroy(false, WINDOW, INTERVAL, || {
+        let nth = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move {
+            if nth == 0 {
+                tokio::time::sleep(WINDOW - INTERVAL).await;
+                app_read(&delete_operation("in_flight", None, None, None))
+            } else {
+                tokio::time::sleep(CLIENT_TIMEOUT).await;
+                gone()
+            }
+        }
+    })
+    .await;
+    assert_eq!(verdict, queued_destroy::QueuedDestroyVerdict::StillQueued);
+    assert_eq!(started.elapsed(), WINDOW);
+}
