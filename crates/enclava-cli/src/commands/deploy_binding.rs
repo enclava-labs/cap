@@ -644,6 +644,31 @@ mod tests {
             .join("state")
             .join(org_id.to_string())
             .join("apps");
+        // Two records folding to one key differ only in the case of their
+        // file names - a state only a case-sensitive filesystem can hold
+        // (the macOS and Windows CI lanes cannot: the names collapse to one
+        // directory entry and the copy below would truncate the record).
+        // Probe the filesystem and assert the refusal where the ambiguous
+        // state can exist; where it cannot, assert exactly that.
+        let probe = apps_dir.join("case-probe.json");
+        std::fs::write(&probe, b"x").unwrap();
+        let case_sensitive = !apps_dir.join("CASE-PROBE.json").exists();
+        std::fs::remove_file(&probe).unwrap();
+        if !case_sensitive {
+            // Both spellings name ONE directory entry here (each exists and
+            // both canonicalize to the same record), so the ambiguous state
+            // cannot exist on this filesystem and the refusal is unreachable
+            // by construction. The collision and its named refusal are
+            // asserted below, where the state can exist (the CI Linux lane).
+            let upper = apps_dir.join("DEMO.json");
+            assert!(upper.exists(), "the second spelling names the one record");
+            assert_eq!(
+                upper.canonicalize().unwrap(),
+                apps_dir.join("Demo.json").canonicalize().unwrap(),
+                "one record under both spellings: the ambiguous state cannot exist here"
+            );
+            return;
+        }
         std::fs::copy(apps_dir.join("Demo.json"), apps_dir.join("DEMO.json")).unwrap();
 
         for key in ["demo", "DeMo"] {
