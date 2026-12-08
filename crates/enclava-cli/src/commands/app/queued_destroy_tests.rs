@@ -164,6 +164,28 @@ async fn t2_queued_destroy_settled_failed_prints_cap_error_hints_and_fails() {
             && hint.contains("enclava destroy --app demo --abandon-teardown"),
         "{hint}"
     );
+    // The failure line is bounded, like the status text (second review round).
+    let evil = HostedOperation {
+        cap_error: Some("\x1b[31mred\x1b[0m".to_string()),
+        cap_deferral_cause: Some("cause with\x1b".to_string()),
+        ..operation.clone()
+    };
+    let line = queued_destroy::settled_failure_line(&evil);
+    assert!(
+        line.contains("(not renderable)") && !line.contains('\x1b'),
+        "{line}"
+    );
+    let failure = queued_destroy::queued_destroy_result(
+        queued_destroy::QueuedDestroyVerdict::SettledFailed(operation.clone()),
+        "demo",
+        "op-1",
+    )
+    .expect_err("a failed queued delete exits non-zero");
+    assert!(
+        failure.starts_with("Destroy of 'demo' did not complete. the queued delete failed at CAP: workload_publication_unclassified"),
+        "{failure}"
+    );
+
     // A code with no arm gets no invented remedy.
     let unknown = delete_operation("settled_failed", None, Some("some_future_code"), None);
     assert!(queued_destroy::settled_failure_hint(&unknown, "demo").is_none());
@@ -269,6 +291,18 @@ fn t5_status_text_renders_the_operation() {
             .iter()
             .any(|line| line.starts_with("Hint: ") && line.contains("retry destroy")),
         "{lines:?}"
+    );
+
+    // A live CAP code that carries spaces renders (second review round).
+    let spaced = delete_operation(
+        "settled_failed",
+        None,
+        Some("app mutation already in progress"),
+        None,
+    );
+    assert!(
+        operation_render::operation_lines(Some(&spaced), "demo")
+            .contains(&"  CAP error: app mutation already in progress".to_string()),
     );
 
     // The object cannot put control characters on the terminal.

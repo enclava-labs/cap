@@ -4626,19 +4626,16 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
             QueuedDestroyVerdict::Destroyed => {
                 wait.finish_with_message(format!("App '{app_name}' destroyed."))
             }
-            QueuedDestroyVerdict::SettledFailed(operation) => {
-                wait.finish_with_message(format!(
-                    "Destroy of '{app_name}' did not complete. {}",
-                    queued_destroy::settled_failure_line(operation)
-                ))
+            QueuedDestroyVerdict::SettledFailed(_) => {
+                wait.finish_with_message(format!("Destroy of '{app_name}' did not complete."))
             }
         }
         match queued_destroy::queued_destroy_result(verdict, &app_name, &accepted.operation_id) {
             Ok(None) => {}
             Ok(Some(line)) => println!("{line}"),
             Err(line) => {
-                eprintln!("Destroy of '{app_name}' did not complete. {line}");
-                return Err(format!("destroy of '{app_name}' failed: {line}").into());
+                // Printed once: the returned error carries the line (second review round on #527).
+                return Err(line.into());
             }
         }
     }

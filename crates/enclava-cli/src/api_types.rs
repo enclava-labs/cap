@@ -199,7 +199,8 @@ pub struct AppResponse {
     #[serde(default)]
     pub signer_identity_issuer: Option<String>,
     /// cap#525: the app's last hosted operation. Additive; older platforms
-    /// do not send the key.
+    /// do not send the key. AppResponse is deserialized only (no Serialize),
+    /// so, unlike AppStatus, there is no serialization from which to skip it.
     #[serde(default)]
     pub operation: Option<HostedOperation>,
     #[serde(default)]

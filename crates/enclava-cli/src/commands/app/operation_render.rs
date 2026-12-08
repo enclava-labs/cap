@@ -10,18 +10,23 @@
 
 use enclava_cli::api_types::HostedOperation;
 
-/// A value the status text may print as-is: non-empty, short, and shaped
-/// like the codes the platform sends. Anything else renders as a fixed
+/// A value the status text and the destroy failure line may print as-is:
+/// non-empty, short, and shaped like the codes the platform sends (lowercase,
+/// digits, underscores, and spaces: live CAP codes carry them, e.g. "app
+/// mutation already in progress"). Anything else renders as a fixed
 /// placeholder, so the operation object cannot put control characters or
 /// terminal escapes on the terminal (`status --json` needs no bound: JSON
 /// escapes them, and there the object is rendered as-is).
-fn bounded(value: Option<&str>) -> &str {
+pub(super) fn bounded(value: Option<&str>) -> &str {
     match value {
         Some(value)
             if !value.is_empty()
                 && value.len() <= 64
                 && value.bytes().all(|byte| {
-                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || byte == b'_'
+                        || byte == b' '
                 }) =>
         {
             value

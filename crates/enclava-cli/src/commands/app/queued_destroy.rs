@@ -99,22 +99,34 @@ pub(crate) fn queued_destroy_result(
         QueuedDestroyVerdict::Destroyed => Ok(Some(format!(
             "App '{app_name}' destroyed (queued operation {operation_id})."
         ))),
-        QueuedDestroyVerdict::SettledFailed(operation) => Err(settled_failure_line(&operation)),
+        QueuedDestroyVerdict::SettledFailed(operation) => Err(format!(
+            "Destroy of '{app_name}' did not complete. {}",
+            settled_failure_line(&operation)
+        )),
     }
 }
 
 /// One line naming why the queued delete failed: the CAP error, the CAP
 /// status when the platform sent one, and the deferral cause when set.
 pub(crate) fn settled_failure_line(operation: &HostedOperation) -> String {
+    // Bounded like the status text (review round on #527): the platform
+    // controls both values, but the guard is one call away.
     let mut line = format!(
         "the queued delete failed at CAP: {}",
-        operation.cap_error.as_deref().unwrap_or("unknown")
+        operation
+            .cap_error
+            .as_deref()
+            .map(|error| super::operation_render::bounded(Some(error)))
+            .unwrap_or("unknown")
     );
     if let Some(status) = operation.cap_status {
         line.push_str(&format!(" (CAP status {status})"));
     }
-    if let Some(cause) = operation.cap_deferral_cause.as_deref() {
-        line.push_str(&format!("; deferral cause: {cause}"));
+    if operation.cap_deferral_cause.is_some() {
+        line.push_str(&format!(
+            "; deferral cause: {}",
+            super::operation_render::bounded(operation.cap_deferral_cause.as_deref())
+        ));
     }
     line.push('.');
     line
