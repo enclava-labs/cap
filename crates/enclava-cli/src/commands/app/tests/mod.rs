@@ -101,6 +101,7 @@ fn test_release() -> PlatformRelease {
 
 fn test_app_response() -> AppResponse {
     AppResponse {
+        operation: None, // cap#525: additive field, today's value
         id: "22222222-2222-2222-2222-222222222222".to_string(),
         name: "demo".to_string(),
         namespace: "cap-org-demo".to_string(),
@@ -600,6 +601,7 @@ fn status_projects_ready_frp_stable_ssh_endpoint() {
     );
 
     let status = enclava_cli::api_types::AppStatus {
+        operation: None, // cap#525: additive field, today's value
         app_name: "demo".to_string(),
         status: "running".to_string(),
         pod_phase: None,
@@ -1316,6 +1318,7 @@ async fn destroy_removes_the_orgs_deploy_binding_record_after_a_confirmed_destro
     // A destroy the platform refused: the command fails and the record —
     // mark and all — is left untouched, because nothing was destroyed.
     destroy(DestroyArgs {
+        no_wait: false, // cap#525: additive field, today's value
         app: Some("demo".to_string()),
         force: true,
         abandon_teardown: false,
@@ -1333,6 +1336,7 @@ async fn destroy_removes_the_orgs_deploy_binding_record_after_a_confirmed_destro
     // mark-only clear — the whole file is gone).
     mode.store(1, Ordering::SeqCst);
     destroy(DestroyArgs {
+        no_wait: false, // cap#525: additive field, today's value
         app: Some("demo".to_string()),
         force: true,
         abandon_teardown: false,
@@ -1356,6 +1360,7 @@ async fn destroy_removes_the_orgs_deploy_binding_record_after_a_confirmed_destro
     assert!(record_path.exists());
     mode.store(2, Ordering::SeqCst);
     destroy(DestroyArgs {
+        no_wait: false, // cap#525: additive field, today's value
         app: Some("demo".to_string()),
         force: true,
         abandon_teardown: false,
@@ -2572,6 +2577,7 @@ fn evidence_line_qualifies_only_the_locked_probe_gap() {
 fn status_json_names_the_unlock_action_for_locked() {
     let state = StableSshEndpointState::NotStableTemplate;
     let mut status = enclava_cli::api_types::AppStatus {
+        operation: None, // cap#525: additive field, today's value
         app_name: "demo".to_string(),
         status: "locked".to_string(),
         pod_phase: None,
@@ -6150,6 +6156,7 @@ async fn export_mnemonic_command_reexports_over_the_attested_channel_and_persist
 #[test]
 fn status_json_payload_carries_diagnostics_with_stable_shape() {
     let status = enclava_cli::api_types::AppStatus {
+        operation: None, // cap#525: additive field, today's value
         app_name: "demo".to_string(),
         status: "running".to_string(),
         pod_phase: None,
@@ -7394,6 +7401,7 @@ async fn a_destroy_that_finds_the_app_already_gone_clears_the_authority_receipt_
     ));
 
     let error = destroy(DestroyArgs {
+        no_wait: false, // cap#525: additive field, today's value
         app: Some(app_name.to_string()),
         force: true,
         abandon_teardown: false,

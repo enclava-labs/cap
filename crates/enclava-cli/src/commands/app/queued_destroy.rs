@@ -1,0 +1,123 @@
+//! cap#525 (paas#460 decision 4): after a 202-accepted destroy, wait for the
+//! queued delete to settle instead of returning right after the queue
+//! report, with two exits and one flag.
+//!
+//! The wait is the deploy settle-replay's shape: one bounded window
+//! (`api_client::DEPLOY_SETTLE_RETRY_WINDOW`, 300 s) read on the deploy
+//! precedent's own interval, polling the app read. A 404 means the queued
+//! delete ran; an operation the platform settled as failed means it did
+//! not, and the app stays. Anything else is "not settled yet". When the
+//! window ends with neither exit the queue report stands, exactly as before:
+//! a slow teardown must not fail a script that already handles it.
+//! `--no-wait` keeps today's behaviour for scripts that poll themselves.
+
+use std::{
+    future::Future,
+    time::{Duration, Instant},
+};
+
+use enclava_cli::api_client::ApiError;
+use enclava_cli::api_types::{AppResponse, HostedOperation};
+
+/// The stored status paas main projects as `settled_failed` (`rejected` and
+/// `failed_drift` both land here).
+pub(crate) const SETTLED_FAILED: &str = "settled_failed";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QueuedDestroyVerdict {
+    /// `--no-wait`: the caller handles the queue report itself. No read made.
+    Skipped,
+    /// The app read answered 404: the queued delete ran.
+    Destroyed,
+    /// Neither exit inside the window: a slow teardown, still queued.
+    StillQueued,
+    /// The platform settled the delete as failed; the app remains.
+    SettledFailed(HostedOperation),
+}
+
+/// Poll the app read until one of the two exits, or until the window ends.
+/// `get_app` is a closure so the unit tests drive the loop with a fake
+/// read and no network.
+pub(crate) async fn await_queued_destroy<F, Fut>(
+    no_wait: bool,
+    window: Duration,
+    interval: Duration,
+    mut get_app: F,
+) -> QueuedDestroyVerdict
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<AppResponse, ApiError>>,
+{
+    if no_wait {
+        return QueuedDestroyVerdict::Skipped;
+    }
+    let deadline = Instant::now() + window;
+    loop {
+        match get_app().await {
+            Err(ApiError::Api { status: 404, .. }) => return QueuedDestroyVerdict::Destroyed,
+            Ok(app) => {
+                if let Some(operation) = app.operation
+                    && operation.state.as_deref() == Some(SETTLED_FAILED)
+                {
+                    return QueuedDestroyVerdict::SettledFailed(operation);
+                }
+            }
+            // Any other answer (the app still listed under a read error, a
+            // transport failure, a transient 5xx) is "not settled yet": keep
+            // reading until the window ends, as the deploy settle-replay
+            // treats an unsettled response.
+            Err(_) => {}
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return QueuedDestroyVerdict::StillQueued;
+        }
+        tokio::time::sleep((deadline - now).min(interval)).await;
+    }
+}
+
+/// What `destroy` does with a verdict: `Ok(None)` leaves stdout exactly as
+/// the queue report printed it (exit 0); `Ok(Some(line))` adds one line
+/// (exit 0); `Err(line)` is printed on stderr and the command exits non-zero.
+pub(crate) fn queued_destroy_result(
+    verdict: QueuedDestroyVerdict,
+    app_name: &str,
+    operation_id: &str,
+) -> Result<Option<String>, String> {
+    match verdict {
+        QueuedDestroyVerdict::Skipped | QueuedDestroyVerdict::StillQueued => Ok(None),
+        QueuedDestroyVerdict::Destroyed => Ok(Some(format!(
+            "App '{app_name}' destroyed (queued operation {operation_id})."
+        ))),
+        QueuedDestroyVerdict::SettledFailed(operation) => Err(settled_failure_line(&operation)),
+    }
+}
+
+/// One line naming why the queued delete failed: the CAP error, the CAP
+/// status when the platform sent one, and the deferral cause when set.
+pub(crate) fn settled_failure_line(operation: &HostedOperation) -> String {
+    let mut line = format!(
+        "the queued delete failed at CAP: {}",
+        operation.cap_error.as_deref().unwrap_or("unknown")
+    );
+    if let Some(status) = operation.cap_status {
+        line.push_str(&format!(" (CAP status {status})"));
+    }
+    if let Some(cause) = operation.cap_deferral_cause.as_deref() {
+        line.push_str(&format!("; deferral cause: {cause}"));
+    }
+    line.push('.');
+    line
+}
+
+/// The remedy for a failed queued delete: the destroy command's own hint
+/// table, keyed on the operation's `cap_error`, with the deferral cause as
+/// the message because the table's locked-teardown arm keys on it. The
+/// unclassified-publication arm is the one cap#525 adds.
+pub(crate) fn settled_failure_hint(operation: &HostedOperation, app_name: &str) -> Option<String> {
+    super::destroy_failure_hint(
+        operation.cap_error.as_deref(),
+        operation.cap_deferral_cause.as_deref().unwrap_or(""),
+        app_name,
+    )
+}

@@ -198,6 +198,10 @@ pub struct AppResponse {
     pub signer_identity_subject: Option<String>,
     #[serde(default)]
     pub signer_identity_issuer: Option<String>,
+    /// cap#525: the app's last hosted operation. Additive; older platforms
+    /// do not send the key.
+    #[serde(default)]
+    pub operation: Option<HostedOperation>,
     #[serde(default)]
     pub template_slug: Option<String>,
     #[serde(default)]
@@ -266,6 +270,35 @@ pub struct DestroyAccepted {
     pub operation_kind: String,
     pub app_name: String,
     pub message: String,
+}
+
+/// cap#525 (paas#460 piece iii): the app's last hosted operation as the
+/// platform projects it onto the app read (`GET /apps/{name}`) and the CLI
+/// status read (`GET /apps/{name}/status`), paas main
+/// `last_hosted_operation_projection`. Every field is optional with a serde
+/// default: an older platform sends no object at all (the `operation` key
+/// stays `None` and every CLI output is byte-identical to before), and a
+/// newer one may send values this CLI does not know. `state` is one of
+/// `in_flight` / `settled_succeeded` / `settled_failed` at paas main; `kind`
+/// is `app_delete` or `app_deploy`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedOperation {
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub cap_status: Option<i64>,
+    #[serde(default)]
+    pub cap_error: Option<String>,
+    /// Added by paas#521 (decision 7); absent on today's platform, so it is
+    /// omitted rather than rendered as `null` to keep `status --json` as-is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_deferral_cause: Option<String>,
+    /// Keys a newer platform sends that this CLI does not know. Kept so
+    /// `status --json` renders the object as-is; never rendered as text.
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 // --- Hosted Templates ---
@@ -652,6 +685,13 @@ pub struct AppStatus {
     /// Additive; older API instances do not send it.
     #[serde(default)]
     pub deployment: Option<DeploymentDiagnostics>,
+    /// The app's last hosted operation (cap#525). Additive; older platforms
+    /// do not send the key. Unlike `failed_step` this key is OMITTED from
+    /// the `--json` payload when absent, because cap#525 pins that payload
+    /// byte-identical to before for a platform without the object; when
+    /// present it is rendered as-is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<HostedOperation>,
 }
 
 /// Owner-facing lifecycle projection of the active deployment (#90):

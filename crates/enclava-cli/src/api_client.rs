@@ -48,10 +48,10 @@ pub enum ApiError {
 /// platform's CAP observation (observed live to exceed a 60-second span
 /// on the dev custom-domain certificate redeploy), not the deployment
 /// job itself, so this stays far below the deploy health timeout.
-const DEPLOY_SETTLE_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
+pub const DEPLOY_SETTLE_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
 /// Poll spacing between settle replays; each replay is an idempotent
 /// hosted-operation lookup, not a new deployment.
-const DEPLOY_SETTLE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+pub const DEPLOY_SETTLE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl ApiClient {
     /// Create a new API client.
