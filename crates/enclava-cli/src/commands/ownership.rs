@@ -592,7 +592,16 @@ pub(crate) async fn attest_org_bound_tee(
     app_name: &str,
 ) -> Result<TeeClient, Box<dyn std::error::Error>> {
     let endpoint = resolve_tee_endpoint(api, app_name).await?;
-    let deployments = org_signed_deployments(org_id, app_name, &endpoint)?;
+    attest_endpoint_org_bound_tee(org_id, app_name, &endpoint).await
+}
+
+/// [`attest_org_bound_tee`] for an endpoint answer already in hand.
+pub(crate) async fn attest_endpoint_org_bound_tee(
+    org_id: Uuid,
+    app_name: &str,
+    endpoint: &UnlockEndpointResponse,
+) -> Result<TeeClient, Box<dyn std::error::Error>> {
+    let deployments = org_signed_deployments(org_id, app_name, endpoint)?;
     let tee =
         TeeClient::new_for_ownership_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;

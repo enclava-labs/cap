@@ -221,6 +221,61 @@ guest start error), the CLI reports the typed failure and exits promptly
 instead of timing out; run `enclava status --app <name>` for the recorded
 detail.
 
+### Partner backends
+
+`enclava partner` is for a backend that holds an organization's keys and
+drives the partner API itself. Its subcommands use no login session and call
+no platform API: they read flags and files, print one JSON object, and never
+print a key, a password, a config value or a recovery mnemonic. `--keys-dir` is one
+organization's key directory; it holds the same files `enclava key setup`
+writes under `~/.enclava`, so protect it like the keys themselves. `--org-id`
+is the organization id CAP uses (`cap_org_id`), the one signed into the
+keyring and every descriptor.
+
+```bash
+enclava partner init-keys --keys-dir D
+enclava partner keyring --keys-dir D --org-id ORG --service-user-id USER --out keyring.json
+enclava partner bootstrap-key --keys-dir D --org-id ORG --app NAME --out bootstrap.json
+enclava partner sign-deploy --keys-dir D --org-id ORG --inputs inputs.json --out out.json
+enclava partner claim --keys-dir D --org-id ORG --app NAME --tee-url URL \
+  [--tee-resolve-ip IP] --deployment unlock.json --password-file PATH
+enclava partner unlock --keys-dir D --org-id ORG --app NAME --tee-url URL \
+  [--tee-resolve-ip IP] --deployment unlock.json --password-file PATH
+enclava partner config-set --keys-dir D --org-id ORG --app NAME --deployment unlock.json \
+  --config-token token.json --values values.json --out stored.json
+```
+
+- `init-keys` creates the key material and refuses to replace existing keys.
+  The owner key, which also signs deploys, and each instance's bootstrap key
+  are derived from it, as they are for a human owner.
+- `keyring` writes the keyring registration body
+  (`version`, `keyring_payload`, `signature`, `signing_pubkey`) with the
+  service user as the only owner. It is stored on first use and written
+  unchanged afterwards.
+- `bootstrap-key` writes `{"bootstrap_pubkey_hash"}`, the value an instance is
+  reserved with.
+- `sign-deploy` reads what `enclava template deploy` would fetch:
+  `api_url`, `org_id`, `org_slug`, `app`, `template`, `deployment_context`,
+  optional `deploy_id`, and `agent_policy_request` with `agent_policy`.
+  Unknown fields are rejected. With no agent policy it writes
+  `{"agent_policy_request"}`: send that to the agent-policy route and run the
+  command again with the request and the answer. It then writes
+  `customer_descriptor_blob`, `org_keyring_blob`, `signed_policy_artifact`
+  and `bootstrap_pubkey_hash`. Each first round starts a new deployment id,
+  so keep the final output if the deploy request may be retried.
+- `claim` and `unlock` verify exactly what `enclava claim` and
+  `enclava unlock` verify. `--deployment` is the platform's unlock read for
+  the instance, with the organization keyring and signed descriptors; the
+  keyring is checked against the owner key in `--keys-dir`, and the secret is
+  sent only to a TEE that attests to one of those deployments. `claim`
+  stores the one-time recovery mnemonic in `--keys-dir`. `unlock` returns
+  once the TEE reports the storage unlocked.
+- `config-set` stores config values in the instance's TEE after the same
+  checks. `--config-token` is the platform's config-token answer, which also
+  says where the TEE is; `--values` is a JSON object of keys and string
+  values. It writes `{"stored": [...]}`: report each stored key to the
+  platform's config sync route. The TEE refuses config while it is locked.
+
 ## Local Development
 
 Requirements:

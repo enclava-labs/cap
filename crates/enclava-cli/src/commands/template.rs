@@ -1987,7 +1987,7 @@ async fn template_bootstrap_pubkey_hash(
     Ok(Some(derived.hash))
 }
 
-fn template_app_config(template: &HostedTemplate, instance_name: &str) -> AppConfig {
+pub(crate) fn template_app_config(template: &HostedTemplate, instance_name: &str) -> AppConfig {
     AppConfig {
         app: AppSection {
             name: instance_name.to_string(),
@@ -2018,7 +2018,7 @@ fn template_app_config(template: &HostedTemplate, instance_name: &str) -> AppCon
     }
 }
 
-fn template_workload_security_profile(
+pub(crate) fn template_workload_security_profile(
     template: &HostedTemplate,
 ) -> Result<WorkloadSecurityProfile, Box<dyn std::error::Error>> {
     template
