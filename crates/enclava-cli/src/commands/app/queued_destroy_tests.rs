@@ -74,7 +74,7 @@ fn delete_operation(
     cap_deferral_cause: Option<&str>,
 ) -> HostedOperation {
     HostedOperation {
-        kind: Some("app_delete".to_string()),
+        kind: Some(queued_destroy::APP_DELETE_KIND.to_string()),
         state: Some(state.to_string()),
         cap_status,
         cap_error: cap_error.map(str::to_string),
@@ -244,7 +244,10 @@ fn t5_status_text_renders_the_operation() {
         Some("app_delete_teardown_locked"),
     );
     let lines = operation_render::operation_lines(Some(&queued), "demo");
-    assert_eq!(lines[0], "Operation: app_delete (in_flight)");
+    assert_eq!(
+        lines[0],
+        format!("Operation: {} (in_flight)", queued_destroy::APP_DELETE_KIND)
+    );
     assert!(
         lines.contains(&"  CAP status: 503".to_string()),
         "{lines:?}"
@@ -280,10 +283,10 @@ fn t5_status_text_renders_the_operation() {
     );
     let lines = operation_render::operation_lines(Some(&failed), "demo");
     assert!(
-        lines.contains(
-            &"The last operation (app_delete) failed at CAP status 503: workload_publication_unclassified."
-                .to_string()
-        ),
+        lines.contains(&format!(
+            "The last operation ({}) failed at CAP status 503: workload_publication_unclassified.",
+            queued_destroy::APP_DELETE_KIND
+        )),
         "{lines:?}"
     );
     assert!(
@@ -319,7 +322,7 @@ fn t5_status_text_renders_the_operation() {
 fn t6_status_json_renders_the_operation_as_is() {
     // Today's platform: the four projected keys, nulls included.
     let today = serde_json::json!({
-        "kind": "app_delete",
+        "kind": queued_destroy::APP_DELETE_KIND,
         "state": "in_flight",
         "cap_status": null,
         "cap_error": null
@@ -332,7 +335,7 @@ fn t6_status_json_renders_the_operation_as_is() {
 
     // With the cause paas#521 adds.
     let later = serde_json::json!({
-        "kind": "app_delete",
+        "kind": queued_destroy::APP_DELETE_KIND,
         "state": "settled_failed",
         "cap_status": 503,
         "cap_error": UNCLASSIFIED_PUBLICATION,
@@ -482,4 +485,73 @@ async fn t9_queued_destroy_wait_is_bounded_by_the_window_even_when_a_read_stalls
     .await;
     assert_eq!(verdict, queued_destroy::QueuedDestroyVerdict::StillQueued);
     assert_eq!(started.elapsed(), WINDOW);
+}
+
+/// A failed settlement of an arbitrary kind (the kind guard's negatives:
+/// a non-delete kind, and a payload with no kind at all).
+fn settled_failed_of_kind(kind: Option<&str>) -> HostedOperation {
+    HostedOperation {
+        kind: kind.map(str::to_string),
+        state: Some(queued_destroy::SETTLED_FAILED.to_string()),
+        cap_status: Some(503),
+        cap_error: Some(UNCLASSIFIED_PUBLICATION.to_string()),
+        cap_deferral_cause: None,
+        extra: Default::default(),
+    }
+}
+
+// t10 (kind guard, tom-h's ruling over the state-alone letter of cap#525
+// decision 4 / D3, reviewer option 2). A failed settlement of a NON-delete
+// kind is "not settled": the loop keeps reading until the window ends and
+// returns StillQueued with no failure line -- a re-run `enclava deploy`
+// settling failed inside the window must not be attributed to the queued
+// delete.
+#[tokio::test(start_paused = true)]
+async fn t10_a_non_delete_failed_settlement_stays_still_queued() {
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let verdict = queued_destroy::await_queued_destroy(false, WINDOW, INTERVAL, || {
+        reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { app_read(&settled_failed_of_kind(Some("app_deploy"))) }
+    })
+    .await;
+    assert_eq!(
+        verdict,
+        queued_destroy::QueuedDestroyVerdict::StillQueued,
+        "a failed deploy settlement is SettledFailed vs StillQueued: it must stay StillQueued"
+    );
+    assert!(
+        reads.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "the loop kept reading to the window end"
+    );
+    // No failure line on stderr: Ok(None) is the only verdict that adds
+    // nothing to stdout and prints nothing (Err(line) is the stderr path).
+    assert_eq!(
+        queued_destroy::queued_destroy_result(verdict, "demo", "op-1").expect("exit 0"),
+        None
+    );
+}
+
+// t11. The same with the kind absent (an older platform's payload):
+// still "not settled", StillQueued at the window end.
+#[tokio::test(start_paused = true)]
+async fn t11_an_absent_kind_failed_settlement_stays_still_queued() {
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let verdict = queued_destroy::await_queued_destroy(false, WINDOW, INTERVAL, || {
+        reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { app_read(&settled_failed_of_kind(None)) }
+    })
+    .await;
+    assert_eq!(
+        verdict,
+        queued_destroy::QueuedDestroyVerdict::StillQueued,
+        "a failed settlement with no kind is SettledFailed vs StillQueued: it must stay StillQueued"
+    );
+    assert!(
+        reads.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "the loop kept reading to the window end"
+    );
+    assert_eq!(
+        queued_destroy::queued_destroy_result(verdict, "demo", "op-1").expect("exit 0"),
+        None
+    );
 }

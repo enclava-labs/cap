@@ -6,8 +6,9 @@
 //! The wait is the deploy settle-replay's shape: one bounded window
 //! (`api_client::DEPLOY_SETTLE_RETRY_WINDOW`, 300 s) read on the deploy
 //! precedent's own interval, polling the app read. A 404 means the queued
-//! delete ran; an operation the platform settled as failed means it did
-//! not, and the app stays. Anything else is "not settled yet". When the
+//! delete ran; the queued DELETE settling failed (operation.kind
+//! `app_delete` + state `settled_failed`) means it did not, and the app
+//! stays. Anything else is "not settled yet". When the
 //! window ends with neither exit the queue report stands, exactly as before:
 //! a slow teardown must not fail a script that already handles it.
 //! `--no-wait` keeps today's behaviour for scripts that poll themselves.
@@ -23,6 +24,13 @@ use enclava_cli::api_types::{AppResponse, HostedOperation};
 /// `failed_drift` both land here).
 pub(crate) const SETTLED_FAILED: &str = "settled_failed";
 
+/// The `HostedOperation.kind` of a queued delete. Only the DELETE's own
+/// failed settlement is a failed destroy (cap#525 decision 4 / D3: the
+/// kind guard tom-h ruled over the state-alone letter, reviewer option 2):
+/// a re-run deploy settling failed inside the window must not be
+/// attributed to the queued delete.
+pub(crate) const APP_DELETE_KIND: &str = "app_delete";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum QueuedDestroyVerdict {
     /// `--no-wait`: the caller handles the queue report itself. No read made.
@@ -31,7 +39,8 @@ pub(crate) enum QueuedDestroyVerdict {
     Destroyed,
     /// Neither exit inside the window: a slow teardown, still queued.
     StillQueued,
-    /// The platform settled the delete as failed; the app remains.
+    /// The queued DELETE settling failed (operation.kind `app_delete` +
+    /// state `settled_failed`); the app remains.
     SettledFailed(HostedOperation),
 }
 
@@ -67,6 +76,7 @@ where
             Err(ApiError::Api { status: 404, .. }) => return QueuedDestroyVerdict::Destroyed,
             Ok(app) => {
                 if let Some(operation) = app.operation
+                    && operation.kind.as_deref() == Some(APP_DELETE_KIND)
                     && operation.state.as_deref() == Some(SETTLED_FAILED)
                 {
                     return QueuedDestroyVerdict::SettledFailed(operation);
