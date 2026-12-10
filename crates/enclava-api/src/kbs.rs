@@ -64,10 +64,14 @@ pub struct KbsPolicyConfig {
     /// fence cannot prove rolls the Trustee pod. Holding the body for
     /// this long before the ConfigMap write lets a burst settle into one
     /// publication — staging measured three publications (three rolls)
-    /// for a single deploy when the window was missing. `Duration::ZERO`
-    /// disables the window. The reconciliation runs under the global
-    /// `kbs_policy` lease, so this window extends that lease's hold by
-    /// at most a few windows per convergence.
+    /// for a single deploy when the window was missing. The window is
+    /// opt-in: `Duration::ZERO` (the default) keeps today's inline
+    /// publication latency; environments that prefer fewer Trustee rolls
+    /// while the Trustee image lacks reload instrumentation set
+    /// `KBS_POLICY_PUBLISH_QUIESCENCE_SECS` (staging uses 60). The
+    /// reconciliation runs under the global `kbs_policy` lease, so this
+    /// window extends that lease's hold by at most
+    /// `POLICY_PUBLISH_QUIESCENCE_MAX_WINDOWS` windows per convergence.
     pub publish_quiescence: Duration,
 }
 
@@ -2681,7 +2685,7 @@ async fn publication_body_pending(
 /// the body this iteration is about to publish for the whole window.
 /// Returns `true` when the body changed mid-window — the caller must
 /// re-converge from fresh state (the newest body supersedes the one held).
-/// A zero window (tests) returns immediately without a DB read.
+/// A zero window returns immediately without a DB read.
 async fn wait_for_policy_body_quiescence(
     db: &PgPool,
     config: &KbsPolicyConfig,
@@ -2736,6 +2740,12 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
     clear_stray_policy_debts(db).await?;
     let cm_api: Api<ConfigMap> = Api::namespaced(client.clone(), &config.namespace);
     let mut publication_recovered = false;
+    // The burst-coalescing window budget sits above the CAS loop: sustained
+    // churn — a body that changes inside every window — restarts CAS
+    // iterations but cannot reopen the window per iteration, so the
+    // `kbs_policy` lease hold stays bounded by
+    // POLICY_PUBLISH_QUIESCENCE_MAX_WINDOWS windows in total.
+    let mut windows_opened = 0usize;
     'publication_cas: for _ in 0..KUBERNETES_CAS_ATTEMPTS {
         let state = load_signed_policy_reconciliation(db).await?;
         if state.desired_generation == 0 {
@@ -2893,8 +2903,7 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
             // minute) lands as ONE publication instead of two or three
             // Trustee rolls. A body that changes inside the window
             // restarts this CAS iteration on the newest candidates,
-            // bounded by POLICY_PUBLISH_QUIESCENCE_MAX_WINDOWS.
-            let mut windows_opened = 0usize;
+            // drawing from the shared window budget above.
             let mut changed_mid_window = false;
             while !changed_mid_window
                 && !reset_bootstrap
@@ -4189,7 +4198,7 @@ fn optional_string_array(value: Option<&str>) -> String {
         .unwrap_or_else(|| "[]".to_string())
 }
 
-pub fn config_from_env() -> Option<KbsPolicyConfig> {
+pub fn config_from_env() -> anyhow::Result<Option<KbsPolicyConfig>> {
     let required = std::env::var("KBS_POLICY_MANAGEMENT_REQUIRED")
         .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
         .unwrap_or(false);
@@ -4199,10 +4208,16 @@ pub fn config_from_env() -> Option<KbsPolicyConfig> {
             .unwrap_or(false);
 
     if !enabled {
-        return None;
+        return Ok(None);
     }
 
-    Some(KbsPolicyConfig {
+    let quiescence_secs = match std::env::var("KBS_POLICY_PUBLISH_QUIESCENCE_SECS") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => anyhow::bail!("KBS_POLICY_PUBLISH_QUIESCENCE_SECS must be valid UTF-8"),
+    };
+
+    Ok(Some(KbsPolicyConfig {
         namespace: std::env::var("KBS_POLICY_NAMESPACE")
             .unwrap_or_else(|_| "trustee-operator-system".to_string()),
         configmap_name: std::env::var("KBS_POLICY_CONFIGMAP")
@@ -4222,12 +4237,24 @@ pub fn config_from_env() -> Option<KbsPolicyConfig> {
             .filter(|value| *value > 0)
             .unwrap_or(DEFAULT_SIGNED_POLICY_MAX_BYTES),
         policy_probe: policy_reload_probe_from_env(),
-        publish_quiescence: std::env::var("KBS_POLICY_PUBLISH_QUIESCENCE_SECS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .map(Duration::from_secs)
-            .unwrap_or(POLICY_PUBLISH_QUIESCENCE_WINDOW),
-    })
+        publish_quiescence: parse_publish_quiescence_secs(quiescence_secs.as_deref())?,
+    }))
+}
+
+/// `KBS_POLICY_PUBLISH_QUIESCENCE_SECS`: unset or `0` disables the
+/// stability window (today's inline publication latency); a positive
+/// integer arms it. Invalid values fail startup like the other duration
+/// envs (e.g. `ACME_DNS_LOOKUP_TIMEOUT_SECONDS`).
+fn parse_publish_quiescence_secs(value: Option<&str>) -> anyhow::Result<Duration> {
+    let Some(value) = value else {
+        return Ok(Duration::ZERO);
+    };
+    let secs = value.parse::<u64>().map_err(|_| {
+        anyhow::anyhow!(
+            "KBS_POLICY_PUBLISH_QUIESCENCE_SECS must be a non-negative integer number of seconds"
+        )
+    })?;
+    Ok(Duration::from_secs(secs))
 }
 
 /// The Trustee policy body route suffix that identifies the KBS listener
@@ -4246,14 +4273,12 @@ const POLICY_RELOAD_FENCE_TIMEOUT: Duration = Duration::from_secs(10 * 30);
 /// `wait_for_deployment_policy_generation`.
 const POLICY_RELOAD_FENCE_POLL: Duration = Duration::from_secs(2);
 
-/// Burst coalescing window (staging 2026-12-09: generations 13745, 13747
-/// and 13748 were published within 33 s around one delete — two rolls for
-/// body changes that cancelled each other). A changed body is held for
-/// this long before the ConfigMap write; the window restarts (bounded) if
-/// the recomputed body changes inside it.
-const POLICY_PUBLISH_QUIESCENCE_WINDOW: Duration = Duration::from_secs(60);
 /// Maximum stability windows per convergence pass, bounding the added
-/// latency (and the `kbs_policy` lease hold) to about four windows.
+/// latency (and the `kbs_policy` lease hold) to at most four windows,
+/// shared across the CAS attempts of one convergence. Staging armed the
+/// window at 60 s (`KBS_POLICY_PUBLISH_QUIESCENCE_SECS=60`): generations
+/// 13745, 13747 and 13748 were published within 33 s around one delete —
+/// two rolls for body changes that cancelled each other.
 const POLICY_PUBLISH_QUIESCENCE_MAX_WINDOWS: usize = 4;
 
 /// Process-local count of publications that fell back to the Trustee
@@ -5977,6 +6002,34 @@ resource_bindings := {
         assert!(!template_matches_body_hash(None, &hash));
     }
 
+    #[test]
+    fn quiescence_window_is_opt_in_and_defaults_to_zero() {
+        // Unset (and explicit 0) keep today's inline publication latency;
+        // only environments that arm the window pay it.
+        assert_eq!(
+            parse_publish_quiescence_secs(None).expect("unset"),
+            Duration::ZERO
+        );
+        assert_eq!(
+            parse_publish_quiescence_secs(Some("0")).expect("zero"),
+            Duration::ZERO
+        );
+        assert_eq!(
+            parse_publish_quiescence_secs(Some("60")).expect("staging value"),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn quiescence_window_rejects_invalid_values() {
+        for invalid in ["", "60s", "1.5", "-1", "abc"] {
+            assert!(
+                parse_publish_quiescence_secs(Some(invalid)).is_err(),
+                "{invalid} must fail startup"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn publication_burst_inside_the_quiescence_window_lands_as_one_publication() {
         // One tenant op's artifact flips in and out of the eligible set
@@ -6120,6 +6173,147 @@ resource_bindings := {
             hashes.len(),
             2,
             "the published body must carry the final two-app set: {hashes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sustained_mid_window_churn_is_bounded_by_the_shared_window_budget() {
+        // windows_opened sits above the CAS loop: a body that changes
+        // inside every window restarts CAS iterations but cannot reopen
+        // the window per iteration. Under continuous churn the convergence
+        // must finish within the four-window budget (~4 x 1.2 s here);
+        // per-iteration windows would multiply it by the 8 CAS attempts.
+        let (_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("kbs_quiescence_budget").await;
+        let (org_id, app_id) = insert_test_app(&pool, "creating").await;
+        let signer = "bb".repeat(32);
+        insert_test_keyring_version(&pool, org_id, 1, &[&signer]).await;
+        let deployment_id = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, deployment_id, "healthy", Utc::now()).await;
+        set_test_setup_state(&pool, deployment_id, "accepted").await;
+        let stored = insert_test_artifact(&pool, app_id, deployment_id, "9c").await;
+        insert_test_job(
+            &pool,
+            org_id,
+            app_id,
+            deployment_id,
+            deployment_id,
+            Some((deployment_id, &stored)),
+        )
+        .await;
+        let mut config = fake_kbs_config();
+        // 600 ms window, 150 ms poll; the app's eligibility flips every
+        // 150 ms, so every poll of every window sees a changed body and
+        // every window restarts the CAS iteration.
+        config.publish_quiescence = Duration::from_millis(600);
+        let fake = FakeKubeState::new();
+        sqlx::query(
+            "UPDATE kbs_signed_policy_reconciliation
+                SET desired_generation = 0, configmap_generation = 0,
+                    applied_generation = 0, configmap_policy_sha256 = NULL,
+                    applied_policy_sha256 = NULL, configmap_resource_version = NULL
+              WHERE singleton",
+        )
+        .execute(&pool)
+        .await
+        .expect("reset reconciliation singleton");
+        let mut tx = pool.begin().await.expect("begin bootstrap transaction");
+        enqueue_signed_policy_reconciliation(&mut tx)
+            .await
+            .expect("enqueue bootstrap reconciliation");
+        tx.commit().await.expect("commit bootstrap");
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("bootstrap publication");
+
+        // Enqueue the owed generation the churn runs against (a flip alone
+        // does not advance the durable desired generation), and make the
+        // first flip precede the convergence so the recomputed body starts
+        // out different from the ConfigMap (a pending publication).
+        sqlx::query("UPDATE deployments SET status = 'failed' WHERE id = $1")
+            .bind(deployment_id)
+            .execute(&pool)
+            .await
+            .expect("pre-flip eligibility");
+        {
+            let mut tx = pool.begin().await.expect("begin churn transaction");
+            enqueue_signed_policy_reconciliation(&mut tx)
+                .await
+                .expect("enqueue churn reconciliation");
+            tx.commit().await.expect("commit churn");
+        }
+
+        // Flip the app's eligibility forever (until aborted): the
+        // recomputed body changes inside every window, exercising the
+        // mid-window restart for longer than the budget could ever cover.
+        let churn_pool = pool.clone();
+        let churn = tokio::spawn(async move {
+            // The app is 'failed' right now; the first toggle restores
+            // eligibility, then eligibility flips every 150 ms — faster
+            // than the poll cadence, so every window sees a change.
+            let mut eligible = false;
+            loop {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                eligible = !eligible;
+                sqlx::query("UPDATE deployments SET status = $1::deploy_status_enum WHERE id = $2")
+                    .bind(if eligible { "healthy" } else { "failed" })
+                    .bind(deployment_id)
+                    .execute(&churn_pool)
+                    .await
+                    .expect("flip eligibility");
+            }
+        });
+        let started = Instant::now();
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("bounded churn converge");
+        let elapsed = started.elapsed();
+        churn.abort();
+        let _ = churn.await;
+        // Hang guard only: the convergence must terminate under sustained
+        // churn because the window budget (windows_opened, hoisted above
+        // the CAS loop) is shared across iterations. Per-iteration windows
+        // would multiply the four-window budget by the eight CAS attempts.
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "the convergence must terminate within the shared window budget, took {elapsed:?}"
+        );
+
+        // Nothing is lost: with churn stopped, the next convergence
+        // publishes the eligible body.
+        sqlx::query("UPDATE deployments SET status = 'healthy' WHERE id = $1")
+            .bind(deployment_id)
+            .execute(&pool)
+            .await
+            .expect("restore eligibility");
+        {
+            let mut tx = pool.begin().await.expect("begin final transaction");
+            enqueue_signed_policy_reconciliation(&mut tx)
+                .await
+                .expect("enqueue final reconciliation");
+            tx.commit().await.expect("commit final");
+        }
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("post-churn converge");
+        let (desired, applied) = reconciliation_state(&pool).await;
+        assert_eq!(desired, applied, "post-churn convergence settles");
+        let body = fake.configmap_policy().await.expect("published body");
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let hashes: Vec<&str> = parsed["artifacts"]
+            .as_array()
+            .expect("artifact set")
+            .iter()
+            .map(|a| {
+                a["metadata"]["descriptor_core_hash"]
+                    .as_str()
+                    .expect("hash")
+            })
+            .collect();
+        assert_eq!(
+            hashes,
+            vec![stored.metadata.descriptor_core_hash.as_str()],
+            "the final body must carry the eligible artifact: {hashes:?}"
         );
     }
 

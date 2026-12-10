@@ -966,7 +966,7 @@ async fn main() {
     .expect("failed to load attestation config");
     let dns = load_dns_config().expect("failed to load DNS config");
     let acme = load_acme_config(attestation.as_ref()).expect("failed to load ACME config");
-    let kbs_policy = enclava_api::kbs::config_from_env();
+    let kbs_policy = enclava_api::kbs::config_from_env().expect("failed to load KBS policy config");
     let trustee_required = attestation
         .as_ref()
         .map(|cfg| cfg.trustee_policy_read_available)
