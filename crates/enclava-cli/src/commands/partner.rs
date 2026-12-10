@@ -1222,6 +1222,11 @@ mod tests {
         (200, dev_json_attestation_body(path))
     }
 
+    // Unix-only premise: the claim prepares the one-time recovery-mnemonic
+    // sink, and production fails closed on platforms without proven
+    // secret-rename durability (keys.rs prepare_app_mnemonic_sink) before
+    // any attestation refusal is reachable.
+    #[cfg(unix)]
     #[tokio::test]
     async fn claim_and_unlock_refuse_a_tee_that_is_not_attested_to_a_signed_launch() {
         let keys = KeysDir::new();
@@ -1290,6 +1295,11 @@ mod tests {
         assert!(requests.lock().unwrap().is_empty());
     }
 
+    // Unix-only premise: the claim prepares the one-time recovery-mnemonic
+    // sink, and production fails closed on platforms without proven
+    // secret-rename durability (keys.rs prepare_app_mnemonic_sink) before
+    // any attestation refusal is reachable.
+    #[cfg(unix)]
     #[tokio::test]
     async fn claim_and_unlock_succeed_on_a_tee_attested_to_the_signed_launch() {
         let keys = KeysDir::new();
