@@ -388,3 +388,50 @@ async fn rollback_threads_the_operation_id_onto_the_warn() {
         "the refusal is the database_error 5xx: {text}"
     );
 }
+
+#[test]
+fn acceptance_refuses_artifacts_whose_rego_text_is_not_rego() {
+    let healthy = crate::signing_service::SignedPolicyArtifact {
+        metadata: crate::signing_service::PolicyMetadata {
+            app_id: "22222222-2222-2222-2222-222222222222".to_string(),
+            deploy_id: "33333333-3333-3333-3333-333333333333".to_string(),
+            descriptor_core_hash: "aa".repeat(32),
+            descriptor_signing_pubkey: "bb".repeat(32),
+            platform_release_version: "platform-2026.04".to_string(),
+            policy_template_id: "trustee-resource-policy-v1".to_string(),
+            policy_template_sha256: "cc".repeat(32),
+            agent_policy_sha256: "11".repeat(32),
+            genpolicy_version_pin: "kata-containers/genpolicy@3.28.0+test".to_string(),
+            signed_at: "2026-04-01T12:30:00+00:00".to_string(),
+            key_id: "policy-test-key-v1".to_string(),
+        },
+        rego_text: "package policy\n\ndefault allow := false\n".to_string(),
+        rego_sha256: "dd".repeat(32),
+        agent_policy_text: "package agent_policy\n\ndefault CreateContainerRequest := true\n"
+            .to_string(),
+        agent_policy_sha256: "11".repeat(32),
+        signature: "ee".repeat(64),
+        verify_pubkey_b64: "ZmFrZS1wdWJrZXk=".to_string(),
+        org_keyring: None,
+    };
+    assert!(matches!(
+        super::validate_artifact_rego_is_publishable(&healthy, None),
+        Ok(())
+    ));
+
+    // The corruption class: rego_text holding a signed artifact/set JSON.
+    let mut corrupt = healthy.clone();
+    corrupt.rego_text = serde_json::to_string(&corrupt).unwrap();
+    let (status, body) = super::validate_artifact_rego_is_publishable(&corrupt, None)
+        .expect_err("an envelope-valued rego_text must refuse acceptance");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body.0["error"], "signed_artifact_mismatch");
+    assert!(
+        body.0["detail"]
+            .as_str()
+            .unwrap()
+            .contains("rego_text is not Rego"),
+        "{}",
+        body.0["detail"]
+    );
+}

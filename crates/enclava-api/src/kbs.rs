@@ -142,6 +142,8 @@ pub enum KbsPolicyError {
     RolloutTimedOut,
     #[error("legacy publication obligation sentinel row is missing; migration invariant broken")]
     MissingPublicationSentinel,
+    #[error("quarantined artifact's metadata does not identify its deployment: {0}")]
+    QuarantineTargetInvalid(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2698,7 +2700,11 @@ async fn wait_for_policy_body_quiescence(
     let deadline = Instant::now() + config.publish_quiescence;
     loop {
         tokio::time::sleep(poll).await;
-        let candidates = load_signed_policy_candidates(db, config.signed_policy_retention).await?;
+        let candidates = quarantine_unpublishable_candidates(
+            db,
+            load_signed_policy_candidates(db, config.signed_policy_retention).await?,
+        )
+        .await?;
         let artifacts = select_signed_policy_artifacts_for_policy_body(
             candidates,
             config.signed_policy_max_bytes,
@@ -2834,7 +2840,11 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
                 }
             }
         }
-        let candidates = load_signed_policy_candidates(db, config.signed_policy_retention).await?;
+        let candidates = quarantine_unpublishable_candidates(
+            db,
+            load_signed_policy_candidates(db, config.signed_policy_retention).await?,
+        )
+        .await?;
         // Every signed authority is withheld behind an unreleased
         // customer-config hold: publishing the empty body would flip a
         // legacy Rego install into fail-closed signed mode and revoke the
@@ -3435,6 +3445,15 @@ async fn converge_trustee_policy_generation(
                     );
                 }
             }
+            // The fence waited up to its full window on the copy read at the
+            // top of this iteration. Re-read and re-decide before the
+            // template replace below, so the full-object write cannot clobber
+            // a concurrent template writer with that stale copy (observed
+            // live: it reverted an external policy-body mirror patch
+            // mid-fence). The fresh copy's resourceVersion still
+            // conflict-serializes the replace; a further iteration re-arms
+            // nothing (the fence is attempted once per converge call).
+            continue;
         }
 
         let template = &mut deployment
@@ -3683,6 +3702,91 @@ fn is_signed_policy_artifact_body(policy: &str) -> bool {
         .get("artifacts")
         .is_some_and(serde_json::Value::is_array);
     is_single || is_set
+}
+
+/// Structural gate on an artifact's Rego before it may enter a published
+/// body: published `rego_text` must BE Rego — never an embedded artifact/set
+/// JSON (the corruption class that poisons the shared policy body for every
+/// tenant) — and must carry a `package` declaration so the KBS engine can
+/// evaluate it. Full syntax checking stays the KBS's own reload gate.
+pub(crate) fn artifact_rego_is_publishable(rego_text: &str) -> bool {
+    if is_signed_policy_artifact_body(rego_text) {
+        return false;
+    }
+    rego_text.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("package ") || line.starts_with("package\t")
+    })
+}
+
+/// Quarantine candidates whose Rego fails [`artifact_rego_is_publishable`]
+/// before body composition: a corrupt artifact must fail that ONE app's
+/// authority, never poison the shared policy for every tenant. Quarantine
+/// records a signer-withdrawal row (the selector then refuses the hash on
+/// every path) plus the owning deploy's `error_message`, and drops the
+/// artifact from this pass's body.
+async fn quarantine_unpublishable_candidates(
+    db: &PgPool,
+    candidates: Vec<SignedPolicyArtifactCandidate>,
+) -> Result<Vec<SignedPolicyArtifactCandidate>, KbsPolicyError> {
+    let mut publishable = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if artifact_rego_is_publishable(&candidate.artifact.rego_text) {
+            publishable.push(candidate);
+            continue;
+        }
+        let artifact = &candidate.artifact;
+        let reason = format!(
+            "signed policy artifact rejected: rego_text is not Rego ({} bytes); \
+             artifact quarantined and excluded from the published policy body",
+            artifact.rego_text.len(),
+        );
+        let app_id: Uuid = artifact
+            .metadata
+            .app_id
+            .parse()
+            .map_err(|_| KbsPolicyError::QuarantineTargetInvalid(artifact.metadata.app_id.clone()))?;
+        let deploy_id: Uuid = artifact
+            .metadata
+            .deploy_id
+            .parse()
+            .map_err(|_| {
+                KbsPolicyError::QuarantineTargetInvalid(artifact.metadata.deploy_id.clone())
+            })?;
+        let descriptor_core_hash = hex::decode(&artifact.metadata.descriptor_core_hash)
+            .map_err(|_| {
+                KbsPolicyError::QuarantineTargetInvalid(
+                    artifact.metadata.descriptor_core_hash.clone(),
+                )
+            })?;
+        let mut tx = db.begin().await?;
+        sqlx::query(
+            "INSERT INTO withdrawn_signer_artifacts (descriptor_core_hash, app_id)
+             VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(descriptor_core_hash)
+        .bind(app_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE deployments SET error_message = $2
+              WHERE id = $1 AND (error_message IS NULL OR error_message <> $2)",
+        )
+        .bind(deploy_id)
+        .bind(&reason)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        tracing::warn!(
+            app_id = %artifact.metadata.app_id,
+            deploy_id = %artifact.metadata.deploy_id,
+            descriptor_core_hash = %artifact.metadata.descriptor_core_hash,
+            bytes = artifact.rego_text.len(),
+            "quarantined unpublishable signed policy artifact; excluded from the published body"
+        );
+    }
+    Ok(publishable)
 }
 
 // Legacy tokens must not populate the signed generation/hash annotations.
@@ -5119,6 +5223,130 @@ resource_bindings := {
         );
         assert!(compact.get("agent_policy_text").is_none());
         assert!(!body.contains("BEGIN CAP MANAGED"));
+    }
+
+    #[test]
+    fn artifact_rego_gate_rejects_envelopes_and_packageless_text() {
+        let artifact = test_signed_policy_artifact("aa", 16);
+        let set_body = signed_policy_artifact_policy_body(std::slice::from_ref(&artifact)).unwrap();
+        let artifact_body = serde_json::to_string(&artifact).unwrap();
+
+        assert!(!artifact_rego_is_publishable(&set_body));
+        assert!(!artifact_rego_is_publishable(&artifact_body));
+        assert!(!artifact_rego_is_publishable(""));
+        assert!(!artifact_rego_is_publishable("# only a comment, no package\n"));
+        assert!(artifact_rego_is_publishable(&artifact.rego_text));
+        assert!(artifact_rego_is_publishable(
+            "# leading comment\n\npackage other\n\ndefault deny := true\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn quarantine_withdraws_unpublishable_artifact_and_marks_its_deploy() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap_quarantine_rego").await;
+        let (_org_id, app_id) = insert_test_app(&pool, "running").await;
+        let deploy_id = Uuid::new_v4();
+        let created_at = Utc::now();
+        sqlx::query(
+            "INSERT INTO deployments (id, org_id, app_id, status, spec_snapshot, created_at)
+             VALUES ($1, (SELECT org_id FROM apps WHERE id = $2), $2, 'healthy'::deploy_status_enum, '{}'::jsonb, $3)",
+        )
+        .bind(deploy_id)
+        .bind(app_id)
+        .bind(created_at)
+        .execute(&pool)
+        .await
+        .expect("insert quarantine test deployment");
+
+        // The corruption class: rego_text holding the published body itself.
+        let mut healthy = test_signed_policy_artifact("aa", 16);
+        healthy.metadata.app_id = app_id.to_string();
+        healthy.metadata.deploy_id = deploy_id.to_string();
+        let corrupt_deploy_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO deployments (id, org_id, app_id, status, spec_snapshot, created_at)
+             VALUES ($1, (SELECT org_id FROM apps WHERE id = $2), $2, 'healthy'::deploy_status_enum, '{}'::jsonb, $3)",
+        )
+        .bind(corrupt_deploy_id)
+        .bind(app_id)
+        .bind(created_at)
+        .execute(&pool)
+        .await
+        .expect("insert corrupt artifact test deployment");
+        let mut corrupt = test_signed_policy_artifact("bb", 16);
+        corrupt.metadata.app_id = app_id.to_string();
+        corrupt.metadata.deploy_id = corrupt_deploy_id.to_string();
+        let corrupt_body = signed_policy_artifact_policy_body(std::slice::from_ref(&healthy))
+            .expect("compose corrupt rego_text");
+        corrupt.rego_text = corrupt_body;
+        for artifact in [&healthy, &corrupt] {
+            sqlx::query(
+                "INSERT INTO workload_artifacts (
+                     descriptor_core_hash, app_id, deploy_id, descriptor_payload,
+                     descriptor_signature, descriptor_signing_key_id,
+                     org_keyring_payload, org_keyring_signature, signed_policy_artifact
+                 ) VALUES ($1, $2, $3, '{}'::jsonb, $4, 'test-key', '{}'::jsonb, $5, $6)",
+            )
+            .bind(hex::decode(&artifact.metadata.descriptor_core_hash).unwrap())
+            .bind(
+                artifact
+                    .metadata
+                    .app_id
+                    .parse::<Uuid>()
+                    .expect("fixture app id"),
+            )
+            .bind(
+                artifact
+                    .metadata
+                    .deploy_id
+                    .parse::<Uuid>()
+                    .expect("fixture deploy id"),
+            )
+            .bind(vec![1u8; 64])
+            .bind(vec![2u8; 64])
+            .bind(serde_json::to_value(artifact).unwrap())
+            .execute(&pool)
+            .await
+            .expect("insert quarantine test artifact");
+        }
+
+        let candidates = vec![
+            signed_policy_candidate(healthy.clone(), true),
+            signed_policy_candidate(corrupt.clone(), true),
+        ];
+        let publishable = quarantine_unpublishable_candidates(&pool, candidates)
+            .await
+            .expect("quarantine candidates");
+        assert_eq!(publishable.len(), 1);
+        assert_eq!(
+            publishable[0].artifact.metadata.descriptor_core_hash,
+            healthy.metadata.descriptor_core_hash
+        );
+
+        // The corrupt hash is refused on every later selection path.
+        let hash = hex::decode(&corrupt.metadata.descriptor_core_hash).unwrap();
+        let withdrawn: (i64,) =
+            sqlx::query_as("SELECT count(*) FROM withdrawn_signer_artifacts WHERE descriptor_core_hash = $1")
+                .bind(&hash)
+                .fetch_one(&pool)
+                .await
+                .expect("query withdrawal row");
+        assert_eq!(withdrawn.0, 1);
+
+        // The owning deploy carries the clear error.
+        let (error_message,): (String,) =
+            sqlx::query_as("SELECT error_message FROM deployments WHERE id = $1")
+                .bind(corrupt_deploy_id)
+                .fetch_one(&pool)
+                .await
+                .expect("query deploy error message");
+        assert!(
+            error_message.contains("rego_text is not Rego"),
+            "{error_message}"
+        );
+
+        crate::test_support::drop_isolated_database("cap_quarantine_rego", pool).await;
     }
 
     #[test]
