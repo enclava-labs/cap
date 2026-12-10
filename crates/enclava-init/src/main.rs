@@ -1851,7 +1851,14 @@ fn open_one_volume(
 ) -> Result<VolumeOpenOutcome> {
     let started = Instant::now();
     let mut profile = enclava_init::volume_profile::VolumeProfile::default();
-    let opened = open_one_volume_with_profile(vol, owner, passphrase_info, header_mac_info, policy, &mut profile)?;
+    let opened = open_one_volume_with_profile(
+        vol,
+        owner,
+        passphrase_info,
+        header_mac_info,
+        policy,
+        &mut profile,
+    )?;
     tracing::info!(
         device = %vol.device,
         mapper = %opened.mapper_path.display(),

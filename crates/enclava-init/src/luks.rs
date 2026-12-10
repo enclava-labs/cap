@@ -65,7 +65,9 @@ static DETACHED_HEADER_COUNTER: AtomicU64 = AtomicU64::new(0);
 static LIBCRYPTSETUP_GUARD: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 fn libcryptsetup_guard() -> MutexGuard<'static, ()> {
-    LIBCRYPTSETUP_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    LIBCRYPTSETUP_GUARD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Total LUKS2 volume-key bytes: 64 cipher key (AES-256-XTS) + 32 integrity
