@@ -4899,6 +4899,7 @@ async fn app_delete_retry_finishes_after_namespace_removal() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     for _ in 0..2 {
         let (status, _) = delete_paas_app(
@@ -5114,6 +5115,7 @@ async fn app_delete_retry_finishes_after_teardown_completion_marker() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     // The TEE is unreachable for both attempts; only the durable marker
     // can let the retry through.
@@ -5448,6 +5450,7 @@ async fn abandoned_destroy_records_waiver_and_blocks_recreate() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     state.tee_http_client = reqwest::Client::builder()
         .no_proxy()
@@ -7766,6 +7769,7 @@ async fn rotate_signer_committed_pending_defers_and_same_key_retry_is_publicatio
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     let provider = std::sync::Arc::new(tokio::sync::Mutex::new(
         crate::test_support::KbsPolicyProvider::new(false),
@@ -7989,6 +7993,7 @@ async fn rotate_signer_publication_retry_publishes_after_kbs_recovery() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     let previous_subject =
         "https://github.com/enclava/test/.github/workflows/build.yml@refs/heads/main";
@@ -8202,6 +8207,7 @@ async fn rotate_signer_retry_after_superseding_rotation_is_terminal_conflict() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     let previous_subject =
         "https://github.com/enclava/test/.github/workflows/build.yml@refs/heads/main";
@@ -8412,6 +8418,7 @@ async fn rotate_signer_retry_after_app_removal_is_terminal_conflict() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     let previous_subject =
         "https://github.com/enclava/test/.github/workflows/build.yml@refs/heads/main";
@@ -8635,6 +8642,7 @@ async fn signer_rotation_publication_state(
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     let provider = std::sync::Arc::new(tokio::sync::Mutex::new(
         crate::test_support::KbsPolicyProvider::new(false),
