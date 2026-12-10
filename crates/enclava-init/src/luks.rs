@@ -30,6 +30,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use libcryptsetup_rs::{
@@ -56,6 +57,16 @@ const LUKS2_SECTOR_SIZE: u32 = 4096;
 const MIN_VOLUME_BYTES: u64 = 32 * 1024 * 1024;
 static KEY_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 static DETACHED_HEADER_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// libcryptsetup keeps process-global device state, so its fallback paths
+/// must not run concurrently. The volume pipelines in main run in parallel
+/// threads; this lock only bites when the cryptsetup CLI is unavailable and
+/// two threads fall back to the library at once.
+static LIBCRYPTSETUP_GUARD: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+fn libcryptsetup_guard() -> MutexGuard<'static, ()> {
+    LIBCRYPTSETUP_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Total LUKS2 volume-key bytes: 64 cipher key (AES-256-XTS) + 32 integrity
 /// key (hmac-sha256). The library takes the total; 64 silently downgrades to
@@ -836,6 +847,9 @@ fn format_with_libcryptsetup(
     key: &DerivedSeed,
     profile: &mut VolumeProfile,
 ) -> Result<()> {
+    // libcryptsetup is process-global: serialize the fallback while the
+    // sibling volume pipeline may be formatting concurrently.
+    let _guard = libcryptsetup_guard();
     let mut dev = CryptInit::init(device)
         .map_err(|e| InitError::Luks(format!("init {}: {e}", device.display())))?;
     let params = luks2_format_params();
@@ -1073,6 +1087,7 @@ fn activate_detached_with_libcryptsetup(
     mapping_name: &str,
     key: &DerivedSeed,
 ) -> Result<()> {
+    let _guard = libcryptsetup_guard();
     let mut dev =
         CryptInit::init_with_data_device(libcryptsetup_rs::Either::Right((detached_path, device)))
             .map_err(|e| {

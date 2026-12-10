@@ -1764,33 +1764,76 @@ fn open_luks_volumes(
     // cap#242: reject cryptsetup releases below the null-cipher keyslot
     // hardening floor before touching any volume.
     luks2_seal::ensure_cryptsetup_floor()?;
-    let state_phase = stats.elapsed_ms();
-    let state_result = open_one_volume(
-        &cfg.state,
-        owner,
-        // The passphrase stays derived from the signed per-volume
-        // `hkdf_info` exactly as before this change: volumes provisioned
-        // with a custom signed value must keep unlocking (cap#242 review).
-        &cfg.state.hkdf_info,
-        seeds::STATE_HEADER_MAC_INFO,
-        luks_policy,
-        &mut stats.state_profile,
+    // Fresh-format work (blank scan + luksFormat + integrity-tag wipe) is
+    // O(volume size) and dominates first boot: minutes for GiB-scale volumes
+    // on the VM's narrow CPU budget. The state and tls volumes are
+    // independent block devices, so run their pipelines concurrently; the
+    // libcryptsetup fallback stays serialized inside luks.rs.
+    let (state_result, tls_result) = std::thread::scope(|scope| {
+        let tls_handle = scope.spawn(|| {
+            open_one_volume(
+                &cfg.tls_state,
+                owner,
+                &cfg.tls_state.hkdf_info,
+                seeds::TLS_STATE_HEADER_MAC_INFO,
+                luks_policy,
+            )
+        });
+        let state_handle = scope.spawn(|| {
+            open_one_volume(
+                &cfg.state,
+                owner,
+                // The passphrase stays derived from the signed per-volume
+                // `hkdf_info` exactly as before this change: volumes provisioned
+                // with a custom signed value must keep unlocking (cap#242 review).
+                &cfg.state.hkdf_info,
+                seeds::STATE_HEADER_MAC_INFO,
+                luks_policy,
+            )
+        });
+        (state_handle.join(), tls_handle.join())
+    });
+    let state = join_volume_open(state_result)
+        .with_context(|| format!("opening state volume {}", cfg.state.device))?;
+    let tls = join_volume_open(tls_result)
+        .with_context(|| format!("opening tls-state volume {}", cfg.tls_state.device))?;
+    stats.state_profile = state.profile;
+    stats.tls_profile = tls.profile;
+    // Phase starts are back-computed so the recorded durations stay the
+    // per-volume wall times even though the two pipelines overlapped.
+    stats.record_state_volume(
+        stats.elapsed_ms().saturating_sub(state.elapsed_ms),
+        stats.state_profile.format_completed(),
     );
-    stats.record_state_volume(state_phase, stats.state_profile.format_completed());
-    state_result.with_context(|| format!("opening state volume {}", cfg.state.device))?;
-    let tls_phase = stats.elapsed_ms();
-    let tls_result = open_one_volume(
-        &cfg.tls_state,
-        owner,
-        &cfg.tls_state.hkdf_info,
-        seeds::TLS_STATE_HEADER_MAC_INFO,
-        luks_policy,
-        &mut stats.tls_profile,
+    stats.record_tls_volume(
+        stats.elapsed_ms().saturating_sub(tls.elapsed_ms),
+        stats.tls_profile.format_completed(),
     );
-    stats.record_tls_volume(tls_phase, stats.tls_profile.format_completed());
-    tls_result.with_context(|| format!("opening tls-state volume {}", cfg.tls_state.device))?;
     stats.record_post_luks_memory();
     Ok(())
+}
+
+/// Outcome of one volume's full open pipeline, owned by the thread that ran
+/// it so both pipelines can proceed concurrently.
+#[derive(Debug)]
+struct VolumeOpenOutcome {
+    profile: enclava_init::volume_profile::VolumeProfile,
+    elapsed_ms: u64,
+}
+
+/// Rejoin a scoped-thread result: a worker panic becomes a boot error
+/// carrying the same context the serial path produced.
+fn join_volume_open(
+    joined: std::thread::Result<Result<VolumeOpenOutcome>>,
+) -> Result<VolumeOpenOutcome> {
+    joined.map_err(|panic| {
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "volume open worker panicked".to_string());
+        anyhow::anyhow!(message)
+    })?
 }
 
 fn open_one_volume(
@@ -1803,6 +1846,28 @@ fn open_one_volume(
     passphrase_info: &str,
     // Header-MAC HKDF branch: pinned per volume kind, never configurable, so
     // the MAC key cannot be steered by config data.
+    header_mac_info: &[u8],
+    policy: &luks::LuksOpenPolicy,
+) -> Result<VolumeOpenOutcome> {
+    let started = Instant::now();
+    let mut profile = enclava_init::volume_profile::VolumeProfile::default();
+    let opened = open_one_volume_with_profile(vol, owner, passphrase_info, header_mac_info, policy, &mut profile)?;
+    tracing::info!(
+        device = %vol.device,
+        mapper = %opened.mapper_path.display(),
+        mount = %vol.mount_path,
+        "opened luks volume"
+    );
+    Ok(VolumeOpenOutcome {
+        profile,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+fn open_one_volume_with_profile(
+    vol: &VolumeConfig,
+    owner: &OwnerSeed,
+    passphrase_info: &str,
     header_mac_info: &[u8],
     policy: &luks::LuksOpenPolicy,
     profile: &mut enclava_init::volume_profile::VolumeProfile,
@@ -1827,12 +1892,6 @@ fn open_one_volume(
     profile.run(enclava_init::volume_profile::Stage::Mount, |_| {
         luks::mount(&opened.mapper_path, Path::new(&vol.mount_path))
     })?;
-    tracing::info!(
-        device = %vol.device,
-        mapper = %opened.mapper_path.display(),
-        mount = %vol.mount_path,
-        "opened luks volume"
-    );
     Ok(opened)
 }
 
