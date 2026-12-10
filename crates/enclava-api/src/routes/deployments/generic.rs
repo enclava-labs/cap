@@ -117,6 +117,13 @@ pub struct GenericDeploymentResponse {
     /// unrecognized, or ready, and it never influences status or readiness.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_init_stage: Option<&'static str>,
+    /// The init's failing step (cap#428), projected from the live TEE
+    /// observation. This response is the only CAP body the PaaS worker
+    /// stores, so the step rides here for the hosted snapshot; absent when
+    /// the observation carries no recognized step, never `null`, never a
+    /// fallback string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_step: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -181,6 +188,7 @@ impl GenericDeploymentResponse {
             customer_config_hold_remaining_ms: None,
             observation: LiveObservation::not_observed(),
             last_init_stage: None,
+            failed_step: None,
         }
     }
 
@@ -289,7 +297,7 @@ pub async fn generate_agent_policy(
                 && crate::routes::platform::pod_supplemental_groups_supported(),
         })
         .await
-        .map_err(signing_error_response)?;
+        .map_err(|e| signing_error_response(e, None))?;
 
     Ok(Json(AgentPolicyResponse {
         agent_policy_text: response.agent_policy_text,
@@ -317,7 +325,7 @@ pub async fn create_generic_deployment(
             "customer_config_roll_hold_seconds is only accepted on the internal PaaS deployment route",
         ));
     }
-    create_generic_deployment_inner(auth, state, body, false).await
+    create_generic_deployment_inner(auth, state, body, false, None).await
 }
 
 /// Shared body of the generic deployment entrypoint. The internal PaaS
@@ -328,6 +336,7 @@ pub(crate) async fn create_generic_deployment_inner(
     state: AppState,
     body: GenericDeploymentRequest,
     honor_customer_config_roll_hold: bool,
+    operation_id: Option<&str>,
 ) -> Result<(StatusCode, Json<GenericDeploymentResponse>), (StatusCode, Json<serde_json::Value>)> {
     scopes::require_app_write(&auth)?;
     crate::routes::apps::ensure_management_write_allowed(&state, &auth).await?;
@@ -452,6 +461,7 @@ pub(crate) async fn create_generic_deployment_inner(
         deploy_request,
         app_mutation,
         honor_customer_config_roll_hold,
+        operation_id,
     )
     .await?;
     let (deployment, app) = fetch_deployment_with_app(&state, org_id, deployed.deployment_id)
@@ -488,6 +498,7 @@ pub async fn get_generic_deployment(
     let mut response =
         GenericDeploymentResponse::from_deployment(deployment, &app).with_observation(observation);
     response.last_init_stage = observed.last_init_stage;
+    response.failed_step = observed.failed_step;
     if let Some(runtime_failure) = runtime_failure {
         response.status = "failed".to_string();
         response.app_status = "failed".to_string();

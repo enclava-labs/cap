@@ -677,6 +677,9 @@ pub(crate) struct SignedDeployBlobs {
     pub org_keyring_blob: String,
     pub signed_policy_artifact: String,
     pub log_encryption: Option<LogEncryptionConfig>,
+    /// The org this deploy was signed under (the `/users/me` org at signing
+    /// time). Recorded locally at deploy time as the app's org binding.
+    pub org_id: Uuid,
     /// Locally trusted deployment identity captured from the signed
     /// descriptor BEFORE the blobs are moved into the deploy request: the
     /// deploy id, the final launch (cc init data) hash, and the existing
@@ -1159,6 +1162,11 @@ pub(crate) fn sign_deploy(
         signed_policy_artifact: serde_json::to_string(&signed_policy_artifact)?,
         log_encryption,
         deployment,
+        // The org this deploy was signed under, for the deploy-binding
+        // record (`commands::deploy_binding`): the org the platform
+        // reported at deploy time, against which a later unlock's
+        // `/users/me` answer is checked (cap#465 gap 1).
+        org_id,
     })
 }
 

@@ -234,9 +234,38 @@ pub struct DeployResourcesSpec {
 
 #[derive(Debug, Deserialize)]
 pub struct DeployResponse {
-    pub deployment_id: String,
+    /// The CAP deployment the platform observed for this deploy. Absent in
+    /// the HTTP 202 accepted body the hosted platform answers while the
+    /// deploy operation is still settling: that body carries `operation_id`
+    /// instead, and the identical request replays the settled outcome once
+    /// it lands (see `ApiClient::deploy`).
+    pub deployment_id: Option<String>,
     pub status: String,
+    /// Empty in the accepted body, which reports `app_name` instead.
+    #[serde(default)]
     pub app_domain: String,
+}
+
+/// The hosted platform's 202 `accepted` answer for a destroy whose durable
+/// delete operation is still settling (#460, OPS-01 PR-2). The field names
+/// are copied verbatim from the live body the paas sends
+/// (`hosted_operation_accepted_response`, `server/src/http/cap_proxy.rs`):
+/// `status`, `operation_id`, `operation_kind`, `app_name`, `message`. A body
+/// carrying extra fields the struct does not know yet still parses (serde's
+/// default), so the contract stays additive; `ApiClient::delete_app`
+/// returns `None` for the 204 an older platform still answers.
+///
+/// Lane contract, re-anchored from the #292-era "destroy behind an in-flight
+/// op refuses synchronously" wording: destroy during an in-flight op is
+/// ACCEPTED (202) and the operator is told; the app is removed when the
+/// predecessor settles, bounded by the park grace (paas#474).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DestroyAccepted {
+    pub status: String,
+    pub operation_id: String,
+    pub operation_kind: String,
+    pub app_name: String,
+    pub message: String,
 }
 
 // --- Hosted Templates ---
@@ -609,6 +638,14 @@ pub struct AppStatus {
     pub last_deployed: Option<String>,
     #[serde(default)]
     pub tee_error: Option<String>,
+    /// The init's failing step (cap#428), exact-match revalidated against
+    /// the CLI's local vocabulary before render or `--json`. Older API
+    /// instances do not send the key: it deserializes to `None`. Unlike the
+    /// API wire (key omitted when absent), the `--json` payload carries the
+    /// key always, `null` when absent — the documented convention of
+    /// `status_json_payload`, which serializes the whole status object.
+    #[serde(default)]
+    pub failed_step: Option<String>,
     #[serde(default)]
     pub observation: Option<AppStatusObservation>,
     /// Durable lifecycle diagnosis for the active deployment (#90).

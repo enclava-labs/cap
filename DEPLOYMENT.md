@@ -118,7 +118,7 @@ For production deploys with policy-read mode enabled:
 | `ACME_DIRECTORY_URL` | ACME directory for DNS-01 broker certificates. |
 | `ACME_ACCOUNT_CREDENTIALS_PATH` | Optional persisted ACME account credentials path. Account registration is single-flight per process and the credentials file is written atomically with 0600 permissions, so concurrent first issuances register one account; Let's Encrypt allows only 10 new accounts per IP per 3 hours. |
 | `ACME_DNS_PROPAGATION_SECONDS` | DNS propagation wait for the certificate broker. Defaults to `30`. |
-| `ACME_DNS_LOOKUP_PREFER_SYSTEM` | Broker TXT resolver preference: exactly `true` or `false` (default). `true` tries the pod system resolver first; either order falls back only on lookup error, never on successful empty/nonmatching TXT answers. |
+| `ACME_DNS_LOOKUP_PREFER_SYSTEM` | Broker TXT resolver preference: exactly `true` or `false` (default). `true` tries the pod system resolver first. A lookup error still falls back to the other resolver. Propagation also accepts the current challenge from the other resolver when the preferred one returns a successful non-matching TXT. If both miss, an HTTPS read of the TXT row this issuance just created (the same already-allowed Cloudflare API — not port 53 to a public or authoritative resolver) means that deletion is not absence. The read is not fulfillment. The broker waits a 30s settle (capped by `ACME_DNS_PROPAGATION_SECONDS`) before telling the CA to validate, and a short budget still lets that settle finish (at most one settle past the setting). A resolver still serving the previous challenge's TXT is not overridden by the settle; the broker keeps waiting until that answer expires or the budget ends. |
 | `ACME_DNS_LOOKUP_TIMEOUT_SECONDS` | Optional positive integer timeout for each complete broker TXT resolver lookup, including fallback (two attempts can consume twice this budget). Invalid/zero values fail startup. Unset preserves native resolver budgets; the historical unmerged branch's ten-second default is deliberately not introduced. No DNS egress policy changes are required. |
 | `CAP_ALLOW_PRODUCTION_ACME=true` | Required in release builds when `ACME_DIRECTORY_URL` or `TENANT_CADDY_ACME_CA` points at Let's Encrypt production. |
 | `CAP_EGRESS_ALLOW_INTERNAL_HOSTS=true` | Operator opt-out: tenant `egress_allowlist` hosts matching internal hostname patterns are accepted instead of rejected; each accepted host is audit-logged. Matched patterns include `localhost`/`*.localhost`, `*.svc`/`*.svc.cluster.local`, `*.cluster.local`, `*.internal`, `*.local`/`*.localdomain`, `metadata.*`, and rebinding helpers (`*.nip.io`, `*.sslip.io`, `*.localtest.me`, `*.lvh.me`) — see `egress_allowlist_host_audit_reasons` for the full set; this is a hostname-pattern check, not a DNS resolution check. When any allowlisted host on an app matches such a pattern, the app's generated Cilium policy shrinks its `egressDeny` CIDR list to metadata/link-local only for every allowlisted name on that app — all other non-public space (RFC1918, loopback, CGNAT, ULA) becomes reachable via any allowlisted FQDN, while metadata (169.254.0.0/16, fd00:ec2::254) and link-local stay denied. |
@@ -228,7 +228,7 @@ exhaustive reference: the source of truth is the startup code in
 | `SIGSTORE_TUF_ROOT_PATH` | unset | Path to the pinned Sigstore trusted root. Release images ship it at `/etc/enclava/sigstore/trusted_root.json`; an empty value fails closed. |
 | `TENANT_HAPROXY_NAMESPACE` | `tenant-envoy` | Namespace of the tenant edge HAProxy that CAP reconciles. |
 | `TENANT_HAPROXY_CONFIGMAP` | `haproxy-tenant` | ConfigMap holding the tenant edge HAProxy configuration. |
-| `TENANT_HAPROXY_DAEMONSET` | `haproxy-tenant` | DaemonSet restarted when the tenant edge configuration changes. |
+| `TENANT_HAPROXY_DAEMONSET` | `haproxy-tenant` | DaemonSet whose top-level `config.enclava.dev/haproxy-sha256` annotation CAP merge-patches after each tenant-edge config publication. The pod template is static: config changes reach the running HAProxy as in-place reloads driven by the in-pod watcher sidecar (see the haproxy-tenant substrate role in enclava-infra). **Upgrade order is forced:** the enclava-infra haproxy-tenant substrate change (init + watcher sidecar + RBAC) must be applied BEFORE this CAP image rolls - the in-pod watcher is what writes the per-pod `…-sha256-applied` stamps this CAP's rollout wait polls. The reverse order makes every route write time out. The RBAC keeps `update` alongside `patch` for the rollback window - an image-only rollback to a pre-patch CAP leaves the old binary PUTting (update) the DaemonSet, and without the verb its route writes would fail; it may be dropped once operators no longer support rollback to a pre-patch image. |
 | `TENANT_TEE_CA_CERT_PEM` or `TENANT_TEE_CA_CERT_PATH` | unset | Additional root certificates for the API's tenant TEE client. |
 | `TLS_CERTIFICATE_TRUST_ANCHORS_PEM` | unset | Fallback TLS trust anchors rendered into `cc_init_data` when the signed release installs none. Absent, the guest uses the public WebPKI roots. |
 | `CLUSTER_POD_CIDR`, `CLUSTER_SERVICE_CIDR` | unset | Comma-separated CIDRs added to the outbound-request blocklist, so tenant-chosen registry hosts cannot resolve into the cluster. |
@@ -844,6 +844,21 @@ Normal deletion requires teardown whenever deployments or owner bindings show
 that a seed may exist, even if the app row is no longer `running`. An unreachable
 TEE fails closed; skipping erasure requires explicit `--abandon-teardown` and
 leaves the existing same-name recreation guard in force.
+
+### Workload namespace already deleted
+
+For a teardown-required app whose workload namespace is already gone, the destroy
+is refused and retrying never converges: the workload is not coming back, so its
+teardown endpoint cannot be reached. The vanished-namespace admission (PR #477)
+has landed: the live-pod probe admits a vanished namespace (its 404 reads as
+the absent-pod case), so the refusal surfaces at the teardown POST itself
+(`app_delete_teardown_unavailable`: the transport failure after admission), not
+at the probe's unreadable-cluster code. The supported recovery is `enclava
+destroy --app NAME --abandon-teardown`: it records a KBS owner-seed waiver on
+the app's owner binding, stamps the teardown completed, and enqueues a
+signed-policy revocation when one is active — while the same-name recreation
+guard stays in force until an operator erases the possibly-surviving owner seed
+and clears the recorded waiver.
 
 `AMD_KDS_BASE_URL` includes `/vcek/v1`; its default is
 `https://kdsintf.amd.com/vcek/v1`. An internal HTTP collateral relay is supported

@@ -46,6 +46,21 @@ fn internal_server_error() -> (StatusCode, Json<serde_json::Value>) {
 /// uncertain mutation failure.
 pub(crate) const SIGNER_ROTATION_PUBLICATION_PENDING_CODE: &str =
     "signer_rotation_publication_pending";
+/// cap#438 part 3: the destroy pre-flight's authority-changed 409. It fires
+/// before any resource teardown is applied, so it is a known-not-applied
+/// outcome for idempotency; receipts terminalized before that reclassification
+/// (the completion-stamped shape) are revivable by a same-key delete retry.
+pub(crate) const APP_DELETE_AUTHORITY_CHANGED_MESSAGE: &str =
+    "app resource authority changed; retry deletion";
+
+/// Whether a (possibly completion-stamped) cached receipt body carries the
+/// destroy authority-changed code. Message-only on purpose: the stamp adds
+/// `idempotency_disposition` / `retryable`, and future additive fields must
+/// not break the revive.
+pub(crate) fn is_app_delete_authority_changed_receipt(body: &serde_json::Value) -> bool {
+    body.get("error").and_then(serde_json::Value::as_str)
+        == Some(APP_DELETE_AUTHORITY_CHANGED_MESSAGE)
+}
 
 /// Terminal disposition for a committed rotation whose identity a later
 /// authority replaced before publication was confirmed: the app's live
@@ -503,6 +518,10 @@ async fn request_workload_teardown(
                 .attestation
                 .as_ref()
                 .and_then(|config| config.amd_kds_base_url.as_deref()),
+            // cap#474: the decommission channel binds the possibly-serving
+            // generation's identity even after a rotation withdrew the
+            // artifact, so a rotated app stays destroyable.
+            crate::tee_attestation::TeeAdmission::Teardown,
         )
         .await
         {
@@ -2000,7 +2019,7 @@ pub(crate) async fn delete_app_before(
             .map_err(|_| internal_server_error())?;
         return Err((
             StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": "app resource authority changed; retry deletion" })),
+            Json(serde_json::json!({ "error": APP_DELETE_AUTHORITY_CHANGED_MESSAGE })),
         ));
     }
     let pre_delete_teardown_required = teardown_required_pre_delete(&mut phase_tx, &phase_app)
@@ -2064,7 +2083,15 @@ pub(crate) async fn delete_app_before(
                 return Err((
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(serde_json::json!({
-                        "error": "live workload publication could not be verified; retry deletion. abandon_teardown skips this check and selects teardown authority without a classified live spec"
+                        // The sibling code is the machine-readable half of
+                        // this refusal: the PaaS sanitizer forwards
+                        // code-shaped tokens and collapses the free-text
+                        // sentence, so the CLI (and pieces ii/iii of the
+                        // silent-destroy fix) can key on the code. Valued
+                        // from the refusal's own DeployError variant, never
+                        // retyped.
+                        "error": "live workload publication could not be verified; retry deletion. abandon_teardown skips this check and selects teardown authority without a classified live spec",
+                        "code": crate::deploy::DeployError::PublicationUnclassified.public_code(),
                     })),
                 ));
             }

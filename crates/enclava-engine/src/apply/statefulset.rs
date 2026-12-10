@@ -161,7 +161,19 @@ async fn replace_superseded_unready_pods(
                 Err(ApplyError::Kube(kube::Error::Api(error)))
                     if error.code == 409 && attempt < 2 =>
                 {
-                    let Some(current) = pods.get_opt(&pod_name).await? else {
+                    // Pod GET is withheld to preserve the log-access
+                    // boundary: the role grants pods list/watch/delete and
+                    // deliberately no get (in this cluster get pods also
+                    // authorizes get pods/log), so the named GET here was
+                    // 403-dead on arrival and the recovery arm never ran.
+                    // Re-read the pod through the same field-selected point
+                    // query the crate already uses (apply/orchestrator.rs);
+                    // an empty list is the pod-gone -> break case the named
+                    // GET's get_opt-404 covered.
+                    let params = ListParams::default()
+                        .fields(&format!("metadata.name={pod_name}"))
+                        .limit(1);
+                    let Some(current) = pods.list(&params).await?.items.pop() else {
                         break;
                     };
                     pod = current;
@@ -262,6 +274,25 @@ mod tests {
                     async move {
                         requests.fetch_add(1, Ordering::SeqCst);
                         let (status, response) = match (request.method(), request.uri().path()) {
+                            (&Method::GET, "/api/v1/namespaces/test/pods")
+                                if request.uri().query().is_some_and(|query| {
+                                    query.contains("fieldSelector=metadata.name%3Dapp-0")
+                                }) =>
+                            {
+                                // The 409 recovery re-read: the field-selected
+                                // point query that replaced the 403-dead
+                                // named GET.
+                                pod["metadata"]["resourceVersion"] = json!("11");
+                                if mode == 2 {
+                                    pod["metadata"]["uid"] = json!("replacement-pod");
+                                } else {
+                                    pod["status"]["conditions"][0]["status"] = json!("True");
+                                }
+                                (
+                                    200,
+                                    json!({ "apiVersion": "v1", "kind": "PodList", "items": [pod] }),
+                                )
+                            }
                             (&Method::GET, "/api/v1/namespaces/test/pods") => (
                                 200,
                                 json!({ "apiVersion": "v1", "kind": "PodList", "items": [pod] }),
@@ -293,15 +324,6 @@ mod tests {
                                         "reason": "Conflict", "message": "Pod changed", "code": 409
                                     }),
                                 )
-                            }
-                            (&Method::GET, "/api/v1/namespaces/test/pods/app-0") => {
-                                pod["metadata"]["resourceVersion"] = json!("11");
-                                if mode == 2 {
-                                    pod["metadata"]["uid"] = json!("replacement-pod");
-                                } else {
-                                    pod["status"]["conditions"][0]["status"] = json!("True");
-                                }
-                                (200, pod)
                             }
                             _ => panic!("Unexpected Kubernetes request: {request:?}"),
                         };
@@ -339,6 +361,308 @@ mod tests {
                 assert_eq!(deletes.load(Ordering::SeqCst), 1);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn conflict_recovery_rereads_with_a_field_selected_list_and_retries_fresh() {
+        use axum::http::{Method, Request, Response};
+        use http_body_util::BodyExt;
+        use kube::client::Body;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tower::service_fn;
+
+        // cap#435 follow-up, defect B: the 409 recovery's re-read must go
+        // out as the namespaced, field-selected pods LIST (the verb the
+        // role grants; the named GET was 403-dead), and the retry delete
+        // must carry the re-read resourceVersion.
+        let desired = json!({
+            "apiVersion": "apps/v1", "kind": "StatefulSet",
+            "metadata": {
+                "name": "app", "namespace": "test", "uid": "set-uid", "generation": 2,
+                "annotations": { (MUTATION_GENERATION_ANNOTATION): "2" }
+            },
+            "spec": {
+                "replicas": 1, "serviceName": "app", "selector": { "matchLabels": {"app": "app"} },
+                "template": {
+                    "metadata": { "annotations": { (INIT_DATA_HASH_ANNOTATION): "new" } }
+                }
+            }
+        });
+        let superseded_pod = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {
+                "name": "app-0", "namespace": "test", "uid": "pod-uid",
+                "resourceVersion": "10",
+                "annotations": { (INIT_DATA_HASH_ANNOTATION): "old" },
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1", "kind": "StatefulSet",
+                    "name": "app", "uid": "set-uid", "controller": true
+                }]
+            },
+            "status": { "conditions": [{ "type": "Ready", "status": "False" }] }
+        });
+        let statefulset: StatefulSet = serde_json::from_value(desired.clone()).unwrap();
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let deletes: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+        let desired = Arc::new(desired);
+        let client = kube::Client::new(
+            service_fn({
+                let requests = Arc::clone(&requests);
+                let deletes = Arc::clone(&deletes);
+                let desired = Arc::clone(&desired);
+                let superseded_pod = superseded_pod.clone();
+                move |request: Request<Body>| {
+                    let requests = Arc::clone(&requests);
+                    let deletes = Arc::clone(&deletes);
+                    let desired = Arc::clone(&desired);
+                    let superseded_pod = superseded_pod.clone();
+                    async move {
+                        let method = request.method().clone();
+                        let path = request.uri().path().to_string();
+                        let query = request.uri().query().unwrap_or_default().to_string();
+                        requests.lock().unwrap().push(format!(
+                            "{} {}?{}",
+                            method.as_str(),
+                            path,
+                            query
+                        ));
+                        let (status, response): (u16, serde_json::Value) =
+                            match (method.clone(), path.as_str()) {
+                                (Method::GET, "/api/v1/namespaces/test/pods") => {
+                                    let items =
+                                        if query.contains("fieldSelector=metadata.name%3Dapp-0") {
+                                            // The recovery re-read: same pod,
+                                            // bumped resourceVersion, still
+                                            // unready.
+                                            let mut reread = superseded_pod.clone();
+                                            reread["metadata"]["resourceVersion"] = json!("11");
+                                            vec![reread]
+                                        } else {
+                                            vec![superseded_pod.clone()]
+                                        };
+                                    (
+                                        200,
+                                        json!({
+                                            "apiVersion": "v1", "kind": "PodList",
+                                            "items": items
+                                        }),
+                                    )
+                                }
+                                (Method::GET, "/apis/apps/v1/namespaces/test/statefulsets/app") => {
+                                    (200, (*desired).clone())
+                                }
+                                (Method::DELETE, "/api/v1/namespaces/test/pods/app-0") => {
+                                    let body =
+                                        request.into_body().collect().await.unwrap().to_bytes();
+                                    let params: serde_json::Value =
+                                        serde_json::from_slice(&body).unwrap();
+                                    let delete_number = deletes.fetch_add(1, Ordering::SeqCst);
+                                    if delete_number == 0 {
+                                        // The preconditioned delete lost the race.
+                                        assert_eq!(
+                                            params["preconditions"],
+                                            json!({ "uid": "pod-uid", "resourceVersion": "10" })
+                                        );
+                                        (
+                                            409,
+                                            json!({
+                                                "apiVersion": "v1", "kind": "Status",
+                                                "status": "Failure", "reason": "Conflict",
+                                                "message": "Pod changed", "code": 409
+                                            }),
+                                        )
+                                    } else {
+                                        // The retry must carry the re-read
+                                        // resourceVersion.
+                                        assert_eq!(
+                                            params["preconditions"],
+                                            json!({ "uid": "pod-uid", "resourceVersion": "11" }),
+                                            "the retry delete carries the re-read resourceVersion"
+                                        );
+                                        (
+                                            200,
+                                            json!({
+                                                "apiVersion": "v1", "kind": "Status",
+                                                "status": "Success", "code": 200
+                                            }),
+                                        )
+                                    }
+                                }
+                                _ => panic!("Unexpected Kubernetes request: {} {}", method, path),
+                            };
+                        Ok::<_, std::io::Error>(
+                            Response::builder()
+                                .status(status)
+                                .body(Body::from(serde_json::to_vec(&response).unwrap()))
+                                .unwrap(),
+                        )
+                    }
+                }
+            }),
+            "test",
+        );
+        let engine = ApplyEngine::new(client.clone(), Default::default());
+        let statefulsets = Api::namespaced(client, "test");
+        let ledger = Arc::new(super::super::creation_ledger::CreationLedgerBuffer::new());
+        ledger.preload([("StatefulSet".into(), "app".into(), "set-uid".into())]);
+        let engine = engine.with_creation_ledger(ledger);
+        replace_superseded_unready_pods(&engine, &statefulsets, "test", &statefulset)
+            .await
+            .unwrap();
+
+        let recorded = requests.lock().unwrap().clone();
+        assert!(
+            recorded.iter().any(|request| {
+                request.starts_with("GET /api/v1/namespaces/test/pods?")
+                    && request.contains("fieldSelector=metadata.name%3Dapp-0")
+            }),
+            "the recovery re-read rides the field-selected LIST: {recorded:?}"
+        );
+        assert!(
+            !recorded
+                .iter()
+                .any(|request| request.starts_with("GET /api/v1/namespaces/test/pods/app-0")),
+            "no named pod GET is issued: {recorded:?}"
+        );
+        assert_eq!(deletes.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn conflict_recovery_breaks_when_the_reread_pod_is_gone() {
+        use axum::http::{Method, Request, Response};
+        use http_body_util::BodyExt;
+        use kube::client::Body;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tower::service_fn;
+
+        // The named GET's 404 -> get_opt None -> break equivalence: the
+        // field-selected re-read of a gone pod answers an empty list, and
+        // the recovery stops without a second delete.
+        let desired = json!({
+            "apiVersion": "apps/v1", "kind": "StatefulSet",
+            "metadata": {
+                "name": "app", "namespace": "test", "uid": "set-uid", "generation": 2,
+                "annotations": { (MUTATION_GENERATION_ANNOTATION): "2" }
+            },
+            "spec": {
+                "replicas": 1, "serviceName": "app", "selector": { "matchLabels": {"app": "app"} },
+                "template": {
+                    "metadata": { "annotations": { (INIT_DATA_HASH_ANNOTATION): "new" } }
+                }
+            }
+        });
+        let superseded_pod = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {
+                "name": "app-0", "namespace": "test", "uid": "pod-uid",
+                "resourceVersion": "10",
+                "annotations": { (INIT_DATA_HASH_ANNOTATION): "old" },
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1", "kind": "StatefulSet",
+                    "name": "app", "uid": "set-uid", "controller": true
+                }]
+            },
+            "status": { "conditions": [{ "type": "Ready", "status": "False" }] }
+        });
+        let statefulset: StatefulSet = serde_json::from_value(desired.clone()).unwrap();
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let deletes: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+        let desired = Arc::new(desired);
+        let client = kube::Client::new(
+            service_fn({
+                let requests = Arc::clone(&requests);
+                let deletes = Arc::clone(&deletes);
+                let desired = Arc::clone(&desired);
+                let superseded_pod = superseded_pod.clone();
+                move |request: Request<Body>| {
+                    let requests = Arc::clone(&requests);
+                    let deletes = Arc::clone(&deletes);
+                    let desired = Arc::clone(&desired);
+                    let superseded_pod = superseded_pod.clone();
+                    async move {
+                        let method = request.method().clone();
+                        let path = request.uri().path().to_string();
+                        let query = request.uri().query().unwrap_or_default().to_string();
+                        requests.lock().unwrap().push(format!(
+                            "{} {}?{}",
+                            method.as_str(),
+                            path,
+                            query
+                        ));
+                        let (status, response): (u16, serde_json::Value) =
+                            match (method.clone(), path.as_str()) {
+                                (Method::GET, "/api/v1/namespaces/test/pods") => {
+                                    let items =
+                                        if query.contains("fieldSelector=metadata.name%3Dapp-0") {
+                                            // The pod is gone: an empty list.
+                                            Vec::new()
+                                        } else {
+                                            vec![superseded_pod.clone()]
+                                        };
+                                    (
+                                        200,
+                                        json!({
+                                            "apiVersion": "v1", "kind": "PodList",
+                                            "items": items
+                                        }),
+                                    )
+                                }
+                                (Method::GET, "/apis/apps/v1/namespaces/test/statefulsets/app") => {
+                                    (200, (*desired).clone())
+                                }
+                                (Method::DELETE, "/api/v1/namespaces/test/pods/app-0") => {
+                                    let _ = request.into_body().collect().await;
+                                    deletes.fetch_add(1, Ordering::SeqCst);
+                                    (
+                                        409,
+                                        json!({
+                                            "apiVersion": "v1", "kind": "Status",
+                                            "status": "Failure", "reason": "Conflict",
+                                            "message": "Pod changed", "code": 409
+                                        }),
+                                    )
+                                }
+                                _ => panic!("Unexpected Kubernetes request: {} {}", method, path),
+                            };
+                        Ok::<_, std::io::Error>(
+                            Response::builder()
+                                .status(status)
+                                .body(Body::from(serde_json::to_vec(&response).unwrap()))
+                                .unwrap(),
+                        )
+                    }
+                }
+            }),
+            "test",
+        );
+        let engine = ApplyEngine::new(client.clone(), Default::default());
+        let statefulsets = Api::namespaced(client, "test");
+        let ledger = Arc::new(super::super::creation_ledger::CreationLedgerBuffer::new());
+        ledger.preload([("StatefulSet".into(), "app".into(), "set-uid".into())]);
+        let engine = engine.with_creation_ledger(ledger);
+        replace_superseded_unready_pods(&engine, &statefulsets, "test", &statefulset)
+            .await
+            .expect("an empty re-read list breaks the recovery cleanly");
+
+        let recorded = requests.lock().unwrap().clone();
+        assert!(
+            recorded.iter().any(|request| {
+                request.starts_with("GET /api/v1/namespaces/test/pods?")
+                    && request.contains("fieldSelector=metadata.name%3Dapp-0")
+            }),
+            "the re-read rode the field-selected LIST: {recorded:?}"
+        );
+        assert_eq!(
+            deletes.load(Ordering::SeqCst),
+            1,
+            "a gone pod breaks before a second delete"
+        );
     }
 
     #[test]

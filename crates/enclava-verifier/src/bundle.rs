@@ -50,6 +50,14 @@ pub enum BundleError {
     InvalidCreationTime,
     #[error("static verification material exceeds {MAX_STATIC_VERIFICATION_MATERIAL_BYTES} bytes")]
     StaticMaterialTooLarge,
+    #[error("nonce tree size must be decimal, 1 to 16,384")]
+    InvalidNonceTreeSize,
+    #[error("nonce leaf index must be decimal and strictly below the tree size")]
+    InvalidNonceLeafIndex,
+    #[error("nonce inclusion path must be 32-byte hashes, at most 14")]
+    InvalidNonceInclusionPath,
+    #[error("material digest fields must be exactly 32 bytes")]
+    InvalidDigestLength,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +74,49 @@ pub struct ProofBundle<'a> {
     pub trustee_policy_json: &'a [u8],
     pub sigstore_material: &'a [u8],
     pub provenance_oci_material: &'a [u8],
+}
+
+/// The five static verification-material fields, in bundle order, with
+/// their v1 byte limits. Shared by the v1 parser (as `FIELDS[9..]`, a
+/// drift guarded by test) and the v2 static-material blob decoder
+/// (`bundle_v2::parse_static_material`), so both sides enforce one
+/// contract.
+pub(super) const STATIC_FIELD_SPECS: [(&str, usize); 5] = [
+    ("cc_init_data_toml", 196_608),
+    ("workload_artifacts_json", 196_608),
+    ("trustee_policy_json", 49_152),
+    ("sigstore_material", 196_608),
+    ("provenance_oci_material", 311_296),
+];
+
+pub(super) fn validate_target_origin(value: &[u8]) -> Result<&str, BundleError> {
+    std::str::from_utf8(value)
+        .ok()
+        .and_then(|origin| {
+            let parsed = url::Url::parse(origin).ok()?;
+            (parsed.scheme() == "https"
+                && parsed.host().is_some()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+                && parsed.origin().ascii_serialization() == origin)
+                .then_some(origin)
+        })
+        .ok_or(BundleError::InvalidTargetOrigin)
+}
+
+pub(super) fn parse_challenge_nonce(value: &[u8]) -> Result<[u8; 32], BundleError> {
+    value.try_into().map_err(|_| BundleError::InvalidNonce)
+}
+
+/// Canonical unsigned decimal seconds: "0" or no leading zero.
+pub(super) fn parse_creation_time(value: &[u8]) -> Result<u64, BundleError> {
+    std::str::from_utf8(value)
+        .ok()
+        .filter(|value| *value == "0" || !value.starts_with('0'))
+        .and_then(|value| value.parse().ok())
+        .ok_or(BundleError::InvalidCreationTime)
 }
 
 pub fn parse_proof_bundle(bytes: &[u8]) -> Result<ProofBundle<'_>, BundleError> {
@@ -98,29 +149,9 @@ pub fn parse_proof_bundle(bytes: &[u8]) -> Result<ProofBundle<'_>, BundleError> 
     if records[0].value != PURPOSE || records[1].value != SCHEMA_VERSION {
         return Err(BundleError::UnsupportedVersion);
     }
-    let target_origin = std::str::from_utf8(records[2].value)
-        .ok()
-        .and_then(|origin| {
-            let parsed = url::Url::parse(origin).ok()?;
-            (parsed.scheme() == "https"
-                && parsed.host().is_some()
-                && parsed.username().is_empty()
-                && parsed.password().is_none()
-                && parsed.query().is_none()
-                && parsed.fragment().is_none()
-                && parsed.origin().ascii_serialization() == origin)
-                .then_some(origin)
-        })
-        .ok_or(BundleError::InvalidTargetOrigin)?;
-    let challenge_nonce = records[3]
-        .value
-        .try_into()
-        .map_err(|_| BundleError::InvalidNonce)?;
-    let creation_time = std::str::from_utf8(records[4].value)
-        .ok()
-        .filter(|value| *value == "0" || !value.starts_with('0'))
-        .and_then(|value| value.parse().ok())
-        .ok_or(BundleError::InvalidCreationTime)?;
+    let target_origin = validate_target_origin(records[2].value)?;
+    let challenge_nonce = parse_challenge_nonce(records[3].value)?;
+    let creation_time = parse_creation_time(records[4].value)?;
     let static_size = records[9..]
         .iter()
         .map(|record| 2 + record.label.len() + 4 + record.value.len())
@@ -146,9 +177,14 @@ pub fn parse_proof_bundle(bytes: &[u8]) -> Result<ProofBundle<'_>, BundleError> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use enclava_common::canonical::{ce_v1_bytes, ce_v1_decode};
+
+    /// The v1 fixture shared with bundle_v2's cross-version checks.
+    pub(crate) fn valid_bundle_for_cross_checks() -> Vec<u8> {
+        valid_bundle()
+    }
 
     fn valid_bundle() -> Vec<u8> {
         ce_v1_bytes(&[
@@ -175,6 +211,14 @@ mod tests {
         let bundle = parse_proof_bundle(&bytes).unwrap();
         assert_eq!(bundle.target_origin, "https://app.example");
         assert_eq!(bundle.challenge_nonce, [7; 32]);
+    }
+
+    #[test]
+    fn static_field_specs_match_the_v1_fields_tail() {
+        // bundle_v2::parse_static_material enforces the SAME five static
+        // fields the v1 parser enforces at FIELDS[9..]; this guard keeps
+        // the two literals from drifting apart.
+        assert_eq!(&FIELDS[9..], &STATIC_FIELD_SPECS);
     }
 
     #[test]

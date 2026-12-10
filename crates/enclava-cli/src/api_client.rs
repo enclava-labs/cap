@@ -40,6 +40,19 @@ pub enum ApiError {
     NotAuthenticated,
 }
 
+/// How long `deploy` keeps replaying an accepted-but-unsettled hosted
+/// operation before handing the still-unsettled response to the command
+/// layer, always within one command invocation: the signed request is
+/// built once per invocation (a fresh deploy id and timestamp), so a
+/// RE-run is a new deployment, not a replay. The settle window is the
+/// platform's CAP observation (observed live to exceed a 60-second span
+/// on the dev custom-domain certificate redeploy), not the deployment
+/// job itself, so this stays far below the deploy health timeout.
+const DEPLOY_SETTLE_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
+/// Poll spacing between settle replays; each replay is an idempotent
+/// hosted-operation lookup, not a new deployment.
+const DEPLOY_SETTLE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+
 impl ApiClient {
     /// Create a new API client.
     pub fn new(base_url: &str, auth_token: Option<String>) -> Self {
@@ -235,10 +248,12 @@ impl ApiClient {
     // --- Apps ---
 
     pub async fn create_app(&self, req: &CreateAppRequest) -> Result<AppResponse, ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("create-app");
         let resp = self
             .http
             .post(self.url("/apps"))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(req)
             .send()
             .await?;
@@ -320,10 +335,12 @@ impl ApiClient {
         app_name: &str,
         req: &SignerRotationTokenRequest,
     ) -> Result<SignerRotationTokenResponse, ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("rotation-token");
         let resp = self
             .http
             .post(self.url(&format!("/apps/{app_name}/signer/rotation-token")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(req)
             .send()
             .await?;
@@ -331,22 +348,49 @@ impl ApiClient {
         read_bounded_json(resp).await
     }
 
-    pub async fn delete_app(&self, name: &str) -> Result<(), ApiError> {
+    pub async fn delete_app(&self, name: &str) -> Result<Option<DestroyAccepted>, ApiError> {
         self.delete_app_with_options(name, false).await
     }
 
+    /// Destroy an app, optionally waiving the TEE teardown (`--abandon-teardown`).
+    ///
+    /// #460, OPS-01 PR-2: the hosted platform's destroy lane is re-anchored
+    /// here over the #292-era "2xx means nothing to report" reading. A
+    /// destroy that lands while another op holds the app's mutation lane is
+    /// deliberately delete-wins on the server (a stuck deploy must never
+    /// prevent cleanup): it answers 202 `accepted` with the durable
+    /// operation's id, and the app is removed when the in-flight predecessor
+    /// settles, bounded by the park grace (paas#474). The 202 body is read
+    /// into `DestroyAccepted` so the command layer can tell the operator the
+    /// queue truth instead of a silent success. An older platform still
+    /// answers 204 with no body: that stays the silent success it always was
+    /// (`Ok(None)`).
     pub async fn delete_app_with_options(
         &self,
         name: &str,
         abandon_teardown: bool,
-    ) -> Result<(), ApiError> {
+    ) -> Result<Option<DestroyAccepted>, ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("delete-app");
         let mut request = self.http.delete(self.url(&format!("/apps/{name}")));
         if abandon_teardown {
             request = request.json(&serde_json::json!({ "abandon_teardown": true }));
         }
-        let resp = request.headers(self.auth_headers()?).send().await?;
-        self.check_response(resp).await?;
-        Ok(())
+        let resp = request
+            .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
+            .send()
+            .await?;
+        let resp = self.check_response(resp).await?;
+        // Only the 202 is the accepted-and-queued answer. Every other 2xx
+        // is a confirmed destroy and stays the silent success it always
+        // was: an older platform answers 204 with no body, and the settled
+        // relay answers 200 with a `{"status": "deleted"}`-shaped body
+        // that is not the accepted shape (paas `cap_delete_relay_body`).
+        if resp.status() != reqwest::StatusCode::ACCEPTED {
+            return Ok(None);
+        }
+        let accepted: DestroyAccepted = read_bounded_json(resp).await?;
+        Ok(Some(accepted))
     }
 
     // --- Deployments ---
@@ -356,15 +400,45 @@ impl ApiClient {
         app_name: &str,
         req: &DeployRequest,
     ) -> Result<DeployResponse, ApiError> {
-        let resp = self
-            .http
-            .post(self.url(&format!("/apps/{app_name}/deploy")))
-            .headers(self.auth_headers()?)
-            .json(req)
-            .send()
-            .await?;
-        let resp = self.check_response(resp).await?;
-        read_bounded_json(resp).await
+        // A hosted platform answers a deploy whose CAP observation is still
+        // settling with HTTP 202 and an accepted body that has no
+        // `deployment_id` (it carries `operation_id` instead). The operation
+        // is durable and the identical request replays the settled outcome,
+        // so re-POST the same body until it settles or the retry window
+        // expires, then return the (possibly still-unsettled) response for
+        // the command layer to handle.
+        let deadline = std::time::Instant::now() + DEPLOY_SETTLE_RETRY_WINDOW;
+        // One key per deploy invocation: every settle-replay POST in the
+        // loop below reuses it, so a checkpointed CAP deferral is reclaimed
+        // under the same lease instead of a fresh one per replay.
+        let idempotency_key = hosted_mutation_idempotency_key("deploy");
+        loop {
+            let resp = self
+                .http
+                .post(self.url(&format!("/apps/{app_name}/deploy")))
+                .headers(self.auth_headers()?)
+                .header("Idempotency-Key", &idempotency_key)
+                .json(req)
+                .send()
+                .await?;
+            let accepted = resp.status() == reqwest::StatusCode::ACCEPTED;
+            let resp = self.check_response(resp).await?;
+            let decoded: DeployResponse = read_bounded_json(resp).await?;
+            if !accepted || decoded.deployment_id.is_some() {
+                return Ok(decoded);
+            }
+            // The last accepted response is already in hand: never sleep
+            // or start another replay once the window has passed, and
+            // re-check after sleeping so a slow sleep cannot launch a
+            // late replay either.
+            if std::time::Instant::now() >= deadline {
+                return Ok(decoded);
+            }
+            tokio::time::sleep(DEPLOY_SETTLE_RETRY_INTERVAL).await;
+            if std::time::Instant::now() >= deadline {
+                return Ok(decoded);
+            }
+        }
     }
 
     pub async fn list_deployments(&self, app_name: &str) -> Result<Vec<DeploymentEntry>, ApiError> {
@@ -383,10 +457,12 @@ impl ApiClient {
         app_name: &str,
         req: &RollbackRequest,
     ) -> Result<RollbackResponse, ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("rollback");
         let resp = self
             .http
             .post(self.url(&format!("/apps/{app_name}/rollback")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(req)
             .send()
             .await?;
@@ -399,10 +475,12 @@ impl ApiClient {
         app_name: &str,
         req: &AgentPolicyRequest,
     ) -> Result<AgentPolicyResponse, ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("agent-policy");
         let resp = self
             .http
             .post(self.url(&format!("/apps/{app_name}/agent-policy")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(req)
             .send()
             .await?;
@@ -473,12 +551,14 @@ impl ApiClient {
     ) -> Result<(), ApiError> {
         let app_name = path_segment(app_name);
         let deployment_id = path_segment(deployment_id);
+        let idempotency_key = hosted_mutation_idempotency_key("release-config-roll");
         let resp = self
             .http
             .post(self.url(&format!(
                 "/apps/{app_name}/deployments/{deployment_id}/customer-config-released"
             )))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(&serde_json::json!({}))
             .send()
             .await?;
@@ -491,10 +571,12 @@ impl ApiClient {
         app_name: &str,
     ) -> Result<ManagedConfigDeliveryResponse, ApiError> {
         let app_name = path_segment(app_name);
+        let idempotency_key = hosted_mutation_idempotency_key("managed-config-deliver");
         let resp = self
             .http
             .post(self.url(&format!("/apps/{app_name}/managed-config/deliver")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .send()
             .await?;
         let resp = self.check_response(resp).await?;
@@ -601,10 +683,12 @@ impl ApiClient {
         req: &RegisterLogEncryptionKeyRequest,
     ) -> Result<LogEncryptionKey, ApiError> {
         let app_name = path_segment(app_name);
+        let idempotency_key = hosted_mutation_idempotency_key("register-log-key");
         let resp = self
             .http
             .post(self.url(&format!("/apps/{app_name}/logs/keys")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(req)
             .send()
             .await?;
@@ -619,10 +703,12 @@ impl ApiClient {
     ) -> Result<LogEncryptionKey, ApiError> {
         let app_name = path_segment(app_name);
         let key_id = path_segment(key_id);
+        let idempotency_key = hosted_mutation_idempotency_key("select-log-key");
         let resp = self
             .http
             .put(self.url(&format!("/apps/{app_name}/logs/keys/{key_id}/active")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .send()
             .await?;
         let resp = self.check_response(resp).await?;
@@ -636,10 +722,12 @@ impl ApiClient {
     ) -> Result<RevokeLogEncryptionKeyResponse, ApiError> {
         let app_name = path_segment(app_name);
         let key_id = path_segment(key_id);
+        let idempotency_key = hosted_mutation_idempotency_key("revoke-log-key");
         let resp = self
             .http
             .delete(self.url(&format!("/apps/{app_name}/logs/keys/{key_id}")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .send()
             .await?;
         let resp = self.check_response(resp).await?;
@@ -675,10 +763,26 @@ impl ApiClient {
     // --- Config ---
 
     pub async fn get_config_token(&self, app_name: &str) -> Result<ConfigTokenResponse, ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("config-token");
+        self.get_config_token_with_idempotency_key(app_name, &idempotency_key)
+            .await
+    }
+
+    /// The bounded-retry caller owns the key: template deploy's config
+    /// token refresh loop reuses ONE key across its retries, so a
+    /// deferred (checkpointed) issuance is reclaimed under the same lease
+    /// instead of restarted -- CAP's receipt fallback and preflight both
+    /// look the request up by key.
+    pub async fn get_config_token_with_idempotency_key(
+        &self,
+        app_name: &str,
+        idempotency_key: &str,
+    ) -> Result<ConfigTokenResponse, ApiError> {
         let resp = self
             .http
             .post(self.url(&format!("/apps/{app_name}/config-token")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", idempotency_key)
             .send()
             .await?;
         let resp = self.check_response(resp).await?;
@@ -703,10 +807,12 @@ impl ApiClient {
         deleted: bool,
     ) -> Result<(), ApiError> {
         let app_name = path_segment(app_name);
+        let idempotency_key = hosted_mutation_idempotency_key("config-sync");
         let resp = self
             .http
             .post(self.url(&format!("/apps/{app_name}/config/sync")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(&serde_json::json!({
                 "key_name": key,
                 "deleted": deleted,
@@ -718,10 +824,12 @@ impl ApiClient {
     }
 
     pub async fn delete_config_meta(&self, app_name: &str, key: &str) -> Result<(), ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("delete-config-meta");
         let resp = self
             .http
             .delete(self.url(&format!("/apps/{app_name}/config/{key}/meta")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .send()
             .await?;
         self.check_response(resp).await?;
@@ -735,10 +843,12 @@ impl ApiClient {
         app_name: &str,
         req: &CreateChallengeRequest,
     ) -> Result<ChallengeResponse, ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("domain-challenge");
         let resp = self
             .http
             .post(self.url(&format!("/apps/{app_name}/domains")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(req)
             .send()
             .await?;
@@ -761,10 +871,12 @@ impl ApiClient {
         } else {
             self.url(&format!("/apps/{app_name}/domains/{domain}/verify"))
         };
+        let idempotency_key = hosted_mutation_idempotency_key("verify-domain");
         let resp = self
             .http
             .post(url)
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .send()
             .await?;
         let resp = self.check_response(resp).await?;
@@ -783,10 +895,12 @@ impl ApiClient {
     }
 
     pub async fn delete_custom_domain(&self, app_name: &str, domain: &str) -> Result<(), ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("delete-domain");
         let resp = self
             .http
             .delete(self.url(&format!("/apps/{app_name}/domains/{domain}")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .send()
             .await?;
         self.check_response(resp).await?;
@@ -828,11 +942,28 @@ impl ApiClient {
         app_name: &str,
         req: &UpdateUnlockModeRequest,
     ) -> Result<UpdateUnlockModeResponse, ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("unlock-mode");
         let resp = self
             .http
             .put(self.url(&format!("/apps/{app_name}/unlock/mode")))
             .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .json(req)
+            .send()
+            .await?;
+        let resp = self.check_response(resp).await?;
+        read_bounded_json(resp).await
+    }
+
+    /// Clear the app's pinned TEE chip (cap#379): the next attested
+    /// unlock-mode transition re-pins.
+    pub async fn clear_tee_chip_pin(&self, app_name: &str) -> Result<serde_json::Value, ApiError> {
+        let idempotency_key = hosted_mutation_idempotency_key("clear-tee-chip-pin");
+        let resp = self
+            .http
+            .delete(self.url(&format!("/apps/{}/tee-chip-pin", path_segment(app_name))))
+            .headers(self.auth_headers()?)
+            .header("Idempotency-Key", &idempotency_key)
             .send()
             .await?;
         let resp = self.check_response(resp).await?;
@@ -998,6 +1129,18 @@ const SIGNER_DEFERRED_RETRY_AFTER_DEFAULT_SECONDS: i64 = 5;
 /// let a later invocation replay an old lease.
 fn signer_idempotency_key() -> String {
     format!("cli-signer:{}", uuid::Uuid::new_v4())
+}
+
+/// One fresh `Idempotency-Key` per CLI invocation for every hosted app
+/// mutation that has no more specific key pattern -- the cap#437 signer
+/// rule. Random, not derived from the body (a deterministic key would let
+/// a later invocation replay an old lease), minted once per invocation so
+/// the invocation's own bounded retries (the deploy 202-settle replays)
+/// reuse it and reclaim a checkpointed CAP deferral by construction: the
+/// PaaS relay prefers a client-sent key over its per-request mint
+/// (`cli_cap_idempotency_key`, cap_proxy.rs).
+pub fn hosted_mutation_idempotency_key(op: &str) -> String {
+    format!("cli-{op}:{}", uuid::Uuid::new_v4())
 }
 
 /// CAP's deferred-409 contract: the request is deferred under a live or
@@ -1364,6 +1507,109 @@ mod tests {
             matches!(error, ApiError::Api { status: 0, code: Some(code), .. } if code == "request_timeout")
         );
         assert!(started.elapsed() < Duration::from_secs(API_REQUEST_TIMEOUT_SECONDS * 2));
+    }
+
+    /// Serve exactly one HTTP request on `listener`, answering with
+    /// `response`, then close. The destroy tests below use raw sockets so
+    /// the status line and body bytes are exactly what the test asserts on.
+    async fn serve_once(listener: tokio::net::TcpListener, response: Vec<u8>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap() != 0 {
+            if line == "\r\n" {
+                break;
+            }
+            line.clear();
+        }
+        let mut stream = reader.into_inner();
+        stream.write_all(&response).await.unwrap();
+    }
+
+    async fn delete_test_client() -> (ApiClient, tokio::net::TcpListener) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let client = ApiClient::new(&base_url, Some("test-session".to_string()));
+        (client, listener)
+    }
+
+    /// #460: the 202 accepted body the hosted paas answers for a queued
+    /// destroy (field names verbatim from `hosted_operation_accepted_response`).
+    async fn answer_delete(
+        client: ApiClient,
+        listener: tokio::net::TcpListener,
+        status_and_body: Vec<u8>,
+    ) -> Result<Option<DestroyAccepted>, ApiError> {
+        let server = tokio::spawn(serve_once(listener, status_and_body));
+        let result = client.delete_app("test-app").await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn delete_reads_the_202_destroy_body() {
+        let (client, listener) = delete_test_client().await;
+        let body = concat!(
+            "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+            "{\"status\":\"accepted\",\"operation_id\":\"op_202\",\"operation_kind\":\"app_delete\",",
+            "\"app_name\":\"test-app\",\"message\":\"Hosted operation accepted and is still settling; ",
+            "the app's status read reports its progress, and retrying the same request after it settles replays the settled outcome\"}"
+        );
+        let accepted = answer_delete(client, listener, body.bytes().collect())
+            .await
+            .expect("the 202 body must decode")
+            .expect("the 202 answer carries the operation body");
+        assert_eq!(accepted.status, "accepted");
+        assert_eq!(accepted.operation_id, "op_202");
+        assert_eq!(accepted.operation_kind, "app_delete");
+        assert_eq!(accepted.app_name, "test-app");
+        assert_eq!(
+            accepted.message,
+            "Hosted operation accepted and is still settling; the app's status read reports its progress, and retrying the same request after it settles replays the settled outcome"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_treats_the_204_of_an_older_platform_as_a_silent_success() {
+        let (client, listener) = delete_test_client().await;
+        let response = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec();
+        let accepted = answer_delete(client, listener, response)
+            .await
+            .expect("the 204 must succeed");
+        assert!(accepted.is_none(), "the 204 carries no body to report");
+    }
+
+    #[tokio::test]
+    async fn delete_treats_the_settled_200_relay_as_a_silent_success() {
+        let (client, listener) = delete_test_client().await;
+        let body = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+            "{\"status\":\"deleted\"}"
+        );
+        let accepted = answer_delete(client, listener, body.bytes().collect())
+            .await
+            .expect("the settled 200 must succeed");
+        assert!(
+            accepted.is_none(),
+            "the settled relay body is not the accepted shape: nothing to queue-report"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_parses_a_202_body_with_unknown_extra_fields() {
+        let (client, listener) = delete_test_client().await;
+        let body = concat!(
+            "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+            "{\"status\":\"accepted\",\"operation_id\":\"op_9\",\"operation_kind\":\"app_delete\",",
+            "\"app_name\":\"test-app\",\"message\":\"queued\",\"queue_position\":7}"
+        );
+        let accepted = answer_delete(client, listener, body.bytes().collect())
+            .await
+            .expect("unknown fields must not reject the body")
+            .expect("the 202 answer carries the operation body");
+        assert_eq!(accepted.operation_id, "op_9");
+        assert_eq!(accepted.message, "queued");
     }
 
     #[test]

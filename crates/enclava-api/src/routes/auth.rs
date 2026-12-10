@@ -251,7 +251,12 @@ fn random_device_code() -> Result<String, rand::rngs::SysError> {
 fn random_user_code() -> Result<String, rand::rngs::SysError> {
     const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     // 32 symbols: masking the low 5 bits of an unbiased byte is an exact,
-    // bias-free alphabet index.
+    // bias-free alphabet index. The `& 31` mask is exactly uniform ONLY
+    // while ALPHABET stays at 32 symbols, so prove that at compile time:
+    // an editor adding or removing a symbol breaks the build here instead
+    // of silently skewing the code space (the mask cannot exceed the
+    // alphabet).
+    const _: () = assert!(ALPHABET.len() == 32);
     let mut bytes = [0u8; 8];
     SysRng.try_fill_bytes(&mut bytes)?;
     let chars: [u8; 8] = bytes.map(|byte| ALPHABET[(byte & 31) as usize]);

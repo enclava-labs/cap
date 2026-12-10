@@ -1,6 +1,7 @@
 pub mod acme;
 pub mod auth;
 pub mod clients;
+pub mod compensation_reconcile;
 pub mod cosign;
 pub mod db;
 pub mod deploy;
@@ -706,6 +707,10 @@ fn unlock_routes(
         .route(
             "/apps/{name}/unlock/mode",
             axum::routing::put(routes::unlock::update_unlock_mode),
+        )
+        .route(
+            "/apps/{name}/tee-chip-pin",
+            axum::routing::delete(routes::unlock::clear_tee_chip_pin),
         );
 
     if enable_rate_limits {
@@ -1109,6 +1114,7 @@ mod runtime_gate_tests {
             ("/apps/{name}/unlock/status", &[("GET", ALLOW)]),
             ("/apps/{name}/unlock/endpoint", &[("GET", ALLOW)]),
             ("/apps/{name}/unlock/mode", &[("PUT", MUTATION)]),
+            ("/apps/{name}/tee-chip-pin", &[("DELETE", MUTATION)]),
             // workload
             ("/api/v1/workload/artifacts", &[("GET", ALLOW)]),
             (

@@ -271,6 +271,31 @@ pub struct TrustedDeploymentExpectation {
     pub deploy_id: String,
     pub expected_cc_init_data_hash: [u8; 32],
     pub expected_firmware_measurement: FirmwareMeasurement,
+    /// When the descriptor was signed. The newest-first launch selection
+    /// (`commands::ownership::org_signed_launch`) orders by this, and the
+    /// per-app deploy high-water records it, so an older deployment of the
+    /// same app cannot silently re-authorize a TEE after a newer deploy.
+    pub created_at: DateTime<Utc>,
+}
+
+/// The newest deployment this machine signed for an app: the `deploy_id`
+/// plus the descriptor's `created_at` (deploy ids are random UUIDs, so the
+/// timestamp is the order). Recorded at deploy time and enforced by the
+/// launch selection's high-water gate.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeployHighWater {
+    pub deploy_id: String,
+    pub created_at: DateTime<Utc>,
+}
+
+impl TrustedDeploymentExpectation {
+    /// The high-water mark this deployment establishes for its app.
+    pub fn deploy_high_water(&self) -> DeployHighWater {
+        DeployHighWater {
+            deploy_id: self.deploy_id.clone(),
+            created_at: self.created_at,
+        }
+    }
 }
 
 /// Capture the trusted deployment identity from the final signed descriptor.
@@ -281,6 +306,7 @@ pub fn trusted_deployment_expectation_from_descriptor(
         deploy_id: descriptor.deploy_id.to_string(),
         expected_cc_init_data_hash: descriptor.expected_cc_init_data_hash,
         expected_firmware_measurement: descriptor.expected_firmware_measurement.clone(),
+        created_at: descriptor.created_at,
     }
 }
 
