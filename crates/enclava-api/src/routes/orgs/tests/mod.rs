@@ -458,6 +458,7 @@ fn test_kbs_policy_config() -> crate::kbs::KbsPolicyConfig {
         signed_policy_retention: 6,
         signed_policy_max_bytes: 900 * 1024,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     }
 }
 

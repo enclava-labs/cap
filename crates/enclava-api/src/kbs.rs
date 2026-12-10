@@ -57,6 +57,18 @@ pub struct KbsPolicyConfig {
     /// route call paths — stays at its pre-fence size: the api-lib test
     /// threads run close to their 2 MiB stack budget.
     pub policy_probe: Option<Box<PolicyReloadProbe>>,
+    /// Stability window before writing a changed signed-policy body
+    /// (burst coalescing). One tenant operation can flip an app's
+    /// artifact in and out of the candidate set within a minute of the
+    /// operation completing, and every body change that the live-reload
+    /// fence cannot prove rolls the Trustee pod. Holding the body for
+    /// this long before the ConfigMap write lets a burst settle into one
+    /// publication — staging measured three publications (three rolls)
+    /// for a single deploy when the window was missing. `Duration::ZERO`
+    /// disables the window. The reconciliation runs under the global
+    /// `kbs_policy` lease, so this window extends that lease's hold by
+    /// at most a few windows per convergence.
+    pub publish_quiescence: Duration,
 }
 
 /// The Trustee listener probe backing the live policy-reload fence.
@@ -2623,7 +2635,6 @@ async fn reconcile_pending_signed_policy_artifacts_inner(
 tokio::task_local! {
     pub(crate) static TEST_KUBE_CLIENT: kube::Client;
 }
-
 /// Capture the baseline the live-reload fence compares against, at the top
 /// of a CAS iteration (before any ConfigMap write of this iteration).
 async fn capture_policy_reload_baseline(config: &KbsPolicyConfig) -> PolicyReloadBaseline {
@@ -2634,6 +2645,71 @@ async fn capture_policy_reload_baseline(config: &KbsPolicyConfig) -> PolicyReloa
             None => PolicyReloadBaseline::Unreadable,
         },
     }
+}
+
+/// True when the live ConfigMap policy body differs from the body this
+/// iteration is about to publish, i.e. the convergence is about to write
+/// (and possibly roll). A missing ConfigMap counts as pending — it will be
+/// created by the write.
+async fn publication_body_pending(
+    cm_api: &Api<ConfigMap>,
+    config: &KbsPolicyConfig,
+    desired_policy: &str,
+) -> Result<bool, KbsPolicyError> {
+    let configmap = match cm_api.get(&config.configmap_name).await {
+        Ok(configmap) => configmap,
+        Err(error) if is_kubernetes_not_found(&error) => return Ok(true),
+        Err(error) => return Err(KbsPolicyError::Kube(error)),
+    };
+    let current = configmap
+        .data
+        .as_ref()
+        .and_then(|data| data.get(&config.policy_key))
+        .map(String::as_str)
+        .unwrap_or_default();
+    Ok(current != desired_policy)
+}
+
+/// Burst coalescing stability window: recompute the desired policy body
+/// from fresh candidates every poll until it has stayed byte-identical to
+/// the body this iteration is about to publish for the whole window.
+/// Returns `true` when the body changed mid-window — the caller must
+/// re-converge from fresh state (the newest body supersedes the one held).
+/// A zero window (tests) returns immediately without a DB read.
+async fn wait_for_policy_body_quiescence(
+    db: &PgPool,
+    config: &KbsPolicyConfig,
+    pending_policy_sha256_hex: &str,
+) -> Result<bool, KbsPolicyError> {
+    if config.publish_quiescence.is_zero() {
+        return Ok(false);
+    }
+    let poll = (config.publish_quiescence / 4).max(Duration::from_millis(50));
+    let deadline = Instant::now() + config.publish_quiescence;
+    loop {
+        tokio::time::sleep(poll).await;
+        let candidates = load_signed_policy_candidates(db, config.signed_policy_retention).await?;
+        let artifacts = select_signed_policy_artifacts_for_policy_body(
+            candidates,
+            config.signed_policy_max_bytes,
+        )?;
+        let body = signed_policy_artifact_policy_body(&artifacts)?;
+        let sha = hex::encode(Sha256::digest(body.as_bytes()));
+        if sha != pending_policy_sha256_hex {
+            tracing::info!(
+                "signed KBS policy body changed inside the publication stability window; \
+                 re-converging on the newest body"
+            );
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+    }
+}
+
+fn is_kubernetes_not_found(error: &kube::Error) -> bool {
+    matches!(error, kube::Error::Api(status) if status.code == 404)
 }
 
 fn reconcile_kube_client(shared_client: &kube::Client) -> kube::Client {
@@ -2654,7 +2730,7 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
     clear_stray_policy_debts(db).await?;
     let cm_api: Api<ConfigMap> = Api::namespaced(client.clone(), &config.namespace);
     let mut publication_recovered = false;
-    for _ in 0..KUBERNETES_CAS_ATTEMPTS {
+    'publication_cas: for _ in 0..KUBERNETES_CAS_ATTEMPTS {
         let state = load_signed_policy_reconciliation(db).await?;
         if state.desired_generation == 0 {
             // A pre-0041 installation may have deleted every artifact while a
@@ -2804,15 +2880,47 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
             "converging bounded signed KBS policy artifacts"
         );
 
-        let cm_result = converge_signed_policy_configmap(
-            &cm_api,
-            config,
-            generation,
-            &next_policy,
-            &policy_sha256_hex,
-            reset_bootstrap,
-        )
-        .await?;
+        let cm_result = {
+            // Burst coalescing: hold the changed body for a stability
+            // window so an add-then-withdraw burst (one tenant op flips
+            // its artifact in and out of the eligible set within a
+            // minute) lands as ONE publication instead of two or three
+            // Trustee rolls. A body that changes inside the window
+            // restarts this CAS iteration on the newest candidates,
+            // bounded by POLICY_PUBLISH_QUIESCENCE_MAX_WINDOWS.
+            let mut windows_opened = 0usize;
+            let mut changed_mid_window = false;
+            while !changed_mid_window
+                && !reset_bootstrap
+                && !config.publish_quiescence.is_zero()
+                && windows_opened < POLICY_PUBLISH_QUIESCENCE_MAX_WINDOWS
+                && publication_body_pending(&cm_api, config, &next_policy).await?
+            {
+                windows_opened += 1;
+                tracing::info!(
+                    policy_generation = generation,
+                    window = windows_opened,
+                    "holding a changed signed KBS policy body for the publication stability window"
+                );
+                if wait_for_policy_body_quiescence(db, config, &policy_sha256_hex).await? {
+                    // The body changed mid-window: re-converge from fresh
+                    // state so the newest body supersedes the held one.
+                    changed_mid_window = true;
+                }
+            }
+            if changed_mid_window {
+                continue 'publication_cas;
+            }
+            converge_signed_policy_configmap(
+                &cm_api,
+                config,
+                generation,
+                &next_policy,
+                &policy_sha256_hex,
+                reset_bootstrap,
+            )
+            .await?
+        };
         let (configmap_replaced, resource_version, publication_token) = match cm_result {
             ConfigMapConvergence::Current {
                 resource_version,
@@ -3203,6 +3311,21 @@ async fn converge_trustee_policy_generation(
             .and_then(|spec| spec.template.metadata.as_ref())
             .and_then(|metadata| metadata.annotations.as_ref());
         let existing = annotated_policy_generation(template_annotations)?;
+        // The running Trustee pods already serve exactly the published body:
+        // the pod template carries the body's sha256, stamped only after
+        // that body's ConfigMap write succeeded, so the pods started with
+        // these bytes mounted. A same-body republication — a newer
+        // generation minted for an unchanged candidate set, or a
+        // stale-overwrite repair that rewrote identical bytes — changes
+        // nothing the pods read, whatever its publication token. Rolling
+        // would restart Trustee onto the policy it is already serving.
+        // Staging measured publication bursts where the add and the
+        // matching withdraw of one tenant operation each forced such a
+        // pointless roll (cap#439 route O2, kbs_policy_reload_fallback_rolls_total).
+        // Only a bootstrap reset must roll, to restamp the template's
+        // generation lineage after a retired database.
+        let same_body_already_served =
+            !allow_generation_reset && template_matches_body_hash(existing, policy_sha256_hex);
         let mut decision = generation_decision(
             existing,
             existing.map(|(_, policy_hash)| policy_hash),
@@ -3210,11 +3333,15 @@ async fn converge_trustee_policy_generation(
             policy_sha256_hex,
             allow_generation_reset,
         )?;
+        if decision == GenerationDecision::Replace && same_body_already_served {
+            decision = GenerationDecision::Current;
+        }
         let existing_publication_token = template_annotations
             .and_then(|annotations| annotations.get(POLICY_PUBLICATION_TOKEN_ANNOTATION))
             .map(String::as_str);
         if decision == GenerationDecision::Current
             && existing_publication_token != Some(publication_token)
+            && !same_body_already_served
         {
             decision = GenerationDecision::Replace;
         }
@@ -3373,6 +3500,21 @@ fn template_serves_publication(
     ) && template_publication_token == Some(desired_publication_token)
 }
 
+/// True when the Trustee pod template carries the published body's sha256.
+///
+/// The template annotation is stamped only after the ConfigMap write of
+/// exactly those bytes succeeded, so pods created from the template started
+/// with the published body mounted. Unlike `template_serves_publication`
+/// this deliberately ignores the publication token and the generation: the
+/// token names the write that stamped the template, not the bytes the pods
+/// read, so a same-body republication under a fresh token (a newer
+/// generation minted for an unchanged candidate set, or a stale-overwrite
+/// repair that wrote identical bytes back) is already served and must not
+/// roll the pod template again.
+fn template_matches_body_hash(template: Option<(i64, &str)>, desired_hash: &str) -> bool {
+    matches!(template, Some((_, policy_hash)) if policy_hash == desired_hash)
+}
+
 fn deployment_rollout_is_ready(deployment: &Deployment) -> bool {
     let desired = deployment
         .spec
@@ -3417,13 +3559,21 @@ async fn wait_for_deployment_policy_generation(
         let publication_token = template_annotations
             .and_then(|annotations| annotations.get(POLICY_PUBLICATION_TOKEN_ANNOTATION))
             .map(String::as_str);
+        // Same-body convergence (see `template_matches_body_hash` in the
+        // converge step): pods started with exactly these bytes mounted, so
+        // a template at an older generation or naming a different
+        // publication still serves the desired body and must not be
+        // restarted nor treated as superseded.
+        let same_body_already_served =
+            !allow_generation_reset && template_matches_body_hash(annotated, desired_hash);
         let decision = if template_serves_publication(
             annotated,
             publication_token,
             desired_generation,
             desired_hash,
             desired_publication_token,
-        ) {
+        ) || same_body_already_served
+        {
             GenerationDecision::Current
         } else {
             generation_decision(
@@ -3439,6 +3589,7 @@ async fn wait_for_deployment_policy_generation(
         }
         if decision == GenerationDecision::Current
             && publication_token != Some(desired_publication_token)
+            && !same_body_already_served
         {
             return Ok(GenerationDecision::Superseded);
         }
@@ -4065,6 +4216,11 @@ pub fn config_from_env() -> Option<KbsPolicyConfig> {
             .filter(|value| *value > 0)
             .unwrap_or(DEFAULT_SIGNED_POLICY_MAX_BYTES),
         policy_probe: policy_reload_probe_from_env(),
+        publish_quiescence: std::env::var("KBS_POLICY_PUBLISH_QUIESCENCE_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(POLICY_PUBLISH_QUIESCENCE_WINDOW),
     })
 }
 
@@ -4083,6 +4239,16 @@ const POLICY_RELOAD_FENCE_TIMEOUT: Duration = Duration::from_secs(10 * 30);
 /// Poll cadence of the live policy-reload fence, matching
 /// `wait_for_deployment_policy_generation`.
 const POLICY_RELOAD_FENCE_POLL: Duration = Duration::from_secs(2);
+
+/// Burst coalescing window (staging 2026-12-09: generations 13745, 13747
+/// and 13748 were published within 33 s around one delete — two rolls for
+/// body changes that cancelled each other). A changed body is held for
+/// this long before the ConfigMap write; the window restarts (bounded) if
+/// the recomputed body changes inside it.
+const POLICY_PUBLISH_QUIESCENCE_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum stability windows per convergence pass, bounding the added
+/// latency (and the `kbs_policy` lease hold) to about four windows.
+const POLICY_PUBLISH_QUIESCENCE_MAX_WINDOWS: usize = 4;
 
 /// Process-local count of publications that fell back to the Trustee
 /// pod-template roll after the live policy-reload fence could not prove the
@@ -5489,6 +5655,7 @@ resource_bindings := {
             signed_policy_retention: 1,
             signed_policy_max_bytes: 900 * 1024,
             policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
         }
     }
 
@@ -5711,31 +5878,46 @@ resource_bindings := {
     }
 
     #[tokio::test]
-    async fn same_hash_under_a_different_publication_token_still_rolls() {
+    async fn revert_to_the_template_body_under_a_fresh_token_skips_the_roll() {
         let fake = FakeKubeState::new();
         publish(&fake, 1, "policy-a").await;
         let (_, _, first_token) = fake.configmap_publication().await;
 
         // policy-b reaches only the ConfigMap, then the desired body reverts
-        // to policy-a. The template's hash matches again, but it names a
-        // publication the ConfigMap no longer carries: what the pods mounted
-        // in between is unknown, so Trustee must restart.
+        // to policy-a. The template's hash matches the reverted body, and the
+        // pods started with exactly these bytes mounted, so the publication
+        // is already served whatever the ConfigMap said in between.
+        // Deliberate tradeoff (this used to roll): a kubelet sync that
+        // delivered policy-b in between is not detectable without a readable
+        // reload fence; the publication stability window upstream keeps such
+        // intermediate bodies from being written at all, and the reconciler's
+        // next convergence repairs any residual drift.
         publish_configmap(&fake, 2, "policy-b").await;
         assert_eq!(
             publish(&fake, 3, "policy-a").await,
-            GenerationDecision::Replace
+            GenerationDecision::Current
         );
         let (generation, sha, token) = fake.configmap_publication().await;
-        assert_eq!((generation.as_str(), sha), ("3", policy_sha("policy-a")));
+        let expected_sha = policy_sha("policy-a");
+        assert_eq!(
+            (generation.as_str(), sha.as_str()),
+            ("3", expected_sha.as_str())
+        );
         assert_ne!(token, first_token);
-        assert_eq!(fake.trustee_rolls().await, 2);
+        assert_eq!(
+            fake.trustee_rolls().await,
+            1,
+            "the same-body revert must not roll the Trustee"
+        );
         assert_eq!(
             fake.template_publication().await,
-            fake.configmap_publication().await
+            ("1".to_string(), sha, "1".to_string()),
+            "the pod template is left untouched"
         );
 
         // A same-generation repair of a body overwritten behind CAP's
-        // annotations also re-mints the token and rolls.
+        // annotations is equally a same-body republication: no roll, the
+        // template stays untouched.
         {
             let mut state = fake.0.lock().await;
             let configmap = state.configmap.as_mut().unwrap();
@@ -5747,11 +5929,166 @@ resource_bindings := {
         }
         assert_eq!(
             publish(&fake, 4, "policy-a").await,
-            GenerationDecision::Replace
+            GenerationDecision::Current
         );
-        assert_ne!(fake.configmap_publication().await.2, token);
         assert_eq!(fake.configmap_policy().await.as_deref(), Some("policy-a"));
-        assert_eq!(fake.trustee_rolls().await, 3);
+        assert_eq!(fake.trustee_rolls().await, 1);
+    }
+
+    #[test]
+    fn template_matches_body_hash_ignores_generation_and_token() {
+        let hash = "aa".repeat(32);
+        let other = "bb".repeat(32);
+        assert!(template_matches_body_hash(Some((1, &hash)), &hash));
+        assert!(template_matches_body_hash(Some((9, &hash)), &hash));
+        assert!(!template_matches_body_hash(Some((9, &other)), &hash));
+        assert!(!template_matches_body_hash(None, &hash));
+    }
+
+    #[tokio::test]
+    async fn publication_burst_inside_the_quiescence_window_lands_as_one_publication() {
+        // One tenant op's artifact flips in and out of the eligible set
+        // within a minute of the op settling (staging 2026-12-09: three
+        // publications inside 33 s, two Trustee rolls for body changes that
+        // cancelled each other). With the stability window armed, both
+        // changes must settle into ONE publication carrying the final body.
+        let (_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("kbs_publish_quiescence").await;
+        let (org_id, app_id) = insert_test_app(&pool, "creating").await;
+        let signer = "bb".repeat(32);
+        insert_test_keyring_version(&pool, org_id, 1, &[&signer]).await;
+        let deployment_id = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, deployment_id, "healthy", Utc::now()).await;
+        set_test_setup_state(&pool, deployment_id, "accepted").await;
+        let stored = insert_test_artifact(&pool, app_id, deployment_id, "9c").await;
+        insert_test_job(
+            &pool,
+            org_id,
+            app_id,
+            deployment_id,
+            deployment_id,
+            Some((deployment_id, &stored)),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE kbs_signed_policy_reconciliation
+                SET desired_generation = 0, configmap_generation = 0,
+                    applied_generation = 0, configmap_policy_sha256 = NULL,
+                    applied_policy_sha256 = NULL, configmap_resource_version = NULL
+              WHERE singleton",
+        )
+        .execute(&pool)
+        .await
+        .expect("reset reconciliation singleton");
+        let mut tx = pool.begin().await.expect("begin bootstrap transaction");
+        enqueue_signed_policy_reconciliation(&mut tx)
+            .await
+            .expect("enqueue bootstrap reconciliation");
+        tx.commit().await.expect("commit bootstrap");
+        let mut config = fake_kbs_config();
+        // Short window, ~150 ms poll: fast for the test, long enough for the
+        // mid-window flip below.
+        config.publish_quiescence = Duration::from_millis(600);
+        let fake = FakeKubeState::new();
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("bootstrap publication");
+        assert_eq!(reconciliation_state(&pool).await, (1, 1));
+        let writes_after_bootstrap = fake.configmap_writes().await;
+
+        // The burst: app 1 flips its newest deployment (a withdraw-and-add
+        // of one op) enqueued now, and a second app's deployment lands
+        // 150 ms into the window. Both changes must settle into ONE
+        // publication carrying the final body.
+        let second = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, second, "healthy", Utc::now()).await;
+        set_test_setup_state(&pool, second, "accepted").await;
+        let stored_second = insert_test_artifact(&pool, app_id, second, "9d").await;
+        insert_test_job(
+            &pool,
+            org_id,
+            app_id,
+            second,
+            second,
+            Some((second, &stored_second)),
+        )
+        .await;
+        {
+            let mut tx = pool.begin().await.expect("begin second transaction");
+            enqueue_signed_policy_reconciliation(&mut tx)
+                .await
+                .expect("enqueue second reconciliation");
+            tx.commit().await.expect("commit second");
+        }
+        {
+            let flip_pool = pool.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let (flip_org, flip_app) = insert_test_app(&flip_pool, "creating").await;
+                insert_test_keyring_version(&flip_pool, flip_org, 1, &[&signer]).await;
+                let third = Uuid::new_v4();
+                insert_test_deployment(
+                    &flip_pool,
+                    flip_org,
+                    flip_app,
+                    third,
+                    "healthy",
+                    Utc::now(),
+                )
+                .await;
+                set_test_setup_state(&flip_pool, third, "accepted").await;
+                let stored_third = insert_test_artifact(&flip_pool, flip_app, third, "9e").await;
+                insert_test_job(
+                    &flip_pool,
+                    flip_org,
+                    flip_app,
+                    third,
+                    third,
+                    Some((third, &stored_third)),
+                )
+                .await;
+                let mut tx = flip_pool.begin().await.expect("begin flip transaction");
+                enqueue_signed_policy_reconciliation(&mut tx)
+                    .await
+                    .expect("enqueue flip reconciliation");
+                tx.commit().await.expect("commit flip");
+            });
+        }
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("burst converge");
+        let (desired, applied) = reconciliation_state(&pool).await;
+        assert_eq!(desired, applied, "both enqueues settle in one convergence");
+        assert!(
+            desired >= 3,
+            "both enqueues advanced the durable generation: {desired}"
+        );
+        assert_eq!(
+            fake.configmap_writes().await,
+            writes_after_bootstrap + 1,
+            "the burst must land as exactly one ConfigMap write"
+        );
+        let body = fake.configmap_policy().await.expect("published body");
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let hashes: Vec<&str> = parsed["artifacts"]
+            .as_array()
+            .expect("artifact set")
+            .iter()
+            .map(|a| {
+                a["metadata"]["descriptor_core_hash"]
+                    .as_str()
+                    .expect("hash")
+            })
+            .collect();
+        assert!(
+            hashes.contains(&stored_second.metadata.descriptor_core_hash.as_str()),
+            "the published body must carry app 1's newest deployment: {hashes:?}"
+        );
+        assert_eq!(
+            hashes.len(),
+            2,
+            "the published body must carry the final two-app set: {hashes:?}"
+        );
     }
 
     #[test]
@@ -5911,6 +6248,7 @@ resource_bindings := {
             signed_policy_retention: 1,
             signed_policy_max_bytes: 900 * 1024,
             policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
         };
 
         // The fixture has an eligible artifact but no pending generation. The
@@ -6154,6 +6492,7 @@ resource_bindings := {
             signed_policy_retention: 1,
             signed_policy_max_bytes: 900 * 1024,
             policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
         };
         let fake = FakeKubeState::new();
         reconcile_pending_signed_policy_artifacts_with_client(
@@ -6202,6 +6541,7 @@ resource_bindings := {
         tx.commit().await.expect("commit second acceptance");
         let config = KbsPolicyConfig {
             policy_probe: Some(Box::new(probe)),
+            publish_quiescence: std::time::Duration::ZERO,
             ..bootstrap_config
         };
         (fake, config, pool, cleanup)
@@ -8621,6 +8961,7 @@ resource_bindings := {
             signed_policy_retention: 6,
             signed_policy_max_bytes: 900 * 1024,
             policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
         }
     }
 
@@ -9889,6 +10230,7 @@ resource_bindings := {
             signed_policy_retention: 6,
             signed_policy_max_bytes: max_policy_bytes,
             policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
         }
     }
 
@@ -14194,6 +14536,7 @@ resource_bindings := {
             signed_policy_retention: 8,
             signed_policy_max_bytes: 1024 * 1024,
             policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
         };
 
         let deferred = reconcile_pending_signed_policy_artifacts_with_client(
