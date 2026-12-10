@@ -2641,8 +2641,14 @@ async fn capture_policy_reload_baseline(config: &KbsPolicyConfig) -> PolicyReloa
     match config.policy_probe.as_ref() {
         None => PolicyReloadBaseline::NotProbing,
         Some(probe) => match probe_policy_reload_count(probe).await {
-            Some(count) => PolicyReloadBaseline::Counts(count),
-            None => PolicyReloadBaseline::Unreadable,
+            PolicyReloadProbeRead::Count(count) => PolicyReloadBaseline::Counts(count),
+            PolicyReloadProbeRead::EndpointUnreachable => {
+                PolicyReloadBaseline::Unreadable("reload probe endpoint unreachable")
+            }
+            PolicyReloadProbeRead::CounterAbsent => PolicyReloadBaseline::Unreadable(
+                "reload counter absent from Trustee metrics (Trustee image lacks the \
+                 reload instrumentation; upgrade the Trustee image for in-place reloads)",
+            ),
         },
     }
 }
@@ -3410,8 +3416,8 @@ async fn converge_trustee_policy_generation(
             }
             match policy_reload_baseline {
                 PolicyReloadBaseline::NotProbing => {}
-                PolicyReloadBaseline::Unreadable => {
-                    record_policy_reload_fallback("reload baseline unreadable", generation);
+                PolicyReloadBaseline::Unreadable(reason) => {
+                    record_policy_reload_fallback(reason, generation);
                 }
                 PolicyReloadBaseline::Counts(_) => {
                     record_policy_reload_fallback(
@@ -4268,8 +4274,10 @@ enum PolicyReloadBaseline {
     /// exactly as before (D-B). Not a fallback event.
     NotProbing,
     /// The probe is configured but its counter could not be read: the fence
-    /// cannot prove anything, so the publication takes the fallback.
-    Unreadable,
+    /// cannot prove anything, so the publication takes the fallback. The
+    /// reason names which of the two operator-actionable shapes it was
+    /// (endpoint unreachable vs. Trustee image without the series).
+    Unreadable(&'static str),
     /// Counter value observed before this iteration's ConfigMap write.
     Counts(u64),
 }
@@ -4438,11 +4446,35 @@ async fn fetch_policy_metrics_text(probe: &PolicyReloadProbe) -> Option<String> 
     response.text().await.ok()
 }
 
+/// Why the pre-write reload-counter baseline could not be read. The two
+/// shapes call for different operator actions, so the fallback WARN names
+/// them: an unreachable endpoint may be a network/TLS problem, while a
+/// reachable endpoint without the series means the deployed Trustee image
+/// predates the reload instrumentation and must be upgraded before the
+/// fence can ever prove an in-place publication on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyReloadProbeRead {
+    /// `/metrics` served the `kbs_policy_reloads_total` counter.
+    Count(u64),
+    /// `/metrics` did not answer with success.
+    EndpointUnreachable,
+    /// `/metrics` answered, but carries no `kbs_policy_reloads_total`
+    /// series: the Trustee image exports only the upstream attestation and
+    /// auth counters (verified on staging 2026-12-10 via port-forward:
+    /// HTTP 200 with `kbs_attestation_*`/`kbs_auth_*` only).
+    CounterAbsent,
+}
+
 /// One-shot read of the reload counter for the pre-write baseline
 /// capture: one GET, the counter parsed from its body.
-async fn probe_policy_reload_count(probe: &PolicyReloadProbe) -> Option<u64> {
-    let metrics_text = fetch_policy_metrics_text(probe).await?;
-    parse_policy_reload_count(&metrics_text)
+async fn probe_policy_reload_count(probe: &PolicyReloadProbe) -> PolicyReloadProbeRead {
+    let Some(metrics_text) = fetch_policy_metrics_text(probe).await else {
+        return PolicyReloadProbeRead::EndpointUnreachable;
+    };
+    match parse_policy_reload_count(&metrics_text) {
+        Some(count) => PolicyReloadProbeRead::Count(count),
+        None => PolicyReloadProbeRead::CounterAbsent,
+    }
 }
 
 /// Outcome of the bounded live policy-reload fence wait (cap#469 D-C).
