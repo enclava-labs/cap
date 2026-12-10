@@ -3741,20 +3741,14 @@ async fn quarantine_unpublishable_candidates(
              artifact quarantined and excluded from the published policy body",
             artifact.rego_text.len(),
         );
-        let app_id: Uuid = artifact
-            .metadata
-            .app_id
-            .parse()
-            .map_err(|_| KbsPolicyError::QuarantineTargetInvalid(artifact.metadata.app_id.clone()))?;
-        let deploy_id: Uuid = artifact
-            .metadata
-            .deploy_id
-            .parse()
-            .map_err(|_| {
-                KbsPolicyError::QuarantineTargetInvalid(artifact.metadata.deploy_id.clone())
-            })?;
-        let descriptor_core_hash = hex::decode(&artifact.metadata.descriptor_core_hash)
-            .map_err(|_| {
+        let app_id: Uuid = artifact.metadata.app_id.parse().map_err(|_| {
+            KbsPolicyError::QuarantineTargetInvalid(artifact.metadata.app_id.clone())
+        })?;
+        let deploy_id: Uuid = artifact.metadata.deploy_id.parse().map_err(|_| {
+            KbsPolicyError::QuarantineTargetInvalid(artifact.metadata.deploy_id.clone())
+        })?;
+        let descriptor_core_hash =
+            hex::decode(&artifact.metadata.descriptor_core_hash).map_err(|_| {
                 KbsPolicyError::QuarantineTargetInvalid(
                     artifact.metadata.descriptor_core_hash.clone(),
                 )
@@ -5234,7 +5228,9 @@ resource_bindings := {
         assert!(!artifact_rego_is_publishable(&set_body));
         assert!(!artifact_rego_is_publishable(&artifact_body));
         assert!(!artifact_rego_is_publishable(""));
-        assert!(!artifact_rego_is_publishable("# only a comment, no package\n"));
+        assert!(!artifact_rego_is_publishable(
+            "# only a comment, no package\n"
+        ));
         assert!(artifact_rego_is_publishable(&artifact.rego_text));
         assert!(artifact_rego_is_publishable(
             "# leading comment\n\npackage other\n\ndefault deny := true\n"
@@ -5326,12 +5322,13 @@ resource_bindings := {
 
         // The corrupt hash is refused on every later selection path.
         let hash = hex::decode(&corrupt.metadata.descriptor_core_hash).unwrap();
-        let withdrawn: (i64,) =
-            sqlx::query_as("SELECT count(*) FROM withdrawn_signer_artifacts WHERE descriptor_core_hash = $1")
-                .bind(&hash)
-                .fetch_one(&pool)
-                .await
-                .expect("query withdrawal row");
+        let withdrawn: (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM withdrawn_signer_artifacts WHERE descriptor_core_hash = $1",
+        )
+        .bind(&hash)
+        .fetch_one(&pool)
+        .await
+        .expect("query withdrawal row");
         assert_eq!(withdrawn.0, 1);
 
         // The owning deploy carries the clear error.
