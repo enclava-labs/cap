@@ -2378,3 +2378,44 @@ fn report_failure_carries_the_step_on_every_surface() {
         assert!(!body.contains("os error"));
     }
 }
+
+/// The parallel volume pipelines report the innermost error with the same
+/// context the serial path produced: a worker `Err` is passed through and a
+/// worker panic becomes an `Err` (never a boot-hang or a silent success).
+#[test]
+fn join_volume_open_passes_through_worker_error() {
+    let joined: std::thread::Result<Result<VolumeOpenOutcome>> = std::thread::Builder::new()
+        .spawn(|| Err(anyhow!("luks header probe failed")))
+        .unwrap()
+        .join();
+    let error = format!("{}", join_volume_open(joined).unwrap_err());
+    assert!(error.contains("luks header probe failed"), "{error}");
+}
+
+#[test]
+fn join_volume_open_maps_worker_panic_to_error() {
+    let joined: std::thread::Result<Result<VolumeOpenOutcome>> = std::thread::Builder::new()
+        .spawn(|| -> Result<VolumeOpenOutcome> { panic!("volume open worker crashed") })
+        .unwrap()
+        .join();
+    let error = format!("{}", join_volume_open(joined).unwrap_err());
+    assert!(
+        error.contains("volume open worker crashed"),
+        "panic payload must reach the boot error: {error}"
+    );
+}
+
+#[test]
+fn join_volume_open_passes_through_success() {
+    let outcome = VolumeOpenOutcome {
+        profile: enclava_init::volume_profile::VolumeProfile::default(),
+        elapsed_ms: 42,
+    };
+    let joined: std::thread::Result<Result<VolumeOpenOutcome>> = std::thread::Builder::new()
+        .spawn(|| Ok(outcome))
+        .unwrap()
+        .join();
+    let opened = join_volume_open(joined).expect("success must pass through");
+    assert_eq!(opened.elapsed_ms, 42);
+    assert!(!opened.profile.format_completed());
+}
