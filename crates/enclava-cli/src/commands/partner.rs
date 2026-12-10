@@ -509,7 +509,7 @@ async fn attested_tee(
         endpoint.tee_url = tee_url;
         endpoint.tee_resolve_ip = tee_resolve_ip;
     }
-    attest_endpoint_org_bound_tee(org_id, app, &endpoint).await
+    attest_endpoint_org_bound_tee(org_id, app, &endpoint, None, None).await
 }
 
 impl TeeArgs {
@@ -1314,14 +1314,15 @@ mod tests {
             host_data: descriptor.expected_cc_init_data_hash,
             firmware_measurement,
         };
-        let bound = org_signed_launch(Some(&attested), &deployments).expect("the signed launch");
+        let bound = org_signed_launch(Some(&attested), &deployments, None, None, None)
+            .expect("the signed launch");
         assert_eq!(bound.deploy_id, descriptor.deploy_id.to_string());
         let other_launch = VerifiedSnpLaunchIdentity {
             host_data: [0xee; 32],
             ..attested
         };
-        assert!(org_signed_launch(Some(&other_launch), &deployments).is_none());
-        assert!(org_signed_launch(None, &deployments).is_none());
+        assert!(org_signed_launch(Some(&other_launch), &deployments, None, None, None).is_err());
+        assert!(org_signed_launch(None, &deployments, None, None, None).is_err());
 
         let requests = Arc::new(Mutex::new(Vec::new()));
         let address = spawn_tee(requests.clone(), no_evidence).await;
@@ -1353,7 +1354,14 @@ mod tests {
         let position = |route: &str| {
             requests
                 .iter()
-                .position(|request| request.ends_with(route))
+                // The recorder writes "METHOD path body": match the path
+                // token, not the line tail (an empty body leaves a space).
+                .position(|request| {
+                    request
+                        .split(' ')
+                        .nth(1)
+                        .is_some_and(|path| path.ends_with(route))
+                })
                 .unwrap_or_else(|| panic!("{route} missing from {requests:?}"))
         };
         assert!(position("/bootstrap/challenge") < position("/bootstrap/claim"));

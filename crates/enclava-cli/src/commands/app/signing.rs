@@ -874,6 +874,9 @@ pub(crate) struct UnsignedDeploy<'a> {
     tenant_id: String,
     identity_hash: [u8; 32],
     pub bootstrap_pubkey_hash: String,
+    /// The org this deploy was signed under (the `/users/me` org at signing
+    /// time) — recorded with the local deploy binding at deploy time.
+    pub org_id: Uuid,
 }
 
 pub(crate) fn unsigned_deploy(
@@ -1040,6 +1043,7 @@ pub(crate) fn unsigned_deploy(
         tenant_id,
         identity_hash,
         bootstrap_pubkey_hash,
+        org_id,
     })
 }
 
@@ -1066,6 +1070,7 @@ pub(crate) fn sign_deploy(
         tenant_id,
         identity_hash,
         bootstrap_pubkey_hash,
+        org_id,
     } = unsigned;
     let descriptor_core_hash = enclava_cli::descriptor::descriptor_core_hash(&descriptor);
     // cap#244 review (version-skew): when the VERIFIED release predates the
