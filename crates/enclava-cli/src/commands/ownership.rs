@@ -1086,21 +1086,37 @@ pub(crate) async fn attest_org_bound_tee(
     )
     .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
     let endpoint = resolve_tee_endpoint(api, app_name).await?;
-    let deployments = org_signed_deployments(org_id, app_name, &endpoint)?;
+    let binding = LaunchBinding {
+        paths: &paths,
+        org_id: &org_id,
+        app_name,
+        accept_deployment,
+    };
+    attest_endpoint_org_bound_tee(
+        org_id,
+        app_name,
+        &endpoint,
+        high_water.as_ref(),
+        Some(&binding),
+    )
+    .await
+}
+
+/// [`attest_org_bound_tee`] for an endpoint answer already in hand: the
+/// partner flow attests against a deployment answer it read from disk, so it
+/// carries no local high-water record and no override (binding `None`).
+pub(crate) async fn attest_endpoint_org_bound_tee(
+    org_id: Uuid,
+    app_name: &str,
+    endpoint: &UnlockEndpointResponse,
+    high_water: Option<&enclava_cli::descriptor::DeployHighWater>,
+    binding: Option<&LaunchBinding<'_>>,
+) -> Result<TeeClient, Box<dyn std::error::Error>> {
+    let deployments = org_signed_deployments(org_id, app_name, endpoint)?;
     let tee =
         TeeClient::new_for_ownership_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
-    require_org_signed_launch(
-        &tee,
-        &deployments,
-        high_water.as_ref(),
-        Some(&LaunchBinding {
-            paths: &paths,
-            org_id: &org_id,
-            app_name,
-            accept_deployment,
-        }),
-    )?;
+    require_org_signed_launch(&tee, &deployments, high_water, binding)?;
     Ok(tee)
 }
 

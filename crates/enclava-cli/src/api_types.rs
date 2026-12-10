@@ -549,7 +549,7 @@ pub struct ManagedConfigDeliveryStatusResponse {
     pub delivery_id: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct AgentPolicyRequest {
     pub descriptor: enclava_common::descriptor::DeploymentDescriptor,
     /// Contract v1 (policy-templates#23): sent only when the API declared
