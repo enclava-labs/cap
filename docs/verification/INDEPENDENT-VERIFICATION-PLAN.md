@@ -335,6 +335,8 @@ struct VerificationContext {
 
 Native online adapters populate `observed_channel_spki_sha256` from the peer leaf certificate observed on the same TLS connection that returns the bundle, while retaining normal Web PKI hostname and chain validation. Browser and offline adapters set it to `None` because they did not observe such a channel.
 
+Because Web PKI validation stays on, a target whose certificate chains to a non-public CA (a test environment issuing from Let's Encrypt staging, a private PKI) cannot be fetched until the verifying machine trusts that root: the system trust store, or on Linux `SSL_CERT_FILE` naming a PEM bundle. That bundle replaces the trusted roots for the one invocation, so it must hold every root the invocation needs: through an HTTPS proxy on a private CA, both the proxy's root and the target's. `enclava describe` and `enclava verify` report a certificate that chains to no trusted root (`UnknownIssuer`, or `errSecNotTrusted` on macOS) as a certificate rejection with this remedy; other certificate failures (expired, wrong name, revoked) keep their own cause. They never skip the chain check.
+
 An appraiser that receives uploaded bundle bytes also sets the field to `None`. An appraiser fetch mode may populate it only when that same appraiser opened the target TLS connection and observed the peer leaf certificate; the `transport.tls_channel_spki` outcome makes the difference explicit.
 
 The crate must be:
