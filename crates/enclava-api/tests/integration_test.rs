@@ -612,7 +612,7 @@ fn signed_deployment_descriptor(
             "default/{}-{}-owner/seed-encrypted",
             app.namespace, app.name
         ),
-        unlock_mode: format!("{:?}", app.unlock_mode).to_lowercase(),
+        unlock_mode: app.unlock_mode.as_str().to_string(),
         policy_template_id: "enclava-kbs-policy-v1".to_string(),
         policy_template_sha256: [4; 32],
         platform_release_version: "cap-test".to_string(),

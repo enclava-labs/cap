@@ -1590,7 +1590,7 @@ pub async fn unlock_status(
     };
 
     Ok(Json(UnlockStatusResponse {
-        unlock_mode: format!("{:?}", app.unlock_mode).to_lowercase(),
+        unlock_mode: app.unlock_mode.as_str().to_string(),
         tee_url,
         ownership_state,
     }))
