@@ -7857,6 +7857,7 @@ pub(crate) async fn recover_unpublished_workload_spec_for_supersession(
     namespace: &str,
     workload_name: &str,
 ) -> Result<Vec<Uuid>, DeployError> {
+    let started = std::time::Instant::now();
     let probed = unclassified_entered_deployments(pool, app_id).await?;
     recover_unpublished_workload_spec(
         pool,
@@ -7867,6 +7868,17 @@ pub(crate) async fn recover_unpublished_workload_spec_for_supersession(
         PublicationRecoveryMode::BeforeSupersession,
     )
     .await?;
+    // cap#512 follow-up: the probe's pool reads run before the authority
+    // transaction opens; one line per probe makes that use visible. The
+    // refusal path needs none: the caller already warns with the cause.
+    tracing::info!(
+        app_id = %app_id,
+        namespace,
+        workload = workload_name,
+        probed = probed.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "workload publication probe completed before the authority transaction"
+    );
     Ok(probed)
 }
 

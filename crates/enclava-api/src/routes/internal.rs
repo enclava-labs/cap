@@ -1939,6 +1939,19 @@ const TRANSIENT_RETRY_CONFLICT_MESSAGES: &[&str] = &[
     "current deployment generation is still in progress",
     "an earlier deployment is still completing setup; retry after setup is reconciled",
     "an earlier deployment rollout is still in progress; retry after it settles",
+    // cap#512 follow-up: the probe-before-transaction's publication refusal
+    // at the three supersession sites (deployment create, rollback, unlock)
+    // and at each site's in-transaction re-check. Both fire BEFORE any
+    // mutation is accepted — the probe runs outside the authority
+    // transaction and the re-check refuses ahead of
+    // `supersede_incomplete_deployments`, so the apply job holds nothing —
+    // the delete pre-flight's reasoning (cap#438 part 3) applied to a 503.
+    // Unlike the entries above these arrive as SERVICE_UNAVAILABLE, so
+    // `idempotency_error_disposition` honours a listed text at 503 as well
+    // as 409; every unlisted 5xx stays outcome-unknown.
+    "live workload publication could not be verified; retry the deployment",
+    "live workload publication could not be verified; retry the rollback",
+    "live workload publication could not be verified; retry",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1948,16 +1961,19 @@ enum IdempotencyErrorDisposition {
     Completed,
 }
 
+/// A listed text is known-not-applied at the two statuses the routes emit
+/// it with: the 409 conflicts, and cap#512's 503 publication refusals. Every
+/// other post-lease failure defaults to completed (non-5xx) or outcome-unknown
+/// (5xx); status text alone never grants re-execution authority.
 fn idempotency_error_disposition(
     status: StatusCode,
     body: &serde_json::Value,
 ) -> IdempotencyErrorDisposition {
-    if status == StatusCode::CONFLICT
-        && body
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|message| TRANSIENT_RETRY_CONFLICT_MESSAGES.contains(&message))
-    {
+    let listed = body
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|message| TRANSIENT_RETRY_CONFLICT_MESSAGES.contains(&message));
+    if listed && (status == StatusCode::CONFLICT || status == StatusCode::SERVICE_UNAVAILABLE) {
         return IdempotencyErrorDisposition::KnownNotApplied;
     }
     if status.is_server_error() {
