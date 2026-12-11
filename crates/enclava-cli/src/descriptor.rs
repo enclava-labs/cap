@@ -333,6 +333,13 @@ pub fn trusted_deployment_expectation_from_descriptor_blob(
 /// rotation that keeps a deployer keeps that deployer's deployments. Entries
 /// that fail are dropped, so a caller that gets an empty list has no
 /// deployment to bind a TEE to and must not send a secret.
+/// cap#466 D4: the app comparison folds BOTH sides' case (never the org
+/// id): the typed `--app` name may differ in case from the lowercase name
+/// the platform recorded and the descriptor signed for, and a case fold is
+/// not a trust reduction (the org id and the deployer signatures are the
+/// binding). Defend here as well as at the command entry, so no caller can
+/// reach this comparison with a raw name and drop an org-signed deployment
+/// over casing alone.
 pub fn verify_signed_deployments(
     signed: &[crate::api_types::SignedDeployment],
     keyring: &crate::keyring::OrgKeyring,
@@ -351,7 +358,9 @@ fn verify_signed_deployment(
 ) -> Option<TrustedDeploymentExpectation> {
     let descriptor: DeploymentDescriptor =
         serde_json::from_value(entry.descriptor_payload.clone()).ok()?;
-    if descriptor.org_id != keyring.org_id || descriptor.app_name != app_name {
+    // cap#466 D4: case-folded app comparison; the org id stays exact (see
+    // the note on `verify_signed_deployments`).
+    if descriptor.org_id != keyring.org_id || !descriptor.app_name.eq_ignore_ascii_case(app_name) {
         return None;
     }
     let signature: [u8; 64] = hex::decode(&entry.descriptor_signature)
@@ -598,6 +607,50 @@ mod tests {
         assert!(
             verify_signed_deployments(std::slice::from_ref(&relayed), &other_org, "demo")
                 .is_empty()
+        );
+    }
+
+    /// cap#466 D6(e): the status path binds a mixed-case `--app` to the
+    /// lowercase name the descriptor was signed for (a case fold is not a
+    /// trust reduction), and an org mismatch is still refused under any
+    /// casing. RED before the fix: the mixed-case name matched nothing
+    /// (left [] / right [expectation]).
+    #[test]
+    fn a_mixed_case_app_name_binds_and_an_org_mismatch_still_refuses() {
+        use crate::keyring::Role;
+        let owner = UserSigningKey::generate(Uuid::new_v4());
+        let deployer = UserSigningKey::generate(Uuid::new_v4());
+        let descriptor = fixed_descriptor();
+        let org_id = descriptor.org_id;
+        let keyring = org_keyring(
+            org_id,
+            1,
+            &[(&owner, Role::Owner), (&deployer, Role::Deployer)],
+        );
+        let relayed = relayed_deployment(&deployer, descriptor.clone());
+
+        // The typed name's casing differs from the lowercase name the
+        // platform recorded and the descriptor signed for: it must still
+        // bind (QA symptom: "no deployment for Cd466S5Path ... (1 offered)").
+        assert_eq!(
+            verify_signed_deployments(std::slice::from_ref(&relayed), &keyring, "DeMo"),
+            vec![trusted_deployment_expectation_from_descriptor(&descriptor)],
+            "a mixed-case --app binds the descriptor's lowercase name (left/right)"
+        );
+
+        // The org id comparison is NEVER folded: a descriptor from another
+        // org stays refused under the same mixed-case name.
+        let mut other_org = keyring.clone();
+        other_org.org_id = Uuid::new_v4();
+        assert!(
+            verify_signed_deployments(std::slice::from_ref(&relayed), &other_org, "DeMo")
+                .is_empty(),
+            "an org mismatch is still refused under any casing"
+        );
+        // And the app name is still a real comparison: another app is not
+        // this app even when the case would fold together.
+        assert!(
+            verify_signed_deployments(std::slice::from_ref(&relayed), &keyring, "deux").is_empty()
         );
     }
 

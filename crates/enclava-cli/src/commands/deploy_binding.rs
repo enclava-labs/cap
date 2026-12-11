@@ -316,6 +316,20 @@ pub(crate) fn binding_path(
     app_binding_path(&state_root, org_id, app_name)
 }
 
+/// cap#466: the ONE key an ownership command resolves its `--app` through
+/// before any lookup - the CASE STEP of `normalize_slug` (trim + ASCII
+/// lower) and NOT its shape rules. The shape rules are excluded
+/// deliberately: they refuse single-character and all-digit names at
+/// template admission, but a name that already names an app must still
+/// resolve through the ownership gates - folding must never be the step
+/// that fails a lookup. The key is lowercase by construction, so the API
+/// lookup, the descriptor comparison and the record key cannot disagree
+/// on casing; `validate_app_name` (init admission) and
+/// `validate_app_name_legacy` (rendering) keep their roles unchanged.
+pub(crate) fn ownership_app_key(name: &str) -> String {
+    name.trim().to_ascii_lowercase()
+}
+
 fn app_binding_path(
     state_root: &std::path::Path,
     org_id: &Uuid,
@@ -332,10 +346,67 @@ fn app_binding_path(
             "invalid app name for a local deploy record: {app_name}"
         ));
     }
-    Ok(state_root
-        .join(org_id.to_string())
-        .join("apps")
-        .join(format!("{app_name}.json")))
+    let apps_dir = state_root.join(org_id.to_string()).join("apps");
+    let exact = apps_dir.join(format!("{app_name}.json"));
+    // cap#466 D3: existing-state tolerance at the record lookup, never a
+    // rename. The exact path is the record this machine writes. When it is
+    // absent, ONE read of the org's `apps` directory looks for entries
+    // whose file name, ASCII-folded, is the key's record file name - the
+    // record under a differently-cased name an older version (or a
+    // pre-fold write) may have left. Exactly one match is the record, read
+    // in place (nothing is renamed, rewritten or migrated); zero matches
+    // is today's "no record" behaviour (every gate stays off); two
+    // distinct matches are refused by name: the gate must never pick one
+    // on its own.
+    if exact.exists() {
+        return Ok(exact);
+    }
+    let want = format!("{app_name}.json").to_ascii_lowercase();
+    let mut matches: Vec<PathBuf> = Vec::new();
+    match std::fs::read_dir(&apps_dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                // `want` is built from a `&str`, so a record name is UTF-8:
+                // a non-UTF-8 entry can never be this record, and a lossy
+                // conversion could make one falsely fold to it.
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.to_ascii_lowercase() == want)
+                {
+                    matches.push(entry.path());
+                }
+            }
+        }
+        // No `apps` directory at all is the everyday "no record" case;
+        // anything else is an obstruction, not an absent record (the
+        // never-quietly-absent discipline: the gates must not read a
+        // record that exists but cannot be seen as "no record").
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot read the deploy record directory {}: {error} (remove the \
+                 obstruction; nothing was sent to the TEE)",
+                apps_dir.display()
+            ));
+        }
+    }
+    match matches.len() {
+        0 => Ok(exact),
+        1 => Ok(matches.remove(0)),
+        _ => {
+            let listed = matches
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "ambiguous deploy record for app {app_name}: {listed} all name this app's \
+                 record on this machine; remove the one(s) you know are stale before re-running \
+                 (nothing was sent to the TEE)"
+            ))
+        }
+    }
 }
 
 /// Read and validate one binding file.
@@ -524,5 +595,142 @@ mod tests {
                 && warning.contains(&apps_dir.display().to_string()),
             "the warning names the deployment and the file: {warning}"
         );
+    }
+
+    /// cap#466 D6(b): existing state - a record under a MIXED-CASE file
+    /// name - is found by the folded key and the gates are ON. The record
+    /// is read in place: nothing is renamed, rewritten or migrated.
+    #[test]
+    fn a_mixed_case_record_on_disk_is_found_and_the_gates_are_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = enclava_cli::config::CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+        let org_id = Uuid::new_v4();
+        record_org_binding(&paths, &org_id, "Demo").unwrap();
+        let at =
+            |seconds: i64| chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, 0).unwrap();
+        let mark = enclava_cli::descriptor::DeployHighWater {
+            deploy_id: "22222222-2222-2222-2222-222222222222".to_string(),
+            created_at: at(2000),
+        };
+        advance_deploy_high_water(&paths, &org_id, "Demo", &mark).unwrap();
+        let record = binding_path(&paths, &org_id, "Demo").unwrap();
+        let before = std::fs::read(&record).unwrap();
+
+        // The folded key finds the mixed-case record: the gates are ON and
+        // the mark governs.
+        assert_eq!(
+            enforce_org_binding(&paths, "demo", &org_id, false).unwrap(),
+            Some(mark.clone()),
+            "the folded key binds the mixed-case record (left/right)"
+        );
+        // The raw mixed-case name binds it too (the lookup folds both
+        // sides on disk), and NOTHING was renamed or rewritten.
+        assert_eq!(
+            enforce_org_binding(&paths, "DeMo", &org_id, false).unwrap(),
+            Some(mark),
+            "the raw mixed-case name binds the same record (left/right)"
+        );
+        assert!(record.exists(), "the record stays at its own path");
+        assert_eq!(
+            std::fs::read(&record).unwrap(),
+            before,
+            "the record is read in place: never a rename, rewrite or migration"
+        );
+    }
+
+    /// cap#466 D6(c): two distinct files folding to the same key are
+    /// refused by name - the gate must never pick one on its own.
+    #[test]
+    fn two_record_files_folding_to_one_key_are_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = enclava_cli::config::CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+        let org_id = Uuid::new_v4();
+        record_org_binding(&paths, &org_id, "Demo").unwrap();
+        let apps_dir = dir
+            .path()
+            .join("state")
+            .join(org_id.to_string())
+            .join("apps");
+        // Two records folding to one key differ only in the case of their
+        // file names - a state only a case-sensitive filesystem can hold
+        // (the macOS and Windows CI lanes cannot: the names collapse to one
+        // directory entry and the copy below would truncate the record).
+        // Probe the filesystem and assert the refusal where the ambiguous
+        // state can exist; where it cannot, assert exactly that.
+        let probe = apps_dir.join("case-probe.json");
+        std::fs::write(&probe, b"x").unwrap();
+        let case_sensitive = !apps_dir.join("CASE-PROBE.json").exists();
+        std::fs::remove_file(&probe).unwrap();
+        if !case_sensitive {
+            // Both spellings name ONE directory entry here (each exists and
+            // both canonicalize to the same record), so the ambiguous state
+            // cannot exist on this filesystem and the refusal is unreachable
+            // by construction. The collision and its named refusal are
+            // asserted below, where the state can exist (the CI Linux lane).
+            let upper = apps_dir.join("DEMO.json");
+            assert!(upper.exists(), "the second spelling names the one record");
+            assert_eq!(
+                upper.canonicalize().unwrap(),
+                apps_dir.join("Demo.json").canonicalize().unwrap(),
+                "one record under both spellings: the ambiguous state cannot exist here"
+            );
+            return;
+        }
+        std::fs::copy(apps_dir.join("Demo.json"), apps_dir.join("DEMO.json")).unwrap();
+
+        for key in ["demo", "DeMo"] {
+            let refusal = enforce_org_binding(&paths, key, &org_id, false)
+                .expect_err("two distinct files folding to one key refuse")
+                .to_string();
+            assert!(refusal.contains("ambiguous deploy record"), "{refusal}");
+            assert!(refusal.contains("Demo.json"), "{refusal}");
+            assert!(refusal.contains("DEMO.json"), "{refusal}");
+        }
+    }
+
+    /// cap#466 D6(d): no record under any case - the gates stay off,
+    /// unchanged.
+    #[test]
+    fn no_record_under_any_case_keeps_the_gates_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = enclava_cli::config::CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+        let org_id = Uuid::new_v4();
+        assert_eq!(
+            enforce_org_binding(&paths, "ghost", &org_id, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            enforce_org_binding(&paths, "Ghost", &org_id, false).unwrap(),
+            None
+        );
+    }
+
+    /// cap#466 D6(f): the key is the CASE STEP only - a single-character
+    /// and an all-digit name resolve (normalize_slug's shape rules would
+    /// refuse both at template admission, and that is not this function's
+    /// job).
+    #[test]
+    fn single_character_and_all_digit_names_still_resolve_through_the_key() {
+        assert_eq!(ownership_app_key("a"), "a");
+        assert_eq!(ownership_app_key("123"), "123");
+        assert_eq!(ownership_app_key(" DeMo "), "demo");
+        assert_eq!(ownership_app_key("Cd466S5Path"), "cd466s5path");
+    }
+
+    /// cap#466 D6(g): the path-escape refusal is unchanged.
+    #[test]
+    fn the_path_escape_refusal_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = enclava_cli::config::CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+        let org_id = Uuid::new_v4();
+        for hostile in ["../evil", "a/b", "a\\b", ""] {
+            let refusal = binding_path(&paths, &org_id, hostile)
+                .expect_err("a path escape is refused")
+                .to_string();
+            assert!(
+                refusal.contains("invalid app name for a local deploy record"),
+                "{refusal}"
+            );
+        }
     }
 }
