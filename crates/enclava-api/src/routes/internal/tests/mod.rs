@@ -3644,6 +3644,60 @@ async fn app_delete_fixture() -> (AppState, AuthContext, String, Uuid) {
     app_delete_fixture_on(pool).await
 }
 
+#[tokio::test]
+async fn get_paas_app_serves_custom_domain_for_reconciliation() {
+    // The paas worker's domain reconciliation GETs
+    // /internal/paas/orgs/{org}/apps/{app} and compares `custom_domain`
+    // against its projection (issue #453 F1); a DELETE-only registration
+    // on this path 405s every worker tick.
+    let pool = database_test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let org_id = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let app_id = Uuid::new_v4();
+    let org_name = format!("readorg{}", &suffix[..8]);
+    let paas_org_id = format!("paas-read-org-{suffix}");
+    let app_name = format!("readapp{}", &suffix[..8]);
+    insert_config_token_test_actor(
+        &pool,
+        org_id,
+        &org_name,
+        &paas_org_id,
+        user_id,
+        &format!("paas-read-user-{suffix}"),
+    )
+    .await;
+    insert_config_token_test_app(&pool, org_id, &org_name, app_id, &app_name, "a").await;
+    let custom_domain = format!("custom-{suffix}.example.test");
+    sqlx::query("UPDATE apps SET status = 'running', custom_domain = $2 WHERE id = $1")
+        .bind(app_id)
+        .bind(&custom_domain)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let state = idempotency_test_state(pool.clone());
+    let Json(body) = get_paas_app(
+        internal_test_auth(),
+        State(state),
+        Path((paas_org_id.clone(), app_name.clone())),
+    )
+    .await
+    .expect("app read for domain reconciliation");
+    assert_eq!(body["cap_app_id"], app_id.to_string());
+    assert_eq!(body["status"], "running");
+    assert_eq!(body["custom_domain"], custom_domain);
+
+    let (missing_status, missing_body) = get_paas_app(
+        internal_test_auth(),
+        State(idempotency_test_state(pool)),
+        Path((paas_org_id, format!("absent-{suffix}"))),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(missing_status, StatusCode::NOT_FOUND);
+    assert_eq!(missing_body.0["error"], "app not found");
+}
+
 async fn app_delete_fixture_on(pool: sqlx::PgPool) -> (AppState, AuthContext, String, Uuid) {
     let org_id = Uuid::new_v4();
     let user_id = Uuid::new_v4();

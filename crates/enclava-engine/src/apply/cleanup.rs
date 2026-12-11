@@ -67,6 +67,13 @@ impl Default for CleanupReport {
 }
 
 /// Set a StatefulSet to zero or one replica and wait for the observed state.
+///
+/// `require_ready=false` (password-mode start) settles once the pod exists
+/// (`current`/`updated` replicas match): a password-mode TEE parks locked on
+/// every restart and only becomes Ready after the owner's unlock, which the
+/// hosted choreography delivers after the start op settles — waiting for
+/// readiness here would deadlock the start. Stop (scale to zero) and
+/// auto-unlock apps stay fully readiness-gated.
 pub async fn set_statefulset_desired_replicas(
     engine: &ApplyEngine,
     namespace: &str,
@@ -74,6 +81,7 @@ pub async fn set_statefulset_desired_replicas(
     desired_replicas: i32,
     timeout_duration: Duration,
     generation: MutationGeneration,
+    require_ready: bool,
 ) -> Result<(), ApplyError> {
     if !matches!(desired_replicas, 0 | 1) {
         return Err(ApplyError::ManifestGeneration(
@@ -102,10 +110,11 @@ pub async fn set_statefulset_desired_replicas(
             .and_then(|status| status.current_replicas)
             .unwrap_or(0)
             == desired_replicas
-        && observed
+        && (observed
             .and_then(|status| status.ready_replicas)
             .unwrap_or(0)
             == desired_replicas
+            || !require_ready)
         && observed
             .and_then(|status| status.updated_replicas)
             .unwrap_or(0)
@@ -158,8 +167,8 @@ pub async fn set_statefulset_desired_replicas(
 
         if desired == desired_replicas
             && current == desired_replicas
-            && ready == desired_replicas
             && updated == desired_replicas
+            && (ready == desired_replicas || !require_ready)
         {
             tracing::info!(
                 namespace = %namespace,
@@ -182,7 +191,16 @@ pub async fn scale_statefulset_to_zero(
     timeout_duration: Duration,
     generation: MutationGeneration,
 ) -> Result<(), ApplyError> {
-    set_statefulset_desired_replicas(engine, namespace, name, 0, timeout_duration, generation).await
+    set_statefulset_desired_replicas(
+        engine,
+        namespace,
+        name,
+        0,
+        timeout_duration,
+        generation,
+        true,
+    )
+    .await
 }
 
 /// Delete a StatefulSet.

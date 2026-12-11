@@ -4172,6 +4172,43 @@ async fn begin_app_delete_request(
     begin_idempotent_request(state, key, "DELETE", path, &hash).await
 }
 
+/// Read one hosted app for the paas worker's custom-domain reconciliation
+/// (issue #453 F1): the worker GETs this path, compares CAP's
+/// `custom_domain` against its projection, and writes only on drift.
+/// Read-only, so no idempotency envelope — the DELETE on this path keeps
+/// its own.
+pub async fn get_paas_app(
+    _auth: InternalAuth,
+    State(state): State<AppState>,
+    Path((paas_org_id, app_name)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    validate_external_id(&paas_org_id, "paas_org_id")?;
+    crate::routes::apps::validate_app_name_for_existing(&app_name)
+        .map_err(|error| json_error(StatusCode::BAD_REQUEST, error))?;
+    let (cap_org_id, _org_name, _org_slug) = mapped_cap_org(&state, &paas_org_id).await?;
+    let row: Option<(Uuid, String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, name, status::text, domain, tee_domain, custom_domain
+           FROM apps
+          WHERE org_id = $1
+            AND name = $2",
+    )
+    .bind(cap_org_id)
+    .bind(&app_name)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| db_error())?;
+    let (id, name, status, domain, tee_domain, custom_domain) =
+        row.ok_or_else(|| json_error(StatusCode::NOT_FOUND, "app not found"))?;
+    Ok(Json(serde_json::json!({
+        "cap_app_id": id,
+        "name": name,
+        "status": status,
+        "domain": domain,
+        "tee_domain": tee_domain,
+        "custom_domain": custom_domain,
+    })))
+}
+
 pub async fn delete_paas_app(
     _auth: InternalAuth,
     State(state): State<AppState>,
