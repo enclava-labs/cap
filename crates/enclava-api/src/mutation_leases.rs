@@ -7190,6 +7190,505 @@ pub(crate) mod tests {
         }
     }
 
+    /// Same database as [`database_test_pool`], with every connection
+    /// aborting a statement that waits more than 500 ms for a lock. The
+    /// reconciler's stamp and claim clear touch only the fence row, so a
+    /// test that locks a different row of the release transaction injects
+    /// one failing statement — a reconciliation error after a successful
+    /// stamp — and every later statement still succeeds.
+    async fn database_test_pool_with_lock_timeout(max_connections: u32) -> PgPool {
+        let database_url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://test:test@localhost:5432/test".to_string());
+        let pool = PgPoolOptions::new()
+            .max_connections(max_connections)
+            .after_connect(|connection, _| {
+                Box::pin(async move {
+                    sqlx::query("SET lock_timeout = '500ms'")
+                        .execute(connection)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&database_url)
+            .await
+            .expect("connect mutation lease test database");
+        crate::db::pool::run_migrations(&pool)
+            .await
+            .expect("migrate mutation lease test database");
+        pool
+    }
+
+    /// Mock Kubernetes API server for the probe-gate pins. Every namespace
+    /// GET is recorded by name and answered 404 (the namespace is gone),
+    /// except a name in `hang`, whose request sleeps for the given delay —
+    /// longer than the probe window — and then fails. Discovery and other
+    /// client chatter answer without being recorded, so the log holds
+    /// probes only.
+    async fn recording_absent_namespace_server(
+        hang: Option<(String, Duration)>,
+    ) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        let gets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let app = Router::new().fallback({
+            let gets = Arc::clone(&gets);
+            move |request: axum::extract::Request| {
+                let gets = Arc::clone(&gets);
+                let hang = hang.clone();
+                async move {
+                    let path = request.uri().path().to_string();
+                    if !path.contains("/namespaces/") {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "apiVersion": "v1",
+                                "kind": "Namespace",
+                                "metadata": {
+                                    "name": "discovery", "uid": "discovery", "resourceVersion": "1"
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let name = path.rsplit('/').next().unwrap_or("").to_string();
+                    if request.method() == axum::http::Method::GET {
+                        gets.lock().await.push(name.clone());
+                    }
+                    if let Some((slow, delay)) = hang.as_ref()
+                        && slow == &name
+                    {
+                        tokio::time::sleep(*delay).await;
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({
+                                "apiVersion": "v1", "kind": "Status",
+                                "status": "Failure", "reason": "InternalError",
+                                "message": "slow", "code": 500
+                            })),
+                        )
+                            .into_response();
+                    }
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({
+                            "apiVersion": "v1", "kind": "Status",
+                            "status": "Failure", "reason": "NotFound",
+                            "message": "namespace not found", "code": 404
+                        })),
+                    )
+                        .into_response()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind recording-namespace mock API");
+        let address = listener
+            .local_addr()
+            .expect("recording-namespace mock address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve recording-namespace mock API");
+        });
+        (format!("http://{address}"), gets, server)
+    }
+
+    /// True once a backend waits for a lock on the probe-cursor stamp — the
+    /// only statement of a pass that `RETURNING updated_at` — so a test
+    /// knows the stamp is in flight before it lets the statement finish.
+    async fn stamp_waiting_for_a_lock(pool: &PgPool, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_activity
+                  WHERE wait_event_type = 'Lock'
+                    AND query LIKE '%external_resource_mutation_leases%'
+                    AND query LIKE '%RETURNING updated_at%'",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("count lock waits on the probe-cursor stamp");
+            if waiting > 0 {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// cap#373 QA sabotage S6a: the post-stamp gate, pinned on its own (the
+    /// pre-stamp gate stays). The stamp is the first await after admission.
+    /// A stamp whose own round trip consumes the sequence budget — here the
+    /// test holds the fence row `FOR UPDATE` until the budget is spent, so
+    /// the stamp returns only then — must put the cursor back and return
+    /// before the probe: never probe on an expired window, never rotate the
+    /// fence to the back of the queue through the claim clear.
+    #[tokio::test]
+    async fn stamp_that_consumes_the_sequence_restores_the_cursor_without_probing() {
+        let probe = Duration::from_secs(2);
+        let sequence = probe * RETAINED_FENCE_SEQUENCE_CALLS;
+        // Admissible when the pass starts: one spare probe beyond the
+        // sequence, which is what the held stamp consumes.
+        let batch = sequence + probe;
+        let hold = probe * 2;
+        assert!(batch > sequence, "the pre-stamp gate must admit the fence");
+        assert!(
+            hold + sequence > batch,
+            "a stamp returning after `hold` no longer holds the sequence"
+        );
+
+        let pool = database_test_pool(3).await;
+        drop_leftover_retained_fence_fixtures(&pool).await;
+        let (org, _app, token, namespace) =
+            stage_retained_namespace_fixture(&pool, Vec::new()).await;
+        // Oldest cursor, so this fence is the pass's first entry whatever
+        // else the shared table still carries.
+        sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET updated_at = clock_timestamp() - interval '3 hours'
+              WHERE resource_scope = 'kubernetes_namespace'
+                AND resource_key = $1",
+        )
+        .bind(&namespace)
+        .execute(&pool)
+        .await
+        .expect("age the stamped fixture to the head of the pass");
+        let mut blocker = pool.begin().await.expect("open the blocking transaction");
+        let cursor_before: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "SELECT updated_at FROM external_resource_mutation_leases
+              WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1
+                FOR UPDATE",
+        )
+        .bind(&namespace)
+        .fetch_one(&mut *blocker)
+        .await
+        .expect("hold the fence row so the stamp waits");
+
+        let (url, gets, server) = recording_absent_namespace_server(None).await;
+        let client = mock_kube_client(&url);
+        let pass_pool = pool.clone();
+        let pass_client = client.clone();
+        let started = tokio::time::Instant::now();
+        let pass = tokio::spawn(async move {
+            release_retained_deployment_namespace_fences_budgeted(
+                &pass_pool,
+                pass_client,
+                batch,
+                probe,
+                1,
+            )
+            .await
+        });
+        assert!(
+            stamp_waiting_for_a_lock(&pool, Duration::from_secs(3)).await,
+            "the stamp must be in flight — waiting on the held row — after the pre-stamp gate admitted the fence"
+        );
+        tokio::time::sleep_until(started + hold).await;
+        blocker.commit().await.expect("let the stamp finish");
+
+        let released = match tokio::time::timeout(sequence, pass).await {
+            Ok(Ok(Ok(released))) => released,
+            Ok(Ok(Err(error))) => panic!("the short pass failed: {error}"),
+            Ok(Err(error)) => panic!("the pass task panicked: {error}"),
+            Err(_) => panic!("the pass did not end once the stamp returned"),
+        };
+        let pass_gets = gets.lock().await.clone();
+        assert_eq!(
+            released, 0,
+            "a fence whose stamp ate the sequence is not released"
+        );
+        assert!(
+            pass_gets.is_empty(),
+            "the post-stamp gate must return before the probe; gets={pass_gets:?}"
+        );
+        let (owner, cursor_after): (Option<Uuid>, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+            "SELECT owner_token, updated_at FROM external_resource_mutation_leases
+                  WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
+        )
+        .bind(&namespace)
+        .fetch_one(&pool)
+        .await
+        .expect("read the fence after the short pass");
+        assert_eq!(owner, Some(token), "the fence stays retained");
+        assert_eq!(
+            cursor_after, cursor_before,
+            "the cursor returns to the value the select read, not the back of the queue"
+        );
+
+        // Neither rotated nor hidden: the very next pass probes it first
+        // and releases it on the observed 404.
+        let released =
+            release_retained_deployment_namespace_fences_budgeted(&pool, client, batch, probe, 1)
+                .await
+                .expect("second pass");
+        let second_gets = gets.lock().await.clone();
+        assert_eq!(
+            second_gets.first(),
+            Some(&namespace),
+            "the restored fence is probed first on the next pass; gets={second_gets:?}"
+        );
+        assert_eq!(released, 1, "the observed 404 releases it");
+
+        server.abort();
+        sqlx::query(
+            "DELETE FROM external_resource_mutation_leases
+              WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
+        )
+        .bind(&namespace)
+        .execute(&pool)
+        .await
+        .expect("remove stamp-budget fixture fence");
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(org)
+            .execute(&pool)
+            .await
+            .expect("remove stamp-budget fixture organization");
+    }
+
+    /// cap#373 QA sabotage S6b: the pre-stamp gate, pinned on its own (the
+    /// post-stamp gate stays). With one probe slot, the first fence's slow
+    /// probe spends part of the sequence budget before the next fence's
+    /// closure starts, so the snapshot that fence was selected on is stale.
+    /// The pre-stamp check must refuse there — before the stamp is written.
+    /// A stamp-then-restore also puts the cursor back; what tells it apart
+    /// is the new row version it leaves behind (`xmin`).
+    #[tokio::test]
+    async fn stale_snapshot_is_refused_before_the_stamp() {
+        let probe = Duration::from_secs(2);
+        let batch = Duration::from_secs(7);
+        let sequence = probe * RETAINED_FENCE_SEQUENCE_CALLS;
+        assert!(batch > sequence, "the first fence is admissible");
+        assert!(
+            batch - probe < sequence,
+            "after one burned probe the next fence no longer holds a sequence"
+        );
+
+        let pool = database_test_pool(2).await;
+        drop_leftover_retained_fence_fixtures(&pool).await;
+        let (slow_org, _slow_app, _slow_token, slow_namespace) =
+            stage_retained_namespace_fixture(&pool, Vec::new()).await;
+        let (later_org, _later_app, _later_token, later_namespace) =
+            stage_retained_namespace_fixture(&pool, Vec::new()).await;
+        // Oldest first: with concurrency 1 the slow probe runs to its
+        // timeout, then the later fence's closure starts.
+        sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET updated_at = clock_timestamp() - interval '2 hours'
+              WHERE resource_scope = 'kubernetes_namespace'
+                AND resource_key = $1",
+        )
+        .bind(&slow_namespace)
+        .execute(&pool)
+        .await
+        .expect("age the slow fence ahead of the later one");
+        sqlx::query(
+            "UPDATE external_resource_mutation_leases
+                SET updated_at = clock_timestamp() - interval '1 hour'
+              WHERE resource_scope = 'kubernetes_namespace'
+                AND resource_key = $1",
+        )
+        .bind(&later_namespace)
+        .execute(&pool)
+        .await
+        .expect("age the later fence behind the slow one");
+        let (later_version_before, later_cursor_before): (String, chrono::DateTime<chrono::Utc>) =
+            sqlx::query_as(
+                "SELECT xmin::text, updated_at FROM external_resource_mutation_leases
+                  WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
+            )
+            .bind(&later_namespace)
+            .fetch_one(&pool)
+            .await
+            .expect("read the later fence's row version and cursor before the pass");
+
+        let (url, gets, server) =
+            recording_absent_namespace_server(Some((slow_namespace.clone(), probe * 5))).await;
+        let client = mock_kube_client(&url);
+
+        let released =
+            release_retained_deployment_namespace_fences_budgeted(&pool, client, batch, probe, 1)
+                .await
+                .expect("short pass");
+        let pass_gets = gets.lock().await.clone();
+        assert_eq!(released, 0, "nothing is gone in this pass");
+        assert_eq!(
+            pass_gets,
+            vec![slow_namespace.clone()],
+            "only the slow first fence is probed; the later one is refused before any request; gets={pass_gets:?}"
+        );
+
+        let (later_version_after, later_cursor_after): (String, chrono::DateTime<chrono::Utc>) =
+            sqlx::query_as(
+                "SELECT xmin::text, updated_at FROM external_resource_mutation_leases
+                  WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
+            )
+            .bind(&later_namespace)
+            .fetch_one(&pool)
+            .await
+            .expect("read the later fence's row version and cursor after the pass");
+        assert_eq!(
+            later_cursor_after, later_cursor_before,
+            "the refused fence keeps its place at the head of the next pass"
+        );
+        assert_eq!(
+            later_version_after, later_version_before,
+            "the pre-stamp gate must refuse BEFORE the stamp: the row was rewritten (xmin {} -> {}), i.e. stamped and only then restored by the post-stamp gate",
+            later_version_before, later_version_after
+        );
+
+        server.abort();
+        for namespace in [&slow_namespace, &later_namespace] {
+            sqlx::query(
+                "DELETE FROM external_resource_mutation_leases
+                  WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
+            )
+            .bind(namespace)
+            .execute(&pool)
+            .await
+            .expect("remove pre-stamp-gate fixture fence");
+        }
+        for org in [slow_org, later_org] {
+            sqlx::query("DELETE FROM organizations WHERE id = $1")
+                .bind(org)
+                .execute(&pool)
+                .await
+                .expect("remove pre-stamp-gate fixture organization");
+        }
+    }
+
+    /// cap#373 QA sabotage S5: the probe loop's error exit. Every Kubernetes
+    /// error of the probe is folded to "retained" inside the reconciliation;
+    /// what reaches the loop's `Err` arm after a successful stamp is a
+    /// database error from the release transaction. Here that transaction's
+    /// last statement — the app-owner row rewrite — waits on a row the test
+    /// holds `FOR UPDATE` and aborts on the pool's lock timeout, after the
+    /// fence compare-and-swap: the transaction rolls back, the fence stays
+    /// retained, and the loop must still clear the stamped claim so the
+    /// fence is selectable on the very next pass.
+    #[tokio::test]
+    async fn reconciliation_error_after_the_stamp_still_clears_the_claim() {
+        let pool = database_test_pool_with_lock_timeout(4).await;
+        drop_leftover_retained_fence_fixtures(&pool).await;
+        let (org, _app, token, namespace) =
+            stage_retained_namespace_fixture(&pool, Vec::new()).await;
+        let mut blocker = pool.begin().await.expect("open the blocking transaction");
+        let held: Uuid = sqlx::query_scalar(
+            "SELECT owner_token FROM app_mutation_leases WHERE owner_token = $1 FOR UPDATE",
+        )
+        .bind(token)
+        .fetch_one(&mut *blocker)
+        .await
+        .expect("hold the app-owner row against the release transaction's last statement");
+        assert_eq!(held, token, "the fixture's app-owner row is the held one");
+
+        let (url, gets, server) = recording_absent_namespace_server(None).await;
+        let client = mock_kube_client(&url);
+        let released = release_retained_deployment_namespace_fences_budgeted(
+            &pool,
+            client,
+            RETAINED_FENCE_BATCH_DEADLINE,
+            RETAINED_NAMESPACE_PROBE_TIMEOUT,
+            1,
+        )
+        .await
+        .expect("first pass");
+        let first_gets = gets.lock().await.clone();
+        assert_eq!(released, 0, "a failed release counts for nothing");
+        assert_eq!(
+            first_gets,
+            vec![namespace.clone()],
+            "the probe observed the 404, so the release transaction ran — and failed inside; gets={first_gets:?}"
+        );
+        let fence_owner: Option<Uuid> = sqlx::query_scalar(
+            "SELECT owner_token FROM external_resource_mutation_leases
+              WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
+        )
+        .bind(&namespace)
+        .fetch_one(&pool)
+        .await
+        .expect("read the fence owner after the failed release");
+        assert_eq!(
+            fence_owner,
+            Some(token),
+            "the rolled-back release leaves the fence retained"
+        );
+        let app_owner_still_set: Option<bool> = sqlx::query_scalar(
+            "SELECT owner_token IS NOT NULL FROM app_mutation_leases WHERE owner_token = $1",
+        )
+        .bind(token)
+        .fetch_optional(&pool)
+        .await
+        .expect("read the app-owner row after the failed release");
+        assert_eq!(
+            app_owner_still_set,
+            Some(true),
+            "the release never committed: its last statement is the one that failed"
+        );
+        let claim_cleared: bool = sqlx::query_scalar(
+            "SELECT updated_at <= clock_timestamp() FROM external_resource_mutation_leases
+              WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
+        )
+        .bind(&namespace)
+        .fetch_one(&pool)
+        .await
+        .expect("read the stamped claim after the error exit");
+        assert!(
+            claim_cleared,
+            "the loop's error exit must clear the stamped claim: a cursor left in the future hides the fence until the claim expires"
+        );
+        blocker.rollback().await.expect("release the held row");
+
+        // With the fault gone, the cleared claim makes the fence selectable
+        // on the very next pass, which releases it on the observed 404.
+        gets.lock().await.clear();
+        let released = release_retained_deployment_namespace_fences_budgeted(
+            &pool,
+            mock_kube_client(&url),
+            RETAINED_FENCE_BATCH_DEADLINE,
+            RETAINED_NAMESPACE_PROBE_TIMEOUT,
+            1,
+        )
+        .await
+        .expect("second pass");
+        let second_gets = gets.lock().await.clone();
+        assert_eq!(
+            second_gets
+                .iter()
+                .filter(|name| *name == &namespace)
+                .count(),
+            1,
+            "a cleared claim makes the fence selectable on the next pass; gets={second_gets:?}"
+        );
+        assert_eq!(released, 1, "the observed 404 releases it");
+        let released_fence: bool = sqlx::query_scalar(
+            "SELECT owner_token IS NULL FROM external_resource_mutation_leases
+              WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
+        )
+        .bind(&namespace)
+        .fetch_one(&pool)
+        .await
+        .expect("read the fence after the second pass");
+        assert!(released_fence, "this fixture's fence is the released one");
+
+        server.abort();
+        sqlx::query(
+            "DELETE FROM external_resource_mutation_leases
+              WHERE resource_scope = 'kubernetes_namespace' AND resource_key = $1",
+        )
+        .bind(&namespace)
+        .execute(&pool)
+        .await
+        .expect("remove error-exit fixture fence");
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(org)
+            .execute(&pool)
+            .await
+            .expect("remove error-exit fixture organization");
+    }
+
     /// A retained fence whose namespace is still LIVE but still classifies
     /// as the failed generation's CAP-created namespace (exact mutation
     /// annotation + manager-attributed creation evidence + fresh UID/RV)
