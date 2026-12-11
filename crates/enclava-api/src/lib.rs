@@ -318,7 +318,8 @@ fn internal_routes() -> Router<AppState> {
         )
         .route(
             "/internal/paas/orgs/{paas_org_id}/apps/{app_name}",
-            axum::routing::delete(routes::internal::delete_paas_app),
+            axum::routing::get(routes::internal::get_paas_app)
+                .delete(routes::internal::delete_paas_app),
         )
         .route(
             "/internal/paas/orgs/{paas_org_id}/apps/{app_name}/desired-state",
@@ -1145,7 +1146,7 @@ mod runtime_gate_tests {
             ),
             (
                 "/internal/paas/orgs/{paas_org_id}/apps/{app_name}",
-                &[("DELETE", ALLOW)],
+                &[("GET", ALLOW), ("DELETE", ALLOW)],
             ),
             (
                 "/internal/paas/orgs/{paas_org_id}/apps/{app_name}/desired-state",
