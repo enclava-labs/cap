@@ -6830,12 +6830,17 @@ pub(crate) async fn set_app_desired_state(
 ) -> Result<(), (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
     use axum::http::StatusCode;
 
-    let (app_id, namespace, current_status): (Uuid, String, AppStatus) = sqlx::query_as(
-        "SELECT id, namespace, status
-           FROM apps
-          WHERE org_id = $1
-            AND name = $2
-            AND status <> 'deleting'::app_status_enum",
+    let (app_id, namespace, current_status, unlock_mode): (
+        Uuid,
+        String,
+        AppStatus,
+        crate::models::UnlockMode,
+    ) = sqlx::query_as(
+        "SELECT id, namespace, status, unlock_mode
+               FROM apps
+              WHERE org_id = $1
+                AND name = $2
+                AND status <> 'deleting'::app_status_enum",
     )
     .bind(cap_org_id)
     .bind(app_name)
@@ -6948,6 +6953,12 @@ pub(crate) async fn set_app_desired_state(
             ));
         }
     };
+    // A password-mode start cannot be readiness-gated: the restarted TEE
+    // parks locked until the owner's unlock, which the hosted choreography
+    // delivers only after this op settles — the same "Ready on its own
+    // clock" choice the deployment lane makes for its restarts.
+    let require_ready =
+        !(desired_state == "running" && unlock_mode == crate::models::UnlockMode::Password);
     let convergence = mutation
         .guard_provider(
             enclava_engine::apply::cleanup::set_statefulset_desired_replicas(
@@ -6957,6 +6968,7 @@ pub(crate) async fn set_app_desired_state(
                 replicas,
                 std::time::Duration::from_secs(300),
                 generation,
+                require_ready,
             ),
         )
         .await
