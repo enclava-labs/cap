@@ -764,7 +764,15 @@ async fn deploy_replays_the_accepted_202_body_until_it_settles() {
         org_keyring_blob: None,
         signed_policy_artifact: None,
     };
-    let resp = client.deploy("cd-test13", &req).await.unwrap();
+    let resp = client
+        .deploy(
+            "cd-test13",
+            &req,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
 
     let requests = handle.join().unwrap();
     assert_eq!(requests.len(), 2, "the accepted body must be replayed once");
@@ -781,6 +789,238 @@ async fn deploy_replays_the_accepted_202_body_until_it_settles() {
     );
     assert_eq!(resp.status, "pending");
     assert_eq!(resp.app_domain, "deploy-fixture.invalid");
+}
+
+// --- settle-replay expiry and transport tolerance (cap#445 F3) ---
+
+const SETTLE_ACCEPTED_BODY: &str = "{\"status\":\"accepted\",\"operation_id\":\"7ba1f5c2-9b3e-4f2c-8f5c-4a0d7b9c4e7a\",\"operation_kind\":\"app_deploy\",\"app_name\":\"cd-test13\",\"message\":\"Hosted operation accepted and is still settling; the app's status read reports its progress, and retrying the same request after it settles replays the settled outcome\"}";
+const SETTLE_SETTLED_BODY: &str = "{\"deployment_id\":\"a2b1ce2b-f2a8-4f1e-9e44-c1f7fb4f529f\",\"status\":\"pending\",\"app_domain\":\"deploy-fixture.invalid\"}";
+
+fn deploy_request_fixture() -> enclava_cli::api_types::DeployRequest {
+    enclava_cli::api_types::DeployRequest {
+        image: Some("ghcr.io/enclava-labs/cd-fixture:latest".to_string()),
+        resources: enclava_cli::api_types::DeployResourcesSpec {
+            cpu: "1".to_string(),
+            memory: "512Mi".to_string(),
+            storage: "1Gi".to_string(),
+            tls_storage: "128Mi".to_string(),
+        },
+        customer_descriptor_blob: None,
+        org_keyring_blob: None,
+        signed_policy_artifact: None,
+    }
+}
+
+/// Write one HTTP response with `Connection: close`, forcing the client to
+/// reconnect for its next replay.
+fn write_http_response(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).unwrap();
+}
+
+#[tokio::test]
+async fn deploy_settle_window_expiry_returns_the_accepted_body_without_a_late_replay() {
+    // The expiry branch of the settle-replay loop: once the window is gone
+    // the still-accepted body is returned for the command layer to turn
+    // into its durable-operation guidance (exit 0, "accepted (the platform
+    // is still settling the deployment)"), and no further replay starts.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_full_request(&mut stream);
+        write_http_response(&mut stream, "202 Accepted", SETTLE_ACCEPTED_BODY);
+        vec![request]
+    });
+
+    let client = ApiClient::new(&format!("http://{addr}"), Some("test-token".to_string()));
+    let resp = client
+        .deploy(
+            "cd-test13",
+            &deploy_request_fixture(),
+            std::time::Duration::ZERO,
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .expect("the expired window hands back the accepted body, not an error");
+
+    let requests = handle.join().unwrap();
+    assert_eq!(
+        requests.len(),
+        1,
+        "no replay may start once the settle window has passed"
+    );
+    assert!(requests[0].starts_with("POST /apps/cd-test13/deploy "));
+    assert_eq!(resp.deployment_id, None);
+    assert_eq!(resp.status, "accepted");
+}
+
+#[tokio::test]
+async fn deploy_tolerates_one_transport_error_on_the_settle_replay() {
+    // A transient mid-loop transport failure (connection reset while
+    // polling the settle) must not abort the command: the durable
+    // operation is still settling and an identical retry replays the
+    // settled outcome.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        // Connection 1: the accepted 202 body.
+        let (mut stream, _) = listener.accept().unwrap();
+        requests.push(read_full_request(&mut stream));
+        write_http_response(&mut stream, "202 Accepted", SETTLE_ACCEPTED_BODY);
+        // Connection 2: reset before any response is written.
+        let (stream, _) = listener.accept().unwrap();
+        drop(stream);
+        // Connection 3: the settled 200 body.
+        let (mut stream, _) = listener.accept().unwrap();
+        requests.push(read_full_request(&mut stream));
+        write_http_response(&mut stream, "200 OK", SETTLE_SETTLED_BODY);
+        requests
+    });
+
+    let client = ApiClient::new(&format!("http://{addr}"), Some("test-token".to_string()));
+    let resp = client
+        .deploy(
+            "cd-test13",
+            &deploy_request_fixture(),
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .expect("one transient transport error on the replay is tolerated");
+
+    let requests = handle.join().unwrap();
+    assert_eq!(
+        requests.len(),
+        2,
+        "the settled replay follows the reset connection"
+    );
+    // The tolerated retry re-POSTs the identical request: the platform's
+    // operation key derives from the request body, so a changed body would
+    // create a new deployment instead of replaying the settling one.
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(
+        resp.deployment_id.as_deref(),
+        Some("a2b1ce2b-f2a8-4f1e-9e44-c1f7fb4f529f")
+    );
+    assert_eq!(resp.status, "pending");
+}
+
+#[tokio::test]
+async fn deploy_surfaces_a_settled_non_2xx_failure_verbatim() {
+    // The tolerance is transport-only: a settled failure arrives non-2xx
+    // and must surface verbatim, exactly as before the tolerance existed.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        let (mut stream, _) = listener.accept().unwrap();
+        requests.push(read_full_request(&mut stream));
+        write_http_response(&mut stream, "202 Accepted", SETTLE_ACCEPTED_BODY);
+        let (mut stream, _) = listener.accept().unwrap();
+        requests.push(read_full_request(&mut stream));
+        write_http_response(
+            &mut stream,
+            "500 Internal Server Error",
+            "{\"error\":\"deploy_failed\",\"message\":\"the CAP observation failed for the deploy\"}",
+        );
+        requests
+    });
+
+    let client = ApiClient::new(&format!("http://{addr}"), Some("test-token".to_string()));
+    let err = client
+        .deploy(
+            "cd-test13",
+            &deploy_request_fixture(),
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .expect_err("the settled failure surfaces, it is never tolerated");
+
+    match err {
+        ApiError::Api {
+            status,
+            code,
+            message,
+            ..
+        } => {
+            assert_eq!(status, 500);
+            assert_eq!(code.as_deref(), Some("deploy_failed"));
+            assert_eq!(
+                message,
+                "deploy_failed: the CAP observation failed for the deploy"
+            );
+        }
+        other => panic!("expected the settled failure to surface verbatim, got {other:?}"),
+    }
+    assert_eq!(
+        handle.join().unwrap().len(),
+        2,
+        "the non-2xx answer is not retried"
+    );
+}
+
+#[tokio::test]
+async fn deploy_ends_on_the_accepted_body_after_the_transport_retry_cap() {
+    // After the transport-retry cap is exhausted the command ends on the
+    // last accepted body - the same surface the window expiry returns -
+    // instead of a raw transport error while the operation is still
+    // settling. The mock serves one accepted connection, then resets every
+    // later connection, up to twenty, and exits after 300 ms of silence so
+    // a dropped cap surfaces as a counted runaway rather than a hang.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let mut connections = 0usize;
+        let mut last_activity = std::time::Instant::now();
+        while connections < 20 && last_activity.elapsed() < std::time::Duration::from_millis(300) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    connections += 1;
+                    last_activity = std::time::Instant::now();
+                    if connections == 1 {
+                        let mut stream = stream;
+                        stream.set_nonblocking(false).unwrap();
+                        let _ = read_full_request(&mut stream);
+                        write_http_response(&mut stream, "202 Accepted", SETTLE_ACCEPTED_BODY);
+                    } else {
+                        // Reset before any response: a transport error.
+                        drop(stream);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        }
+        connections
+    });
+
+    let client = ApiClient::new(&format!("http://{addr}"), Some("test-token".to_string()));
+    let resp = client
+        .deploy(
+            "cd-test13",
+            &deploy_request_fixture(),
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .expect("the exhausted cap hands back the accepted body, not an error");
+
+    let connections = handle.join().unwrap();
+    assert_eq!(
+        connections, 5,
+        "one accepted poll, three tolerated transport errors, and the one that exhausts the cap"
+    );
+    assert_eq!(resp.deployment_id, None);
+    assert_eq!(resp.status, "accepted");
 }
 
 // --- signer PATCH deferred-409 same-key retry (paas#447 / cap#422) ---
@@ -1504,7 +1744,15 @@ async fn deploy_replays_the_settle_loop_with_one_idempotency_key() {
         org_keyring_blob: None,
         signed_policy_artifact: None,
     };
-    let resp = client.deploy("cd-test13", &req).await.unwrap();
+    let resp = client
+        .deploy(
+            "cd-test13",
+            &req,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
     assert_eq!(
         resp.deployment_id.as_deref(),
         Some("a2b1ce2b-f2a8-4f1e-9e44-c1f7fb4f529f")
