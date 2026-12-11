@@ -604,6 +604,24 @@ pub struct DeploymentContextResponse {
     pub current_platform_release_id: Option<String>,
     #[serde(default)]
     pub platform_release_envelope: Option<PlatformReleaseEnvelope>,
+    /// Live custom-domain swap markers for the caller's organization
+    /// (cap#436 follow-up, dual-host window), one per app with a pending
+    /// swap settlement: the retiring (outgoing) domain. The signer installs
+    /// its own app's retiring hosts into the app model before hashing so
+    /// both producers of `expected_cc_init_data_hash` (the API's
+    /// marker-sourced render and this context-sourced render) render
+    /// identical bytes. Absent/empty on older APIs and marker-free orgs —
+    /// the render is then byte-identical to the pre-change layout.
+    #[serde(default)]
+    pub custom_domain_swaps: Vec<CustomDomainSwapEntry>,
+}
+
+/// One live custom-domain swap marker as published to signers: the app
+/// (by name, unique within the organization) and its retiring domain.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CustomDomainSwapEntry {
+    pub app_name: String,
+    pub outgoing_domain: String,
 }
 
 // --- Status ---

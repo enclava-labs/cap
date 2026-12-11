@@ -1597,6 +1597,7 @@ fn confidential_app_for_descriptor(descriptor: &DeploymentDescriptor) -> Confide
             platform_domain: descriptor.app_domain.clone(),
             tee_domain: descriptor.tee_domain.clone(),
             custom_domain: None,
+            retiring_hosts: Vec::new(),
         },
         api_signing_pubkey: String::new(),
         api_url: String::new(),

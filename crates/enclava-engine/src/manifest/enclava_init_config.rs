@@ -138,11 +138,19 @@ fn render_config_toml(app: &ConfidentialApp) -> String {
         );
         if let Some(url) = app.attestation.tls_certificate_broker_url.as_deref() {
             push_optional_option(&mut out, "tls-certificate-broker-url", Some(url));
-            push_string_array(
-                &mut out,
-                "tls-certificate-hostnames",
-                &tls_certificate_hostnames(app),
-            );
+            let (required_hosts, retiring_hosts) = required_and_retiring_hosts(app);
+            push_string_array(&mut out, "tls-certificate-hostnames", &required_hosts);
+            // R3-A3: the key is OMITTED when the retiring list is empty so
+            // every non-window deployment's TOML stays byte-identical to
+            // the pre-split render (and a rollback render reproduces the
+            // old bytes for the same reason).
+            if !retiring_hosts.is_empty() {
+                push_string_array(
+                    &mut out,
+                    "tls-certificate-retiring-hostnames",
+                    &retiring_hosts,
+                );
+            }
             if let Some(anchors) = cc_init_data::tls_certificate_trust_anchors_pem() {
                 push_optional_option(
                     &mut out,
@@ -318,15 +326,35 @@ fn toml_string(s: &str) -> String {
     serde_json::to_string(s).expect("string serialization is infallible")
 }
 
-fn tls_certificate_hostnames(app: &ConfidentialApp) -> Vec<String> {
-    let mut hosts = vec![app.domain.platform_domain.clone()];
+/// The required and the retiring certificate hostname lists for one app
+/// (cap#517 round 3, R3-D1). The REQUIRED list is the deployment's
+/// platform domain plus its custom domain — exactly what the descriptor
+/// covers, coverage-guaranteed and terminal on failure. The RETIRING list
+/// is the swap window's outgoing hosts — digest-covered (they ride the
+/// same signed TOML under `tls_certificate_retiring_hostnames`) but
+/// OPPORTUNISTIC at the init: dropped without ceremony when the world
+/// refuses them. ONE helper for both render sites (the signed
+/// cc_init_data TOML and this ConfigMap section) so the digest input and
+/// the init's TOML stay byte-consistent. The fill sites validate every
+/// host with validate_fqdn before it reaches this model.
+pub(crate) fn required_and_retiring_hosts(app: &ConfidentialApp) -> (Vec<String>, Vec<String>) {
+    let mut required = vec![app.domain.platform_domain.clone()];
     if let Some(custom) = app.domain.custom_domain.as_ref()
         && !custom.is_empty()
-        && !hosts.iter().any(|host| host == custom)
+        && !required.iter().any(|host| host == custom)
     {
-        hosts.push(custom.clone());
+        required.push(custom.clone());
     }
-    hosts
+    let mut retiring = Vec::new();
+    for host in &app.domain.retiring_hosts {
+        if !host.is_empty()
+            && !retiring.iter().any(|existing| existing == host)
+            && !required.iter().any(|existing| existing == host)
+        {
+            retiring.push(host.clone());
+        }
+    }
+    (required, retiring)
 }
 
 fn push_required_option(out: &mut String, key: &str, value: Option<&str>) {

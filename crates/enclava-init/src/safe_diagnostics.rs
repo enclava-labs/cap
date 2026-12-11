@@ -17,10 +17,11 @@
 //! ```json
 //! {"error":"acme_rate_limited"|"acme_certificate_issuance_failed"|"tls_broker_transport_failed"|"enclava_init_failed",
 //!  "terminal":true,"retry_after":null|"2026-09-10T09:30:00Z",
-//!  "failed_stage":null|"binding workload mount namespaces",
+//!  "failed_stage":null|"provisioning static tls certificate",
 //!  "failed_step":null|"tls_decode_failed"|"tls_validate_failed"|"tls_write_failed"|
 //!                "tls_handoff_failed"|"bind_sentinel_failed"|"bind_source_failed"|
-//!                "bind_target_create_failed"|"bind_mount_failed"}
+//!                "bind_target_create_failed"|"bind_mount_failed",
+//!  "broker_refusal_code":null|"acme_delegation_missing"|"hostname_not_attested"}
 //! ```
 //!
 //! `failed_step` is a sibling of the code, never a replacement for it: the
@@ -28,6 +29,20 @@
 //! failing step rides its own allowlisted field and every old consumer
 //! that reads by key keeps working unchanged. It is `null` whenever the
 //! failing site is not instrumented.
+//!
+//! `broker_refusal_code` (cap#517 round 4 / R4-D1) follows the same
+//! sibling precedent for the two terminal broker refusals the single
+//! required-only fallback consumes — `acme_delegation_missing` and
+//! `hostname_not_attested`. The PUBLIC `error` code for both stays
+//! `acme_certificate_issuance_failed`, byte-identical to the pre-round-3
+//! contract for every consumer in the field (the CLI's closed code list
+//! and the proxy's recognized set never see a new code); the specific
+//! refusal rides the sibling so the init-error file stays
+//! self-describing. It is `null` for every other code, and no consumer
+//! reads it: the CLI and cap-api read named keys only (an unknown key is
+//! ignored, never a parse failure), and the proxy's relay re-renders only
+//! `error`/`terminal`/`retry_after`/`failed_step` — the sibling never
+//! crosses that boundary.
 //!
 //! `transport_attempts` and `transport_elapsed_ms` are the same kind of
 //! sibling pair, and are only ever non-`null` for
@@ -92,6 +107,21 @@ pub enum SafeDiagnosticCode {
     /// safe degradation for unknown, malformed, or unbounded broker
     /// responses.
     AcmeCertificateIssuanceFailed,
+    /// The broker's whole-order DNS-01 delegation preflight refused the
+    /// order because an out-of-zone hostname's `_acme-challenge` CNAME
+    /// chain into the managed zone is gone (exact code
+    /// `acme_delegation_missing`, cap#517 round 3 / R3-A5: the code was
+    /// NOT recognized before this change — `from_broker_code` knew only
+    /// `acme_rate_limited` and `acme_certificate_issuance_failed`, so the
+    /// 502 degraded to the generic issuance failure). One of the two
+    /// droppable-name codes: with retiring names requested the init makes
+    /// its single required-only fallback (R3-D2).
+    AcmeDelegationMissing,
+    /// The broker's allowlist refused a requested hostname the attested
+    /// descriptor, the deployment pin, and the live markers do not attest
+    /// (exact code `hostname_not_attested`, R3-A5). The second
+    /// droppable-name code, consumed by the same single fallback.
+    HostnameNotAttested,
     /// The TLS certificate broker was unreachable at the transport layer
     /// (connect refused, reset, or timed out) for the whole bounded retry
     /// window (cap#471): no broker answer was ever received, so no `acme_*`
@@ -111,6 +141,8 @@ impl SafeDiagnosticCode {
         match code {
             "acme_rate_limited" => Some(Self::AcmeRateLimited),
             "acme_certificate_issuance_failed" => Some(Self::AcmeCertificateIssuanceFailed),
+            "acme_delegation_missing" => Some(Self::AcmeDelegationMissing),
+            "hostname_not_attested" => Some(Self::HostnameNotAttested),
             _ => None,
         }
     }
@@ -119,6 +151,8 @@ impl SafeDiagnosticCode {
         match self {
             Self::AcmeRateLimited => "acme_rate_limited",
             Self::AcmeCertificateIssuanceFailed => "acme_certificate_issuance_failed",
+            Self::AcmeDelegationMissing => "acme_delegation_missing",
+            Self::HostnameNotAttested => "hostname_not_attested",
             Self::TlsBrokerTransportFailed => "tls_broker_transport_failed",
             Self::EnclavaInitFailed => "enclava_init_failed",
         }
@@ -403,12 +437,37 @@ impl SafeBootstrapDiagnostic {
     /// Render the single-line safe JSON contract used by the init-error
     /// file, the termination log, stderr, and tracing.
     pub fn render_json(&self) -> String {
+        // R4-D1: the public code set stays closed. A terminal refusal typed
+        // as `AcmeDelegationMissing` or `HostnameNotAttested` publishes the
+        // pre-round-3 public contract — `acme_certificate_issuance_failed` —
+        // so every CLI and proxy in the field fails fast exactly as before
+        // round 3 (a CLI already installed cannot be fixed by a landing
+        // order). The typed variants and `from_broker_code` stay exactly as
+        // round 3 built them: the single required-only fallback (R3-D2)
+        // needs the two codes told apart from the generic issuance failure.
+        // The specific refusal rides one sibling key after the
+        // `failed_step` precedent: a content-free literal, read by name at
+        // every consumer (an unknown key is ignored, never a parse
+        // failure), dropped by the proxy's status relay, and absent
+        // (null) for every other code.
+        let public_code = match self.code {
+            SafeDiagnosticCode::AcmeDelegationMissing | SafeDiagnosticCode::HostnameNotAttested => {
+                "acme_certificate_issuance_failed"
+            }
+            code => code.as_str(),
+        };
+        let broker_refusal_code = match self.code {
+            SafeDiagnosticCode::AcmeDelegationMissing => Some("acme_delegation_missing"),
+            SafeDiagnosticCode::HostnameNotAttested => Some("hostname_not_attested"),
+            _ => None,
+        };
         serde_json::json!({
-            "error": self.code.as_str(),
+            "error": public_code,
             "terminal": true,
             "retry_after": self.retry_after_rfc3339(),
             "failed_stage": self.stage,
             "failed_step": self.step.map(InitFailedStep::as_str),
+            "broker_refusal_code": broker_refusal_code,
             "transport_attempts": serde_json::Value::Null,
             "transport_elapsed_ms": serde_json::Value::Null,
             "transport_attempts": self.transport_attempts,
@@ -443,6 +502,7 @@ mod tests {
                 "failed_step": serde_json::Value::Null,
                 "transport_attempts": serde_json::Value::Null,
                 "transport_elapsed_ms": serde_json::Value::Null,
+                "broker_refusal_code": serde_json::Value::Null,
                 "failed_stage": null,
             })
         );
@@ -474,10 +534,87 @@ mod tests {
                 "failed_step": serde_json::Value::Null,
                 "transport_attempts": serde_json::Value::Null,
                 "transport_elapsed_ms": serde_json::Value::Null,
+                "broker_refusal_code": serde_json::Value::Null,
                 "failed_stage": "provisioning static tls certificate",
             })
         );
         assert!(rendered.contains(&deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)));
+    }
+
+    #[test]
+    fn mapped_refusal_codes_publish_the_closed_public_code_with_the_sibling_reason() {
+        // R4-D1 (cap#517 round 4): the two droppable-name refusals keep the
+        // pre-round-3 public contract — the CLI's closed code list and the
+        // proxy's recognized set never see a new code — while the typed
+        // variants and `from_broker_code` stay exactly as round 3 built
+        // them for the single required-only fallback. The specific refusal
+        // rides one sibling key after the `failed_step` precedent; the
+        // reader table (CLI, proxy relay, cap-api status) reads named keys
+        // only, so the sibling is ignored everywhere it is not read and
+        // never crosses the proxy's status re-render.
+        for (code, refusal) in [
+            (
+                SafeDiagnosticCode::AcmeDelegationMissing,
+                "acme_delegation_missing",
+            ),
+            (
+                SafeDiagnosticCode::HostnameNotAttested,
+                "hostname_not_attested",
+            ),
+        ] {
+            let diagnostic = SafeBootstrapDiagnostic {
+                step: None,
+                transport_attempts: None,
+                transport_elapsed_ms: None,
+                code,
+                retry_after: None,
+                stage: None,
+            };
+            let rendered = diagnostic.render_json();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&rendered).unwrap(),
+                serde_json::json!({
+                    "error": "acme_certificate_issuance_failed",
+                    "terminal": true,
+                    "retry_after": serde_json::Value::Null,
+                    "failed_stage": serde_json::Value::Null,
+                    "failed_step": serde_json::Value::Null,
+                    "broker_refusal_code": refusal,
+                    "transport_attempts": serde_json::Value::Null,
+                    "transport_elapsed_ms": serde_json::Value::Null,
+                }),
+                "the public code stays the closed set; the reason rides the sibling: {rendered}"
+            );
+            // The typed code itself survives for the fallback decision and
+            // the init's own tracing line.
+            assert_eq!(diagnostic.code, code);
+            assert_eq!(SafeDiagnosticCode::from_broker_code(refusal), Some(code));
+        }
+        // Every other code renders the sibling null: the publication change
+        // touches ONLY the two mapped refusals.
+        for code in [
+            SafeDiagnosticCode::AcmeRateLimited,
+            SafeDiagnosticCode::AcmeCertificateIssuanceFailed,
+            SafeDiagnosticCode::TlsBrokerTransportFailed,
+            SafeDiagnosticCode::EnclavaInitFailed,
+        ] {
+            let diagnostic = SafeBootstrapDiagnostic {
+                step: None,
+                transport_attempts: None,
+                transport_elapsed_ms: None,
+                code,
+                retry_after: None,
+                stage: None,
+            };
+            let rendered = diagnostic.render_json();
+            let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+            assert_eq!(
+                value.get("broker_refusal_code"),
+                Some(&serde_json::Value::Null),
+                "no other code carries a refusal sibling: {rendered}"
+            );
+            assert_eq!(value.get("error"), Some(&serde_json::json!(code.as_str())));
+        }
     }
 
     #[test]
@@ -566,7 +703,7 @@ mod tests {
         // contract: no path, no errno text, no provider text ever rides it.
         assert_eq!(
             rendered,
-            "{\"error\":\"enclava_init_failed\",\"failed_stage\":null,\"failed_step\":\"bind_target_create_failed\",\"retry_after\":null,\"terminal\":true,\"transport_attempts\":null,\"transport_elapsed_ms\":null}"
+            "{\"broker_refusal_code\":null,\"error\":\"enclava_init_failed\",\"failed_stage\":null,\"failed_step\":\"bind_target_create_failed\",\"retry_after\":null,\"terminal\":true,\"transport_attempts\":null,\"transport_elapsed_ms\":null}"
         );
     }
 

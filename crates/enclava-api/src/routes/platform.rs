@@ -2,6 +2,7 @@
 
 use axum::{Json, extract::State, http::StatusCode};
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::auth::{middleware::AuthContext, scopes};
 use crate::platform_release::PlatformReleaseEnvelope;
@@ -40,6 +41,29 @@ pub struct DeploymentContextResponse {
     pub current_platform_release_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform_release_envelope: Option<PlatformReleaseEnvelope>,
+    /// Live custom-domain swap markers for the caller's organization
+    /// (cap#436 follow-up, dual-host window): for each app with a pending
+    /// swap settlement, the retiring (outgoing) domain. The signer
+    /// installs its own app's retiring hosts into the app model before
+    /// hashing so both producers of `expected_cc_init_data_hash` (this
+    /// API's marker-sourced render and the CLI's context-sourced render)
+    /// render identical bytes — the same published-value pattern as
+    /// `tls_certificate_trust_anchors_pem`. Listed per app in
+    /// `outgoing_domain` order so the CLI renders the same sequence the
+    /// API's join produces. Empty (field omitted) when no swap is in
+    /// flight, keeping older CLIs and marker-free apps on unchanged
+    /// renders. Deployment-context JSON tolerates unknown fields, so
+    /// older CLIs ignore the list entirely.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_domain_swaps: Vec<CustomDomainSwapEntry>,
+}
+
+/// One live custom-domain swap marker as published to signers: the app
+/// (by name, unique within the organization) and its retiring domain.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct CustomDomainSwapEntry {
+    pub app_name: String,
+    pub outgoing_domain: String,
 }
 
 /// GET /platform/deployment-context -- runtime values needed for descriptor signing.
@@ -49,7 +73,53 @@ pub async fn deployment_context(
 ) -> Result<Json<DeploymentContextResponse>, (StatusCode, Json<serde_json::Value>)> {
     scopes::require_app_write(&auth)?;
 
-    Ok(Json(deployment_context_response(&state)))
+    // The marker listing is an additive signing hint: a transient listing
+    // failure must not take the whole endpoint (and with it every deploy's
+    // signing context) down — degrade to the pre-change empty list. A
+    // mid-swap signer then fails admission with the ordinary hash-mismatch
+    // diagnostic instead of getting context at all, which is the same
+    // failure class an older CLI produces.
+    let custom_domain_swaps =
+        match custom_domain_swap_entries(&state.db, std::slice::from_ref(&auth.org_id)).await {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::error!(
+                    org_id = %auth.org_id,
+                    error = %error,
+                    "deployment-context custom-domain swap listing failed"
+                );
+                Vec::new()
+            }
+        };
+
+    Ok(Json(deployment_context_response(
+        &state,
+        custom_domain_swaps,
+    )))
+}
+
+/// The caller's live swap markers, joined to app names, ordered by app name
+/// then outgoing domain (a stable sequence for both hash producers).
+///
+/// cap#517 round 2 (bug B fix): the caller is the ORG SET the mapped PaaS
+/// user holds memberships in (the internal route passes every org the
+/// user's mapping resolves to; the direct route passes its one
+/// `auth.org_id` as a one-element set). The marker rows are app-keyed, so
+/// extra orgs only widen the listing, never the render.
+pub(crate) async fn custom_domain_swap_entries(
+    db: &sqlx::PgPool,
+    org_ids: &[Uuid],
+) -> Result<Vec<CustomDomainSwapEntry>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.name AS app_name, s.outgoing_domain
+           FROM custom_domain_swaps AS s
+           JOIN apps AS a ON a.id = s.app_id
+          WHERE a.org_id = ANY($1)
+          ORDER BY a.name, s.outgoing_domain",
+    )
+    .bind(org_ids)
+    .fetch_all(db)
+    .await
 }
 
 /// Contract v1 (policy-templates#23): whether THIS API deployment may
@@ -139,7 +209,10 @@ impl PodSupplementalGroupsAdmission {
     }
 }
 
-pub(crate) fn deployment_context_response(state: &AppState) -> DeploymentContextResponse {
+pub(crate) fn deployment_context_response(
+    state: &AppState,
+    custom_domain_swaps: Vec<CustomDomainSwapEntry>,
+) -> DeploymentContextResponse {
     DeploymentContextResponse {
         api_signing_pubkey: crate::auth::jwt::public_key_base64(&state.signing_key),
         tls_certificate_broker_url: state
@@ -158,6 +231,7 @@ pub(crate) fn deployment_context_response(state: &AppState) -> DeploymentContext
             .as_ref()
             .map(|envelope| envelope.payload.platform_release_version.clone()),
         platform_release_envelope: state.platform_release_envelope.clone(),
+        custom_domain_swaps,
     }
 }
 
@@ -223,6 +297,156 @@ mod tests {
             response.pod_supplemental_groups_supported,
             pod_supplemental_groups_supported(),
             "the deployment-context gate must mirror the API's installed capability"
+        );
+    }
+
+    /// cap#436 follow-up (dual-host window): the org-scoped marker listing
+    /// the deployment-context response publishes — stable ordering, org
+    /// scoping, and empty for an org with no swaps.
+    #[tokio::test]
+    async fn custom_domain_swap_listing_is_org_scoped_and_stably_ordered() {
+        let pool = crate::test_support::database_test_pool().await;
+        let mut orgs = Vec::new();
+        let mut apps = std::collections::HashMap::new();
+        // entries 0-1 seed org 0 (both markers on alpha-app), entry 2 seeds
+        // org 1 (beta-app, one marker).
+        for (org_index, (app_name, outgoing)) in [
+            ("alpha-app", "old-b.example.test"),
+            ("alpha-app", "old-a.example.test"),
+            ("beta-app", "old-b.example.test"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            if orgs.len() <= org_index / 2 {
+                let org_id = uuid::Uuid::new_v4();
+                let suffix = org_id.simple().to_string();
+                sqlx::query("INSERT INTO organizations (id, name, cust_slug) VALUES ($1, $2, $3)")
+                    .bind(org_id)
+                    .bind(format!("swap-listing-{org_id}"))
+                    .bind(&suffix[..8])
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                orgs.push(org_id);
+            }
+            let org_id = orgs[org_index / 2];
+            // Multiple markers may sit on one app: seed the app row once,
+            // keyed by (org, app name), and keep the app id for every
+            // marker row.
+            let key = (org_index / 2, app_name.to_string());
+            let app_id = if let Some(existing) = apps.get(&key) {
+                *existing
+            } else {
+                let app_id = uuid::Uuid::new_v4();
+                let suffix = app_id.simple().to_string();
+                sqlx::query(
+                    "INSERT INTO apps (
+                     id, org_id, name, namespace, instance_id, tenant_id,
+                     service_account, bootstrap_owner_pubkey_hash,
+                     tenant_instance_identity_hash, unlock_mode, domain, tee_domain,
+                     status, egress_allowlist, egress_mode, created_at, updated_at
+                 ) VALUES (
+                     $1, $2, $3, $4, $5, $6, $7, $8, $9, 'password',
+                     $10, $11, 'running', '[]'::jsonb, 'restricted',
+                     clock_timestamp(), clock_timestamp()
+                 )",
+                )
+                .bind(app_id)
+                .bind(org_id)
+                .bind(app_name)
+                .bind(format!("ns-{suffix}"))
+                .bind(&suffix[..8])
+                .bind(format!("swap-listing-{suffix}"))
+                .bind("cap-swap-listing-sa")
+                .bind("11".repeat(32))
+                .bind("22".repeat(32))
+                .bind(format!("ns-{suffix}.example.test"))
+                .bind(format!("ns-{suffix}.tee.example.test"))
+                .execute(&pool)
+                .await
+                .unwrap();
+                apps.insert(key, app_id);
+                app_id
+            };
+            sqlx::query(
+                "INSERT INTO custom_domain_swaps (app_id, outgoing_domain) VALUES ($1::uuid, $2)",
+            )
+            .bind(app_id)
+            .bind(outgoing)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // org 0 holds alpha-app with two markers: ordered by app name then
+        // outgoing domain — the stable sequence both hash producers render.
+        let listed = custom_domain_swap_entries(&pool, std::slice::from_ref(&orgs[0]))
+            .await
+            .unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|entry| (entry.app_name.as_str(), entry.outgoing_domain.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("alpha-app", "old-a.example.test"),
+                ("alpha-app", "old-b.example.test"),
+            ]
+        );
+
+        // org 1 holds beta-app with one marker: org-scoped, never leaked.
+        let listed_one = custom_domain_swap_entries(&pool, std::slice::from_ref(&orgs[1]))
+            .await
+            .unwrap();
+        assert_eq!(
+            listed_one
+                .iter()
+                .map(|entry| (entry.app_name.as_str(), entry.outgoing_domain.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("beta-app", "old-b.example.test")]
+        );
+
+        // an org with no swaps lists empty (the DTO stays skip-if-empty).
+        let empty_org = uuid::Uuid::new_v4();
+        assert!(
+            custom_domain_swap_entries(&pool, std::slice::from_ref(&empty_org))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // cap#517 round 2 (bug B fix), units (xiv)/(xv): an org SET (the
+        // internal route's widened caller) lists the UNION of every org's
+        // markers, still stably ordered; a one-element set (the direct
+        // route's `auth.org_id`) keeps the exact org-scoped behavior of
+        // round 1.
+        let union = custom_domain_swap_entries(&pool, &[orgs[0], orgs[1]])
+            .await
+            .unwrap();
+        assert_eq!(
+            union
+                .iter()
+                .map(|entry| (entry.app_name.as_str(), entry.outgoing_domain.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("alpha-app", "old-a.example.test"),
+                ("alpha-app", "old-b.example.test"),
+                ("beta-app", "old-b.example.test"),
+            ],
+            "(xiv) the org set is the union, stably ordered"
+        );
+        let direct = custom_domain_swap_entries(&pool, &[orgs[0]]).await.unwrap();
+        assert_eq!(
+            direct
+                .iter()
+                .map(|entry| (entry.app_name.as_str(), entry.outgoing_domain.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("alpha-app", "old-a.example.test"),
+                ("alpha-app", "old-b.example.test"),
+            ],
+            "(xv) a one-element set (the direct route) is org-scoped exactly as round 1"
         );
     }
 
