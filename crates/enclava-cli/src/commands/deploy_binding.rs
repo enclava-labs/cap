@@ -270,7 +270,7 @@ pub(crate) fn enforce_org_binding(
          remove the stale record at {}{}",
         path.display(),
         if others > 0 {
-            format!(" (and {} more org record(s) for this app)", others)
+            format!(" (and {others} more org record(s) for this app)")
         } else {
             String::new()
         }

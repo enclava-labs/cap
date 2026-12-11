@@ -5897,8 +5897,8 @@ mod tests {
         );
         // Sanity of the arms: a real chip with no pin passes; a matching pin
         // passes; a different pin is ChipChanged.
-        assert_eq!(check_pinned_chip(&[1u8; 64], None).unwrap(), ());
-        assert_eq!(check_pinned_chip(&[1u8; 64], Some(&[1u8; 64])).unwrap(), ());
+        check_pinned_chip(&[1u8; 64], None).unwrap();
+        check_pinned_chip(&[1u8; 64], Some(&[1u8; 64])).unwrap();
         assert_eq!(
             check_pinned_chip(&[1u8; 64], Some(&[2u8; 64])).unwrap_err(),
             TransitionQuoteError::ChipChanged
