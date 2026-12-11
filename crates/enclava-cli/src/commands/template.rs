@@ -6620,6 +6620,7 @@ mod tests {
 
     fn stable_ssh_app_response(endpoint: Option<&str>) -> AppResponse {
         AppResponse {
+            operation: None, // cap#525: additive field, today's value
             id: "app-1".to_string(),
             name: "shell".to_string(),
             namespace: "ns-shell".to_string(),

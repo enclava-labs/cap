@@ -311,6 +311,10 @@ pub(crate) fn deploy_preflight_needs_claim(
 }
 
 mod signing;
+// cap#525: new modules, so the change stays out of the files the open
+// CLI pull requests edit where the layout allows.
+mod operation_render;
+mod queued_destroy;
 pub(crate) use enclava_cli::descriptor::TrustedDeploymentExpectation;
 #[cfg(test)]
 pub(crate) use signing::{
@@ -3134,6 +3138,12 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
     if let Some(unlock) = &status.unlock_status {
         println!("Unlock:   {unlock}");
     }
+    // cap#525: the app's last hosted operation when the platform reports one
+    // (paas#460 piece iii); nothing when it does not, which keeps the text
+    // byte-identical to before for an older platform.
+    for line in operation_render::operation_lines(status.operation.as_ref(), &app_name) {
+        println!("{line}");
+    }
     // Already passed through `bounded_tee_error` (controls stripped, capped)
     // and the step through `validated_failed_step` (exact vocabulary match).
     if let Some(line) =
@@ -4383,6 +4393,13 @@ pub struct DestroyArgs {
     /// app name will be refused until it is erased.
     #[arg(long)]
     pub abandon_teardown: bool,
+    /// Return right after the queue report of an accepted (202) destroy,
+    /// without waiting for the queued delete to settle. For scripts that
+    /// poll the status read themselves. Without it the command waits up to
+    /// 300 s (the deploy settle window) for the app to be gone, or for the
+    /// platform to report the delete as failed.
+    #[arg(long)]
+    pub no_wait: bool,
 }
 
 pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>> {
@@ -4574,6 +4591,54 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
         // The queue message, verbatim from the accepted body, then the
         // operation id the status read keys on.
         println!("{}", destroy_queued_report(&accepted));
+
+        // cap#525 (paas#460 decision 4): unless `--no-wait`, wait for the
+        // queued delete to settle on the deploy settle-replay's own window
+        // and interval. The queue report above is already exactly today's
+        // stdout; the verdict only adds to it (destroyed) or fails the
+        // command (the platform settled the delete as failed). A window that
+        // ends with neither exit leaves the report standing, exit 0.
+        use queued_destroy::QueuedDestroyVerdict;
+        let wait = ProgressBar::new_spinner();
+        wait.set_style(ProgressStyle::default_spinner().template("{spinner:.red} {msg}")?);
+        wait.set_message(format!(
+            "Waiting for the queued destroy of {app_name} (operation {}) to settle...",
+            accepted.operation_id
+        ));
+        wait.enable_steady_tick(Duration::from_millis(100));
+        let verdict = queued_destroy::await_queued_destroy(
+            args.no_wait,
+            enclava_cli::api_client::DEPLOY_SETTLE_RETRY_WINDOW,
+            enclava_cli::api_client::DEPLOY_SETTLE_RETRY_INTERVAL,
+            || api.get_app(&app_name),
+        )
+        .await;
+        if let QueuedDestroyVerdict::SettledFailed(operation) = &verdict
+            && let Some(hint) = queued_destroy::settled_failure_hint(operation, &app_name)
+        {
+            eprintln!("Hint: {hint}");
+        }
+        match &verdict {
+            QueuedDestroyVerdict::Skipped => wait.finish_and_clear(),
+            QueuedDestroyVerdict::StillQueued => wait.finish_with_message(format!(
+                "Destroy of '{app_name}' is still queued after the 300 s window (operation {}); the status read reports its progress.",
+                accepted.operation_id
+            )),
+            QueuedDestroyVerdict::Destroyed => {
+                wait.finish_with_message(format!("App '{app_name}' destroyed."))
+            }
+            QueuedDestroyVerdict::SettledFailed(_) => {
+                wait.finish_with_message(format!("Destroy of '{app_name}' did not complete."))
+            }
+        }
+        match queued_destroy::queued_destroy_result(verdict, &app_name, &accepted.operation_id) {
+            Ok(None) => {}
+            Ok(Some(line)) => println!("{line}"),
+            Err(line) => {
+                // Printed once: the returned error carries the line (second review round on #527).
+                return Err(line.into());
+            }
+        }
     }
 
     Ok(())
@@ -4657,6 +4722,10 @@ fn clear_destroy_authority_receipt(paths: &CliPaths, scope: &str, app_name: &str
 /// the mechanical `failed_step: None` field on existing literals.
 #[cfg(test)]
 mod status_step_tests;
+// cap#525: the queued-destroy surface, one test per contract behaviour.
+#[cfg(test)]
+#[path = "app/queued_destroy_tests.rs"]
+mod queued_destroy_tests;
 
 /// Slug template deploy locks and PaaS deletes.
 ///
@@ -4927,6 +4996,15 @@ fn destroy_failure_hint(code: Option<&str>, message: &str, app_name: &str) -> Op
         // server's lease hints in `message` (held by / retry after) or
         // come from an older server without them -- the prose stays
         // neutral so both read correctly.
+        // cap#525: a queued destroy the platform settled as failed because
+        // the workload's publication could not be classified at the delete
+        // admission (cap `DeployError::PublicationUnclassified`, the code
+        // the refusal body carries). It fires before any teardown, so the
+        // app is intact and a retry runs the probe again; the server's own
+        // refusal text names the override that skips the check.
+        Some("workload_publication_unclassified") => Some(format!(
+            "the destroy was refused because the app's workload publication could not be classified, so nothing was torn down and the app is intact -- retry destroy (the classification probe runs again), and contact the operator if it keeps failing (the cause class is on the cap-api log, not on the wire); `enclava destroy --app {app_name} --abandon-teardown` skips this check and selects teardown authority without a classified live spec"
+        )),
         Some("app mutation already in progress") => Some(
             "another operation holds this app's mutation lane (a deploy or an earlier delete); it retries automatically once free -- retry destroy shortly".to_string(),
         ),
