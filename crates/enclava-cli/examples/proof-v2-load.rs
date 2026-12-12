@@ -367,13 +367,7 @@ async fn one_request(
         shared.pass.fetch_add(1, Ordering::Relaxed);
     } else {
         shared.non_pass.fetch_add(1, Ordering::Relaxed);
-        let reported = shared
-            .reported_failures
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < MAX_REPORTED_FAILURES).then_some(n + 1)
-            })
-            .is_ok();
-        if reported {
+        if shared.reported_failures.fetch_add(1, Ordering::Relaxed) < MAX_REPORTED_FAILURES {
             print_non_pass(&result);
         }
     }
