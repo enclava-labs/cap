@@ -165,6 +165,12 @@ for multi-replica deployments the deployment's budget multiplies by
 replica count — a documented bound, not a bug. Host-level limits stay
 out of scope, as in the issue.
 
+A v2 request whose batch is not given a quote turn within 5 s is refused
+with `429 quote_busy` (no `Retry-After`), the backstop the v1 route also
+has. Among single-quote requests the attestation route (which CAP's
+unlock and teardown paths call) takes its turn before the v1
+proof-bundle route, first in, first out within each.
+
 ## Not established here
 
 Every figure quoted from the issues (190/218 quotes/s, 24/5 ms, 75 ms,
