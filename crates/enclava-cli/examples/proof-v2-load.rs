@@ -228,19 +228,49 @@ async fn worker(
     deadline: Instant,
 ) -> Result<(), String> {
     while Instant::now() < deadline {
-        one_request(&client, &origin, Arc::clone(&policy), &shared).await?;
+        match one_request(&client, &origin, Arc::clone(&policy), &shared).await {
+            Ok(()) => {}
+            Err(Failure::NotV2) => {
+                return Err("target answered the v2 request with a v1 bundle".into());
+            }
+            Err(Failure::Request(err)) => {
+                shared.errors.fetch_add(1, Ordering::Relaxed);
+                if shared.reported_failures.fetch_add(1, Ordering::Relaxed) < MAX_REPORTED_FAILURES
+                {
+                    eprintln!("request failed: {err}");
+                }
+            }
+        }
     }
     Ok(())
 }
 
-/// One nonce, one bundle request, one full verification. Only a v1 media
-/// type is fatal: it means the target does not serve proof bundle v2.
+/// Why one request did not reach a verdict. Only `NotV2` ends the run: the
+/// target does not serve proof bundle v2.
+enum Failure {
+    NotV2,
+    Request(String),
+}
+
+impl From<String> for Failure {
+    fn from(err: String) -> Self {
+        Self::Request(err)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(err: &str) -> Self {
+        Self::Request(err.into())
+    }
+}
+
+/// One nonce, one bundle request, one full verification.
 async fn one_request(
     client: &reqwest::Client,
     origin: &str,
     policy: Arc<Vec<u8>>,
     shared: &Shared,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let mut nonce = [0u8; 32];
     SysRng
         .try_fill_bytes(&mut nonce)
@@ -253,6 +283,7 @@ async fn one_request(
         .send()
         .await
         .map_err(|err| err.to_string())?;
+    shared.responses.fetch_add(1, Ordering::Relaxed);
     let status = response.status();
     let media = response
         .headers()
@@ -282,7 +313,7 @@ async fn one_request(
     }
     if !status.is_success() || media != Some(PROOF_BUNDLE_V2_MEDIA_TYPE) {
         if media == Some(PROOF_BUNDLE_MEDIA_TYPE) {
-            return Err("target answered the v2 request with a v1 bundle".into());
+            return Err(Failure::NotV2);
         }
         shared.errors.fetch_add(1, Ordering::Relaxed);
         return Ok(());
@@ -333,7 +364,6 @@ async fn one_request(
     )
     .await?;
 
-    shared.responses.fetch_add(1, Ordering::Relaxed);
     if shared.seen_quotes.lock().await.insert(nonce_hash) {
         shared.quote_window.fetch_add(1, Ordering::Relaxed);
     }

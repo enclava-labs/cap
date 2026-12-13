@@ -97,7 +97,11 @@ in bundle order). A blob is verified against its digest and then
 through the UNCHANGED v1 checks; a blob that does not match its digest
 is rejected. The proxy keeps serving a hash for a while after it stops
 referencing it (the last-2 keep window), so a response issued just
-before a certificate renewal or CRL refresh can still be completed.
+before a certificate renewal or CRL refresh can still be completed. A
+`404` for a digest that a response named means the proxy no longer
+holds the blob: it left the keep window, or the proxy restarted and has
+not issued a quote since (the endorsements blob exists only after a
+quote). The client requests a new bundle; it does not retry the digest.
 
 ## Verification
 
@@ -169,7 +173,10 @@ A v2 request whose batch is not given a quote turn within 5 s is refused
 with `429 quote_busy` (no `Retry-After`), the backstop the v1 route also
 has. Among single-quote requests the attestation route (which CAP's
 unlock and teardown paths call) takes its turn before the v1
-proof-bundle route, first in, first out within each.
+proof-bundle route, first in, first out within each. The priority is
+strict: under sustained attestation load a v1 proof-bundle request waits
+behind every attestation request, and the 5 s `quote_busy` refusal is
+what bounds that wait.
 
 ## Not established here
 
