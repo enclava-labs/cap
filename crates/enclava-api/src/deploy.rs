@@ -6830,12 +6830,17 @@ pub(crate) async fn set_app_desired_state(
 ) -> Result<(), (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
     use axum::http::StatusCode;
 
-    let (app_id, namespace, current_status): (Uuid, String, AppStatus) = sqlx::query_as(
-        "SELECT id, namespace, status
-           FROM apps
-          WHERE org_id = $1
-            AND name = $2
-            AND status <> 'deleting'::app_status_enum",
+    let (app_id, namespace, current_status, unlock_mode): (
+        Uuid,
+        String,
+        AppStatus,
+        crate::models::UnlockMode,
+    ) = sqlx::query_as(
+        "SELECT id, namespace, status, unlock_mode
+               FROM apps
+              WHERE org_id = $1
+                AND name = $2
+                AND status <> 'deleting'::app_status_enum",
     )
     .bind(cap_org_id)
     .bind(app_name)
@@ -6948,6 +6953,12 @@ pub(crate) async fn set_app_desired_state(
             ));
         }
     };
+    // A password-mode start cannot be readiness-gated: the restarted TEE
+    // parks locked until the owner's unlock, which the hosted choreography
+    // delivers only after this op settles — the same "Ready on its own
+    // clock" choice the deployment lane makes for its restarts.
+    let require_ready =
+        !(desired_state == "running" && unlock_mode == crate::models::UnlockMode::Password);
     let convergence = mutation
         .guard_provider(
             enclava_engine::apply::cleanup::set_statefulset_desired_replicas(
@@ -6957,6 +6968,7 @@ pub(crate) async fn set_app_desired_state(
                 replicas,
                 std::time::Duration::from_secs(300),
                 generation,
+                require_ready,
             ),
         )
         .await
@@ -7845,6 +7857,7 @@ pub(crate) async fn recover_unpublished_workload_spec_for_supersession(
     namespace: &str,
     workload_name: &str,
 ) -> Result<Vec<Uuid>, DeployError> {
+    let started = std::time::Instant::now();
     let probed = unclassified_entered_deployments(pool, app_id).await?;
     recover_unpublished_workload_spec(
         pool,
@@ -7855,6 +7868,17 @@ pub(crate) async fn recover_unpublished_workload_spec_for_supersession(
         PublicationRecoveryMode::BeforeSupersession,
     )
     .await?;
+    // cap#512 follow-up: the probe's pool reads run before the authority
+    // transaction opens; one line per probe makes that use visible. The
+    // refusal path needs none: the caller already warns with the cause.
+    tracing::info!(
+        app_id = %app_id,
+        namespace,
+        workload = workload_name,
+        probed = probed.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "workload publication probe completed before the authority transaction"
+    );
     Ok(probed)
 }
 

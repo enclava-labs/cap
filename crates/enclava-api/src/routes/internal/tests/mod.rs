@@ -3445,7 +3445,7 @@ async fn whitelisted_known_not_applied_outcomes_preserve_binding_and_re_execute(
     let messages: Vec<&str> = TRANSIENT_RETRY_CONFLICT_MESSAGES.to_vec();
     assert_eq!(
         messages.len(),
-        9,
+        12,
         "whitelist drift: update this count when editing the constant"
     );
     // Hand-written literals pinning BOTH directions against the hosted
@@ -3530,6 +3530,104 @@ async fn whitelisted_known_not_applied_outcomes_preserve_binding_and_re_execute(
             IdempotencyBegin::Execute(_) => { /* re-executed as intended */ }
             IdempotencyBegin::Replay((status, body)) => {
                 panic!("same-key retry should re-execute, not replay {status}: {body}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn publication_refusal_503_defers_and_same_key_reexecutes() {
+    // cap#512's probe-before-transaction refuses supersession with a 503 at
+    // three sites (deployment create, rollback, unlock) and at each site's
+    // in-transaction re-check, always BEFORE any mutation is accepted: the
+    // probe runs outside the authority transaction and the re-check refuses
+    // ahead of `supersede_incomplete_deployments`, so the apply job holds
+    // nothing. The refusal is therefore known-not-applied in the same sense
+    // as the delete pre-flight's authority re-check (cap#438 part 3): a
+    // same-key retry must RE-EXECUTE once publication can be classified,
+    // never answer the recovery_required receipt that the 5xx default would
+    // otherwise terminalize (poisoning every same-key retry afterwards).
+    let refusal_texts = [
+        "live workload publication could not be verified; retry the deployment",
+        "live workload publication could not be verified; retry the rollback",
+        "live workload publication could not be verified; retry",
+    ];
+    for message in refusal_texts {
+        assert_eq!(
+            idempotency_error_disposition(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &serde_json::json!({"error": message}),
+            ),
+            IdempotencyErrorDisposition::KnownNotApplied,
+            "{message}: fires before any mutation, so it is known-not-applied"
+        );
+    }
+    // The 5xx default is unchanged for everything not on the exact list.
+    assert_eq!(
+        idempotency_error_disposition(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &serde_json::json!({"error": "database error"}),
+        ),
+        IdempotencyErrorDisposition::OutcomeUnknown,
+        "an unlisted 5xx stays outcome-unknown: fail closed"
+    );
+
+    let pool = database_test_pool().await;
+    let state = idempotency_test_state(pool.clone());
+    let suffix = Uuid::new_v4().simple().to_string();
+    for (i, message) in refusal_texts.iter().enumerate() {
+        let key = format!("publication-refusal-{suffix}-{i}");
+        let path = format!("/internal/test/publication-refusal-{suffix}/{i}");
+        let hash =
+            Sha256::digest(format!("publication-refusal-body-{suffix}-{i}").as_bytes()).to_vec();
+        let lease = expect_idempotency_execution(
+            begin_idempotent_request(&state, &key, "POST", &path, &hash)
+                .await
+                .expect("reserve the publication-refusal handler"),
+        );
+        let result: Result<IdempotencyResponse, InternalRouteError> = async {
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": message})),
+            ))
+        }
+        .await;
+        let deferred = complete_idempotent_result(lease, result)
+            .await
+            .expect_err("a publication-refusal 503 releases and returns the deferred body");
+        assert_eq!(deferred.0, StatusCode::CONFLICT);
+        assert_eq!(deferred.1["idempotency_disposition"], "deferred");
+        assert_eq!(deferred.1["retryable"], true);
+
+        // No fail-closed receipt exists: the reservation is released with
+        // the known-not-applied marker and the row stays open.
+        let marker: (bool, bool) = sqlx::query_as(
+            "SELECT known_not_applied, completed_at IS NOT NULL
+               FROM cap_internal_idempotency
+              WHERE idempotency_key = $1",
+        )
+        .bind(&key)
+        .fetch_one(&pool)
+        .await
+        .expect("inspect the released row");
+        assert!(
+            marker.0,
+            "the known-not-applied authority marker must persist"
+        );
+        assert!(
+            !marker.1,
+            "no terminal receipt: a same-key retry re-executes"
+        );
+
+        match begin_idempotent_request(&state, &key, "POST", &path, &hash)
+            .await
+            .expect("re-begin the released exact request")
+        {
+            IdempotencyBegin::Execute(_) => {}
+            IdempotencyBegin::Replay((status, body)) => {
+                panic!(
+                    "same-key retry after a publication-refusal 503 must re-execute, not replay {status}: {body}"
+                );
             }
         }
     }
@@ -3642,6 +3740,60 @@ async fn permanent_conflicts_are_stamped_completed_and_cached() {
 async fn app_delete_fixture() -> (AppState, AuthContext, String, Uuid) {
     let pool = database_test_pool().await;
     app_delete_fixture_on(pool).await
+}
+
+#[tokio::test]
+async fn get_paas_app_serves_custom_domain_for_reconciliation() {
+    // The paas worker's domain reconciliation GETs
+    // /internal/paas/orgs/{org}/apps/{app} and compares `custom_domain`
+    // against its projection (issue #453 F1); a DELETE-only registration
+    // on this path 405s every worker tick.
+    let pool = database_test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let org_id = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let app_id = Uuid::new_v4();
+    let org_name = format!("readorg{}", &suffix[..8]);
+    let paas_org_id = format!("paas-read-org-{suffix}");
+    let app_name = format!("readapp{}", &suffix[..8]);
+    insert_config_token_test_actor(
+        &pool,
+        org_id,
+        &org_name,
+        &paas_org_id,
+        user_id,
+        &format!("paas-read-user-{suffix}"),
+    )
+    .await;
+    insert_config_token_test_app(&pool, org_id, &org_name, app_id, &app_name, "a").await;
+    let custom_domain = format!("custom-{suffix}.example.test");
+    sqlx::query("UPDATE apps SET status = 'running', custom_domain = $2 WHERE id = $1")
+        .bind(app_id)
+        .bind(&custom_domain)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let state = idempotency_test_state(pool.clone());
+    let Json(body) = get_paas_app(
+        internal_test_auth(),
+        State(state),
+        Path((paas_org_id.clone(), app_name.clone())),
+    )
+    .await
+    .expect("app read for domain reconciliation");
+    assert_eq!(body["cap_app_id"], app_id.to_string());
+    assert_eq!(body["status"], "running");
+    assert_eq!(body["custom_domain"], custom_domain);
+
+    let (missing_status, missing_body) = get_paas_app(
+        internal_test_auth(),
+        State(idempotency_test_state(pool)),
+        Path((paas_org_id, format!("absent-{suffix}"))),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(missing_status, StatusCode::NOT_FOUND);
+    assert_eq!(missing_body.0["error"], "app not found");
 }
 
 async fn app_delete_fixture_on(pool: sqlx::PgPool) -> (AppState, AuthContext, String, Uuid) {
@@ -4899,6 +5051,7 @@ async fn app_delete_retry_finishes_after_namespace_removal() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     for _ in 0..2 {
         let (status, _) = delete_paas_app(
@@ -5114,6 +5267,7 @@ async fn app_delete_retry_finishes_after_teardown_completion_marker() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     // The TEE is unreachable for both attempts; only the durable marker
     // can let the retry through.
@@ -5448,6 +5602,7 @@ async fn abandoned_destroy_records_waiver_and_blocks_recreate() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     state.tee_http_client = reqwest::Client::builder()
         .no_proxy()
@@ -7766,6 +7921,7 @@ async fn rotate_signer_committed_pending_defers_and_same_key_retry_is_publicatio
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     let provider = std::sync::Arc::new(tokio::sync::Mutex::new(
         crate::test_support::KbsPolicyProvider::new(false),
@@ -7989,6 +8145,7 @@ async fn rotate_signer_publication_retry_publishes_after_kbs_recovery() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     let previous_subject =
         "https://github.com/enclava/test/.github/workflows/build.yml@refs/heads/main";
@@ -8202,6 +8359,7 @@ async fn rotate_signer_retry_after_superseding_rotation_is_terminal_conflict() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     let previous_subject =
         "https://github.com/enclava/test/.github/workflows/build.yml@refs/heads/main";
@@ -8412,6 +8570,7 @@ async fn rotate_signer_retry_after_app_removal_is_terminal_conflict() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     let previous_subject =
         "https://github.com/enclava/test/.github/workflows/build.yml@refs/heads/main";
@@ -8635,6 +8794,7 @@ async fn signer_rotation_publication_state(
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     let provider = std::sync::Arc::new(tokio::sync::Mutex::new(
         crate::test_support::KbsPolicyProvider::new(false),

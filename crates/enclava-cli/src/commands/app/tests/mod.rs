@@ -186,6 +186,25 @@ fn optional_app_name_uses_loaded_config() {
 }
 
 #[test]
+fn destroy_queued_report_prints_the_message_verbatim_then_the_operation_id() {
+    // #460, OPS-01 PR-2: the 202 answer's queue message travels to the
+    // operator verbatim, and the operation id follows on its own line for
+    // the status read.
+    let accepted = enclava_cli::api_types::DestroyAccepted {
+        status: "accepted".to_string(),
+        operation_id: "op_202".to_string(),
+        operation_kind: "app_delete".to_string(),
+        app_name: "demo".to_string(),
+        message: "Hosted operation accepted and is still settling; the app's status read reports its progress, and retrying the same request after it settles replays the settled outcome".to_string(),
+    };
+    let report = super::destroy_queued_report(&accepted);
+    assert_eq!(
+        report,
+        "Hosted operation accepted and is still settling; the app's status read reports its progress, and retrying the same request after it settles replays the settled outcome\noperation id: op_202"
+    );
+}
+
+#[test]
 fn optional_app_name_suppresses_only_missing_enclava_toml() {
     let app_name = optional_app_name_from_config_result(Err(AppConfigError::ReadFile {
         path: "/tmp/project/enclava.toml".to_string(),
@@ -7391,4 +7410,170 @@ async fn a_destroy_that_finds_the_app_already_gone_clears_the_authority_receipt_
         &scope,
         app_name
     ));
+}
+
+#[test]
+fn transport_setup_errors_classify_for_retry() {
+    use enclava_cli::tee_client::{TeeError, is_tee_transport_setup_error};
+    for message in [
+        "TEE TCP connect failed: connection refused",
+        "TEE TCP connect timed out",
+        "TEE TLS handshake failed: tls handshake eof",
+        "TEE TLS handshake timed out",
+    ] {
+        assert!(
+            is_tee_transport_setup_error(&TeeError::Attestation(message.to_string())),
+            "a transport setup failure must retry: {message}"
+        );
+    }
+    for error in [
+        // The TEE answered: retrying cannot change the answer.
+        TeeError::Attestation("nonce mismatch".to_string()),
+        TeeError::Tee {
+            status: 503,
+            message: "unavailable".to_string(),
+        },
+    ] {
+        assert!(
+            !is_tee_transport_setup_error(&error),
+            "a TEE-answered or semantic error must never retry"
+        );
+    }
+}
+
+/// The incident replay: the tenant edge accepts the TCP link, then drops it
+/// before any TLS byte (its backend health check still holds the fresh boot
+/// down), so the first handshake dies with "tls handshake eof". The very
+/// next attempt must ride the window out and attest.
+#[tokio::test]
+async fn attest_receipt_key_rides_out_a_dropped_handshake() {
+    use enclava_cli::tee_client::TEE_SETUP_RETRY_INTERVAL;
+    // IsolatedStateEnv carries the env lock so no raw MutexGuard is held across
+    // the awaits below.
+    let _env = isolated_state_env("http://127.0.0.1:1", false);
+    enable_dev_json_attestation();
+
+    let certificate = base64::engine::general_purpose::STANDARD
+        .decode(SYNTHETIC_LOCALHOST_CERT_B64)
+        .unwrap();
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(SYNTHETIC_LOCALHOST_KEY_B64)
+        .unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![rustls::pki_types::CertificateDer::from(certificate)],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(key).into(),
+    )
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accept_count = accepts.clone();
+    tokio::spawn(async move {
+        let mut connections = 0usize;
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            connections += 1;
+            accept_count.store(connections, std::sync::atomic::Ordering::SeqCst);
+            if connections == 1 {
+                // Edge accepted; backend still down; the link dies before the
+                // handshake completes.
+                drop(stream);
+                continue;
+            }
+            let Ok(mut tls) = acceptor.accept(stream).await else {
+                continue;
+            };
+            use tokio::io::AsyncReadExt as _;
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                match tls.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        request.extend_from_slice(&chunk[..read]);
+                        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let path = String::from_utf8_lossy(&request)
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .to_string();
+            if path.starts_with("/.well-known/confidential/attestation") {
+                let body = dev_json_attestation_body(&path);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                use tokio::io::AsyncWriteExt as _;
+                let _ = tls.write_all(response.as_bytes()).await;
+                let _ = tls.shutdown().await;
+            }
+        }
+    });
+
+    let tee = TeeClient::new_with_resolve_ip(
+        &format!("https://localhost:{}", address.port()),
+        Some(address.ip()),
+    );
+    let started = std::time::Instant::now();
+    tee.attest_receipt_key()
+        .await
+        .expect("a dropped first handshake must ride out the connection-setup retry");
+    // One retry interval passed between the dropped handshake and the
+    // successful attempt, which used exactly two connections: the leaf SPKI
+    // fetch and the attestation GET.
+    assert!(started.elapsed() >= TEE_SETUP_RETRY_INTERVAL);
+    assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn attest_receipt_key_setup_retry_is_bounded() {
+    use enclava_cli::tee_client::TEE_SETUP_RETRY_ATTEMPTS;
+    // IsolatedStateEnv carries the env lock so no raw MutexGuard is held across
+    // the awaits below.
+    let _env = isolated_state_env("http://127.0.0.1:1", false);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accept_count = accepts.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            accept_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let tee = TeeClient::new_with_resolve_ip(
+        &format!("https://localhost:{}", address.port()),
+        Some(address.ip()),
+    );
+    let error = match tee.attest_receipt_key().await {
+        Ok(_) => panic!("a permanently dropped endpoint must fail"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("TEE TLS handshake failed"),
+        "unexpected error: {error}"
+    );
+    // Exactly one connection per attempt: the bound holds, no runaway.
+    assert_eq!(
+        accepts.load(std::sync::atomic::Ordering::SeqCst),
+        TEE_SETUP_RETRY_ATTEMPTS as usize
+    );
 }

@@ -53,9 +53,11 @@ pub const STANDARD_SIDECAR_MEMORY_LIMIT: &str = "256Mi";
 pub const SMALL_SIDECAR_MEMORY_REQUEST: &str = "128Mi";
 pub const SMALL_SIDECAR_MEMORY_LIMIT: &str = "256Mi";
 pub const INIT_MEMORY_REQUEST: &str = "64Mi";
-/// enclava-init keeps its 512Mi ceiling in every shape: Argon2 must not be
-/// weakened for density.
-pub const INIT_MEMORY_LIMIT: &str = "512Mi";
+/// enclava-init keeps a fixed memory ceiling in every shape: Argon2 must not
+/// be weakened for density. 768Mi covers TWO concurrent keyslot derivations
+/// (state + tls volume pipelines run in parallel; each cryptsetup argon2id
+/// peaks at the 256-MiB PBKDF budget plus process overhead).
+pub const INIT_MEMORY_LIMIT: &str = "768Mi";
 pub const SIDECAR_CPU_REQUEST: &str = "100m";
 pub const SIDECAR_CPU_LIMIT: &str = "500m";
 pub const INIT_CPU_REQUEST: &str = "50m";

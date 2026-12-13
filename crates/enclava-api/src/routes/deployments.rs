@@ -437,6 +437,24 @@ pub(crate) fn select_local_signed_artifact_delivery(
     attestation.local_trustee_policy_json = Some("{}".to_string());
 }
 
+/// Acceptance-time gate mirroring the publisher's structural quarantine: a
+/// deploy request whose signed artifact's `rego_text` is not Rego (notably
+/// an embedded artifact/set JSON) is rejected here, on that deploy, instead
+/// of being stored and poisoning the shared published policy body.
+fn validate_artifact_rego_is_publishable(
+    artifact: &crate::signing_service::SignedPolicyArtifact,
+    operation_id: Option<&str>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if crate::kbs::artifact_rego_is_publishable(&artifact.rego_text) {
+        return Ok(());
+    }
+    let error = crate::signing_service::SigningServiceError::Mismatch(format!(
+        "signed_policy_artifact.rego_text is not Rego ({} bytes); refusing to store an artifact that would poison the published policy body",
+        artifact.rego_text.len(),
+    ));
+    Err(signing_error_response(error, operation_id))
+}
+
 pub(crate) async fn resolve_signed_policy_artifact(
     state: &AppState,
     artifacts: &crate::signing_service::DeploymentSigningArtifacts,
@@ -493,6 +511,7 @@ pub(crate) async fn resolve_signed_policy_artifact(
                 })?;
         match artifacts.validate_signed_artifact(&artifact, policy_authority_pubkey_hex) {
             Ok(()) => {
+                validate_artifact_rego_is_publishable(&artifact, operation_id)?;
                 artifacts
                     .validate_canonical_agent_policy(&artifact, &generated)
                     .map_err(|e| signing_error_response(e, operation_id))?;
@@ -524,6 +543,7 @@ pub(crate) async fn resolve_signed_policy_artifact(
     artifacts
         .validate_signed_artifact(&artifact, policy_authority_pubkey_hex)
         .map_err(|e| signing_error_response(e, operation_id))?;
+    validate_artifact_rego_is_publishable(&artifact, operation_id)?;
     artifacts
         .validate_canonical_agent_policy(&artifact, &generated)
         .map_err(|e| signing_error_response(e, operation_id))?;

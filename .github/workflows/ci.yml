@@ -98,6 +98,9 @@ jobs:
           python3 scripts/check-no-rust-source-tests.py --self-test
           python3 scripts/check-no-rust-source-tests.py
 
+      - name: Pin the D2 ownership-key call sites
+        run: python3 scripts/check-ownership-app-key-sites.py
+
       - name: Install native build dependencies
         run: |
           sudo apt-get update

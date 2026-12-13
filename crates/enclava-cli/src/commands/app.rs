@@ -314,13 +314,14 @@ mod signing;
 pub(crate) use enclava_cli::descriptor::TrustedDeploymentExpectation;
 #[cfg(test)]
 pub(crate) use signing::{
-    ConfidentialAppForCcHash, apply_discovered_pod_groups, confidential_app_for_cc_hash,
-    fetch_policy_with_group_discovery,
+    ConfidentialAppForCcHash, confidential_app_for_cc_hash, fetch_policy_with_group_discovery,
 };
 pub(crate) use signing::{
-    SignedDeployBlobParams, build_signed_deploy_blobs, ensure_manual_deploy_keyring,
-    fetch_verified_platform_release, load_or_derive_bootstrap_private_key,
-    resolve_current_user_org,
+    SignedDeployBlobParams, UnsignedDeployParams, apply_discovered_pod_groups,
+    build_signed_deploy_blobs, ensure_manual_deploy_keyring, fetch_verified_platform_release,
+    load_or_derive_bootstrap_private_key, release_anchors, require_workload_command,
+    resolve_current_user_org, sign_deploy, unsigned_deploy, verified_agent_policy,
+    verified_platform_release,
 };
 
 #[derive(Args)]
@@ -575,7 +576,14 @@ pub async fn deploy(args: DeployArgs) -> Result<(), Box<dyn std::error::Error>> 
 
     // Phase 1: Deploy
     pb.set_message("Submitting deployment...");
-    let resp = api.deploy(&app_name, &req).await?;
+    let resp = api
+        .deploy(
+            &app_name,
+            &req,
+            enclava_cli::api_client::DEPLOY_SETTLE_RETRY_WINDOW,
+            enclava_cli::api_client::DEPLOY_SETTLE_RETRY_INTERVAL,
+        )
+        .await?;
     // Bind the app to the org this machine deployed it under the moment the
     // platform accepted the signed request (also on the 202 still-settling
     // arm below), arming the `/users/me` agreement check (cap#465 gap 1).
@@ -2469,7 +2477,11 @@ async fn ensure_password_storage_unlocked_for_config(
     storage_password: &StoragePasswordInput,
     accept_deployment: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let endpoint = api.get_unlock_endpoint(app_name).await?;
+    // cap#466 D2: one fold at entry (see deploy_binding::ownership_app_key): the
+    // resolved key is the only name the API lookup, the descriptor comparison and
+    // the record key see below (messages keep the user's input).
+    let app_key = crate::commands::deploy_binding::ownership_app_key(app_name);
+    let endpoint = api.get_unlock_endpoint(&app_key).await?;
     let tee =
         TeeClient::new_for_ownership_with_resolve_ip(&endpoint.tee_url, endpoint.tee_resolve_ip);
     let (_attestation, tee) = tee.attest_receipt_key().await?;
@@ -2493,7 +2505,7 @@ async fn ensure_password_storage_unlocked_for_config(
                     let state_paths = CliPaths::resolve()?;
                     let high_water = crate::commands::deploy_binding::enforce_org_binding(
                         &state_paths,
-                        app_name,
+                        &app_key,
                         &org_id,
                         // The deploy-time secret path exposes no --org
                         // (cap#489): the ambiguity refusal's remedy is the
@@ -2503,7 +2515,7 @@ async fn ensure_password_storage_unlocked_for_config(
                     .map_err(|reason| format!("{reason}. Nothing was sent to the TEE."))?;
                     (
                         crate::commands::ownership::org_signed_deployments(
-                            org_id, app_name, &endpoint,
+                            org_id, &app_key, &endpoint,
                         )?,
                         high_water,
                         Some((state_paths, org_id)),
@@ -2518,7 +2530,7 @@ async fn ensure_password_storage_unlocked_for_config(
                 crate::commands::ownership::LaunchBinding {
                     paths: state_paths,
                     org_id,
-                    app_name,
+                    app_name: &app_key,
                     accept_deployment,
                 }
             });
@@ -4482,7 +4494,7 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
             )
             .await;
             if outcome == LostDestroyOutcome::Gone {
-                Ok(())
+                Ok(None)
             } else {
                 spinner.finish_with_message(format!(
                     "Destroy of '{app_name}' was sent, but its outcome is unknown."
@@ -4494,6 +4506,10 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
         other => other,
     };
     let already_gone = matches!(&result, Err(ApiError::Api { status: 404, .. }));
+    // #460, OPS-01 PR-2: keep the 202 body for the queue report below.
+    // Every Err path below returns inside its own block, so the clone here
+    // is only paid on the success path.
+    let queued = result.as_ref().ok().cloned().flatten();
     if let Err(error) = result {
         if !already_gone {
             return Err(error.into());
@@ -4548,13 +4564,41 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
         spinner.suspend(|| eprintln!("{warning}"));
     }
 
-    spinner.finish_with_message(format!("App '{app_name}' destroyed."));
+    // #460, OPS-01 PR-2: a 202 answer means the destroy is accepted and
+    // queued, not done -- the app is removed when the in-flight predecessor
+    // settles, bounded by the park grace. The 204 answer (older platforms)
+    // stays the silent success it always was.
+    if let Some(accepted) = &queued {
+        spinner.finish_with_message(format!(
+            "Destroy of '{app_name}' queued (operation {}).",
+            accepted.operation_id
+        ));
+    } else {
+        spinner.finish_with_message(format!("App '{app_name}' destroyed."));
+    }
 
     if args.abandon_teardown {
         println!("{}", abandon_teardown_success_note(&app_name));
     }
 
+    if let Some(accepted) = queued {
+        // The queue message, verbatim from the accepted body, then the
+        // operation id the status read keys on.
+        println!("{}", destroy_queued_report(&accepted));
+    }
+
     Ok(())
+}
+
+/// #460, OPS-01 PR-2: the queue report for a 202-accepted destroy -- the
+/// platform's queue message verbatim, then the operation id the status read
+/// keys on. Kept as one pure function so the printed contract is pinned by
+/// a unit test.
+fn destroy_queued_report(accepted: &DestroyAccepted) -> String {
+    format!(
+        "{}\noperation id: {}",
+        accepted.message, accepted.operation_id
+    )
 }
 
 #[cfg(test)]

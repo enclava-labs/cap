@@ -107,8 +107,9 @@ fn small_app_renders_small_pod_shape() {
         memory_of(container(spec, "tenant-ingress")),
         ("128Mi".into(), "256Mi".into())
     );
-    // enclava-init keeps the 512Mi ceiling (Argon2 cost is not weakened);
-    // it is a regular container alongside the app, not an init container.
+    // enclava-init keeps a fixed ceiling (Argon2 cost is not weakened); the
+    // 768Mi limit covers two concurrent volume pipelines' keyslot derivations.
+    // It is a regular container alongside the app, not an init container.
     let init = container(spec, "enclava-init");
     let init_resources = init.resources.as_ref().unwrap();
     assert_eq!(
@@ -119,7 +120,7 @@ fn small_app_renders_small_pod_shape() {
             .get("memory")
             .unwrap()
             .0,
-        "512Mi"
+        enclava_engine::manifest::shape::INIT_MEMORY_LIMIT
     );
 }
 
@@ -145,7 +146,7 @@ fn small_app_cross_artifact_agreement() {
 
     // ResourceQuota agrees with the small shape: app request 128 + sidecars
     // 128+128 + init 64 + RuntimeClass overhead 1536 = 1984Mi requested;
-    // limits 128+256+256+512+1536 = 2688Mi.
+    // limits 128+256+256+768+1536 = 2944Mi.
     let hard = manifests
         .resource_quota
         .spec
@@ -153,7 +154,7 @@ fn small_app_cross_artifact_agreement() {
         .and_then(|s| s.hard.as_ref())
         .expect("quota hard limits");
     assert_eq!(hard.get("requests.memory").unwrap().0, "1984Mi");
-    assert_eq!(hard.get("limits.memory").unwrap().0, "2688Mi");
+    assert_eq!(hard.get("limits.memory").unwrap().0, "2944Mi");
 }
 
 #[test]
@@ -270,7 +271,9 @@ fn standard_app_output_is_unchanged() {
         .and_then(|s| s.hard.as_ref())
         .expect("quota hard limits");
     assert_eq!(hard.get("requests.memory").unwrap().0, "4928Mi");
-    assert_eq!(hard.get("limits.memory").unwrap().0, "6Gi");
+    // limits.memory includes shape::INIT_MEMORY_LIMIT (768Mi, parallel volume
+    // pipelines), up from the 512Mi that summed to 6Gi.
+    assert_eq!(hard.get("limits.memory").unwrap().0, "6400Mi");
 
     // Standard apps do not patch the gateway deployment.
     assert!(
