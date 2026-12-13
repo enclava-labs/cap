@@ -14,9 +14,11 @@
 //! equal the deployment's batch quotes only when this driver is its only
 //! v2 client; and every response is fully verified, so the achievable
 //! rate is bounded by the driver host's CPU. Exit status is 1 when any
-//! response failed verification, any 5xx/429/error occurred, or any
-//! 1-second sample saw more than 10 new quotes (the proxy paces quote
-//! starts to at most one per 100 ms).
+//! response failed verification, any 5xx/429/error occurred, or the
+//! quote rate exceeded the proxy's pacing of one quote start per 100 ms:
+//! more than 10 per elapsed second plus one over the whole run, or more
+//! than 11 in a 1-second sample (quotes are timed on arrival, so a
+//! sample can hold one more than were started in it).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -42,7 +44,8 @@ use tokio::sync::Mutex;
 const ACCEPT: &str =
     "application/vnd.enclava.proof-bundle.v2, application/vnd.enclava.proof-bundle.v1";
 const MAX_ERROR_BODY_BYTES: usize = 4_096;
-const MAX_NEW_QUOTES_PER_SECOND: u64 = 10;
+const MAX_QUOTES_PER_SECOND: f64 = 10.0;
+const MAX_NEW_QUOTES_PER_SAMPLE: u64 = 11;
 const MAX_REPORTED_FAILURES: usize = 5;
 
 #[derive(Parser)]
@@ -129,15 +132,19 @@ async fn main() -> ExitCode {
     }
 
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
-    let mut max_quotes_per_second = 0u64;
-    while ticker.tick().await.into_std() < deadline {
+    let mut max_quotes_per_sample = 0u64;
+    loop {
+        let tick = ticker.tick().await.into_std();
         let new_quotes = shared.quote_window.swap(0, Ordering::Relaxed);
-        max_quotes_per_second = max_quotes_per_second.max(new_quotes);
+        max_quotes_per_sample = max_quotes_per_sample.max(new_quotes);
         println!(
             "t={:>3}s {} new_quotes={new_quotes}",
             started.elapsed().as_secs(),
             tally(&shared),
         );
+        if tick >= deadline {
+            break;
+        }
     }
 
     let mut worker_error = None;
@@ -149,11 +156,13 @@ async fn main() -> ExitCode {
         };
         worker_error.get_or_insert(err);
     }
-    // Count quotes seen after the last tick so the peak covers the run.
-    let tail_quotes = shared.quote_window.swap(0, Ordering::Relaxed);
-    max_quotes_per_second = max_quotes_per_second.max(tail_quotes);
-
+    // Quotes that arrive after the deadline fall outside the 1-second
+    // samples; the whole-run bound below still counts them.
     let elapsed = started.elapsed().as_secs_f64();
+    let distinct_quotes = shared.seen_quotes.lock().await.len();
+    let quote_rate_exceeded = distinct_quotes as f64 > MAX_QUOTES_PER_SECOND * elapsed + 1.0
+        || max_quotes_per_sample > MAX_NEW_QUOTES_PER_SAMPLE;
+
     let verified = shared.pass.load(Ordering::Relaxed);
     println!(
         "totals: {} elapsed={elapsed:.1}s mean_verified_per_second={:.1}",
@@ -161,9 +170,7 @@ async fn main() -> ExitCode {
         verified as f64 / elapsed,
     );
     println!(
-        "quotes: distinct={} max_new_per_second={} max_nonce_tree_size={}",
-        shared.seen_quotes.lock().await.len(),
-        max_quotes_per_second,
+        "quotes: distinct={distinct_quotes} max_new_per_sample={max_quotes_per_sample} max_nonce_tree_size={}",
         shared.max_tree_size.load(Ordering::Relaxed),
     );
     if let Some(err) = &worker_error {
@@ -177,7 +184,7 @@ async fn main() -> ExitCode {
         || shared.rate_limited.load(Ordering::Relaxed) > 0
         || shared.other_429.load(Ordering::Relaxed) > 0
         || shared.errors.load(Ordering::Relaxed) > 0
-        || max_quotes_per_second > MAX_NEW_QUOTES_PER_SECOND
+        || quote_rate_exceeded
         || worker_error.is_some()
     {
         ExitCode::FAILURE
