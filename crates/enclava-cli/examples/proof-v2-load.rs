@@ -61,7 +61,7 @@ struct Args {
     #[arg(long, default_value_t = 64)]
     concurrency: usize,
     /// Run length in seconds
-    #[arg(long, default_value_t = 60)]
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     duration_seconds: u64,
 }
 
@@ -338,7 +338,10 @@ async fn one_request(
     let ParsedBundle::V2(v2) = parsed else {
         return Err("v2 media type carried a v1 bundle".into());
     };
-    let nonce_hash: [u8; 32] = sha2::Sha256::digest(v2.snp_report).into();
+    let quote_hash: [u8; 32] = sha2::Sha256::digest(v2.snp_report).into();
+    if shared.seen_quotes.lock().await.insert(quote_hash) {
+        shared.quote_window.fetch_add(1, Ordering::Relaxed);
+    }
     shared
         .max_tree_size
         .fetch_max(v2.nonce_tree_size, Ordering::Relaxed);
@@ -370,10 +373,6 @@ async fn one_request(
         ),
     )
     .await?;
-
-    if shared.seen_quotes.lock().await.insert(nonce_hash) {
-        shared.quote_window.fetch_add(1, Ordering::Relaxed);
-    }
 
     let context = VerificationContext {
         challenge_nonce: nonce,
