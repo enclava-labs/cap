@@ -13,7 +13,10 @@
 //! Reading the numbers: distinct quotes are observed client side, so they
 //! equal the deployment's batch quotes only when this driver is its only
 //! v2 client; and every response is fully verified, so the achievable
-//! rate is bounded by the driver host's CPU. Exit status is 1 when any
+//! rate is bounded by the driver host's CPU. A worker sends its next
+//! request only after the previous one is verified, and a request waits
+//! for its batch's quote, so several thousand verifications per second
+//! need `--concurrency` in the hundreds. Exit status is 1 when any
 //! response failed verification, any 5xx/429/error occurred, or the
 //! quote rate exceeded the proxy's pacing of one quote start per 100 ms:
 //! more than 10 per elapsed second plus one over the whole run, or more
@@ -246,6 +249,8 @@ async fn worker(
                 {
                     eprintln!("request failed: {err}");
                 }
+                // A dead target would otherwise be retried in a tight loop.
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
     }
