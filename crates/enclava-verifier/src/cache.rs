@@ -11,10 +11,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use crate::CheckResult;
 use crate::amd::{AmdVerificationError, RevocationFacts};
 
-/// Entries kept per kind; the oldest is dropped beyond it. A deployment has
-/// one static blob and at most two endorsement blobs live at a time, and a
-/// quote stops arriving once its batch is answered, so this covers a client
-/// that verifies dozens of deployments.
+/// Entries kept per kind. Beyond it the oldest by insertion is dropped; a
+/// hit does not refresh an entry. A deployment has one static blob and at
+/// most two endorsement blobs live at a time, and a quote stops arriving
+/// once its batch is answered, so this covers a client that verifies dozens
+/// of deployments.
 const MAX_ENTRIES_PER_KIND: usize = 64;
 
 /// `(amd_endorsements_sha256, policy_sha256)`.

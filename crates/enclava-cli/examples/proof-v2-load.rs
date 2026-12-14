@@ -247,6 +247,7 @@ async fn worker(
             Err(Failure::NotV2) => {
                 return Err("target answered the v2 request with a v1 bundle".into());
             }
+            Err(Failure::RunEnded) => break,
             Err(Failure::Request(err)) => {
                 shared.errors.fetch_add(1, Ordering::Relaxed);
                 if shared.reported_failures.fetch_add(1, Ordering::Relaxed) < MAX_REPORTED_FAILURES
@@ -261,10 +262,13 @@ async fn worker(
     Ok(())
 }
 
-/// Why one request did not reach a verdict. Only `NotV2` ends the run: the
-/// target does not serve proof bundle v2.
+/// Why one request did not reach a verdict. `NotV2` ends the run: the
+/// target does not serve proof bundle v2. `RunEnded` ends the worker
+/// without counting an error: the deadline passed while its last response
+/// still needed a material blob.
 enum Failure {
     NotV2,
+    RunEnded,
     Request(String),
 }
 
@@ -424,8 +428,9 @@ async fn read_capped(response: reqwest::Response, limit: usize) -> Result<Vec<u8
 /// the shared cache. The SHA-256 check runs before anything is cached. The
 /// cache stays locked across the download, so a digest is fetched once
 /// however many workers ask for it at the same moment. Past `deadline` a
-/// waiter gives up instead of taking its own turn at a download that keeps
-/// failing, so a stalled material route cannot hold the run open.
+/// waiter stops instead of taking its own turn at a download, so a stalled
+/// material route cannot hold the run open; its response stays unverified
+/// and is not counted as an error.
 async fn fetch_blob(
     client: &reqwest::Client,
     origin: &str,
@@ -433,13 +438,13 @@ async fn fetch_blob(
     digest: [u8; 32],
     cap: usize,
     deadline: Instant,
-) -> Result<Arc<[u8]>, String> {
+) -> Result<Arc<[u8]>, Failure> {
     let mut material = shared.material.lock().await;
     if let Some(cached) = material.get(&digest) {
         return Ok(Arc::clone(cached));
     }
     if Instant::now() >= deadline {
-        return Err("run ended while waiting for a material blob".into());
+        return Err(Failure::RunEnded);
     }
     let url = format!(
         "{origin}/.well-known/confidential/proof-material/{}",
@@ -452,7 +457,7 @@ async fn fetch_blob(
         .map_err(|err| err.to_string())?;
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("material blob fetch failed: HTTP {status}"));
+        return Err(format!("material blob fetch failed: HTTP {status}").into());
     }
     let body = read_capped(response, cap).await?;
     let actual: [u8; 32] = sha2::Sha256::digest(&body).into();
