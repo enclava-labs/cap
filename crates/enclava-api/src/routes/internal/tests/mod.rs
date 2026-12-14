@@ -10434,3 +10434,94 @@ async fn create_paas_domain_challenge_forwards_the_public_routes_delegation_pair
         .await
         .expect("clean up the parity fixture");
 }
+
+/// paas#521 (CAP half): the deferral copies the teardown branch's
+/// `unclaimed: true` as it copies `reason`, only as the boolean `true`, and
+/// never fabricates it. A body without the key, or with a non-boolean,
+/// defers exactly as before: the same three keys, the same bytes.
+#[tokio::test]
+async fn teardown_locked_deferral_copies_the_unclaimed_key_and_never_fabricates_it() {
+    let (_cleanup, pool) =
+        crate::test_support::isolated_database_test_pool("cap_unclaimed_deferral").await;
+    let (state, auth, app_name, _) = app_delete_fixture_on(pool.clone()).await;
+    let path = format!("/internal/paas/orgs/{}/apps/{app_name}", auth.org_id);
+    macro_rules! deferred {
+        ($extra:expr) => {{
+            let key = format!("unclaimed-key-{}", Uuid::new_v4());
+            let headers = idempotency_headers(&key);
+            let lease = expect_idempotency_execution(
+                begin_app_delete_request(
+                    &state,
+                    &headers,
+                    &path,
+                    &auth,
+                    &serde_json::json!({}),
+                    &app_name,
+                )
+                .await
+                .unwrap(),
+            );
+            let mut locked = crate::routes::apps::workload_teardown_http_failure(
+                Uuid::new_v4(),
+                StatusCode::LOCKED,
+            );
+            locked.1.0["reason"] = serde_json::json!("app_restored");
+            if let Some((field, value)) = $extra {
+                locked.1.0[field] = value;
+            }
+            complete_app_delete_result(lease, Err(locked))
+                .await
+                .unwrap_err()
+        }};
+    }
+    let plain: (StatusCode, Json<serde_json::Value>) = deferred!(None::<(&str, serde_json::Value)>);
+    assert_eq!(plain.0, StatusCode::CONFLICT);
+    assert_eq!(plain.1.0["cause"], "app_delete_teardown_locked");
+    assert_eq!(plain.1.0["reason"], "app_restored");
+    assert!(
+        plain.1.0.get("unclaimed").is_none(),
+        "a body without the key never gains one"
+    );
+    // main's teardown-locked deferral for this failure: the idempotent
+    // deferral's own keys plus `cause` and the copied `reason` (no `code`: the
+    // failure body carries `error`) - exactly these seven, sorted, and never
+    // `unclaimed` unless the boolean `true` came in.
+    let mut keys: Vec<&str> = plain
+        .1
+        .0
+        .as_object()
+        .expect("the deferral is an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "cause",
+            "disposition",
+            "error",
+            "idempotency_disposition",
+            "reason",
+            "retry_after",
+            "retryable",
+        ],
+        "a body without the key defers with main's keys and nothing more"
+    );
+    let non_boolean = deferred!(Some(("unclaimed", serde_json::json!("yes"))));
+    let not_true = deferred!(Some(("unclaimed", serde_json::json!(false))));
+    for other in [&non_boolean, &not_true] {
+        assert!(other.1.0.get("unclaimed").is_none());
+        assert_eq!(
+            serde_json::to_string(&other.1.0).unwrap(),
+            serde_json::to_string(&plain.1.0).unwrap(),
+            "a body without the boolean defers byte-identically"
+        );
+    }
+    let unclaimed = deferred!(Some(("unclaimed", serde_json::json!(true))));
+    assert_eq!(unclaimed.0, StatusCode::CONFLICT);
+    assert_eq!(unclaimed.1.0["cause"], "app_delete_teardown_locked");
+    assert_eq!(unclaimed.1.0["reason"], "app_restored");
+    assert_eq!(unclaimed.1.0["unclaimed"], true);
+    crate::test_support::drop_isolated_database("cap_unclaimed_deferral", pool).await;
+}

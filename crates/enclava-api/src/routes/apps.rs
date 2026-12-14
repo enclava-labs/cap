@@ -447,6 +447,75 @@ async fn teardown_required_pre_delete(
     .await
 }
 
+/// The teardown-failure exit's answer (paas#521, CAP half). `reason` rides
+/// every deferral-worthy teardown failure, as before; `unclaimed: true` is
+/// added only when the refusal is the LOCKED one and a read in the still-open
+/// delete lane finds no KBS owner binding for the app. The key is
+/// informational for the hosted caller: the status, the code and which
+/// requests pin are unchanged.
+async fn teardown_failure_exit(
+    failure: (StatusCode, Json<serde_json::Value>),
+    restored: bool,
+    app_id: uuid::Uuid,
+    lane: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let unclaimed = teardown_refusal_is_unclaimed(&failure, app_id, lane).await;
+    let (status, mut body) = failure;
+    if let Some(object) = body.0.as_object_mut() {
+        object.insert(
+            "reason".to_string(),
+            serde_json::json!(if restored {
+                "app_restored"
+            } else {
+                "app_kept_deleting"
+            }),
+        );
+        if unclaimed {
+            object.insert("unclaimed".to_string(), serde_json::json!(true));
+        }
+    }
+    (status, body)
+}
+
+/// `true` only when `failure` is the LOCKED teardown refusal
+/// (`app_delete_teardown_locked`) and `NOT EXISTS` over `kbs_owner_bindings`
+/// for `app_id`, read inside `lane`, is true. Any other refusal, a binding, or
+/// a read that fails is `false`: the key is never written on a guess. The read
+/// runs under a savepoint (the codebase's `deployment_jobs.rs` form) so that a
+/// failed read leaves the lane usable for the commit that follows it.
+async fn teardown_refusal_is_unclaimed(
+    failure: &(StatusCode, Json<serde_json::Value>),
+    app_id: uuid::Uuid,
+    lane: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> bool {
+    if failure.0 != StatusCode::LOCKED
+        || failure.1.get("error").and_then(serde_json::Value::as_str)
+            != Some("app_delete_teardown_locked")
+    {
+        return false;
+    }
+    if sqlx::query("SAVEPOINT unclaimed_teardown_probe")
+        .execute(&mut **lane)
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let unclaimed = sqlx::query_scalar::<_, bool>(
+        "SELECT NOT EXISTS(SELECT 1 FROM kbs_owner_bindings WHERE app_id = $1)",
+    )
+    .bind(app_id)
+    .fetch_one(&mut **lane)
+    .await
+    .is_ok_and(|unclaimed| unclaimed);
+    // ROLLBACK TO SAVEPOINT either way: the probe only read, and after a
+    // failed read this is the statement that clears its error.
+    let _ = sqlx::query("ROLLBACK TO SAVEPOINT unclaimed_teardown_probe")
+        .execute(&mut **lane)
+        .await;
+    unclaimed
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WorkloadTeardownDecision {
     required: bool,
@@ -2484,22 +2553,13 @@ pub(crate) async fn delete_app_before(
                 .finish_in_tx(&mut delete_lane)
                 .await
                 .map_err(|_| internal_server_error())?;
+            let failure =
+                teardown_failure_exit(failure, restored, deleting_app.id, &mut delete_lane).await;
             delete_lane
                 .commit()
                 .await
                 .map_err(|_| internal_server_error())?;
-            let (status, mut body) = failure;
-            if let Some(object) = body.0.as_object_mut() {
-                object.insert(
-                    "reason".to_string(),
-                    serde_json::json!(if restored {
-                        "app_restored"
-                    } else {
-                        "app_kept_deleting"
-                    }),
-                );
-            }
-            return Err((status, body));
+            return Err(failure);
         }
         // Operator override: the workload is confirmed unreachable (or its
         // teardown cannot complete for good), so proceed with the deletion and

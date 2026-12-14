@@ -3,7 +3,7 @@ use super::{
     SignerRotationTokenRequest, WorkloadTeardownDecision, app_delete_failure, create_app,
     delete_tenant_namespace_with_timeouts, derive_identity, egress_allowlist_host_audit_reasons,
     issue_signer_rotation_token_route, list_apps, post_workload_teardown,
-    request_workload_teardown, requires_workload_teardown, rotate_signer,
+    request_workload_teardown, requires_workload_teardown, rotate_signer, teardown_failure_exit,
     teardown_live_pod_failure, validate_egress_allowlist, validate_egress_mode,
     workload_teardown_http_failure, workload_teardown_instance_id,
 };
@@ -4422,4 +4422,159 @@ async fn non_running_app_with_seed_evidence_requires_teardown_on_destroy() {
     );
 
     crate::test_support::drop_isolated_database("cap_seed_evidence_delete", pool).await;
+}
+
+// paas#521 (CAP half): the teardown-failure exit's `unclaimed` key. The exit
+// is tested through its own function, with the real producer of the 423 and a
+// real delete lane: a LOCKED TEE cannot be driven through `delete_app` here,
+// because the teardown channel is attested or Gateway-resolved.
+macro_rules! unclaimed_app_lane {
+    ($name:literal, $pool:ident, $lane:ident, $app_id:ident) => {
+        let (_cleanup, $pool) = crate::test_support::isolated_database_test_pool($name).await;
+        let (_, _, $app_id) = insert_signer_rotation_app(&$pool, None, None).await;
+        sqlx::query("DELETE FROM kbs_owner_bindings WHERE app_id = $1")
+            .bind($app_id)
+            .execute(&$pool)
+            .await
+            .unwrap();
+        let bindings: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM kbs_owner_bindings WHERE app_id = $1")
+                .bind($app_id)
+                .fetch_one(&$pool)
+                .await
+                .unwrap();
+        assert_eq!(bindings, 0, "the never-claimed shape: no KBS owner binding");
+        let mut $lane = $pool.begin().await.unwrap();
+        let _ = &_cleanup;
+    };
+}
+
+#[tokio::test]
+async fn locked_teardown_on_a_never_claimed_app_carries_the_unclaimed_key() {
+    unclaimed_app_lane!("cap_unclaimed_key_never_claimed", pool, lane, app_id);
+    let failure = workload_teardown_http_failure(app_id, StatusCode::LOCKED);
+    let plain_keys = failure.1.0.as_object().map(|object| object.len());
+    let (status, Json(body)) = teardown_failure_exit(failure, true, app_id, &mut lane).await;
+    assert_eq!(status, StatusCode::LOCKED, "the status is unchanged");
+    assert_eq!(
+        body["error"], "app_delete_teardown_locked",
+        "the code is unchanged"
+    );
+    assert_eq!(body["reason"], "app_restored");
+    assert_eq!(
+        body["unclaimed"], true,
+        "a locked teardown on an app with no owner binding is unclaimed"
+    );
+    assert_eq!(
+        body.as_object().map(|object| object.len()),
+        plain_keys.map(|keys| keys + 2),
+        "reason and unclaimed are the only additions"
+    );
+    // The exit leaves the lane usable for the commit that follows it.
+    sqlx::query("SELECT 1").execute(&mut *lane).await.unwrap();
+    lane.commit().await.unwrap();
+
+    // The other disposition carries the key too.
+    let mut lane = pool.begin().await.unwrap();
+    let failure = workload_teardown_http_failure(app_id, StatusCode::LOCKED);
+    let (status, Json(body)) = teardown_failure_exit(failure, false, app_id, &mut lane).await;
+    assert_eq!(status, StatusCode::LOCKED);
+    assert_eq!(body["reason"], "app_kept_deleting");
+    assert_eq!(body["unclaimed"], true);
+    lane.rollback().await.unwrap();
+    crate::test_support::drop_isolated_database("cap_unclaimed_key_never_claimed", pool).await;
+}
+
+#[tokio::test]
+async fn locked_teardown_on_a_claimed_app_carries_no_unclaimed_key() {
+    unclaimed_app_lane!("cap_unclaimed_key_claimed", pool, lane, app_id);
+    sqlx::query(
+        "INSERT INTO kbs_owner_bindings (
+            app_id, binding_key, repository, allowed_tags, namespace, service_account,
+            tenant_instance_identity_hash, deleted_at
+         )
+         VALUES ($1, $2, 'default', ARRAY['seed-encrypted', 'seed-sealed'], $3, $4, $5, NULL)",
+    )
+    .bind(app_id)
+    .bind(format!("{app_id}-owner"))
+    .bind("unclaimed-key-namespace")
+    .bind("unclaimed-key-service-account")
+    .bind("unclaimed-key-identity-hash")
+    .execute(&mut *lane)
+    .await
+    .unwrap();
+    let failure = workload_teardown_http_failure(app_id, StatusCode::LOCKED);
+    let (status, Json(body)) = teardown_failure_exit(failure, true, app_id, &mut lane).await;
+    assert_eq!(status, StatusCode::LOCKED);
+    assert_eq!(body["error"], "app_delete_teardown_locked");
+    assert_eq!(body["reason"], "app_restored");
+    assert!(
+        body.get("unclaimed").is_none(),
+        "a binding present: no key, and the refusal itself unchanged"
+    );
+    lane.rollback().await.unwrap();
+    crate::test_support::drop_isolated_database("cap_unclaimed_key_claimed", pool).await;
+}
+
+#[tokio::test]
+async fn failed_unclaimed_read_writes_no_key_and_leaves_the_lane_usable() {
+    unclaimed_app_lane!("cap_unclaimed_key_read_error", pool, lane, app_id);
+    // Inject the failing read with no hook in production code: a
+    // transaction-local rename makes the probe's SELECT fail the way a real
+    // read error does, inside the lane and before its commit.
+    sqlx::query("ALTER TABLE kbs_owner_bindings RENAME TO kbs_owner_bindings_hidden")
+        .execute(&mut *lane)
+        .await
+        .unwrap();
+    let failure = workload_teardown_http_failure(app_id, StatusCode::LOCKED);
+    let (status, Json(body)) = teardown_failure_exit(failure, true, app_id, &mut lane).await;
+    assert_eq!(status, StatusCode::LOCKED, "the same 423");
+    assert_eq!(body["error"], "app_delete_teardown_locked");
+    assert_eq!(body["reason"], "app_restored");
+    assert!(
+        body.get("unclaimed").is_none(),
+        "a read that fails writes no key"
+    );
+    // The failed read stayed inside its savepoint: the lane still works,
+    // so the restore before this exit still commits.
+    let one: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&mut *lane)
+        .await
+        .unwrap();
+    assert_eq!(one, 1);
+    lane.rollback()
+        .await
+        .expect("the lane rolls back: the rename was never committed");
+    let restored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.tables WHERE table_name = 'kbs_owner_bindings'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(restored, 1, "the injection left no trace outside the lane");
+    crate::test_support::drop_isolated_database("cap_unclaimed_key_read_error", pool).await;
+}
+
+#[tokio::test]
+async fn non_locked_teardown_failure_never_carries_the_unclaimed_key() {
+    unclaimed_app_lane!("cap_unclaimed_key_non_locked", pool, lane, app_id);
+    for status in [
+        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+        let failure = workload_teardown_http_failure(app_id, status);
+        // The helper folds every non-LOCKED refusal into its TeardownEndpoint
+        // failure (502); the exit must answer whatever it produced, unchanged.
+        let expected_status = failure.0;
+        let (got, Json(body)) = teardown_failure_exit(failure, true, app_id, &mut lane).await;
+        assert_eq!(got, expected_status, "{status}: the status is unchanged");
+        assert_eq!(body["reason"], "app_restored");
+        assert!(
+            body.get("unclaimed").is_none(),
+            "{status}: only the LOCKED refusal can carry the key, claimed or not"
+        );
+    }
+    lane.rollback().await.unwrap();
+    crate::test_support::drop_isolated_database("cap_unclaimed_key_non_locked", pool).await;
 }
