@@ -242,7 +242,7 @@ async fn worker(
     deadline: Instant,
 ) -> Result<(), String> {
     while Instant::now() < deadline {
-        match one_request(&client, &origin, Arc::clone(&policy), &shared).await {
+        match one_request(&client, &origin, Arc::clone(&policy), &shared, deadline).await {
             Ok(()) => {}
             Err(Failure::NotV2) => {
                 return Err("target answered the v2 request with a v1 bundle".into());
@@ -286,6 +286,7 @@ async fn one_request(
     origin: &str,
     policy: Arc<Vec<u8>>,
     shared: &Shared,
+    deadline: Instant,
 ) -> Result<(), Failure> {
     let mut nonce = [0u8; 32];
     SysRng
@@ -358,28 +359,11 @@ async fn one_request(
     let amd_digest = v2.amd_endorsements_sha256;
     let static_digest = v2.static_material_sha256;
 
+    let fetch = |digest, cap| fetch_blob(client, origin, shared, digest, cap, deadline);
     let (tls_leaf, endorsements, static_material) = futures::future::try_join3(
-        fetch_blob(
-            client,
-            origin,
-            shared,
-            tls_digest,
-            MAX_TLS_LEAF_DER_BLOB_BYTES,
-        ),
-        fetch_blob(
-            client,
-            origin,
-            shared,
-            amd_digest,
-            MAX_AMD_ENDORSEMENTS_BLOB_BYTES,
-        ),
-        fetch_blob(
-            client,
-            origin,
-            shared,
-            static_digest,
-            MAX_STATIC_VERIFICATION_MATERIAL_BYTES,
-        ),
+        fetch(tls_digest, MAX_TLS_LEAF_DER_BLOB_BYTES),
+        fetch(amd_digest, MAX_AMD_ENDORSEMENTS_BLOB_BYTES),
+        fetch(static_digest, MAX_STATIC_VERIFICATION_MATERIAL_BYTES),
     )
     .await?;
 
@@ -439,17 +423,23 @@ async fn read_capped(response: reqwest::Response, limit: usize) -> Result<Vec<u8
 /// Fetch one content-addressed material blob, serving repeat digests from
 /// the shared cache. The SHA-256 check runs before anything is cached. The
 /// cache stays locked across the download, so a digest is fetched once
-/// however many workers ask for it at the same moment.
+/// however many workers ask for it at the same moment. Past `deadline` a
+/// waiter gives up instead of taking its own turn at a download that keeps
+/// failing, so a stalled material route cannot hold the run open.
 async fn fetch_blob(
     client: &reqwest::Client,
     origin: &str,
     shared: &Shared,
     digest: [u8; 32],
     cap: usize,
+    deadline: Instant,
 ) -> Result<Arc<[u8]>, String> {
     let mut material = shared.material.lock().await;
     if let Some(cached) = material.get(&digest) {
         return Ok(Arc::clone(cached));
+    }
+    if Instant::now() >= deadline {
+        return Err("run ended while waiting for a material blob".into());
     }
     let url = format!(
         "{origin}/.well-known/confidential/proof-material/{}",
