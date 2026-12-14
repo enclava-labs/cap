@@ -2,8 +2,11 @@
 //!
 //! Hammers one deployment with concurrent clients: every task requests a
 //! fresh proof bundle for its own random nonce, downloads the
-//! content-addressed material blobs once per digest, and runs the full
-//! `enclava_verifier::verify_v2` appraisal on every response.
+//! content-addressed material blobs once per digest, and appraises every
+//! response with `enclava_verifier::verify_v2_cached`: the chain and
+//! static checks run once per material and policy, the report signature
+//! once per quote, and the digest, binding, inclusion and clock checks on
+//! every response.
 //!
 //! ```text
 //! cargo run --release --locked -p enclava-cli --example proof-v2-load -- \
@@ -12,11 +15,10 @@
 //!
 //! Reading the numbers: distinct quotes are observed client side, so they
 //! equal the deployment's batch quotes only when this driver is its only
-//! v2 client; and every response is fully verified, so the achievable
-//! rate is bounded by the driver host's CPU. A worker sends its next
-//! request only after the previous one is verified, and a request waits
-//! for its batch's quote, so several thousand verifications per second
-//! need `--concurrency` in the hundreds. Exit status is 1 when any
+//! v2 client. A worker sends its next request only after the previous one
+//! is verified, and a request waits for its batch's quote, so several
+//! thousand verifications per second need `--concurrency` in the
+//! hundreds. Exit status is 1 when any
 //! response failed verification, any 5xx/429/error occurred, or the
 //! quote rate exceeded the proxy's pacing of one quote start per 100 ms:
 //! more than 10 per elapsed second plus one over the whole run, or more
@@ -35,8 +37,8 @@ use clap::Parser;
 use enclava_verifier::{
     MAX_AMD_ENDORSEMENTS_BLOB_BYTES, MAX_PROOF_BUNDLE_BYTES,
     MAX_STATIC_VERIFICATION_MATERIAL_BYTES, MAX_TLS_LEAF_DER_BLOB_BYTES, PROOF_BUNDLE_MEDIA_TYPE,
-    PROOF_BUNDLE_V2_MEDIA_TYPE, ParsedBundle, ProofMaterial, Verdict, VerificationContext,
-    parse_bundle, tls_leaf_spki_sha256, verify_v2,
+    PROOF_BUNDLE_V2_MEDIA_TYPE, ParsedBundle, ProofMaterial, Verdict, VerificationCache,
+    VerificationContext, parse_bundle, tls_leaf_spki_sha256, verify_v2_cached,
 };
 use futures::StreamExt;
 use rand::TryRng;
@@ -87,6 +89,8 @@ struct Shared {
     /// Content-addressed blobs by digest; only digest-verified bytes are
     /// inserted, so a poisoned proxy cannot seed the cache.
     material: Mutex<HashMap<[u8; 32], Arc<[u8]>>>,
+    /// Check outcomes kept per material, policy and quote.
+    cache: Arc<VerificationCache>,
 }
 
 #[tokio::main]
@@ -388,17 +392,19 @@ async fn one_request(
             .as_secs(),
         observed_channel_spki_sha256: Some(channel_spki),
     };
+    let cache = Arc::clone(&shared.cache);
     let result = tokio::task::spawn_blocking(move || {
         let material = ProofMaterial {
             tls_leaf_der: &tls_leaf[..],
             amd_endorsements: &endorsements[..],
             static_material: &static_material[..],
         };
-        verify_v2(
+        verify_v2_cached(
             bundle_bytes.as_slice(),
             material,
             policy.as_slice(),
             context,
+            &cache,
         )
     })
     .await
@@ -431,7 +437,9 @@ async fn read_capped(response: reqwest::Response, limit: usize) -> Result<Vec<u8
 }
 
 /// Fetch one content-addressed material blob, serving repeat digests from
-/// the shared cache. The SHA-256 check runs before anything is cached.
+/// the shared cache. The SHA-256 check runs before anything is cached. The
+/// cache stays locked across the download, so a digest is fetched once
+/// however many workers ask for it at the same moment.
 async fn fetch_blob(
     client: &reqwest::Client,
     origin: &str,
@@ -439,7 +447,8 @@ async fn fetch_blob(
     digest: [u8; 32],
     cap: usize,
 ) -> Result<Arc<[u8]>, String> {
-    if let Some(cached) = shared.material.lock().await.get(&digest) {
+    let mut material = shared.material.lock().await;
+    if let Some(cached) = material.get(&digest) {
         return Ok(Arc::clone(cached));
     }
     let url = format!(
@@ -461,11 +470,7 @@ async fn fetch_blob(
         return Err("material blob does not match its digest".into());
     }
     let blob: Arc<[u8]> = Arc::from(body);
-    shared
-        .material
-        .lock()
-        .await
-        .insert(digest, Arc::clone(&blob));
+    material.insert(digest, Arc::clone(&blob));
     Ok(blob)
 }
 
