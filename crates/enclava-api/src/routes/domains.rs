@@ -99,8 +99,9 @@ async fn release_mutation(
 /// until `reclaim_after` on dev. cap#427 D1'' D2' doc: the edge write
 /// timeout (ProviderWriteTimeout) is the THIRD quarantined shape, not a
 /// settled one — a dead client deadline says nothing about the server's
-/// write — so that arm does not release here either; see the quarantine
-/// helper below for all three.
+/// write — so those arms do not release here either (cap#507:
+/// verify_challenge's two route-publish timeout arms join them); see the
+/// quarantine helper below for all of them.
 async fn release_mutation_and_rollback_lane(
     state: &AppState,
     mutation: &mut crate::mutation_leases::AppMutationLease,
@@ -120,9 +121,10 @@ async fn release_mutation_and_rollback_lane(
 /// that window, so the fences are deliberately NOT released: the business
 /// lane is rolled back (no staged write survives) and the leases stay
 /// quarantined until reclaim, which frees them only after the quarantine
-/// bound. Used on the guard's renewal-loss arms and, since cap#427 D1'',
-/// on the route-removal write timeout; provider failures that RETURNED
-/// settled release normally.
+/// bound. Used on the guard's renewal-loss arms, since cap#427 D1'', on
+/// the route-removal write timeout, and since cap#507 on
+/// verify_challenge's route-publish write timeouts; provider failures
+/// that RETURNED settled release normally.
 async fn quarantine_mutation_and_rollback_lane(
     // The mutation is accepted for call-site symmetry with the releasing
     // variant and deliberately untouched: every claimed row, the shared
@@ -203,25 +205,45 @@ fn internal_error() -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
+/// cap#507: how `ensure_custom_domain_haproxy_route` reports a failure
+/// to its two route-publish arms. Every variant carries the SAME
+/// `(StatusCode, Json<..>)` response the arm returned before this split,
+/// so the response body and status are unchanged. The split is exactly
+/// the one fact the settle decision needs (cap#427 D1''(b), the
+/// route-removal arm's established shape): the Kubernetes HAProxy write
+/// exceeding its client deadline
+/// (`EdgeRouteError::ProviderWriteTimeout`) is an INDETERMINATE outcome
+/// — the server may still apply the replacement — and must quarantine
+/// like a renewal loss, while every other failure is a settled,
+/// provider-RETURNED outcome and releases exactly as before.
+enum RoutePublishError {
+    /// The shared edge write exceeded its 30 s client deadline — the
+    /// outcome is indeterminate, so the fences must stay.
+    ProviderWriteTimeout((StatusCode, Json<serde_json::Value>)),
+    /// A settled failure (a provider response, a validation error, a
+    /// database error): nothing is in flight afterwards.
+    Settled((StatusCode, Json<serde_json::Value>)),
+}
+
 async fn ensure_custom_domain_haproxy_route(
     state: &AppState,
     org_id: Uuid,
     app: &App,
     domain: &str,
     edge_config_generation: i64,
-) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<String, RoutePublishError> {
     let org_slug: String = sqlx::query_scalar("SELECT cust_slug FROM organizations WHERE id = $1")
         .bind(org_id)
         .fetch_one(&state.db)
         .await
-        .map_err(|_| internal_error())?;
+        .map_err(|_| RoutePublishError::Settled(internal_error()))?;
     let app_backend =
         crate::edge::backend_name_for(&org_slug, &app.name, crate::edge::BackendTag::App).map_err(
             |e| {
-                (
+                RoutePublishError::Settled((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(serde_json::json!({"error": format!("invalid app name: {e}")})),
-                )
+                ))
             },
         )?;
     let app_target =
@@ -231,13 +253,13 @@ async fn ensure_custom_domain_haproxy_route(
                 // cap#422: typed and code-shaped, never a bare 500 with
                 // provider text (the cause is logged by the caller).
                 tracing::error!(error = %e, "backend resolution failed for custom domain route");
-                edge_route_unavailable()
+                RoutePublishError::Settled(edge_route_unavailable())
             })?;
     let route = crate::edge::SniRoute::new(domain, &app_backend, &app_target).map_err(|e| {
-        (
+        RoutePublishError::Settled((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": format!("sni route: {e}")})),
-        )
+        ))
     })?;
     crate::edge::ensure_haproxy_routes(
         &state.kube_client,
@@ -248,10 +270,19 @@ async fn ensure_custom_domain_haproxy_route(
     )
     .await
     .map_err(|e| {
-        (
+        // The response body and status are identical in both cases; only
+        // the settle decision differs (cap#507): the write's own 30 s
+        // client deadline (ProviderWriteTimeout) says nothing about the
+        // server's write, so it is carried as indeterminate.
+        let response = (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": format!("haproxy update: {e}")})),
-        )
+        );
+        if matches!(e, crate::edge::EdgeRouteError::ProviderWriteTimeout) {
+            RoutePublishError::ProviderWriteTimeout(response)
+        } else {
+            RoutePublishError::Settled(response)
+        }
     })?;
     Ok(app_backend)
 }
@@ -1013,9 +1044,27 @@ pub async fn verify_challenge(
                     return Err(internal_error());
                 }
             };
-            if let Err(response) = route_publish {
-                release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
-                return Err(response);
+            if let Err(publish_error) = route_publish {
+                return Err(match publish_error {
+                    // cap#507 (cap#427 D1''(b) shape, the verify half):
+                    // the shared edge write exceeded its client deadline
+                    // — an INDETERMINATE outcome (the server may still
+                    // apply the replacement), so this arm quarantines
+                    // like a renewal loss: FULL quarantine, the shared
+                    // edge_config fence included. The response is the
+                    // same one this arm always returned.
+                    RoutePublishError::ProviderWriteTimeout(response) => {
+                        quarantine_mutation_and_rollback_lane(&mutation, app_lane).await?;
+                        response
+                    }
+                    // Any other provider-RETURNED (settled) failure
+                    // releases exactly as before.
+                    RoutePublishError::Settled(response) => {
+                        release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane)
+                            .await?;
+                        response
+                    }
+                });
             }
         }
         mutation
@@ -1178,9 +1227,27 @@ pub async fn verify_challenge(
                 return Err(internal_error());
             }
         };
-        if let Err(response) = route_publish {
-            release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane).await?;
-            return Err(response);
+        if let Err(publish_error) = route_publish {
+            return Err(match publish_error {
+                // cap#507 (cap#427 D1''(b) shape, the verify half): the
+                // shared edge write exceeded its client deadline — an
+                // INDETERMINATE outcome (the server may still apply the
+                // replacement), so this arm quarantines like a renewal
+                // loss: FULL quarantine, the shared edge_config fence
+                // included. The response is the same one this arm always
+                // returned.
+                RoutePublishError::ProviderWriteTimeout(response) => {
+                    quarantine_mutation_and_rollback_lane(&mutation, app_lane).await?;
+                    response
+                }
+                // Any other provider-RETURNED (settled) failure releases
+                // exactly as before.
+                RoutePublishError::Settled(response) => {
+                    release_mutation_and_rollback_lane(&state, &mut mutation, app.id, app_lane)
+                        .await?;
+                    response
+                }
+            });
         }
     }
 
@@ -2764,13 +2831,338 @@ mod tests {
         );
     }
 
+    /// cap#507 V2 (one regression test per route-publish arm): the
+    /// same-domain re-verification's route-publish write exceeds its
+    /// CLIENT deadline with the lease renewal HEALTHY — no renewal
+    /// blocker is ever taken, so bounded_kube_write maps the 30 s write
+    /// deadline to ProviderWriteTimeout, an INDETERMINATE outcome (the
+    /// server may still apply the HAProxy replacement). The arm
+    /// quarantines like a renewal loss — FULL quarantine, the shared
+    /// edge_config fence included — and returns the SAME 500 body and
+    /// status the arm returned before the fix. RED pre-fix: the arm
+    /// RELEASED every fence on the timeout (an in-flight edge write is
+    /// exactly what must never be released).
+    #[sqlx::test]
+    async fn route_publish_write_timeout_quarantines_every_fence(pool: sqlx::PgPool) {
+        use crate::auth::middleware::ManagementOrigin;
+        use crate::models::Role;
+
+        let mut state = crate::test_support::lazy_state();
+        state.side_effect_admission = crate::state::side_effect_admission_for_pool(&pool);
+        state.db = pool.clone();
+        let (app, _deployment_id, _lease, _payload) =
+            crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+        let (kube, _kube_task, writes_in_flight) =
+            hanging_ingress_kube(&app.name, "", FakeKubeWrite::Hang).await;
+        state.kube_client = kube;
+        let domain = "publish-timeout.example-test.com";
+        sqlx::query("UPDATE apps SET custom_domain = $1 WHERE id = $2")
+            .bind(domain)
+            .bind(app.id)
+            .execute(&pool)
+            .await
+            .expect("pin the app to the same domain");
+        let user_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, display_name) VALUES ($1, 'publish-timeout tester')")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("insert the verifying user");
+        sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')")
+            .bind(user_id)
+            .bind(app.org_id)
+            .execute(&pool)
+            .await
+            .expect("insert the owner membership");
+        let token = "publish-timeout-token";
+        let challenge_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO custom_domain_challenges
+                 (id, app_id, domain, challenge_token, expires_at)
+             VALUES ($1, $2, $3, $4, now() + interval '1 hour')",
+        )
+        .bind(challenge_id)
+        .bind(app.id)
+        .bind(domain)
+        .bind(token)
+        .execute(&pool)
+        .await
+        .expect("insert the domain challenge");
+        let txt_name = format!("{CHALLENGE_PREFIX}{domain}");
+        TXT_TEST_ANSWERS.lock().expect("txt answers lock").push((
+            txt_name.clone(),
+            vec![format!("enclava-domain-verification={token}")],
+        ));
+
+        let auth = AuthContext {
+            user_id,
+            org_id: app.org_id,
+            org_name: format!("publish-timeout-{}", app.org_id),
+            role: Role::Owner,
+            api_key: None,
+            management_origin: ManagementOrigin::Public,
+        };
+        let app_name = app.name.clone();
+        let task_state = state.clone();
+        let mut task = tokio::spawn(async move {
+            crate::routes::domains::verify_challenge(
+                auth,
+                State(task_state),
+                Path((app_name, domain.to_string())),
+                axum::extract::Query(Default::default()),
+            )
+            .await
+        });
+
+        // PROVE the edge ConfigMap write is in flight: the fake's counter
+        // counts the hanging write, and no renewal blocker is ever taken —
+        // the heartbeat renewal keeps succeeding on its own schedule while
+        // the write hangs, so it is the WRITE'S OWN 30 s client deadline
+        // that fires (bounded_kube_write -> ProviderWriteTimeout), never
+        // the guard. A verify that settles before the write means a
+        // DIFFERENT arm ran — fail with its exact response.
+        let write_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            tokio::select! {
+                settled = &mut task => {
+                    panic!("the verify settled before the edge write: {settled:?}");
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+            if writes_in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < write_deadline,
+                "the edge ConfigMap write never started"
+            );
+        }
+
+        // 30 s + margin: the write's own deadline fires while the renewal
+        // stays healthy.
+        let response = tokio::time::timeout(std::time::Duration::from_secs(50), task)
+            .await
+            .expect("the verify must settle within the test deadline")
+            .expect("the verify task must join")
+            .expect_err("the write timeout must fail the verify");
+        assert_eq!(response.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            serde_json::to_string(&*response.1).expect("serialize the 500 body"),
+            r#"{"error":"haproxy update: Kubernetes HAProxy mutation exceeded its 30 second deadline"}"#
+        );
+
+        // The lane rolled back: the staged verified_at write is gone.
+        let verified_at: Option<chrono::DateTime<Utc>> =
+            sqlx::query_scalar("SELECT verified_at FROM custom_domain_challenges WHERE id = $1")
+                .bind(challenge_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the challenge row");
+        assert!(
+            verified_at.is_none(),
+            "the staged verified_at write must roll back with the lane"
+        );
+        // cap#427 D3': pin that the settlement arm fired inside the
+        // mid-write window this test claims to exercise. The fake's
+        // counter is monotonic (fetch_add on accept, never decremented —
+        // the write never completes), so a zero here means a DIFFERENT
+        // arm settled, not a timing miss.
+        assert!(
+            writes_in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the settlement arm must fire inside the mid-write window the test claims to exercise"
+        );
+
+        // THE cap#507 PROPERTY: an indeterminate write is quarantined
+        // like a renewal loss — EVERY claimed fence stays until
+        // reclaim_after, the shared edge_config fence included.
+        for (scope, key) in [
+            ("kubernetes_namespace", app.namespace.clone()),
+            ("dns_hostname", domain.to_string()),
+            ("edge_route", domain.to_string()),
+            ("edge_config", "global".to_string()),
+        ] {
+            let owner = fence_owner(&pool, scope, &key).await;
+            assert!(owner.is_some(), "{scope}/{key} must stay quarantined");
+        }
+
+        TXT_TEST_ANSWERS
+            .lock()
+            .expect("txt answers lock")
+            .retain(|(name, _)| name != &txt_name);
+    }
+
+    /// cap#507 V2 (the SECOND route-publish arm — the domain-change /
+    /// first-verification arm reached after the tenant-ingress reapply
+    /// schedules the restart): the shared edge config write exceeds its
+    /// CLIENT deadline with the lease renewal HEALTHY, so the arm
+    /// quarantines like a renewal loss — FULL quarantine, edge_config
+    /// included — and returns the SAME 500 body and status as before.
+    /// The fake's HangEdgeOnly shape answers the app's own tenant-ingress
+    /// SSA write (its request echoed back, stamped generation annotation
+    /// included) so the reapply completes and the hang is exactly the
+    /// shared edge write. RED pre-fix: the arm RELEASED every fence on
+    /// the timeout.
+    #[sqlx::test]
+    async fn domain_change_route_publish_write_timeout_quarantines_every_fence(pool: sqlx::PgPool) {
+        use crate::auth::middleware::ManagementOrigin;
+        use crate::models::Role;
+
+        let mut state = crate::test_support::lazy_state();
+        state.side_effect_admission = crate::state::side_effect_admission_for_pool(&pool);
+        state.db = pool.clone();
+        let (app, _deployment_id, _lease, _payload) =
+            crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+        let (kube, _kube_task, writes_in_flight) =
+            hanging_ingress_kube(&app.name, "", FakeKubeWrite::HangEdgeOnly).await;
+        state.kube_client = kube;
+        let old_domain = "publish-timeout-old.example-test.com";
+        let domain = "publish-timeout-new.example-test.com";
+        // A CHANGED domain: the restart-admission engine is Some (its
+        // kube gate passes against the fake), the tenant-ingress reapply
+        // completes (answered write), and the arm reached is the SECOND
+        // route-publish site.
+        sqlx::query("UPDATE apps SET custom_domain = $1 WHERE id = $2")
+            .bind(old_domain)
+            .bind(app.id)
+            .execute(&pool)
+            .await
+            .expect("pin the app to the old domain");
+        let user_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, display_name) VALUES ($1, 'swap-timeout tester')")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("insert the verifying user");
+        sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')")
+            .bind(user_id)
+            .bind(app.org_id)
+            .execute(&pool)
+            .await
+            .expect("insert the owner membership");
+        let token = "swap-timeout-token";
+        let challenge_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO custom_domain_challenges
+                 (id, app_id, domain, challenge_token, expires_at)
+             VALUES ($1, $2, $3, $4, now() + interval '1 hour')",
+        )
+        .bind(challenge_id)
+        .bind(app.id)
+        .bind(domain)
+        .bind(token)
+        .execute(&pool)
+        .await
+        .expect("insert the domain challenge");
+        let txt_name = format!("{CHALLENGE_PREFIX}{domain}");
+        TXT_TEST_ANSWERS.lock().expect("txt answers lock").push((
+            txt_name.clone(),
+            vec![format!("enclava-domain-verification={token}")],
+        ));
+
+        let auth = AuthContext {
+            user_id,
+            org_id: app.org_id,
+            org_name: format!("swap-timeout-{}", app.org_id),
+            role: Role::Owner,
+            api_key: None,
+            management_origin: ManagementOrigin::Public,
+        };
+        let app_name = app.name.clone();
+        let task_state = state.clone();
+        let mut task = tokio::spawn(async move {
+            crate::routes::domains::verify_challenge(
+                auth,
+                State(task_state),
+                Path((app_name, domain.to_string())),
+                axum::extract::Query(VerifyParams { replace: true }),
+            )
+            .await
+        });
+
+        // PROVE the shared edge write is in flight (the counter counts
+        // exactly the hanging tenant-envoy writes) with the renewal
+        // healthy — the write's own 30 s deadline is what fires. A verify
+        // that settles before the write means a DIFFERENT arm ran — fail
+        // with its exact response.
+        let write_deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        loop {
+            tokio::select! {
+                settled = &mut task => {
+                    panic!("the verify settled before the edge write: {settled:?}");
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+            if writes_in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < write_deadline,
+                "the shared edge ConfigMap write never started"
+            );
+        }
+
+        let response = tokio::time::timeout(std::time::Duration::from_secs(50), task)
+            .await
+            .expect("the verify must settle within the test deadline")
+            .expect("the verify task must join")
+            .expect_err("the write timeout must fail the verify");
+        assert_eq!(response.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            serde_json::to_string(&*response.1).expect("serialize the 500 body"),
+            r#"{"error":"haproxy update: Kubernetes HAProxy mutation exceeded its 30 second deadline"}"#
+        );
+
+        // The lane rolled back: the staged verified_at write is gone.
+        let verified_at: Option<chrono::DateTime<Utc>> =
+            sqlx::query_scalar("SELECT verified_at FROM custom_domain_challenges WHERE id = $1")
+                .bind(challenge_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the challenge row");
+        assert!(
+            verified_at.is_none(),
+            "the staged verified_at write must roll back with the lane"
+        );
+        // cap#427 D3': the settlement arm fired inside the mid-write
+        // window this test claims to exercise.
+        assert!(
+            writes_in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the settlement arm must fire inside the mid-write window the test claims to exercise"
+        );
+
+        // THE cap#507 PROPERTY: full quarantine — the app-scoped fences
+        // for BOTH domains plus the shared edge_config fence stay
+        // quarantined until reclaim_after.
+        for (scope, key) in [
+            ("kubernetes_namespace", app.namespace.clone()),
+            ("dns_hostname", old_domain.to_string()),
+            ("edge_route", old_domain.to_string()),
+            ("dns_hostname", domain.to_string()),
+            ("edge_route", domain.to_string()),
+            ("edge_config", "global".to_string()),
+        ] {
+            let owner = fence_owner(&pool, scope, &key).await;
+            assert!(owner.is_some(), "{scope}/{key} must stay quarantined");
+        }
+
+        TXT_TEST_ANSWERS
+            .lock()
+            .expect("txt answers lock")
+            .retain(|(name, _)| name != &txt_name);
+    }
+
     /// What the fake does with a ConfigMap WRITE: hold the connection
     /// open forever (the hanging-rewrite default, for the renewal-loss
     /// arms) or answer HTTP 500 (the settled provider-error arm).
+    /// HangEdgeOnly (cap#507) hangs only the SHARED edge config write
+    /// (the tenant-envoy namespace) and answers the app's own
+    /// tenant-ingress SSA write by echoing its request back as the
+    /// applied object.
     #[derive(Clone, Copy)]
     enum FakeKubeWrite {
         Hang,
         Error500,
+        HangEdgeOnly,
     }
 
     /// A minimal kube API stand-in for driving the REAL verify path past
@@ -2863,8 +3255,24 @@ mod tests {
                         let response = if path.contains("statefulsets") && method == "GET" {
                             Some(respond(
                                 "200 OK",
-                                "{\"apiVersion\":\"apps/v1\",\"kind\":\"StatefulSet\",\"metadata\":{\"name\":\"app\"},\"spec\":{},\"status\":{}}",
+                                "{\"apiVersion\":\"apps/v1\",\"kind\":\"StatefulSet\",\"metadata\":{\"name\":\"app\",\"resourceVersion\":\"1\"},\"spec\":{},\"status\":{}}",
                             ))
+                        } else if path.contains("statefulsets") {
+                            // Any StatefulSet WRITE (the tenant-ingress
+                            // restart annotation patch). HangEdgeOnly
+                            // (cap#507) echoes the request back — the
+                            // applied object carries the stamped
+                            // generation annotation the write's
+                            // verify_applied_generation check reads —
+                            // while the pinned variants keep the
+                            // historical empty-object answer.
+                            match write_behavior {
+                                FakeKubeWrite::HangEdgeOnly => {
+                                    let echoed = String::from_utf8_lossy(&body).to_string();
+                                    Some(respond("200 OK", &echoed))
+                                }
+                                _ => Some(respond("200 OK", "{}")),
+                            }
                         } else if path.contains("persistentvolumeclaims") && method == "GET" {
                             // A provisioned claim older than the pod below,
                             // so the pod proves it initialized (admission
@@ -2914,13 +3322,34 @@ mod tests {
                             // lets the test PROVE the write is in flight
                             // before it kills the renewal (review
                             // 4703559887).
-                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             match write_behavior {
-                                FakeKubeWrite::Hang => None,
-                                FakeKubeWrite::Error500 => Some(respond(
-                                    "500 Internal Server Error",
-                                    "{\"apiVersion\":\"v1\",\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"InternalError\",\"code\":500,\"message\":\"injected\"}",
-                                )),
+                                FakeKubeWrite::Hang => {
+                                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    None
+                                }
+                                FakeKubeWrite::Error500 => {
+                                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    Some(respond(
+                                        "500 Internal Server Error",
+                                        "{\"apiVersion\":\"v1\",\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"InternalError\",\"code\":500,\"message\":\"injected\"}",
+                                    ))
+                                }
+                                // cap#507: only the SHARED edge config
+                                // write (the tenant-envoy namespace's
+                                // HAProxy ConfigMap) hangs; the app's own
+                                // tenant-ingress SSA write is answered by
+                                // echoing its request back as the applied
+                                // object (the stamped generation
+                                // annotation included). The counter
+                                // counts exactly the hanging edge writes.
+                                FakeKubeWrite::HangEdgeOnly if path.contains("tenant-envoy") => {
+                                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    None
+                                }
+                                FakeKubeWrite::HangEdgeOnly => {
+                                    let echoed = String::from_utf8_lossy(&body).to_string();
+                                    Some(respond("200 OK", &echoed))
+                                }
                             }
                         } else {
                             Some(respond("200 OK", "{}"))

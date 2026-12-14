@@ -140,7 +140,12 @@ RUN set -eux; \
 # cryptsetup 2.8.8 supersedes bookworm's cryptsetup-bin (2.6.x); only the
 # runtime library of the distro package is still needed (enclava-init links
 # libcryptsetup.so.12 — the 2.8.8 build above satisfies it via ldconfig).
+# The pinned base digest alone lags bookworm-security (glibc, util-linux,
+# libpam, libzstd, zlib, apt ship fixes the base image does not carry yet),
+# so upgrade what the base and the cryptsetup step installed. This runs
+# before the ldd proof below: an ABI break fails the build, not the guest boot.
 RUN apt-get update && \
+    apt-get -y upgrade && \
     apt-get install -y --no-install-recommends \
       ca-certificates \
       e2fsprogs && \
