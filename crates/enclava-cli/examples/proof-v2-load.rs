@@ -183,8 +183,14 @@ async fn main() -> ExitCode {
     if let Some(err) = &worker_error {
         eprintln!("error: {err}");
     }
+    // A response still waiting for material at the deadline is left
+    // unverified without counting as an error, so a run can end with neither.
+    if verified == 0 {
+        eprintln!("error: no response was verified");
+    }
 
-    if shared.non_pass.load(Ordering::Relaxed) > 0
+    if verified == 0
+        || shared.non_pass.load(Ordering::Relaxed) > 0
         || shared.server_5xx.load(Ordering::Relaxed) > 0
         || shared.batch_full.load(Ordering::Relaxed) > 0
         || shared.quote_busy.load(Ordering::Relaxed) > 0
