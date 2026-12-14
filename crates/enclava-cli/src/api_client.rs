@@ -1406,6 +1406,23 @@ fn accepted_idempotency_disposition(value: Option<String>) -> Option<String> {
     value.filter(|value| matches!(value.as_str(), "completed" | "deferred"))
 }
 
+/// The one actionable line for the small-shape admission refusals, or
+/// `None` for every other `reason` (and for a body without one).
+fn small_shape_refusal_hint(reason: Option<&str>) -> Option<&'static str> {
+    match reason {
+        Some("small_runtime_class_unavailable") => Some(
+            "memory below 512Mi needs the runtime class kata-qemu-snp-small, which this \
+             installation does not have: raise memory to 512Mi or above, or ask the \
+             installation operator for the class",
+        ),
+        Some("runtime_class_unreadable") => Some(
+            "memory below 512Mi needs the runtime class kata-qemu-snp-small, which could not \
+             be read from the cluster; retry or raise memory to 512Mi or above",
+        ),
+        _ => None,
+    }
+}
+
 fn compose_api_error(status_code: u16, body: ApiErrorBody) -> ComposedApiError {
     let idempotency_disposition = accepted_idempotency_disposition(body.idempotency_disposition);
     let code = body.code.or_else(|| body.error.clone());
@@ -1417,6 +1434,8 @@ fn compose_api_error(status_code: u16, body: ApiErrorBody) -> ComposedApiError {
         .or(body.detail)
         .unwrap_or_else(|| label.clone());
     let prefixed = message != label;
+    // Read before the generic append below moves the field.
+    let small_shape_hint = small_shape_refusal_hint(body.reason.as_deref());
     if let Some(reason) = body.reason {
         message = format!("{message} ({reason})");
     }
@@ -1446,6 +1465,12 @@ fn compose_api_error(status_code: u16, body: ApiErrorBody) -> ComposedApiError {
         && let (Some(name), Some(target)) = (&body.acme_cname_name, &body.acme_cname_target)
     {
         message = format!("{message} (publish CNAME {name} -> {target})");
+    }
+    // The small-shape admission refusal (enclava-labs/cap#545) carries its
+    // remediation the same way: matched on the `reason` FIELD value, never
+    // on message text, and printed as one actionable line.
+    if let Some(line) = small_shape_hint {
+        message = format!("{message}\nhint: {line}");
     }
     // Contract v1 (policy-templates#23): the typed guest-pull group
     // errors carry the missing groups — actionable remediation text, not
@@ -1792,6 +1817,57 @@ mod tests {
         .unwrap();
         let composed = compose_api_error(404, body);
         assert_eq!(composed.message, "app_not_found");
+    }
+
+    #[test]
+    fn small_shape_refusal_prints_one_actionable_line() {
+        // cap#545: the API answers 422 in the existing validation shape
+        // plus the additive `reason`; the CLI prints exactly one actionable
+        // line, matched on the FIELD value.
+        let compose = |reason: Option<&str>| {
+            let mut body = serde_json::json!({
+                "error": "deployment_validation_error",
+                "detail": "memory limits below 512Mi render with the RuntimeClass kata-qemu-snp-small"
+            });
+            if let Some(reason) = reason {
+                body["reason"] = serde_json::json!(reason);
+            }
+            compose_api_error(422, serde_json::from_value(body).unwrap())
+        };
+        let composed = compose(Some("small_runtime_class_unavailable"));
+        assert_eq!(
+            composed.code.as_deref(),
+            Some("deployment_validation_error")
+        );
+        assert_eq!(
+            composed.message,
+            "deployment_validation_error: memory limits below 512Mi render with the RuntimeClass \
+             kata-qemu-snp-small (small_runtime_class_unavailable)\nhint: memory below 512Mi needs \
+             the runtime class kata-qemu-snp-small, which this installation does not have: raise \
+             memory to 512Mi or above, or ask the installation operator for the class"
+        );
+        let composed = compose(Some("runtime_class_unreadable"));
+        assert_eq!(
+            composed.message,
+            "deployment_validation_error: memory limits below 512Mi render with the RuntimeClass \
+             kata-qemu-snp-small (runtime_class_unreadable)\nhint: memory below 512Mi needs the \
+             runtime class kata-qemu-snp-small, which could not be read from the cluster; retry or \
+             raise memory to 512Mi or above"
+        );
+        // Every other reason, and no reason at all, render exactly as today.
+        assert_eq!(
+            compose(Some("something_else")).message,
+            "deployment_validation_error: memory limits below 512Mi render with the RuntimeClass \
+             kata-qemu-snp-small (something_else)"
+        );
+        assert_eq!(
+            compose(None).message,
+            "deployment_validation_error: memory limits below 512Mi render with the RuntimeClass \
+             kata-qemu-snp-small"
+        );
+        // The line is matched on the field, never on text: the same words in
+        // the detail without the field print no hint.
+        assert!(!compose(None).message.contains("hint:"));
     }
 
     #[test]

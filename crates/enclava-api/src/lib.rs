@@ -20,6 +20,7 @@ pub mod ratelimit;
 pub mod reconciler;
 pub mod registry;
 pub mod routes;
+mod shape_admission;
 pub mod signing_service;
 pub mod source_provider;
 pub mod state;
