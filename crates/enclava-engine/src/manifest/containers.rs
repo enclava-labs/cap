@@ -1153,7 +1153,13 @@ pub fn build_caddy_container(app: &ConfidentialApp) -> Container {
                     m.insert("memory".to_string(), Quantity(mem_lim.to_string()));
                     m.insert(
                         "cpu".to_string(),
-                        Quantity(crate::manifest::shape::SIDECAR_CPU_LIMIT.to_string()),
+                        Quantity(
+                            crate::manifest::shape::tenant_ingress_cpu_limit(
+                                &app.resources.cpu,
+                                legacy,
+                            )
+                            .to_string(),
+                        ),
                     );
                     m
                 }),
