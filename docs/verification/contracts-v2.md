@@ -121,13 +121,28 @@ A v2 verification (`enclava_verifier::verify_v2`) runs, in order:
    supply chain, and `binding.challenge_nonce`.
 
 `bundle_sha256` in the result is SHA-256 of the v2 response bytes,
-which commit to the three blobs by hash. A client that verifies
-repeatedly may keep the outcome of the static checks keyed by
-`(static_material_sha256, policy_sha256)` and of the certificate chain
-keyed by `amd_endorsements_sha256`; the time-dependent checks
-(revocation freshness, certificate validity) are re-evaluated every
-time. Per verification that leaves one inclusion proof and one P-384
-signature check.
+which commit to the three blobs by hash.
+
+A client that verifies repeatedly keeps check outcomes in a
+`VerificationCache` and calls `enclava_verifier::verify_v2_cached`,
+which returns the same result as `verify_v2`. Each kept outcome is
+keyed by the digests of every input it was computed from:
+
+- the certificate chain and the clock-independent revocation facts (CRL
+  signature, revoked serials, validity and update times), by
+  `(amd_endorsements_sha256, policy_sha256)`;
+- the report signature and VCEK binding, by
+  `(SHA-256 of snp_report, amd_endorsements_sha256)`;
+- the artifact, platform and supply-chain checks, by
+  `(static_material_sha256, policy_sha256)` plus the report's
+  `host_data` and `measurement`.
+
+The `material.*_sha256` digests, the nonce, origin, channel and
+inclusion bindings, `policy.target_origin`, and the time-dependent
+checks (revocation freshness, certificate validity) run on every call.
+A new quote therefore costs the three blob hashes, one inclusion proof
+and one P-384 signature check; a further nonce under the same quote
+skips the signature check.
 
 Check identifiers, the trust policy schema, and `VerificationContext`
 do not change; the v2-only check ids are `material.*_sha256`,
