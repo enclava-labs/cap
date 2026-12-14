@@ -447,19 +447,44 @@ async fn teardown_required_pre_delete(
     .await
 }
 
-/// The teardown-failure exit's answer (paas#521, CAP half). `reason` rides
-/// every deferral-worthy teardown failure, as before; `unclaimed: true` is
-/// added only when the refusal is the LOCKED one and a read in the still-open
-/// delete lane finds no KBS owner binding for the app. The key is
-/// informational for the hosted caller: the status, the code and which
-/// requests pin are unchanged.
-async fn teardown_failure_exit(
-    failure: (StatusCode, Json<serde_json::Value>),
+/// A teardown refusal on its way to the exit (paas#521, CAP half). The
+/// guest's observed ownership state travels BESIDE the failure, never inside
+/// its JSON: the failure is the wire answer and stays what it was, and the
+/// state is read only after the LOCKED refusal.
+#[derive(Clone, Debug)]
+pub(crate) struct TeardownRefusal {
+    pub(crate) failure: (StatusCode, Json<serde_json::Value>),
+    pub(crate) ownership_state: Option<String>,
+}
+
+impl From<(StatusCode, Json<serde_json::Value>)> for TeardownRefusal {
+    fn from(failure: (StatusCode, Json<serde_json::Value>)) -> Self {
+        Self {
+            failure,
+            ownership_state: None,
+        }
+    }
+}
+
+impl TeardownRefusal {
+    fn into_failure(self) -> (StatusCode, Json<serde_json::Value>) {
+        self.failure
+    }
+}
+
+/// The teardown-failure exit's answer. `reason` rides every deferral-worthy
+/// teardown failure, as before; `unclaimed: true` is added only under C1a'
+/// ([`teardown_refusal_is_unclaimed`]). The key is informational for the
+/// hosted caller: the status, the code and which requests pin are unchanged.
+fn teardown_failure_exit(
+    refusal: TeardownRefusal,
     restored: bool,
-    app_id: uuid::Uuid,
-    lane: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let unclaimed = teardown_refusal_is_unclaimed(&failure, app_id, lane).await;
+    let TeardownRefusal {
+        failure,
+        ownership_state,
+    } = refusal;
+    let unclaimed = teardown_refusal_is_unclaimed(&failure, ownership_state.as_deref());
     let (status, mut body) = failure;
     if let Some(object) = body.0.as_object_mut() {
         object.insert(
@@ -477,43 +502,20 @@ async fn teardown_failure_exit(
     (status, body)
 }
 
-/// `true` only when `failure` is the LOCKED teardown refusal
-/// (`app_delete_teardown_locked`) and `NOT EXISTS` over `kbs_owner_bindings`
-/// for `app_id`, read inside `lane`, is true. Any other refusal, a binding, or
-/// a read that fails is `false`: the key is never written on a guess. The read
-/// runs under a savepoint (the codebase's `deployment_jobs.rs` form) so that a
-/// failed read leaves the lane usable for the commit that follows it.
-async fn teardown_refusal_is_unclaimed(
+/// C1a': `true` only when (i) `failure` is the LOCKED teardown refusal
+/// (`app_delete_teardown_locked`) and (ii) the guest's own KBS-re-verified
+/// state, read on the teardown client after that refusal, is exactly
+/// `unclaimed`. Any other state, and a state that could not be read, is
+/// `false`: the key is never written on a guess. No CAP table is consulted:
+/// the claim is CLI-to-TEE and leaves no row here.
+fn teardown_refusal_is_unclaimed(
     failure: &(StatusCode, Json<serde_json::Value>),
-    app_id: uuid::Uuid,
-    lane: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ownership_state: Option<&str>,
 ) -> bool {
-    if failure.0 != StatusCode::LOCKED
-        || failure.1.get("error").and_then(serde_json::Value::as_str)
-            != Some("app_delete_teardown_locked")
-    {
-        return false;
-    }
-    if sqlx::query("SAVEPOINT unclaimed_teardown_probe")
-        .execute(&mut **lane)
-        .await
-        .is_err()
-    {
-        return false;
-    }
-    let unclaimed = sqlx::query_scalar::<_, bool>(
-        "SELECT NOT EXISTS(SELECT 1 FROM kbs_owner_bindings WHERE app_id = $1)",
-    )
-    .bind(app_id)
-    .fetch_one(&mut **lane)
-    .await
-    .is_ok_and(|unclaimed| unclaimed);
-    // ROLLBACK TO SAVEPOINT either way: the probe only read, and after a
-    // failed read this is the statement that clears its error.
-    let _ = sqlx::query("ROLLBACK TO SAVEPOINT unclaimed_teardown_probe")
-        .execute(&mut **lane)
-        .await;
-    unclaimed
+    failure.0 == StatusCode::LOCKED
+        && failure.1.get("error").and_then(serde_json::Value::as_str)
+            == Some("app_delete_teardown_locked")
+        && ownership_state == Some("unclaimed")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -529,12 +531,26 @@ fn workload_teardown_url(domain: &str) -> String {
     )
 }
 
+/// C1a' (ii): the status read that follows a LOCKED refusal goes to the
+/// guest's `confidential/status` on the origin that answered the teardown
+/// POST. `None` when `teardown_url` is not that endpoint's URL.
+fn workload_status_url(teardown_url: &str) -> Option<String> {
+    teardown_url
+        .strip_suffix("/.well-known/confidential/teardown")
+        .map(|origin| format!("{origin}/.well-known/confidential/status"))
+}
+
+/// The per-request bound on the status read (paas#521, CAP half): it runs on
+/// the delete path, inside the delete lane, and must never hold either open
+/// without a limit.
+const UNCLAIMED_STATUS_REQUEST_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn request_workload_teardown(
     state: &AppState,
     auth: &AuthContext,
     app: &App,
     decision: WorkloadTeardownDecision,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+) -> Result<(), TeardownRefusal> {
     if !decision.required {
         tracing::info!(
             app_id = %app.id,
@@ -603,11 +619,11 @@ async fn request_workload_teardown(
                     code = "app_delete_teardown_attestation",
                     "workload teardown endpoint failed attestation"
                 );
-                return Err(app_delete_failure(
+                return Err(TeardownRefusal::from(app_delete_failure(
                     app.id,
                     AppDeleteFailure::TeardownEndpoint,
                     error.category(),
-                ));
+                )));
             }
         }
     };
@@ -620,7 +636,13 @@ async fn request_workload_teardown(
         &workload_teardown_instance_id(app),
         vec!["teardown".to_string()],
     )
-    .map_err(|error| app_delete_failure(app.id, AppDeleteFailure::TeardownToken, error))?;
+    .map_err(|error| {
+        TeardownRefusal::from(app_delete_failure(
+            app.id,
+            AppDeleteFailure::TeardownToken,
+            error,
+        ))
+    })?;
 
     let mut teardown_state = state.clone();
     teardown_state.tee_http_client = tee_http_client;
@@ -632,7 +654,7 @@ pub(crate) async fn post_workload_teardown(
     app: &App,
     token: &str,
     url: &str,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+) -> Result<(), TeardownRefusal> {
     let response = match state
         .tee_http_client
         .post(url)
@@ -663,11 +685,9 @@ pub(crate) async fn post_workload_teardown(
                 code = "app_delete_teardown_unavailable",
                 "workload teardown endpoint transport failure"
             );
-            return Err(app_delete_failure(
-                app.id,
-                AppDeleteFailure::TeardownEndpoint,
-                category,
-            ));
+            return Err(
+                app_delete_failure(app.id, AppDeleteFailure::TeardownEndpoint, category).into(),
+            );
         }
     };
 
@@ -705,7 +725,28 @@ pub(crate) async fn post_workload_teardown(
         return Ok(());
     }
 
-    Err(workload_teardown_http_failure(app.id, response.status()))
+    // C1a' (ii): only the LOCKED refusal reads the guest's own state, on the
+    // client that just issued the teardown POST, under an explicit bound. A
+    // 2xx teardown above and any other refusal never issue the GET.
+    let ownership_state = if response.status() == StatusCode::LOCKED {
+        match workload_status_url(url) {
+            Some(status_url) => {
+                crate::routes::unlock::tee_ownership_state_at(
+                    &state.tee_http_client,
+                    &status_url,
+                    Some(UNCLAIMED_STATUS_REQUEST_BOUND),
+                )
+                .await
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    Err(TeardownRefusal {
+        failure: workload_teardown_http_failure(app.id, response.status()),
+        ownership_state,
+    })
 }
 
 pub(crate) fn workload_teardown_http_failure(
@@ -2467,6 +2508,7 @@ pub(crate) async fn delete_app_before(
     } else {
         None
     };
+    let mut teardown_ownership_state: Option<String> = None;
     let teardown = if teardown.is_none()
         && teardown_required
         && teardown_completed_at.is_none()
@@ -2489,18 +2531,27 @@ pub(crate) async fn delete_app_before(
     };
     let teardown = match teardown {
         Some(failure) => Err(failure),
-        None => delete_mutation
-            .guard_provider(request_workload_teardown(
-                &state,
-                &auth,
-                &deleting_app,
-                WorkloadTeardownDecision {
-                    required: teardown_required,
-                    completed: teardown_completed_at.is_some(),
-                },
-            ))
-            .await
-            .map_err(|_| internal_server_error())?,
+        None => {
+            let refusal = delete_mutation
+                .guard_provider(request_workload_teardown(
+                    &state,
+                    &auth,
+                    &deleting_app,
+                    WorkloadTeardownDecision {
+                        required: teardown_required,
+                        completed: teardown_completed_at.is_some(),
+                    },
+                ))
+                .await
+                .map_err(|_| internal_server_error())?;
+            // C1b: the guest's observed state rides beside the failure tuple
+            // to the exit; it never enters the failure's own body.
+            teardown_ownership_state = refusal
+                .as_ref()
+                .err()
+                .and_then(|refusal| refusal.ownership_state.clone());
+            refusal.map_err(TeardownRefusal::into_failure)
+        }
     };
     if let Err(failure) = teardown {
         if !abandon_teardown {
@@ -2553,8 +2604,13 @@ pub(crate) async fn delete_app_before(
                 .finish_in_tx(&mut delete_lane)
                 .await
                 .map_err(|_| internal_server_error())?;
-            let failure =
-                teardown_failure_exit(failure, restored, deleting_app.id, &mut delete_lane).await;
+            let failure = teardown_failure_exit(
+                TeardownRefusal {
+                    failure,
+                    ownership_state: teardown_ownership_state,
+                },
+                restored,
+            );
             delete_lane
                 .commit()
                 .await
