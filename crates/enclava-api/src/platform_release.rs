@@ -675,13 +675,13 @@ mod tests {
     #[test]
     fn startup_rejects_cross_installation_release_under_a_shared_root() {
         let profiles = release_profiles::bundled().unwrap();
-        let preprod = profiles.named("preprod").unwrap();
+        let dev = profiles.named("dev").unwrap();
         let production = profiles.named("production").unwrap();
         let mut envelope: PlatformReleaseEnvelope =
-            serde_json::from_str(preprod.baseline.get()).unwrap();
+            serde_json::from_str(dev.baseline.get()).unwrap();
         envelope.payload.created_at = "2099-01-01T00:00:00Z".into();
         let raw = serde_json::to_string(&sign_envelope_with_dev_key(envelope.payload)).unwrap();
-        PlatformReleaseEnvelope::load_verified_from_raw(&raw, preprod).unwrap();
+        PlatformReleaseEnvelope::load_verified_from_raw(&raw, dev).unwrap();
         assert!(matches!(
             PlatformReleaseEnvelope::load_verified_from_raw(&raw, production),
             Err(PlatformReleaseError::Profile(_)),
