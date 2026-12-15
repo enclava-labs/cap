@@ -2461,6 +2461,17 @@ struct FakeCluster {
     /// When set, cluster-scoped Namespace GET/PATCH echo this mutation
     /// generation so deploy-path tests can pass `apply_namespace`.
     echo_namespace_generation: Option<i64>,
+    /// Every other namespaced resource the deploy path writes (cap#546):
+    /// ConfigMaps, the StatefulSet, the Cilium and Gateway objects, pods —
+    /// an in-memory store keyed by `{plural}/{name}`, written through
+    /// `route_fake_object`.
+    objects: std::collections::BTreeMap<String, serde_json::Value>,
+    /// The stored StatefulSet gains a foreign field manager and every
+    /// StatefulSet write answers 409 with a `FieldManagerConflict` on the
+    /// verification-material volume: step 5's designed SSA refusal.
+    statefulset_ssa_conflict: bool,
+    /// ConfigMap DELETEs answer 500: a sweep over them must log and go on.
+    configmap_delete_fails: bool,
 }
 
 fn fake_managed_secret(name: &str, labeled: bool, username: &str, token: &str) -> Secret {
@@ -2736,6 +2747,9 @@ fn route_fake_cluster(
         ["api", "v1", "namespaces", _, "secrets", name] => ("secrets", Some(*name)),
         ["api", "v1", "namespaces", _, "serviceaccounts", name] => ("serviceaccounts", Some(*name)),
         ["api", "v1", "namespaces", name] => ("namespaces", Some(*name)),
+        ["apis", _, _, "namespaces", _, ..] | ["api", "v1", "namespaces", _, ..] => {
+            return route_fake_object(state, method, &segments, query, body);
+        }
         _ => return not_found(),
     };
     match (kind, method) {
@@ -3191,9 +3205,12 @@ fn route_fake_cluster(
                 .find(|account| account.metadata.name.as_deref() == name)
             {
                 Some(account) => (200, serde_json::to_value(account).unwrap()),
-                None => not_found(),
+                // cap#546: an account this list does not hold lives in the
+                // generic object store (the deploy path's own create wrote it).
+                None => route_fake_object(state, method, &segments, query, body),
             }
         }
+        ("serviceaccounts", "PUT") => route_fake_object(state, method, &segments, query, body),
         ("serviceaccounts", "PATCH") => {
             if state.sa_patch_fails {
                 // Codex review on #243 (P2): the ServiceAccount patch
@@ -3220,7 +3237,7 @@ fn route_fake_cluster(
                 .iter_mut()
                 .find(|account| account.metadata.name.as_deref() == name)
             else {
-                return not_found();
+                return route_fake_object(state, method, &segments, query, body);
             };
             if let Some(references) = patch.get("imagePullSecrets") {
                 use k8s_openapi::api::core::v1::LocalObjectReference;
@@ -3299,6 +3316,211 @@ fn route_fake_cluster(
         }
         _ => not_found(),
     }
+}
+
+/// An API server for every namespaced resource the deploy path writes
+/// beyond secrets, service accounts and namespaces (cap#546): `{plural}` is
+/// the path's second-to-last segment. A create stamps `uid-{name}` and the
+/// request's `fieldManager` as the object's only field manager — owning the
+/// request's annotations and labels, the shape the engine's creation-evidence
+/// checks read — and every write echoes the stored uid and bumps the
+/// resourceVersion. The StatefulSet's SSA-conflict toggle answers 409 with a
+/// `FieldManagerConflict` cause on the verification-material volume, and
+/// shows a foreign manager owning `spec` on reads, so the engine's no-force
+/// path is taken and refuses (apply/statefulset.rs).
+fn route_fake_object(
+    state: &mut FakeCluster,
+    method: &str,
+    segments: &[&str],
+    query: Option<&str>,
+    body: &[u8],
+) -> (u16, serde_json::Value) {
+    use serde_json::json;
+    fn not_found() -> (u16, serde_json::Value) {
+        (
+            404,
+            json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
+                   "reason": "NotFound", "code": 404}),
+        )
+    }
+    let (plural, name) = match segments {
+        ["apis", _, _, "namespaces", _, plural, name]
+        | ["api", "v1", "namespaces", _, plural, name] => (*plural, Some(name.to_string())),
+        ["apis", _, _, "namespaces", _, plural] | ["api", "v1", "namespaces", _, plural] => {
+            (*plural, None)
+        }
+        _ => return not_found(),
+    };
+    let key = |name: &str| format!("{plural}/{name}");
+    let field_manager = query.and_then(|query| {
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == "fieldManager").then(|| decode_query_component(value))
+        })
+    });
+    let owned_metadata = |object: &serde_json::Value| -> serde_json::Value {
+        let mut metadata = serde_json::Map::new();
+        for (section, pointer) in [
+            ("f:annotations", "/metadata/annotations"),
+            ("f:labels", "/metadata/labels"),
+        ] {
+            if let Some(entries) = object.pointer(pointer).and_then(|value| value.as_object()) {
+                metadata.insert(
+                    section.to_string(),
+                    serde_json::Value::Object(
+                        entries
+                            .keys()
+                            .map(|key| (format!("f:{key}"), json!({})))
+                            .collect(),
+                    ),
+                );
+            }
+        }
+        json!({"f:metadata": metadata})
+    };
+    let managed_fields = |object: &serde_json::Value, foreign_spec: bool| -> serde_json::Value {
+        let mut entries = vec![json!({
+            "manager": field_manager.clone().unwrap_or_else(|| "enclava-platform".to_string()),
+            "fieldsType": "FieldsV1",
+            "fieldsV1": owned_metadata(object),
+        })];
+        if foreign_spec {
+            entries.push(json!({
+                "manager": "other-manager",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {"f:spec": {}},
+            }));
+        }
+        serde_json::Value::Array(entries)
+    };
+    let statefulset = plural == "statefulsets";
+    let foreign_spec = statefulset && state.statefulset_ssa_conflict;
+    match (method, name) {
+        ("GET", None) => {
+            let items: Vec<serde_json::Value> = state
+                .objects
+                .iter()
+                .filter(|(key, _)| key.starts_with(&format!("{plural}/")))
+                .map(|(_, object)| object.clone())
+                .collect();
+            (
+                200,
+                json!({"apiVersion": "v1", "kind": "List", "metadata": {"resourceVersion": "1"}, "items": items}),
+            )
+        }
+        ("GET", Some(name)) => match state.objects.get(&key(&name)) {
+            Some(object) => {
+                let mut object = object.clone();
+                if foreign_spec {
+                    let fields = managed_fields(&object, true);
+                    object["metadata"]["managedFields"] = fields;
+                }
+                (200, object)
+            }
+            None => not_found(),
+        },
+        ("POST", _) => {
+            let mut object: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let name = object
+                .pointer("/metadata/name")
+                .and_then(|value| value.as_str())
+                .unwrap_or("<unnamed>")
+                .to_string();
+            if state.objects.contains_key(&key(&name)) {
+                return (
+                    409,
+                    json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
+                           "reason": "Conflict", "code": 409}),
+                );
+            }
+            let fields = managed_fields(&object, foreign_spec);
+            let metadata = object
+                .pointer_mut("/metadata")
+                .unwrap()
+                .as_object_mut()
+                .unwrap();
+            metadata.insert("uid".to_string(), json!(format!("uid-{name}")));
+            metadata.insert("resourceVersion".to_string(), json!("1"));
+            metadata.insert("managedFields".to_string(), fields);
+            state.objects.insert(key(&name), object.clone());
+            (201, object)
+        }
+        ("PATCH" | "PUT", Some(name)) => {
+            if statefulset && state.statefulset_ssa_conflict {
+                return (
+                    409,
+                    json!({
+                        "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                        "message": "Apply failed with 1 conflict: conflict with \"other-manager\" using apps/v1: .spec.template.spec.volumes[name=\"verification-material\"]",
+                        "reason": "Conflict",
+                        "details": {"causes": [{
+                            "reason": "FieldManagerConflict",
+                            "message": "conflict with \"other-manager\" using apps/v1",
+                            "field": "spec.template.spec.volumes[name=\"verification-material\"]",
+                        }]},
+                        "code": 409,
+                    }),
+                );
+            }
+            let Some(live) = state.objects.get(&key(&name)).cloned() else {
+                return not_found();
+            };
+            let mut object: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let fields = managed_fields(&object, false);
+            let live_version: u64 = live
+                .pointer("/metadata/resourceVersion")
+                .and_then(|value| value.as_str())
+                .and_then(|raw| raw.parse().ok())
+                .unwrap_or(1);
+            let metadata = object
+                .pointer_mut("/metadata")
+                .unwrap()
+                .as_object_mut()
+                .unwrap();
+            if let Some(uid) = live.pointer("/metadata/uid") {
+                metadata.insert("uid".to_string(), uid.clone());
+            }
+            metadata.insert(
+                "resourceVersion".to_string(),
+                json!((live_version + 1).to_string()),
+            );
+            metadata.insert("managedFields".to_string(), fields);
+            state.objects.insert(key(&name), object.clone());
+            (200, object)
+        }
+        ("DELETE", Some(name)) => {
+            if plural == "configmaps" && state.configmap_delete_fails {
+                return (
+                    500,
+                    json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
+                           "reason": "InternalError", "message": "simulated delete failure", "code": 500}),
+                );
+            }
+            match state.objects.remove(&key(&name)) {
+                Some(_) => (
+                    200,
+                    json!({"kind": "Status", "apiVersion": "v1", "status": "Success",
+                           "details": {"name": name, "kind": "ConfigMap"}}),
+                ),
+                None => not_found(),
+            }
+        }
+        _ => not_found(),
+    }
+}
+
+/// A stored object of the generic fake store, by plural and name.
+fn fake_object(
+    cluster: &Arc<Mutex<FakeCluster>>,
+    plural: &str,
+    name: &str,
+) -> Option<serde_json::Value> {
+    cluster
+        .lock()
+        .unwrap()
+        .objects
+        .get(&format!("{plural}/{name}"))
+        .cloned()
 }
 
 fn decode_query_component(raw: &str) -> String {
@@ -11576,4 +11798,776 @@ async fn a_second_recovery_leaves_the_published_stamp_byte_identical() {
         .execute(&pool)
         .await
         .expect("delete the double-write fixture");
+}
+
+// cap#546: the verification-material ConfigMap is named per deployment
+// generation (`{app}-verification-{deployment id}`), so a redeploy refused at
+// its last step never leaves the running pod serving material it was not
+// launched with. The four tests below cover the contract items A1/A1b (the
+// renderer's key), the failed generation's sweep (A2) and the healthy
+// transition's sweep (A3); the engine's own tests pin the generated names.
+
+/// Manifests for one generation of `app_name` carrying `material`: every
+/// standard object named as the engine names it, the five CRD objects as
+/// minimal named JSON, and a StatefulSet whose pod template mounts THIS
+/// generation's material ConfigMap by its exact name.
+fn material_apply_manifests(
+    namespace: &str,
+    app_name: &str,
+    deployment_id: Uuid,
+    material: &[u8],
+) -> enclava_engine::manifest::GeneratedManifests {
+    use k8s_openapi::ByteString;
+    use k8s_openapi::api::apps::v1::{StatefulSet, StatefulSetSpec};
+    use k8s_openapi::api::core::v1::{
+        ConfigMap, ConfigMapVolumeSource, Namespace, PodTemplateSpec, ResourceQuota, Service,
+        ServiceAccount, Volume,
+    };
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
+    let configmap = |name: &str, data: &str| ConfigMap {
+        metadata: ObjectMeta {
+            name: Some(name.to_string()),
+            ..Default::default()
+        },
+        data: Some(BTreeMap::from([("config".to_string(), data.to_string())])),
+        ..Default::default()
+    };
+    let crd = |name: &str| {
+        serde_json::json!({
+            "apiVersion": "example.enclava.dev/v1",
+            "kind": "Fake",
+            "metadata": {"name": name, "labels": {"app": app_name}},
+            "spec": {},
+        })
+    };
+    let material_name =
+        enclava_engine::manifest::verification_material::configmap_name(app_name, deployment_id);
+    enclava_engine::manifest::GeneratedManifests {
+        namespace: Namespace {
+            metadata: ObjectMeta {
+                name: Some(namespace.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        service_account: ServiceAccount {
+            metadata: ObjectMeta {
+                name: Some(format!("{app_name}-sa").to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        network_policy: crd("tenant-isolation"),
+        resource_quota: ResourceQuota {
+            metadata: ObjectMeta {
+                name: Some("tenant-quota".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        service: Service {
+            metadata: ObjectMeta {
+                name: Some(app_name.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        sni_route_configmap: configmap(&format!("{app_name}-sni-route"), "sni"),
+        envoy_proxy: crd(&format!("tenant-gateway-proxy-{app_name}")),
+        gateway: crd(&format!("tenant-gateway-{app_name}")),
+        tls_route: crd(&format!("tenant-passthrough-{app_name}")),
+        tee_tls_route: crd(&format!("tenant-tee-passthrough-{app_name}")),
+        bootstrap_configmap: configmap("secure-pv-bootstrap-script", "bootstrap"),
+        startup_configmap: configmap(&format!("{app_name}-startup"), "startup"),
+        ingress_configmap: configmap(&format!("{app_name}-tenant-ingress"), "ingress"),
+        enclava_init_configmap: configmap(
+            &enclava_engine::manifest::enclava_init_config::configmap_name(app_name),
+            "init",
+        ),
+        verification_material_configmap: Some(ConfigMap {
+            metadata: ObjectMeta {
+                name: Some(material_name.clone()),
+                namespace: Some(namespace.to_string()),
+                labels: Some(BTreeMap::from([
+                    (
+                        enclava_engine::manifest::verification_material::APP_LABEL.to_string(),
+                        app_name.to_string(),
+                    ),
+                    (
+                        enclava_engine::manifest::DEPLOYMENT_ID_LABEL.to_string(),
+                        deployment_id.to_string(),
+                    ),
+                ])),
+                ..Default::default()
+            },
+            binary_data: Some(BTreeMap::from([(
+                enclava_engine::manifest::verification_material::FILE_NAME.to_string(),
+                ByteString(material.to_vec()),
+            )])),
+            ..Default::default()
+        }),
+        statefulset: StatefulSet {
+            metadata: ObjectMeta {
+                name: Some(app_name.to_string()),
+                ..Default::default()
+            },
+            spec: Some(StatefulSetSpec {
+                replicas: Some(1),
+                service_name: Some(format!("{app_name}-service")),
+                selector: LabelSelector {
+                    match_labels: Some(BTreeMap::from([("app".to_string(), app_name.to_string())])),
+                    ..Default::default()
+                },
+                template: PodTemplateSpec {
+                    metadata: Some(ObjectMeta {
+                        labels: Some(BTreeMap::from([("app".to_string(), app_name.to_string())])),
+                        ..Default::default()
+                    }),
+                    spec: Some(k8s_openapi::api::core::v1::PodSpec {
+                        volumes: Some(vec![Volume {
+                            name: "verification-material".to_string(),
+                            config_map: Some(ConfigMapVolumeSource {
+                                name: material_name,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    }),
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        kbs_owner_binding: (String::new(), serde_json::Value::Null),
+    }
+}
+
+/// The material ConfigMap name of `deployment_id`'s generation, as a pod
+/// template's `verification-material` volume references it.
+fn referenced_material_name(statefulset: &serde_json::Value) -> String {
+    statefulset
+        .pointer("/spec/template/spec/volumes")
+        .and_then(|volumes| volumes.as_array())
+        .expect("pod template volumes")
+        .iter()
+        .find(|volume| volume["name"] == "verification-material")
+        .expect("the verification-material volume")
+        .pointer("/configMap/name")
+        .and_then(|name| name.as_str())
+        .expect("the volume's ConfigMap name")
+        .to_string()
+}
+
+/// Store a material ConfigMap in the fake cluster as step 2 of `generation`'s
+/// apply wrote it: CAP creation evidence and the mutation generation, both
+/// owned by the platform manager, the engine's two labels, and `material`.
+fn store_material_configmap(
+    cluster: &Arc<Mutex<FakeCluster>>,
+    namespace: &str,
+    app_name: &str,
+    deployment_id: Uuid,
+    generation: i64,
+    material: &[u8],
+) -> String {
+    use enclava_engine::apply::generation::{
+        MUTATION_GENERATION_ANNOTATION, RESOURCE_CREATED_BY_ANNOTATION,
+    };
+    let name =
+        enclava_engine::manifest::verification_material::configmap_name(app_name, deployment_id);
+    let object = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "uid": format!("uid-{name}"),
+            "resourceVersion": "1",
+            "labels": {
+                enclava_engine::manifest::verification_material::APP_LABEL: app_name,
+                enclava_engine::manifest::DEPLOYMENT_ID_LABEL: deployment_id.to_string(),
+            },
+            "annotations": {
+                MUTATION_GENERATION_ANNOTATION: generation.to_string(),
+                RESOURCE_CREATED_BY_ANNOTATION: generation.to_string(),
+            },
+            "managedFields": [{
+                "manager": "enclava-platform",
+                "fieldsType": "FieldsV1",
+                "fieldsV1": {"f:metadata": {"f:annotations": {
+                    format!("f:{MUTATION_GENERATION_ANNOTATION}"): {},
+                    format!("f:{RESOURCE_CREATED_BY_ANNOTATION}"): {},
+                }, "f:labels": {
+                    format!("f:{}", enclava_engine::manifest::verification_material::APP_LABEL): {},
+                    format!("f:{}", enclava_engine::manifest::DEPLOYMENT_ID_LABEL): {},
+                }}},
+            }],
+        },
+        "binaryData": {
+            enclava_engine::manifest::verification_material::FILE_NAME:
+                serde_json::to_value(k8s_openapi::ByteString(material.to_vec())).unwrap(),
+        },
+    });
+    cluster
+        .lock()
+        .unwrap()
+        .objects
+        .insert(format!("configmaps/{name}"), object);
+    name
+}
+
+/// Insert a deployment row of `app` in `status` with a non-legacy evidence
+/// shape (`manifest_hash` set AND `apply_started_at` stamped). A nonterminal
+/// status owns a durable apply job, as the database requires.
+async fn insert_material_generation(
+    pool: &sqlx::PgPool,
+    app: &App,
+    deployment_id: Uuid,
+    status: &str,
+) {
+    let mut tx = pool
+        .begin()
+        .await
+        .expect("begin material generation fixture");
+    sqlx::query(
+        "INSERT INTO deployments (
+             id, org_id, app_id, status, spec_snapshot, manifest_hash, apply_started_at
+         ) VALUES ($1, $2, $3, $4::deploy_status_enum, '{}'::jsonb, 'material-hash', clock_timestamp())",
+    )
+    .bind(deployment_id)
+    .bind(app.org_id)
+    .bind(app.id)
+    .bind(status)
+    .execute(&mut *tx)
+    .await
+    .expect("insert material generation row");
+    if matches!(status, "pending" | "applying" | "watching") {
+        sqlx::query(
+            "INSERT INTO deployment_apply_jobs (
+                 deployment_id, app_id, org_id, source_deployment_id,
+                 payload_version, payload, payload_sha256,
+                 cleanup_app_on_setup_failure, signed_required, state
+             ) VALUES (
+                 $1, $2, $3, $1, 1,
+                 '{\"version\":1,\"log_encryption\":null}'::jsonb,
+                 $4, false, false, 'pending'
+             )",
+        )
+        .bind(deployment_id)
+        .bind(app.id)
+        .bind(app.org_id)
+        .bind(vec![7_u8; 32])
+        .execute(&mut *tx)
+        .await
+        .expect("insert material generation apply job");
+    }
+    tx.commit()
+        .await
+        .expect("commit material generation fixture");
+}
+
+/// A1 + A4: a redeploy refused at step 5 (the StatefulSet's SSA 409) leaves
+/// the previous generation's pod serving ITS OWN material — the live
+/// StatefulSet still references generation 1's ConfigMap, that ConfigMap's
+/// bytes are unchanged, generation 2's ConfigMap exists and is referenced by
+/// no pod template — and a bundle from the unchanged TEE still verifies PASS
+/// (the verdict, never the rendered check names: enclava-labs/cap#544).
+#[tokio::test]
+async fn failed_step_5_after_successful_deploy_keeps_the_previous_material_served() {
+    use base64::Engine as _;
+    use enclava_engine::manifest::verification_material::configmap_name;
+    let pool = crate::test_support::database_test_pool().await;
+    unsafe {
+        std::env::set_var("TENANT_IMAGE_PULL_SCOPE_GENERATION", "1");
+        std::env::set_var("TENANT_IMAGE_PULL_CREDENTIAL_GENERATION", "1");
+    }
+    sqlx::query(
+        "UPDATE tenant_pull_secret_rollout_authority SET max_scope_epoch = 0, max_credential_epoch = 0",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var("TENANT_IMAGE_PULL_SCOPE_GENERATION");
+                std::env::remove_var("TENANT_IMAGE_PULL_CREDENTIAL_GENERATION");
+            }
+        }
+    }
+    let _reset = Reset;
+    let (app, _fixture_deployment, _setup, _payload) =
+        crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    let generation_1 = Uuid::new_v4();
+    let generation_2 = Uuid::new_v4();
+    let material_1 = vec![0x11u8; 4096];
+    let material_2 = vec![0x22u8; 4096];
+    let cluster = Arc::new(Mutex::new(FakeCluster {
+        echo_namespace_generation: Some(1),
+        ..Default::default()
+    }));
+    let ledger = Arc::new(enclava_engine::apply::creation_ledger::CreationLedgerBuffer::new());
+    let engine = reconcile_engine(cluster.clone()).with_creation_ledger(ledger.clone());
+    let (_lost_tx, lost_rx) = tokio::sync::watch::channel(false);
+    let mutation =
+        crate::mutation_leases::tests::test_app_mutation_lease_for_pool(pool.clone(), lost_rx);
+
+    // Generation 1 deploys clean through all five steps.
+    apply_all_with_tenant_image_pull_secret(
+        &engine,
+        &pool,
+        app.id,
+        generation_1,
+        &material_apply_manifests(&app.namespace, &app.name, generation_1, &material_1),
+        "hash-generation-1",
+        None,
+        MutationGeneration::new(1).unwrap(),
+        &mutation,
+    )
+    .await
+    .expect("generation 1 applies through step 5");
+    let live = fake_object(&cluster, "statefulsets", &app.name).expect("the StatefulSet is live");
+    assert_eq!(
+        referenced_material_name(&live),
+        configmap_name(&app.name, generation_1)
+    );
+
+    // Generation 2: a foreign field manager owns the StatefulSet's spec, so
+    // step 5's no-force SSA is refused (409) after steps 1-4 were written.
+    {
+        let mut state = cluster.lock().unwrap();
+        state.statefulset_ssa_conflict = true;
+        state.echo_namespace_generation = Some(2);
+    }
+    let error = apply_all_with_tenant_image_pull_secret(
+        &engine,
+        &pool,
+        app.id,
+        generation_2,
+        &material_apply_manifests(&app.namespace, &app.name, generation_2, &material_2),
+        "hash-generation-2",
+        None,
+        MutationGeneration::new(2).unwrap(),
+        &mutation,
+    )
+    .await
+    .expect_err("generation 2 is refused at step 5");
+    assert!(
+        matches!(
+            error,
+            DeployError::Apply(enclava_engine::apply::engine::ApplyError::Kube(
+                kube::Error::Api(ref api_error)
+            )) if api_error.code == 409
+        ),
+        "the designed SSA refusal, got {error:?}"
+    );
+
+    // The live StatefulSet is generation 1's, still referencing ITS ConfigMap.
+    let live = fake_object(&cluster, "statefulsets", &app.name).expect("the StatefulSet is live");
+    assert_eq!(
+        referenced_material_name(&live),
+        configmap_name(&app.name, generation_1),
+        "the live pod template still mounts generation 1's material"
+    );
+    // Generation 1's ConfigMap bytes are unchanged.
+    let generation_1_configmap = fake_object(
+        &cluster,
+        "configmaps",
+        &configmap_name(&app.name, generation_1),
+    )
+    .expect("generation 1's ConfigMap is live");
+    assert_eq!(
+        generation_1_configmap
+            .pointer("/binaryData/verification-material.ce")
+            .cloned()
+            .unwrap(),
+        serde_json::to_value(k8s_openapi::ByteString(material_1.clone())).unwrap(),
+        "generation 1's material is byte-identical to what its apply wrote"
+    );
+    // Generation 2's ConfigMap exists with generation 2's bytes and is
+    // referenced by no StatefulSet and mounted by no pod.
+    let generation_2_name = configmap_name(&app.name, generation_2);
+    let generation_2_configmap = fake_object(&cluster, "configmaps", &generation_2_name)
+        .expect("generation 2's ConfigMap was written by step 2");
+    assert_eq!(
+        generation_2_configmap
+            .pointer("/binaryData/verification-material.ce")
+            .cloned()
+            .unwrap(),
+        serde_json::to_value(k8s_openapi::ByteString(material_2.clone())).unwrap()
+    );
+    {
+        let state = cluster.lock().unwrap();
+        let statefulsets: Vec<&String> = state
+            .objects
+            .keys()
+            .filter(|key| key.starts_with("statefulsets/"))
+            .collect();
+        assert_eq!(statefulsets.len(), 1, "one StatefulSet, generation 1's");
+        assert!(
+            !state.objects.keys().any(|key| key.starts_with("pods/")),
+            "no pod of generation 2 exists"
+        );
+        assert!(
+            !state
+                .objects
+                .values()
+                .filter(|object| object["kind"] == "StatefulSet")
+                .any(|object| referenced_material_name(object) == generation_2_name),
+            "generation 2's ConfigMap is referenced by no pod template"
+        );
+    }
+    // A bundle from the UNCHANGED TEE (generation 1's launch) verifies PASS:
+    // the material it was launched with is still what its mount serves.
+    let encoded =
+        include_str!("../../../../enclava-verifier/tests/fixtures/prove-it-live.bundle.b64")
+            .bytes()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect::<Vec<_>>();
+    let bundle = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .unwrap();
+    let policy =
+        include_bytes!("../../../../enclava-verifier/tests/fixtures/prove-it-live.policy.json");
+    let result = enclava_verifier::verify(
+        &bundle,
+        policy,
+        enclava_verifier::VerificationContext {
+            challenge_nonce: [1; 32],
+            expected_target_origin: "https://prove-it-independent-dev.e72a13df.dev.enclava.work"
+                .into(),
+            now_unix_seconds: 1_785_844_800,
+            observed_channel_spki_sha256: None,
+        },
+    );
+    assert_eq!(
+        result.verdict,
+        enclava_verifier::Verdict::Pass,
+        "{:#?}",
+        result.checks
+    );
+
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(app.org_id)
+        .execute(&pool)
+        .await
+        .expect("delete step-5 fixture");
+    pool.close().await;
+}
+
+/// A1b: the renderer keys every manifest on the APPLYING deployment's id —
+/// the rollback row's own — never on the artifact deployment it is bound to.
+/// A rollback after a redeploy renders a ConfigMap and a volume under the
+/// ROLLBACK's id carrying generation 1's material; generation 2's ConfigMap
+/// is never named by the rollback's manifests.
+#[tokio::test]
+async fn rollback_after_a_redeploy_renders_its_own_material_configmap() {
+    use enclava_engine::manifest::verification_material::configmap_name;
+    let pool = crate::test_support::database_test_pool().await;
+    let (app, generation_1, _setup, mut payload) =
+        crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    let generation_2 = Uuid::new_v4();
+    let rollback = Uuid::new_v4();
+    // The rollback's job payload is bound to generation 1's artifact (the
+    // older deployment the rollback returns to) and runs as its own row.
+    payload.artifact_deployment_id = Some(generation_1);
+    payload.attestation_config = Some(test_attestation_config());
+    assert_eq!(
+        crate::deployment_jobs::rendering_deployment_id(rollback, payload.artifact_deployment_id),
+        rollback,
+        "the renderer's key is the applying row, never the artifact deployment"
+    );
+    assert_ne!(
+        crate::deployment_jobs::rendering_deployment_id(rollback, payload.artifact_deployment_id),
+        generation_1
+    );
+    // The rollback is its own deployment row; nothing below reads a row, the
+    // binding that matters is the payload's `artifact_deployment_id`.
+    insert_material_generation(&pool, &app, generation_2, "healthy").await;
+
+    let generation_1_material = vec![0x33u8; 2048];
+    let mut app_spec = build_confidential_app_from_rows(
+        &payload.app,
+        rollback,
+        payload.attestation_config.as_ref().unwrap(),
+        &payload.api_signing_pubkey,
+        &payload.api_url,
+        &payload.snapshot.containers,
+        &payload.snapshot.resources,
+    )
+    .expect("the rollback's app spec renders");
+    app_spec.attestation.verification_material = Some(generation_1_material.clone());
+    // The two renderers contract item A1 changed — the material ConfigMap and
+    // the pod template's volume list — keyed on the spec's deployment id.
+    let configmap = enclava_engine::manifest::verification_material::generate(&app_spec)
+        .expect("the rollback carries material");
+    assert_eq!(
+        configmap.metadata.name.as_deref(),
+        Some(configmap_name(&app.name, rollback).as_str()),
+        "the ConfigMap is named after the ROLLBACK's deployment id"
+    );
+    assert_eq!(
+        configmap.binary_data.as_ref().unwrap()
+            [enclava_engine::manifest::verification_material::FILE_NAME]
+            .0,
+        generation_1_material,
+        "carrying generation 1's material"
+    );
+    let mounted = enclava_engine::manifest::volumes::build_volumes(&app_spec)
+        .into_iter()
+        .find(|volume| volume.name == "verification-material")
+        .expect("the rollback's pod template mounts the material")
+        .config_map
+        .expect("the material volume is a ConfigMap volume")
+        .name;
+    assert_eq!(
+        mounted,
+        configmap_name(&app.name, rollback),
+        "the rollback's pod mounts the ROLLBACK's ConfigMap"
+    );
+    assert_ne!(
+        mounted,
+        configmap_name(&app.name, generation_2),
+        "generation 2's ConfigMap is never the rollback's volume"
+    );
+
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(app.org_id)
+        .execute(&pool)
+        .await
+        .expect("delete rollback fixture");
+    pool.close().await;
+}
+
+/// A2: the adopted-namespace sweep of a FAILED generation removes that
+/// generation's own material ConfigMap (`{app}-verification-{id}`) and never
+/// a newer generation's publication.
+#[tokio::test]
+async fn cleanup_sweep_removes_the_failed_generation_material_configmap() {
+    let pool = crate::test_support::database_test_pool().await;
+    let (app, _fixture_deployment, _setup, _payload) =
+        crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    let failed = Uuid::new_v4();
+    let newer = Uuid::new_v4();
+    insert_material_generation(&pool, &app, failed, "failed").await;
+    insert_material_generation(&pool, &app, newer, "healthy").await;
+    let cluster = Arc::new(Mutex::new(FakeCluster {
+        echo_namespace_generation: Some(7),
+        ..Default::default()
+    }));
+    let failed_name =
+        store_material_configmap(&cluster, &app.namespace, &app.name, failed, 7, &[0x44; 64]);
+    let newer_name =
+        store_material_configmap(&cluster, &app.namespace, &app.name, newer, 8, &[0x55; 64]);
+    crate::deployment_failure_cleanup::persist_creation_records(
+        &pool,
+        app.id,
+        failed,
+        &[
+            enclava_engine::apply::creation_ledger::CreationRecord {
+                kind: "ConfigMap".to_string(),
+                name: failed_name.clone(),
+                namespace: Some(app.namespace.clone()),
+                uid: format!("uid-{failed_name}"),
+                mutation_generation: 7,
+            },
+            enclava_engine::apply::creation_ledger::CreationRecord {
+                kind: "ConfigMap".to_string(),
+                name: newer_name.clone(),
+                namespace: Some(app.namespace.clone()),
+                uid: format!("uid-{newer_name}"),
+                mutation_generation: 8,
+            },
+        ],
+    )
+    .await
+    .expect("record both creations");
+    let engine = reconcile_engine(cluster.clone());
+    let mut state = crate::test_support::lazy_state();
+    state.db = pool.clone();
+    state.kube_client = engine.client().clone();
+
+    let failures =
+        crate::deployment_failure_cleanup::sweep_published_objects_from_adopted_namespace(
+            &state,
+            &app,
+            failed,
+            MutationGeneration::new(7).unwrap(),
+            false,
+        )
+        .await;
+    assert_eq!(
+        failures, 0,
+        "every absent target is fine, both ConfigMaps classify"
+    );
+    assert!(
+        fake_object(&cluster, "configmaps", &failed_name).is_none(),
+        "the failed generation's material ConfigMap is swept"
+    );
+    assert!(
+        fake_object(&cluster, "configmaps", &newer_name).is_some(),
+        "a newer generation's material ConfigMap is never deleted"
+    );
+
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(app.org_id)
+        .execute(&pool)
+        .await
+        .expect("delete sweep fixture");
+    pool.close().await;
+}
+
+/// A3: at the transition to healthy, every OTHER generation's material
+/// ConfigMap is removed — the previous generation's (orphaned by the
+/// successful roll) and a failed generation's orphan — while the current
+/// generation's, an in-flight generation's and an unmarked object's are
+/// kept; a failing delete is counted and logged, and never touches the
+/// current generation's ConfigMap.
+#[tokio::test]
+async fn healthy_transition_removes_every_other_generation_material_configmap() {
+    let pool = crate::test_support::database_test_pool().await;
+    let (app, _fixture_deployment, _setup, _payload) =
+        crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    let previous = Uuid::new_v4();
+    let failed_orphan = Uuid::new_v4();
+    let current = Uuid::new_v4();
+    let in_flight = Uuid::new_v4();
+    insert_material_generation(&pool, &app, previous, "healthy").await;
+    insert_material_generation(&pool, &app, failed_orphan, "failed").await;
+    insert_material_generation(&pool, &app, current, "healthy").await;
+    insert_material_generation(&pool, &app, in_flight, "applying").await;
+    let cluster = Arc::new(Mutex::new(FakeCluster::default()));
+    let previous_name = store_material_configmap(
+        &cluster,
+        &app.namespace,
+        &app.name,
+        previous,
+        10,
+        &[0x66; 32],
+    );
+    let failed_name = store_material_configmap(
+        &cluster,
+        &app.namespace,
+        &app.name,
+        failed_orphan,
+        11,
+        &[0x77; 32],
+    );
+    let current_name = store_material_configmap(
+        &cluster,
+        &app.namespace,
+        &app.name,
+        current,
+        12,
+        &[0x88; 32],
+    );
+    let in_flight_name = store_material_configmap(
+        &cluster,
+        &app.namespace,
+        &app.name,
+        in_flight,
+        11,
+        &[0x99; 32],
+    );
+    // The pre-#546 app-named ConfigMap, carrying no CAP evidence.
+    let legacy_name = format!("{}-verification", app.name);
+    cluster.lock().unwrap().objects.insert(
+        format!("configmaps/{legacy_name}"),
+        serde_json::json!({
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": legacy_name, "namespace": app.namespace, "uid": format!("uid-{legacy_name}"), "resourceVersion": "1"},
+            "binaryData": {"verification-material.ce": "AA=="},
+        }),
+    );
+    let records = [
+        (&previous_name, 10usize),
+        (&failed_name, 11),
+        (&current_name, 12),
+        (&in_flight_name, 11),
+    ]
+    .into_iter()
+    .map(
+        |(name, generation)| enclava_engine::apply::creation_ledger::CreationRecord {
+            kind: "ConfigMap".to_string(),
+            name: name.clone(),
+            namespace: Some(app.namespace.clone()),
+            uid: format!("uid-{name}"),
+            mutation_generation: generation as i64,
+        },
+    )
+    .collect::<Vec<_>>();
+    crate::deployment_failure_cleanup::persist_creation_records(&pool, app.id, current, &records)
+        .await
+        .expect("record the creations");
+    let engine = reconcile_engine(cluster.clone());
+    let mut state = crate::test_support::lazy_state();
+    state.db = pool.clone();
+    state.kube_client = engine.client().clone();
+
+    let failures = crate::deployment_failure_cleanup::sweep_superseded_material_configmaps(
+        &state, app.id, current,
+    )
+    .await;
+    assert_eq!(failures, 0);
+    assert!(
+        fake_object(&cluster, "configmaps", &previous_name).is_none(),
+        "the previous generation's ConfigMap is removed"
+    );
+    assert!(
+        fake_object(&cluster, "configmaps", &failed_name).is_none(),
+        "the failed generation's orphan is removed"
+    );
+    assert!(
+        fake_object(&cluster, "configmaps", &current_name).is_some(),
+        "the current generation's ConfigMap is kept"
+    );
+    assert!(
+        fake_object(&cluster, "configmaps", &in_flight_name).is_some(),
+        "an in-flight generation's ConfigMap is kept"
+    );
+    assert!(
+        fake_object(&cluster, "configmaps", &legacy_name).is_some(),
+        "an object without CAP evidence is never deleted"
+    );
+
+    // A failing delete is counted and logged; nothing else moves.
+    store_material_configmap(
+        &cluster,
+        &app.namespace,
+        &app.name,
+        previous,
+        10,
+        &[0x66; 32],
+    );
+    store_material_configmap(
+        &cluster,
+        &app.namespace,
+        &app.name,
+        failed_orphan,
+        11,
+        &[0x77; 32],
+    );
+    cluster.lock().unwrap().configmap_delete_fails = true;
+    let failures = crate::deployment_failure_cleanup::sweep_superseded_material_configmaps(
+        &state, app.id, current,
+    )
+    .await;
+    assert_eq!(failures, 2, "both deletions were attempted and failed");
+    assert!(
+        fake_object(&cluster, "configmaps", &current_name).is_some(),
+        "the current generation's ConfigMap is untouched by a failing sweep"
+    );
+    assert!(
+        fake_object(&cluster, "configmaps", &previous_name).is_some()
+            && fake_object(&cluster, "configmaps", &failed_name).is_some(),
+        "the failed deletions removed nothing"
+    );
+
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(app.org_id)
+        .execute(&pool)
+        .await
+        .expect("delete transition fixture");
+    pool.close().await;
 }

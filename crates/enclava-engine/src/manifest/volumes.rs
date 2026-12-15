@@ -280,7 +280,14 @@ pub fn build_volumes(app: &ConfidentialApp) -> Vec<Volume> {
             v.push(Volume {
                 name: "verification-material".to_string(),
                 config_map: Some(ConfigMapVolumeSource {
-                    name: crate::manifest::verification_material::configmap_name(&app.name),
+                    // cap#546: the pod template references THIS generation's material
+                    // ConfigMap by its exact name, so a failed redeploy never
+                    // leaves the previous pod serving material it was not
+                    // launched with.
+                    name: crate::manifest::verification_material::configmap_name(
+                        &app.name,
+                        app.deployment_id,
+                    ),
                     default_mode: Some(0o444),
                     ..Default::default()
                 }),
