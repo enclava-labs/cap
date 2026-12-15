@@ -1219,6 +1219,7 @@ pub(crate) async fn wait_for_bootstrap_endpoint(
             &mut history,
         )
         .await?;
+        report_swallowed_probe_error(&mut history, pb);
 
         pb.set_message(timed_progress(
             "TEE ownership: waiting for attested endpoint",
@@ -1452,6 +1453,7 @@ async fn wait_for_deploy_runtime(
             &mut history,
         )
         .await?;
+        report_swallowed_probe_error(&mut history, pb);
 
         pb.set_message(timed_progress(
             "TEE boot: waiting for runtime",
@@ -1825,6 +1827,14 @@ const LANDED_PICKUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub(crate) struct DeploymentHistoryProbe {
     in_flight: VecDeque<HistoryRequest>,
     refresh_age: Duration,
+    /// cap#547 (plan B1): the codes of the history read errors this wait has
+    /// swallowed and named so far - each distinct code is reported once per
+    /// wait, so an endpoint failing for the whole window costs one line.
+    swallowed_error_codes: Vec<String>,
+    /// The WARN lines the next progress update prints (B1), oldest first:
+    /// a queue, so two distinct codes noted before one print both print
+    /// (cap#552 return round, S1).
+    pending_warnings: VecDeque<String>,
 }
 
 impl DeploymentHistoryProbe {
@@ -1838,7 +1848,31 @@ impl DeploymentHistoryProbe {
         Self {
             in_flight: VecDeque::new(),
             refresh_age,
+            swallowed_error_codes: Vec::new(),
+            pending_warnings: VecDeque::new(),
         }
+    }
+
+    /// Name a swallowed history read error (cap#547, plan B1): a relying
+    /// user could not tell "no failure recorded" from "could not read the
+    /// record". Each distinct error code is reported once per wait; the
+    /// caller prints the line through [`report_swallowed_probe_error`].
+    /// Returns whether the code was new to this wait (and a line queued).
+    fn note_swallowed_error(&mut self, error: &ApiError) -> bool {
+        let code = swallowed_probe_error_code(error);
+        if self.swallowed_error_codes.contains(&code) {
+            return false;
+        }
+        self.swallowed_error_codes.push(code.clone());
+        self.pending_warnings.push_back(format!(
+            "WARNING: deployment record unreadable: {code}; still waiting"
+        ));
+        true
+    }
+
+    /// Take the oldest pending B1 warning, if any.
+    fn take_warning(&mut self) -> Option<String> {
+        self.pending_warnings.pop_front()
     }
 
     /// Keep the observation current: issue a detached request when none is
@@ -2031,8 +2065,78 @@ pub(crate) async fn fail_if_template_deployment_failed(
     match template_deployment_failure(api, app_name, deployment_id, wait_deadline, history).await {
         Ok(Some(message)) => Err(message.into()),
         Ok(None) => Ok(()),
-        Err(error) if should_retry_template_deployment_status_error(&error) => Ok(()),
+        Err(error) if should_retry_template_deployment_status_error(&error) => {
+            history.note_swallowed_error(&error);
+            Ok(())
+        }
         Err(error) => Err(error.into()),
+    }
+}
+
+/// Print the probe's pending swallowed-read warnings, oldest first, on the
+/// progress line (cap#547, plan B1); called right after every probe check so
+/// the lines land while the wait is still running, never after its verdict.
+/// Every queued line prints: two distinct codes noted before one print are
+/// two lines, in note order (cap#552 return round, S1).
+pub(crate) fn report_swallowed_probe_error(history: &mut DeploymentHistoryProbe, pb: &ProgressBar) {
+    while let Some(warning) = history.take_warning() {
+        #[cfg(test)]
+        REPORTED_WARNINGS.with(|lines| lines.borrow_mut().push(warning.clone()));
+        pb.suspend(|| eprintln!("{warning}"));
+    }
+}
+
+// Test-only: the lines `report_swallowed_probe_error` printed on this
+// thread. Stderr is not readable from inside the process, and the deploy
+// waits' tests must assert what the user saw (cap#552 return round, S2).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REPORTED_WARNINGS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Test-only: take the lines printed on this thread so far (see
+/// [`REPORTED_WARNINGS`]).
+#[cfg(test)]
+pub(crate) fn take_reported_warnings() -> Vec<String> {
+    REPORTED_WARNINGS.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
+}
+
+/// The progress line for a failed deployment-status check in the two
+/// `enclava deploy` waits (cap#552 return round, S2). A retryable read
+/// error is swallowed like the probe check swallows it - and named, once
+/// per code per wait like the WARN line, by code only; any other error
+/// keeps the bare line.
+fn deployment_status_retrying_line(
+    prefix: &str,
+    error: &ApiError,
+    history: &mut DeploymentHistoryProbe,
+) -> String {
+    if should_retry_template_deployment_status_error(error) && history.note_swallowed_error(error) {
+        format!(
+            "{prefix} (deployment record unreadable: {})",
+            swallowed_probe_error_code(error)
+        )
+    } else {
+        prefix.to_string()
+    }
+}
+
+/// The short, stable code a swallowed history read error is named by (B1):
+/// the API's error code when it sent one, else its status; a transport,
+/// decode or size failure by its class. Never the message text.
+fn swallowed_probe_error_code(error: &ApiError) -> String {
+    match error {
+        ApiError::Api {
+            status,
+            code: Some(code),
+            ..
+        } if !code.is_empty() => code.clone(),
+        ApiError::Api { status, .. } => format!("http_{status}"),
+        ApiError::Http(_) => "transport_error".to_string(),
+        ApiError::Decode(_) => "decode_error".to_string(),
+        ApiError::ResponseTooLarge(_) => "response_too_large".to_string(),
+        ApiError::NotAuthenticated => "not_authenticated".to_string(),
     }
 }
 
@@ -2217,6 +2321,9 @@ async fn reconcile_with_deployment_history(
     history.force_request(api, app_name, wait_deadline);
     let mut failure: Option<Box<dyn std::error::Error>> = None;
     let mut fresh_confirmed = false;
+    // cap#547 (B1): the retryable read errors this gate swallows are named
+    // on the progress line like the per-iteration probe's.
+    let mut swallowed: Vec<ApiError> = Vec::new();
     let settled = history
         .take_settled_within(wait_attempt_budget(wait_deadline), |issued_at, result| {
             let current = issued_at >= entry_at;
@@ -2246,7 +2353,10 @@ async fn reconcile_with_deployment_history(
                 // can never authorize success either (cap#220 review
                 // follow-up): a conclusive exit needs a landed non-failure
                 // for this deployment id.
-                Err(error) if should_retry_template_deployment_status_error(&error) => true,
+                Err(error) if should_retry_template_deployment_status_error(&error) => {
+                    swallowed.push(error);
+                    true
+                }
                 Err(error) => {
                     failure = Some(error.into());
                     false
@@ -2254,6 +2364,9 @@ async fn reconcile_with_deployment_history(
             }
         })
         .await;
+    for error in &swallowed {
+        history.note_swallowed_error(error);
+    }
     match failure {
         Some(error) => Err(error),
         None => Ok(if fresh_confirmed && settled {
@@ -2338,6 +2451,7 @@ async fn wait_for_deployment_apply_start(
                     )
                     .await?
                     {
+                        report_swallowed_probe_error(&mut history, pb);
                         return Ok(());
                     }
                     pb.set_message(timed_progress(
@@ -2352,12 +2466,19 @@ async fn wait_for_deployment_apply_start(
                 start.elapsed(),
                 max_wait,
             )),
-            Err(_) => pb.set_message(timed_progress(
-                "Applying deployment: status check retrying",
+            Err(error) => pb.set_message(timed_progress(
+                &deployment_status_retrying_line(
+                    "Applying deployment: status check retrying",
+                    &error,
+                    &mut history,
+                ),
                 start.elapsed(),
                 max_wait,
             )),
         }
+        // cap#552 return round (S2): a line the success gate queued prints
+        // here, before the next check - this loop has no probe check.
+        report_swallowed_probe_error(&mut history, pb);
 
         tokio::time::sleep(poll_interval).await;
     }
@@ -2423,6 +2544,7 @@ async fn wait_for_deployment_completion(
                     )
                     .await?
                     {
+                        report_swallowed_probe_error(&mut history, pb);
                         return Ok(());
                     }
                     pb.set_message(timed_progress(
@@ -2458,12 +2580,18 @@ async fn wait_for_deployment_completion(
                 start.elapsed(),
                 max_wait,
             )),
-            Err(_) => pb.set_message(timed_progress(
-                "Workload health: status check retrying",
+            Err(error) => pb.set_message(timed_progress(
+                &deployment_status_retrying_line(
+                    "Workload health: status check retrying",
+                    &error,
+                    &mut history,
+                ),
                 start.elapsed(),
                 max_wait,
             )),
         }
+        // cap#552 return round (S2): as in the apply-start wait above.
+        report_swallowed_probe_error(&mut history, pb);
 
         tokio::time::sleep(poll_interval).await;
     }
@@ -3020,6 +3148,34 @@ fn init_diagnostic_line(tee_error: Option<&str>, failed_step: Option<&str>) -> O
     }
 }
 
+/// The one line `enclava status` adds for a failed newest deployment
+/// (cap#547, plan B3): `Deployment: latest deployment <id>: failed -
+/// <message>`. Only the newest entry (the history route orders newest
+/// first) is named, and only when it is `failed`; a healthy or rolling
+/// newest deployment adds nothing. The message is the API's public
+/// projection already; controls and over-long text are bounded here as for
+/// every other rendered field.
+fn latest_deployment_failure_line(deployments: &[DeploymentEntry]) -> Option<String> {
+    let latest = deployments.first()?;
+    if latest.status != "failed" {
+        return None;
+    }
+    let bound = |raw: &str, max: usize| -> String {
+        raw.chars().filter(|c| !c.is_control()).take(max).collect()
+    };
+    let id = bound(&latest.id, 120);
+    let message = bound(
+        latest
+            .error_message
+            .as_deref()
+            .unwrap_or("deployment failed"),
+        TEE_ERROR_MAX_CHARS,
+    );
+    Some(format!(
+        "Deployment: latest deployment {id}: failed - {message}"
+    ))
+}
+
 fn bounded_tee_error(raw: Option<&str>) -> Option<String> {
     let clean: String = raw?
         .chars()
@@ -3175,6 +3331,21 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
         if let Some(reason) = &observation.reason {
             println!("Evidence: {}", evidence_line(&status.status, reason));
         }
+    }
+    // cap#547 (plan B3): name the newest deployment's recorded failure - the
+    // history route's public projection, overlay-classified on the API side -
+    // instead of leaving `drifted` as the only trace of it. An unreadable
+    // record is said, not swallowed (the same honesty as B1).
+    match api.list_deployments(&app_name).await {
+        Ok(deployments) => {
+            if let Some(line) = latest_deployment_failure_line(&deployments) {
+                println!("{line}");
+            }
+        }
+        Err(error) => println!(
+            "Deployment: record unreadable ({})",
+            swallowed_probe_error_code(&error)
+        ),
     }
     if let Some(missing) = &missing_config_keys
         && !missing.is_empty()
