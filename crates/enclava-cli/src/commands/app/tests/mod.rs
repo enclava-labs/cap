@@ -7577,3 +7577,238 @@ async fn attest_receipt_key_setup_retry_is_bounded() {
         TEE_SETUP_RETRY_ATTEMPTS as usize
     );
 }
+// ---- cap#547 (plan B1 + B3) ------------------------------------------
+
+/// A landed history answer inside the probe, without a server: the
+/// request is fresh, so the next pump issues nothing, and its task has
+/// finished before the helper returns (a spawned task is not polled until
+/// the caller yields).
+async fn landed_history_answer(
+    history: &mut DeploymentHistoryProbe,
+    result: Result<Vec<DeploymentEntry>, ApiError>,
+) {
+    let handle = AbortOnDropHandle::new(tokio::spawn(async move { result }));
+    while !handle.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    history.in_flight.push_back(HistoryRequest {
+        issued_at: std::time::Instant::now(),
+        handle,
+    });
+}
+
+fn unreadable_record_error(status: u16, code: &str) -> ApiError {
+    ApiError::Api {
+        status,
+        code: Some(code.to_string()),
+        message: "the platform could not read the deployment record".to_string(),
+        idempotency_disposition: None,
+    }
+}
+
+fn history_entry(id: &str, status: &str, code: Option<&str>) -> DeploymentEntry {
+    DeploymentEntry {
+        id: id.to_string(),
+        status: status.to_string(),
+        image_digest: None,
+        error_message: code.map(str::to_string),
+        template_slug: None,
+        template_version: None,
+        template_expected: Default::default(),
+        created_at: "2026-12-14T20:00:00Z".to_string(),
+        completed_at: Some("2026-12-14T20:01:00Z".to_string()),
+        reconciled_status: None,
+    }
+}
+
+fn failed_history_entry(id: &str, code: &str) -> DeploymentEntry {
+    history_entry(id, "failed", Some(code))
+}
+
+#[tokio::test]
+async fn swallowed_probe_error_is_logged_once() {
+    let api = ApiClient::new("http://127.0.0.1:9", Some("test".to_string()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut history = DeploymentHistoryProbe::new();
+
+    // The issue #547 case: the record read lands as a retryable error.
+    landed_history_answer(
+        &mut history,
+        Err(unreadable_record_error(503, "kubernetes_api_error")),
+    )
+    .await;
+    fail_if_template_deployment_failed(&api, "demo", "deploy-1", deadline, &mut history)
+        .await
+        .expect("a retryable read error is swallowed, never the wait's verdict");
+    assert_eq!(
+        history
+            .take_warning()
+            .expect("the swallowed error is named once"),
+        "WARNING: deployment record unreadable: kubernetes_api_error; still waiting"
+    );
+    assert!(
+        history.take_warning().is_none(),
+        "nothing is pending until another error is swallowed"
+    );
+
+    // The same code again, for the whole window: no second line.
+    landed_history_answer(
+        &mut history,
+        Err(unreadable_record_error(503, "kubernetes_api_error")),
+    )
+    .await;
+    fail_if_template_deployment_failed(&api, "demo", "deploy-1", deadline, &mut history)
+        .await
+        .unwrap();
+    assert!(
+        history.take_warning().is_none(),
+        "the same error code is logged once per wait"
+    );
+
+    // A different failure is a different line: a status without a code,
+    // then a transport failure by its class.
+    landed_history_answer(&mut history, Err(unreadable_record_error(429, ""))).await;
+    fail_if_template_deployment_failed(&api, "demo", "deploy-1", deadline, &mut history)
+        .await
+        .unwrap();
+    assert_eq!(
+        history.take_warning().unwrap(),
+        "WARNING: deployment record unreadable: http_429; still waiting"
+    );
+    // A real transport failure from this reqwest: a refused connect.
+    let transport = reqwest::get("http://127.0.0.1:9/")
+        .await
+        .expect_err("nothing listens on port 9");
+    landed_history_answer(&mut history, Err(ApiError::Http(transport))).await;
+    fail_if_template_deployment_failed(&api, "demo", "deploy-1", deadline, &mut history)
+        .await
+        .unwrap();
+    assert_eq!(
+        history.take_warning().unwrap(),
+        "WARNING: deployment record unreadable: transport_error; still waiting"
+    );
+}
+
+#[tokio::test]
+async fn deployment_history_failure_ends_the_wait_on_a_failed_record() {
+    let api = ApiClient::new("http://127.0.0.1:9", Some("test".to_string()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut history = DeploymentHistoryProbe::new();
+    // The redeploy cases of issue #547: the row is `failed` with the
+    // apply failure's code, for the id the wait expects.
+    landed_history_answer(
+        &mut history,
+        Ok(vec![
+            failed_history_entry("deploy-1", "kubernetes_api_error"),
+            failed_history_entry("deploy-0", "kubernetes_api_error"),
+        ]),
+    )
+    .await;
+    let error =
+        fail_if_template_deployment_failed(&api, "demo", "deploy-1", deadline, &mut history)
+            .await
+            .expect_err("a failed record for the waited id ends the wait");
+    assert_eq!(
+        error.to_string(),
+        "deployment deploy-1 failed: kubernetes_api_error"
+    );
+    assert!(
+        history.take_warning().is_none(),
+        "a terminal record is a verdict, not a swallowed error"
+    );
+}
+
+#[tokio::test]
+async fn non_retryable_read_error_is_neither_swallowed_nor_named() {
+    let api = ApiClient::new("http://127.0.0.1:9", Some("test".to_string()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut history = DeploymentHistoryProbe::new();
+    landed_history_answer(
+        &mut history,
+        Err(unreadable_record_error(400, "bad_request")),
+    )
+    .await;
+    assert!(
+        fail_if_template_deployment_failed(&api, "demo", "deploy-1", deadline, &mut history)
+            .await
+            .is_err(),
+        "a non-retryable error is the wait's verdict, as before"
+    );
+    assert!(history.take_warning().is_none());
+}
+
+#[tokio::test]
+async fn success_gate_names_the_read_error_it_swallows() {
+    // The gate forces a fresh request of its own; a listener that accepts
+    // and never answers keeps that one in flight for the whole test, so the
+    // only landed answer is the swallowed error below.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((_stream, _)) = listener.accept().await {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
+    let api = ApiClient::new(&format!("http://{address}"), Some("test".to_string()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut history = DeploymentHistoryProbe::new();
+    landed_history_answer(
+        &mut history,
+        Err(unreadable_record_error(503, "kubernetes_api_error")),
+    )
+    .await;
+    let gate =
+        reconcile_success_with_deployment_history(&api, "demo", "deploy-1", deadline, &mut history)
+            .await
+            .expect("a retryable read error leaves the gate inconclusive, not failed");
+    assert_eq!(gate, SuccessGate::Inconclusive);
+    assert_eq!(
+        history.take_warning().unwrap(),
+        "WARNING: deployment record unreadable: kubernetes_api_error; still waiting"
+    );
+}
+
+#[test]
+fn status_names_the_newest_deployments_recorded_failure() {
+    // B3: the newest entry is failed - the issue's redeploy cases.
+    let line = latest_deployment_failure_line(&[
+        failed_history_entry("deploy-7", "kubernetes_api_error"),
+        history_entry("deploy-6", "succeeded", None),
+    ])
+    .expect("a failed newest deployment is named");
+    assert_eq!(
+        line,
+        "Deployment: latest deployment deploy-7: failed - kubernetes_api_error"
+    );
+    // Only the newest counts: an older failure behind a healthy or
+    // rolling newest deployment adds nothing (history, not current state).
+    assert!(
+        latest_deployment_failure_line(&[
+            history_entry("deploy-7", "succeeded", None),
+            failed_history_entry("deploy-6", "signed_policy_budget_exceeded"),
+        ])
+        .is_none()
+    );
+    assert!(
+        latest_deployment_failure_line(&[
+            history_entry("deploy-7", "watching", None),
+            failed_history_entry("deploy-6", "signed_policy_budget_exceeded"),
+        ])
+        .is_none()
+    );
+    assert!(latest_deployment_failure_line(&[]).is_none());
+    // A failed record without a message still names the failure.
+    let mut bare = history_entry("deploy-8", "failed", None);
+    bare.completed_at = None;
+    assert_eq!(
+        latest_deployment_failure_line(&[bare]).unwrap(),
+        "Deployment: latest deployment deploy-8: failed - deployment failed"
+    );
+    // Bounded like every rendered field: controls stripped, length capped.
+    let mut hostile = failed_history_entry("deploy-9", "kubernetes_api_error");
+    hostile.id = "deploy-9\u{1b}[31m".to_string();
+    hostile.error_message = Some("x".repeat(TEE_ERROR_MAX_CHARS + 40));
+    let line = latest_deployment_failure_line(&[hostile]).unwrap();
+    assert!(line.contains("deploy-9[31m: failed - "));
+    assert_eq!(line.matches('x').count(), TEE_ERROR_MAX_CHARS);
+}
