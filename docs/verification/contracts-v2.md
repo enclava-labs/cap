@@ -155,12 +155,16 @@ beyond the v1 field limit, rejected before any parsing),
 ## Consumers
 
 - **CLI**: `enclava verify <origin>` negotiates v2-first and dispatches
-  on the response media type; `--save-bundle` saves the exact v2
-  response bytes; a saved v2 bundle re-verifies by re-fetching its
-  material from the bundle's own origin (that fetch reveals the
-  operator's interest in that origin to that origin's server — the
-  digest is content-addressed, so nothing else leaks; a no-network
-  historical mode is a consumer decision, not a contract change).
+  on the response media type. With `--save-bundle` it advertises v1
+  ONLY, so the saved file is a standalone record; a v2 response is not,
+  because appraising it again needs the material route. `enclava verify
+  --bundle` still accepts a saved v2 response (one saved by CLI
+  `v0.1.23` or by the browser verifier) and re-verifies it by
+  re-fetching its material from the bundle's own origin (that fetch
+  reveals the operator's interest in that origin to that origin's
+  server — the digest is content-addressed, so nothing else leaks; a
+  no-network historical mode for v2 is a consumer decision, not a
+  contract change).
   `--describe` advertises v1 ONLY (a v2 proxy answers v1
   byte-identically, so describe keeps working across a proxy upgrade)
   and names a v2 answer explicitly if one arrives anyway.
