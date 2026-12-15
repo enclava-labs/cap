@@ -446,6 +446,54 @@ pub(crate) async fn sweep_published_objects_from_adopted_namespace(
     };
     let mut failures = 0usize;
     let mut targets = adopted_namespace_sweep_targets(app, failed_deployment_id);
+    // cap#546: the material ConfigMap is named per generation, and this
+    // sweep clears the evidence of every earlier row marked
+    // `cleanup_sweep_incomplete` alongside the failed generation's own — so
+    // it must also name THOSE generations' ConfigMaps, or it would clear
+    // their markers over material left in the namespace (Devin, review on
+    // cap#556). Exact names only; per-target deletion stays evidence-gated
+    // below, so an unresolved sibling keeps the sweep incomplete.
+    let sibling_rows: Vec<Uuid> = match sqlx::query_scalar(
+        "SELECT id FROM deployments
+          WHERE app_id = $1
+            AND cleanup_sweep_incomplete
+            AND id <> $2",
+    )
+    .bind(app.id)
+    .bind(failed_deployment_id)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(
+                app_id = %app.id,
+                deployment_id = %failed_deployment_id,
+                error = %error,
+                "adopted-namespace sweep cannot load the earlier incomplete rows; counting the sweep as failed for retry"
+            );
+            return usize::MAX;
+        }
+    };
+    for row in &sibling_rows {
+        let name = enclava_engine::manifest::verification_material::configmap_name(&app.name, *row);
+        if !targets
+            .iter()
+            .any(|target| target.kind == "ConfigMap" && target.name == name)
+        {
+            tracing::info!(
+                app_id = %app.id,
+                namespace = %app.namespace,
+                configmap = %name,
+                generation = %row,
+                "adopted-namespace sweep names an earlier incomplete generation's material ConfigMap"
+            );
+            targets.push(AdoptedNamespaceSweep {
+                kind: "ConfigMap",
+                name,
+            });
+        }
+    }
     // Codex P2 (renamed pull secrets): candidate Secret discovery must not
     // depend on the CURRENT process's `TENANT_IMAGE_PULL_SECRET_NAME`. An
     // incomplete adopted-namespace cleanup can survive a restart into a
@@ -932,9 +980,14 @@ const SUPERSEDED_GENERATION_STATUSES: [&str; 3] = ["healthy", "failed", "rolled_
 /// classify as a CAP-created leftover of a generation not newer than the
 /// CURRENT generation's (read from the current ConfigMap's own mutation
 /// generation), and a labelled generation is only a candidate when its
-/// deployment row is terminal. Best-effort and logged: returns the number
-/// of objects whose deletion was attempted and failed, and never fails the
-/// transition; the current generation's ConfigMap is never touched.
+/// deployment row is terminal. A ConfigMap a live workload still references
+/// — the live StatefulSet's pod template or any pod of the namespace,
+/// terminating pods included — is kept and logged, never removed.
+/// Best-effort and logged: returns the number of failures — a ConfigMap
+/// whose deletion was attempted and failed, or 1 when the sweep could not
+/// finish its reads and left every other generation's ConfigMap in place —
+/// and never fails the transition; the current generation's ConfigMap is
+/// never touched.
 pub(crate) async fn sweep_superseded_material_configmaps(
     state: &crate::state::AppState,
     app_id: Uuid,
@@ -1045,6 +1098,50 @@ pub(crate) async fn sweep_superseded_material_configmaps(
         tracing::info!("no other generation's material ConfigMap is present");
         return 0;
     }
+    // A ConfigMap a live workload still references is never removed, whatever
+    // its generation's row says (Devin, review on cap#556): the password-mode
+    // owner wait can publish `healthy` on a timed-out rollout, and a pod stuck
+    // terminating still holds its volume. Read the live StatefulSet's pod
+    // template and every pod of the namespace, terminating pods included; a
+    // read that fails keeps every candidate.
+    fn config_map_volume_names(
+        volumes: Option<Vec<k8s_openapi::api::core::v1::Volume>>,
+    ) -> impl Iterator<Item = String> {
+        volumes
+            .into_iter()
+            .flatten()
+            .filter_map(|volume| volume.config_map.map(|source| source.name))
+    }
+    let mut mounted: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let statefulsets: kube::Api<k8s_openapi::api::apps::v1::StatefulSet> =
+        kube::Api::namespaced(state.kube_client.clone(), &namespace);
+    match bounded_sweep_read(deadline, statefulsets.get_opt(&app_name)).await {
+        Ok(Some(live)) => mounted.extend(config_map_volume_names(
+            live.spec
+                .and_then(|spec| spec.template.spec)
+                .and_then(|spec| spec.volumes),
+        )),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(error = %error, "cannot read the live StatefulSet for the material sweep; leaving every other generation's ConfigMap in place");
+            return 1;
+        }
+    }
+    let pods: kube::Api<k8s_openapi::api::core::v1::Pod> =
+        kube::Api::namespaced(state.kube_client.clone(), &namespace);
+    match bounded_sweep_list_all(&pods, deadline).await {
+        Ok(list) => {
+            for pod in list {
+                mounted.extend(config_map_volume_names(
+                    pod.spec.and_then(|spec| spec.volumes),
+                ));
+            }
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "cannot list the namespace's pods for the material sweep; leaving every other generation's ConfigMap in place");
+            return 1;
+        }
+    }
     // A labelled generation is only a candidate once its deployment row is
     // terminal: an in-flight generation (pending, applying, watching) still
     // owns its material, and a row that cannot be read is kept.
@@ -1074,6 +1171,10 @@ pub(crate) async fn sweep_superseded_material_configmaps(
     let mut removed = 0usize;
     for (live, labelled) in candidates {
         let name = live.metadata.name.clone().unwrap_or_default();
+        if mounted.contains(&name) {
+            tracing::info!(configmap = %name, "material ConfigMap is still referenced by a live workload; keeping it");
+            continue;
+        }
         if let Some(deployment_id) = labelled {
             match statuses.iter().find(|(id, _)| *id == deployment_id) {
                 Some((_, status)) if SUPERSEDED_GENERATION_STATUSES.contains(&status.as_str()) => {}

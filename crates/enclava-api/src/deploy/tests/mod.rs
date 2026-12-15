@@ -12418,6 +12418,103 @@ async fn cleanup_sweep_removes_the_failed_generation_material_configmap() {
     pool.close().await;
 }
 
+/// cap#546 (A2, review on cap#556): the adopted-namespace sweep clears the
+/// evidence of every earlier row marked `cleanup_sweep_incomplete`, so it
+/// names those generations' material ConfigMaps too — the earlier failed
+/// generation's orphan is swept together with the failed one's, with zero
+/// failures (the condition the caller's completion path needs), and a newer
+/// generation's is never touched.
+#[tokio::test]
+async fn cleanup_sweep_also_removes_earlier_incomplete_generations_material_configmap() {
+    let pool = crate::test_support::database_test_pool().await;
+    let (app, _fixture_deployment, _setup, _payload) =
+        crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    let earlier = Uuid::new_v4();
+    let failed = Uuid::new_v4();
+    let newer = Uuid::new_v4();
+    insert_material_generation(&pool, &app, earlier, "failed").await;
+    insert_material_generation(&pool, &app, failed, "failed").await;
+    insert_material_generation(&pool, &app, newer, "healthy").await;
+    sqlx::query("UPDATE deployments SET cleanup_sweep_incomplete = true WHERE id = $1")
+        .bind(earlier)
+        .execute(&pool)
+        .await
+        .expect("mark the earlier generation's sweep incomplete");
+    let cluster = Arc::new(Mutex::new(FakeCluster {
+        echo_namespace_generation: Some(7),
+        ..Default::default()
+    }));
+    let earlier_name =
+        store_material_configmap(&cluster, &app.namespace, &app.name, earlier, 6, &[0x43; 64]);
+    let failed_name =
+        store_material_configmap(&cluster, &app.namespace, &app.name, failed, 7, &[0x44; 64]);
+    let newer_name =
+        store_material_configmap(&cluster, &app.namespace, &app.name, newer, 8, &[0x55; 64]);
+    crate::deployment_failure_cleanup::persist_creation_records(
+        &pool,
+        app.id,
+        failed,
+        &[
+            (earlier_name.clone(), 6),
+            (failed_name.clone(), 7),
+            (newer_name.clone(), 8),
+        ]
+        .into_iter()
+        .map(
+            |(name, generation)| enclava_engine::apply::creation_ledger::CreationRecord {
+                kind: "ConfigMap".to_string(),
+                name: name.clone(),
+                namespace: Some(app.namespace.clone()),
+                uid: format!("uid-{name}"),
+                mutation_generation: generation,
+            },
+        )
+        .collect::<Vec<_>>(),
+    )
+    .await
+    .expect("record the creations");
+    let engine = reconcile_engine(cluster.clone());
+    let mut state = crate::test_support::lazy_state();
+    state.db = pool.clone();
+    state.kube_client = engine.client().clone();
+
+    let failures =
+        crate::deployment_failure_cleanup::sweep_published_objects_from_adopted_namespace(
+            &state,
+            &app,
+            failed,
+            MutationGeneration::new(7).unwrap(),
+            false,
+        )
+        .await;
+    assert_eq!(
+        failures, 0,
+        "both generations' ConfigMaps classify and sweep"
+    );
+    assert!(
+        fake_object(&cluster, "configmaps", &earlier_name).is_none(),
+        "the earlier incomplete generation's material ConfigMap is swept with the failed one's"
+    );
+    assert!(
+        fake_object(&cluster, "configmaps", &failed_name).is_none(),
+        "the failed generation's material ConfigMap is swept"
+    );
+    assert!(
+        fake_object(&cluster, "configmaps", &newer_name).is_some(),
+        "a newer generation's material ConfigMap is never deleted"
+    );
+    // The caller's completed-sweep path clears both rows' markers only on a
+    // zero-failure sweep: that is the guarantee the two assertions above
+    // make over a namespace where both generations' ConfigMaps are gone.
+
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(app.org_id)
+        .execute(&pool)
+        .await
+        .expect("delete the sibling sweep fixture");
+    pool.close().await;
+}
+
 /// A3: at the transition to healthy, every OTHER generation's material
 /// ConfigMap is removed — the previous generation's (orphaned by the
 /// successful roll) and a failed generation's orphan — while the current

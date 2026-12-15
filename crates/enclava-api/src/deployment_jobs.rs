@@ -12802,15 +12802,22 @@ pub(crate) mod tests {
 
     /// A Kubernetes API double for cap#546's transition test: a ready
     /// StatefulSet under `statefulset_name` (every replica ready, its
-    /// generation observed), an empty pod list, and an in-memory ConfigMap
-    /// store answering GET, LIST and DELETE — a DELETE answers 500 while
-    /// `delete_fails` is set. Only the paths kube's `Api<ConfigMap>` and
-    /// `Api<StatefulSet>` issue are served; anything else is NotFound.
+    /// generation observed) whose pod template mounts the current
+    /// generation's ConfigMap — or `statefulset_mounts` when set — the pods
+    /// of `pods` (or a 500 when `pods_unreadable` is set), and an in-memory
+    /// ConfigMap store answering GET, LIST and DELETE — a DELETE answers 500
+    /// while `delete_fails` is set. Only the paths kube's `Api<ConfigMap>`,
+    /// `Api<Pod>` and `Api<StatefulSet>` issue are served; anything else is
+    /// NotFound.
     #[derive(Default)]
     struct MaterialTransitionCluster {
         statefulset_name: String,
         configmaps: std::collections::BTreeMap<String, serde_json::Value>,
         delete_fails: bool,
+        current_configmap: Option<String>,
+        statefulset_mounts: Option<String>,
+        pods: Vec<serde_json::Value>,
+        pods_unreadable: bool,
     }
 
     fn material_transition_engine(
@@ -12833,6 +12840,18 @@ pub(crate) mod tests {
                         let (status, body) = {
                             let mut cluster = cluster.lock().unwrap();
                             let statefulset_name = cluster.statefulset_name.clone();
+                            let statefulset_mounts = cluster
+                                .statefulset_mounts
+                                .clone()
+                                .or_else(|| cluster.current_configmap.clone());
+                            let pods = cluster.pods.clone();
+                            let pods_unreadable = cluster.pods_unreadable;
+                            let server_error = |message: &str| {
+                                serde_json::json!({
+                                    "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                                    "reason": "InternalError", "message": message, "code": 500,
+                                })
+                            };
                             let not_found = || {
                                 serde_json::json!({
                                     "kind": "Status", "apiVersion": "v1", "status": "Failure",
@@ -12854,7 +12873,13 @@ pub(crate) mod tests {
                                                 "uid": "uid-transition-statefulset",
                                                 "resourceVersion": "1",
                                             },
-                                            "spec": {"replicas": 1},
+                                            "spec": {
+                                                "replicas": 1,
+                                                "template": {"spec": {"volumes": [{
+                                                    "name": "verification-material",
+                                                    "configMap": {"name": statefulset_mounts},
+                                                }]}},
+                                            },
                                             "status": {
                                                 "observedGeneration": 1,
                                                 "replicas": 1,
@@ -12865,10 +12890,21 @@ pub(crate) mod tests {
                                         }),
                                     )
                                 }
-                                ["api", "v1", "namespaces", _, "pods"] => (
-                                    200,
-                                    serde_json::json!({"apiVersion": "v1", "kind": "PodList", "items": []}),
-                                ),
+                                ["api", "v1", "namespaces", _, "pods"] => {
+                                    if pods_unreadable {
+                                        (500, server_error("simulated pods list failure"))
+                                    } else {
+                                        (
+                                            200,
+                                            serde_json::json!({
+                                                "apiVersion": "v1",
+                                                "kind": "PodList",
+                                                "metadata": {},
+                                                "items": pods,
+                                            }),
+                                        )
+                                    }
+                                }
                                 ["api", "v1", "namespaces", _, "configmaps"] => (
                                     200,
                                     serde_json::json!({
@@ -12997,13 +13033,21 @@ pub(crate) mod tests {
     /// reach — and a ConfigMap DELETE that answers 500 is counted and
     /// logged, never a failed transition: the deployment is `healthy` and
     /// the job `completed` either way, and the current generation's
-    /// ConfigMap is never touched.
+    /// ConfigMap is never touched. A ConfigMap a live workload still
+    /// references (a pod's volume, the live StatefulSet's template) is kept
+    /// (review on cap#556), and so is every candidate when the pods cannot
+    /// be listed.
     #[tokio::test]
     async fn healthy_transition_runs_the_material_sweep_and_a_failing_delete_does_not_fail_it() {
         use enclava_engine::manifest::verification_material::configmap_name;
         let pool = database_test_pool().await;
 
-        for delete_fails in [false, true] {
+        for (delete_fails, still_mounted, pods_unreadable) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
             let (app, deployment_id, _setup, _payload) = insert_job_fixture(&pool).await;
             let setup = claim_job(&pool, "setup_pending", "setting_up", Some(deployment_id))
                 .await
@@ -13052,6 +13096,7 @@ pub(crate) mod tests {
             let cluster = Arc::new(std::sync::Mutex::new(MaterialTransitionCluster {
                 statefulset_name: app.name.clone(),
                 delete_fails,
+                current_configmap: Some(configmap_name(&app.name, deployment_id)),
                 ..Default::default()
             }));
             let mut records = Vec::new();
@@ -13088,6 +13133,25 @@ pub(crate) mod tests {
             )
             .await
             .expect("record the creations");
+            if still_mounted {
+                // A pod still mounting the previous generation's ConfigMap
+                // (one stuck terminating), and a live StatefulSet template
+                // naming the failed orphan's.
+                let mut cluster = cluster.lock().unwrap();
+                cluster.pods.push(serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {"name": "stuck-0", "namespace": app.namespace},
+                    "spec": {"volumes": [{
+                        "name": "verification-material",
+                        "configMap": {"name": configmap_name(&app.name, previous)},
+                    }]},
+                }));
+                cluster.statefulset_mounts = Some(configmap_name(&app.name, failed_orphan));
+            }
+            if pods_unreadable {
+                cluster.lock().unwrap().pods_unreadable = true;
+            }
 
             let engine = material_transition_engine(cluster.clone());
             let mut state = crate::test_support::lazy_state();
@@ -13114,6 +13178,10 @@ pub(crate) mod tests {
                 "delete_fails={delete_fails}: the sweep never fails the transition"
             );
             assert_eq!(job_state, "completed", "delete_fails={delete_fails}");
+            let kept = format!(
+                "delete_fails={delete_fails} still_mounted={still_mounted} pods_unreadable={pods_unreadable}"
+            );
+            let expected_to_remain = delete_fails || still_mounted || pods_unreadable;
             {
                 let stored = cluster.lock().unwrap();
                 let present = |generation_id: &Uuid| {
@@ -13123,17 +13191,17 @@ pub(crate) mod tests {
                 };
                 assert!(
                     present(&deployment_id),
-                    "delete_fails={delete_fails}: the current generation's ConfigMap is never touched"
+                    "{kept}: the current generation's ConfigMap is never touched"
                 );
                 assert_eq!(
                     present(&previous),
-                    delete_fails,
-                    "delete_fails={delete_fails}: the previous generation's ConfigMap is removed unless the delete fails"
+                    expected_to_remain,
+                    "{kept}: the previous generation's ConfigMap is removed unless a delete fails, a live workload still mounts it or the pods cannot be listed"
                 );
                 assert_eq!(
                     present(&failed_orphan),
-                    delete_fails,
-                    "delete_fails={delete_fails}: the failed generation's orphan is removed unless the delete fails"
+                    expected_to_remain,
+                    "{kept}: the failed generation's orphan is removed unless a delete fails, a live workload still mounts it or the pods cannot be listed"
                 );
             }
 
