@@ -1,6 +1,6 @@
 
   import init, { verify_bundle_sha256 } from './pkg/enclava_verifier_wasm.js';
-  import { appraise, fetchProof, hex } from './proof.js';
+  import { appraise, fetchProof, hex, records } from './proof.js';
 
   const params = new URLSearchParams(location.search);
   const target = params.get('target');
@@ -23,21 +23,6 @@
     return new TextEncoder().encode(rejected);
   }
 
-  // CE-v1 records: u16 label length, label, u32 value length, value.
-  function* records(bytes) {
-    for (let offset = 0; offset < bytes.length;) {
-      const start = offset;
-      const labelLength = (bytes[offset] << 8) | bytes[offset + 1];
-      offset += 2;
-      const label = new TextDecoder().decode(bytes.subarray(offset, offset + labelLength));
-      offset += labelLength;
-      const valueLength = new DataView(bytes.buffer, bytes.byteOffset + offset, 4).getUint32(0);
-      offset += 4;
-      yield { label, start, value: bytes.subarray(offset, offset + valueLength) };
-      offset += valueLength;
-    }
-  }
-
   function mutateRecord(bytes, wanted) {
     const mutated = bytes.slice();
     for (const record of records(mutated)) {
@@ -52,17 +37,23 @@
   // Serves the v2 twin of a v1 bundle: the same evidence, with its static
   // material moved behind the material route. The fixture's quote binds the
   // v1 report data, so the twin verifies up to exactly that check.
-  async function twinFetch(bundle) {
+  // The digests are pinned, not computed: the verifier re-derives them, and
+  // waiting on an asynchronous digest lets headless virtual time run out.
+  function twinFetch(bundle) {
     const fields = {};
     let staticStart;
     for (const record of records(bundle)) {
       fields[record.label] = record.value;
       if (record.label === 'cc_init_data_toml') staticStart = record.start;
     }
-    const blobs = [fields.tls_leaf_der, fields.amd_endorsements, bundle.subarray(staticStart)];
-    const digests = await Promise.all(blobs.map(async blob => new Uint8Array(await crypto.subtle.digest('SHA-256', blob))));
+    const material = {
+      '6a526dd0a135e95e421da776128382ca8b4300206ad64d1be1354cdbf1464fd3': fields.tls_leaf_der,
+      'fdb789323760abb6a0ae44d3dad21821f3abbb5bb67de7113d0d28daa5834f44': fields.amd_endorsements,
+      '46b634d6b1d2bd305f0da8f28a9ce3c7813eaf511725d67da36fd4d9e612280e': bundle.subarray(staticStart)
+    };
+    const digests = Object.keys(material).map(digest => Uint8Array.from(digest.match(/../g), byte => parseInt(byte, 16)));
     const text = value => new TextEncoder().encode(value);
-    const response = [
+    const response = new Uint8Array([
       ['purpose', text('enclava-proof-bundle')], ['schema_version', text('2')],
       ['target_origin', fields.target_origin], ['challenge_nonce', fields.challenge_nonce],
       ['created_at_unix_seconds', fields.created_at_unix_seconds], ['snp_report', fields.snp_report],
@@ -74,14 +65,14 @@
       head.setUint16(0, label.length);
       new Uint8Array(head.buffer).set(text(label), 2);
       head.setUint32(2 + label.length, value.length);
-      return [head, value];
-    });
+      return [...new Uint8Array(head.buffer), ...value];
+    }));
     return async input => {
       const path = new URL(input).pathname;
       if (path === '/.well-known/confidential/proof-bundle') {
-        return new Response(new Blob(response), { headers: { 'content-type': 'application/vnd.enclava.proof-bundle.v2' } });
+        return new Response(response, { headers: { 'content-type': 'application/vnd.enclava.proof-bundle.v2' } });
       }
-      const blob = blobs[digests.findIndex(digest => path === `/.well-known/confidential/proof-material/${hex(digest)}`)];
+      const blob = material[path.replace('/.well-known/confidential/proof-material/', '')];
       return blob ? new Response(blob) : new Response(null, { status: 404 });
     };
   }
@@ -106,7 +97,7 @@
       const fixtureOrigin = 'https://prove-it-independent-dev.e72a13df.dev.enclava.work';
       return {
         proof: params.get('v2')
-          ? await fetchProof(fixtureOrigin, new Uint8Array(32).fill(1), await twinFetch(bundle))
+          ? await fetchProof(fixtureOrigin, new Uint8Array(32).fill(1), twinFetch(bundle))
           : { mediaType: 'application/vnd.enclava.proof-bundle.v1', bundle, material: [] },
         policy: new Uint8Array(await (await trackedFetch('../../crates/enclava-verifier/tests/fixtures/prove-it-live.policy.json')).arrayBuffer()),
         context: {
@@ -146,7 +137,7 @@
     if (params.get('reject') === 'measurement') testCase.policy = rejectMeasurement(testCase.policy);
     if (params.get('mutate')) testCase.proof.bundle = mutateRecord(testCase.proof.bundle, params.get('mutate'));
     const result = appraise(testCase.proof, testCase.policy, testCase.context);
-    // The canonical result hash is pinned for v1; a v2 result is named by its response bytes.
+    // A v1 result is named by its canonical result hash, a v2 result by its response bytes.
     const v2 = testCase.proof.material.length > 0;
     const hash = v2 ? result.bundle_sha256
       : verify_bundle_sha256(testCase.proof.bundle, testCase.policy, JSON.stringify(testCase.context));
@@ -165,10 +156,11 @@
       measurement: '237db3c80fba0247300bd3f1c7a0c8dcb5eab466abed7f4ef77ac3d800a57171',
       snp_report: '126aebf601addab6ba59042e0af6876d620a8fe45712409cbea4a8c5c719aec2',
       sigstore_material: 'acd3c866d7a105219321e411c4659fed864489591f14e990c5b2e325995de019',
-      provenance_oci_material: 'c274cb36a5a1a500e4663379e4f3c582afd48a0db42bac0486b66fb61af17a2a'
-    })[params.get('mutate') || params.get('reject')] ||
+      provenance_oci_material: 'c274cb36a5a1a500e4663379e4f3c582afd48a0db42bac0486b66fb61af17a2a',
+      v2: 'a339340010db25b313e1106d175538136fce8a68717607bfcd57e205f6e12526'
+    })[params.get('mutate') || params.get('reject') || (params.get('v2') && 'v2')] ||
       'fe3c90979a1997c7488fb4276f1c86d6840060683e3fb3cec436cb79dbec44dc';
-    const fixtureHashMatches = target || v2 || hash === fixtureHash;
+    const fixtureHashMatches = target || hash === fixtureHash;
     document.querySelector('#result').textContent =
       expectedResult && fixtureHashMatches
         ? `PASS ${hash}` : `FAIL ${result.verdict} ${hash}`;

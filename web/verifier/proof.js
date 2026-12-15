@@ -40,7 +40,8 @@ async function body(response) {
   if (!response.body) return new Uint8Array();
   const reader = response.body.getReader();
   const chunks = [];
-  for (let size = 0; ;) {
+  let size = 0;
+  for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
     size += value.byteLength;
@@ -50,19 +51,26 @@ async function body(response) {
     }
     chunks.push(value);
   }
-  return new Uint8Array(await new Blob(chunks).arrayBuffer());
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return bytes;
 }
 
-// CE-v1 record: u16 label length, label, u32 value length, value.
-function field(bytes, wanted) {
+// CE-v1 records: u16 label length, label, u32 value length, value.
+export function* records(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   for (let offset = 0; offset < bytes.length;) {
+    const start = offset;
     const labelEnd = offset + 2 + view.getUint16(offset);
     const valueStart = labelEnd + 4;
-    const valueEnd = valueStart + view.getUint32(labelEnd);
-    if (new TextDecoder().decode(bytes.subarray(offset + 2, labelEnd)) === wanted) return bytes.subarray(valueStart, valueEnd);
-    offset = valueEnd;
+    offset = valueStart + view.getUint32(labelEnd);
+    yield { label: new TextDecoder().decode(bytes.subarray(start + 2, labelEnd)), start, value: bytes.subarray(valueStart, offset) };
   }
+}
+
+function field(bytes, wanted) {
+  for (const record of records(bytes)) if (record.label === wanted) return record.value;
   throw new Error(`Proof bundle has no ${wanted} field.`);
 }
 
