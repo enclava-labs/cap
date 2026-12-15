@@ -1546,6 +1546,7 @@ dependencies = [
  "httpdate",
  "instant-acme",
  "jiff",
+ "json-patch",
  "jsonwebtoken",
  "k8s-openapi",
  "kube",

@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 
+use json_patch::{AddOperation, PatchOperation, TestOperation, jsonptr::PointerBuf};
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{ConfigMap, Pod};
-use kube::api::{Api, ListParams, PostParams};
+use kube::api::{Api, ListParams, Patch, PatchParams, PostParams};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,6 +21,14 @@ const SIGNED_POLICY_SET_SCHEMA_VERSION: &str = "enclava-signed-policy-set-v2";
 const POLICY_GENERATION_ANNOTATION: &str = "enclava.dev/cap-policy-generation";
 const POLICY_SHA256_ANNOTATION: &str = "enclava.dev/cap-policy-sha256";
 const POLICY_PUBLICATION_TOKEN_ANNOTATION: &str = "enclava.dev/cap-policy-publication-token";
+/// The policy body the live-reload fence PROVED, as the policy ConfigMap
+/// remembers it: the sha256 of those bytes and the generation that proved
+/// them (cap#439 route O2, enclava-ops-manifests#509). Never the publication
+/// token — the token names the write, and the same body can be republished
+/// under a new one. Written only by the fence's Proven arm, and removed by
+/// every ConfigMap write that mints a new publication token.
+const POLICY_PROVEN_SHA256_ANNOTATION: &str = "enclava.dev/cap-policy-proven-sha256";
+const POLICY_PROVEN_GENERATION_ANNOTATION: &str = "enclava.dev/cap-policy-proven-generation";
 const KUBERNETES_CAS_ATTEMPTS: usize = 8;
 
 #[derive(Debug, Clone)]
@@ -2946,17 +2955,42 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
             )
             .await?
         };
-        let (configmap_replaced, resource_version, publication_token) = match cm_result {
+        let (
+            configmap_replaced,
+            resource_version,
+            publication_token,
+            proven_sha256,
+            proven_generation,
+        ) = match cm_result {
             ConfigMapConvergence::Current {
                 resource_version,
                 publication_token,
-            } => (false, resource_version, publication_token),
+                proven_sha256,
+                proven_generation,
+            } => (
+                false,
+                resource_version,
+                publication_token,
+                proven_sha256,
+                proven_generation,
+            ),
             ConfigMapConvergence::Replaced {
                 resource_version,
                 publication_token,
-            } => (true, resource_version, publication_token),
+                proven_sha256,
+                proven_generation,
+            } => (
+                true,
+                resource_version,
+                publication_token,
+                proven_sha256,
+                proven_generation,
+            ),
             ConfigMapConvergence::Superseded => continue,
         };
+        // The remembered proof vouches for THIS publication only when the
+        // body it proved is byte-identical to the one being published.
+        let served_body_proof = proven_sha256.as_deref() == Some(policy_sha256_hex.as_str());
         // Commit both debts after publication. A concurrent revocation changes
         // the observed triple, so retry with fresh candidates instead of sealing
         // a stale policy generation.
@@ -3008,6 +3042,12 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
             &publication_token,
             reset_bootstrap,
             policy_reload_baseline,
+            served_body_proof,
+            if served_body_proof {
+                proven_generation
+            } else {
+                None
+            },
         ))
         .await?
         {
@@ -3070,10 +3110,14 @@ enum ConfigMapConvergence {
     Current {
         resource_version: String,
         publication_token: String,
+        proven_sha256: Option<String>,
+        proven_generation: Option<i64>,
     },
     Replaced {
         resource_version: String,
         publication_token: String,
+        proven_sha256: Option<String>,
+        proven_generation: Option<i64>,
     },
     Superseded,
 }
@@ -3098,6 +3142,26 @@ fn annotated_policy_generation(
         }
         _ => Err(KbsPolicyError::InvalidPolicyGeneration),
     }
+}
+
+/// The reload-fence proof a policy ConfigMap remembers (D1, D2): the sha256
+/// of the body whose live reload the fence proved, and the generation that
+/// proved it. Only a well-formed pair is a proof; anything else reads as
+/// none, which is today's behaviour for the next same-body generation.
+fn annotated_proven_policy_reload(
+    annotations: Option<&BTreeMap<String, String>>,
+) -> Option<(String, i64)> {
+    let annotations = annotations?;
+    let sha256 = annotations.get(POLICY_PROVEN_SHA256_ANNOTATION)?;
+    if sha256.len() != 64 || hex::decode(sha256).is_err() {
+        return None;
+    }
+    let generation = annotations
+        .get(POLICY_PROVEN_GENERATION_ANNOTATION)?
+        .parse::<i64>()
+        .ok()
+        .filter(|generation| *generation >= 0)?;
+    Some((sha256.clone(), generation))
 }
 
 fn generation_decision(
@@ -3140,6 +3204,25 @@ fn generation_decision(
     Ok(GenerationDecision::Current)
 }
 
+/// True for the one decision the remembered proof short-circuits (D4): the
+/// ConfigMap remembers a fence-proved body equal to the one being published,
+/// and this publication is exactly the kind that would arm the fence — a
+/// steady-state generation whose reload baseline was readable. Where the
+/// fence is not armed today (a bootstrap reset, a selector or withdrawal
+/// bump, a probe that could not be read) the deterministic roll stays, as
+/// does the second CAS iteration after the fence (#536's `continue`).
+fn served_body_short_circuit_applies(
+    decision: GenerationDecision,
+    served_body_proof: bool,
+    allow_generation_reset: bool,
+    policy_reload_baseline: PolicyReloadBaseline,
+) -> bool {
+    decision == GenerationDecision::Replace
+        && served_body_proof
+        && !allow_generation_reset
+        && matches!(policy_reload_baseline, PolicyReloadBaseline::Counts(_))
+}
+
 fn is_kubernetes_conflict(error: &kube::Error) -> bool {
     matches!(error, kube::Error::Api(status) if status.code == 409)
 }
@@ -3154,6 +3237,10 @@ async fn converge_signed_policy_configmap(
 ) -> Result<ConfigMapConvergence, KbsPolicyError> {
     for _ in 0..KUBERNETES_CAS_ATTEMPTS {
         let mut configmap = cm_api.get(&config.configmap_name).await?;
+        // Read the remembered proof off the object as fetched, before this
+        // iteration mutates anything (D4): a same-body newer generation is a
+        // Replace, so the proof must travel on that variant too.
+        let proven_reload = annotated_proven_policy_reload(configmap.metadata.annotations.as_ref());
         let prior_resource_version = configmap
             .metadata
             .resource_version
@@ -3200,9 +3287,14 @@ async fn converge_signed_policy_configmap(
         )? {
             GenerationDecision::Current => {
                 if let Some(publication_token) = existing_publication_token {
+                    let proven_sha256 = proven_reload.as_ref().map(|(sha256, _)| sha256.clone());
+                    let proven_generation =
+                        proven_reload.map(|(_, proven_generation)| proven_generation);
                     return Ok(ConfigMapConvergence::Current {
                         resource_version: prior_resource_version,
                         publication_token,
+                        proven_sha256,
+                        proven_generation,
                     });
                 }
             }
@@ -3218,6 +3310,19 @@ async fn converge_signed_policy_configmap(
             .metadata
             .annotations
             .get_or_insert_with(BTreeMap::new);
+        // A write that mints a new publication token changed the body, rewrote
+        // it at the same generation, or reset the lineage: the remembered proof
+        // then describes bytes this object no longer vouches for. Remove the
+        // pair explicitly — the replace below writes this fetched map back, so
+        // leaving the keys out would drop nothing. A token-retained write
+        // leaves the bytes identical and keeps the pair (D3b).
+        let proven_reload = if retained_publication_token.is_none() {
+            annotations.remove(POLICY_PROVEN_SHA256_ANNOTATION);
+            annotations.remove(POLICY_PROVEN_GENERATION_ANNOTATION);
+            None
+        } else {
+            proven_reload
+        };
         annotations.insert(
             POLICY_GENERATION_ANNOTATION.to_string(),
             generation.to_string(),
@@ -3249,9 +3354,14 @@ async fn converge_signed_policy_configmap(
                     .metadata
                     .resource_version
                     .ok_or(KbsPolicyError::InvalidPolicyGeneration)?;
+                let proven_sha256 = proven_reload.as_ref().map(|(sha256, _)| sha256.clone());
+                let proven_generation =
+                    proven_reload.map(|(_, proven_generation)| proven_generation);
                 return Ok(ConfigMapConvergence::Replaced {
                     resource_version,
                     publication_token,
+                    proven_sha256,
+                    proven_generation,
                 });
             }
             Err(KbsPolicyError::ProviderWriteFailed(error)) if is_kubernetes_conflict(&error) => {
@@ -3312,6 +3422,12 @@ async fn record_applied_generation(
     Ok(result.rows_affected() == 1)
 }
 
+/// Converge the Trustee deployment onto one published policy generation.
+///
+/// `served_body_proof` says the policy ConfigMap remembers a reload-fence
+/// proof of exactly this body (D4); `proven_generation` is the generation
+/// that proved it, logged when that proof short-circuits the roll.
+#[allow(clippy::too_many_arguments)]
 async fn converge_trustee_policy_generation(
     client: kube::Client,
     config: &KbsPolicyConfig,
@@ -3320,7 +3436,10 @@ async fn converge_trustee_policy_generation(
     publication_token: &str,
     allow_generation_reset: bool,
     policy_reload_baseline: PolicyReloadBaseline,
+    served_body_proof: bool,
+    proven_generation: Option<i64>,
 ) -> Result<GenerationDecision, KbsPolicyError> {
+    let cm_api: Api<ConfigMap> = Api::namespaced(client.clone(), &config.namespace);
     let deploy_api: Api<Deployment> = Api::namespaced(client, &config.namespace);
     // One fence attempt per converge call: an internal CAS retry after a
     // conflicting Deployment write must not re-arm the bounded reload wait
@@ -3393,6 +3512,28 @@ async fn converge_trustee_policy_generation(
                 )
                 .await;
             }
+            // The pods were never rolled onto this body — the template still
+            // names the previous one — but a previous publication's fence
+            // proved these very bytes in place, and nothing wrote a different
+            // body since (every body-changing write resets the proof). The
+            // fence could only wait out its window for a reload that will not
+            // come; answer directly, never through the rollout-readiness wait,
+            // which would read the unstamped template as a conflict.
+            GenerationDecision::Replace
+                if served_body_short_circuit_applies(
+                    decision,
+                    served_body_proof,
+                    allow_generation_reset,
+                    policy_reload_baseline,
+                ) =>
+            {
+                tracing::info!(
+                    policy_generation = generation,
+                    proven_generation,
+                    "signed KBS policy body is already served: a previous publication's reload fence proved these bytes; no fence, no roll"
+                );
+                return Ok(GenerationDecision::Current);
+            }
             GenerationDecision::Replace => {}
         }
 
@@ -3431,6 +3572,17 @@ async fn converge_trustee_policy_generation(
                 None
             };
             if matches!(fence_outcome, Some(PolicyReloadFenceOutcome::Proven)) {
+                // Remember the proved body before this publication returns,
+                // so the next same-body generation needs neither fence nor
+                // roll (D3a).
+                record_proven_policy_reload(
+                    &cm_api,
+                    config,
+                    generation,
+                    policy_sha256_hex,
+                    publication_token,
+                )
+                .await;
                 return Ok(GenerationDecision::Current);
             }
             match policy_reload_baseline {
@@ -3507,6 +3659,69 @@ async fn converge_trustee_policy_generation(
         }
     }
     Err(KbsPolicyError::PolicyCasExhausted)
+}
+
+/// Remember on the policy ConfigMap the body the live-reload fence has just
+/// proved (D1-D3a): ONE JSON patch whose two `test` operations — the object
+/// still carries this publication's token and body sha — gate its two `add`
+/// operations. A publication superseded while its fence ran fails its test
+/// and records nothing. The record never fails the publication: a failed
+/// test is expected bookkeeping, any other patch error is a warning, and
+/// both leave today's behaviour for the next same-body generation (the
+/// fence, then its fallback roll).
+async fn record_proven_policy_reload(
+    cm_api: &Api<ConfigMap>,
+    config: &KbsPolicyConfig,
+    generation: i64,
+    policy_sha256_hex: &str,
+    publication_token: &str,
+) {
+    // JSON Pointer to one annotation; the builder encodes each token.
+    let annotation = |key: &str| PointerBuf::from_tokens(["metadata", "annotations", key]);
+    let patch = json_patch::Patch(vec![
+        PatchOperation::Test(TestOperation {
+            path: annotation(POLICY_PUBLICATION_TOKEN_ANNOTATION),
+            value: publication_token.into(),
+        }),
+        PatchOperation::Test(TestOperation {
+            path: annotation(POLICY_SHA256_ANNOTATION),
+            value: policy_sha256_hex.into(),
+        }),
+        PatchOperation::Add(AddOperation {
+            path: annotation(POLICY_PROVEN_SHA256_ANNOTATION),
+            value: policy_sha256_hex.into(),
+        }),
+        PatchOperation::Add(AddOperation {
+            path: annotation(POLICY_PROVEN_GENERATION_ANNOTATION),
+            // Annotations are strings.
+            value: generation.to_string().into(),
+        }),
+    ]);
+    match bounded_kube_write(cm_api.patch(
+        &config.configmap_name,
+        &PatchParams::default(),
+        &Patch::<()>::Json(patch),
+    ))
+    .await
+    {
+        Ok(_) => {}
+        // The API server answers a JSON patch whose `test` fails with 422.
+        Err(KbsPolicyError::ProviderWriteFailed(kube::Error::Api(status)))
+            if status.code == 422 =>
+        {
+            tracing::info!(
+                policy_generation = generation,
+                "proven publication was superseded before its record; nothing recorded"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                policy_generation = generation,
+                "recording the proven KBS policy reload on the policy ConfigMap failed; the next same-body generation takes the reload fence again"
+            );
+        }
+    }
 }
 
 /// True when the Trustee pod template was rolled for exactly the publication
@@ -5669,6 +5884,10 @@ resource_bindings := {
         fail_deployment_writes: bool,
         /// Deployment PUTs rejected by `fail_deployment_writes`.
         deployment_write_failures: usize,
+        /// JSON patches sent to the ConfigMap — the Proven arm's record —
+        /// whether the fake applied or refused them. Kept apart from
+        /// `configmap_writes`, which counts PUTs only.
+        configmap_proven_patches: usize,
     }
 
     #[derive(Clone)]
@@ -5770,6 +5989,43 @@ resource_bindings := {
                             } else {
                                 unreachable!("unexpected GET {path}")
                             }
+                        } else if method == axum::http::Method::PATCH {
+                            // A JSON patch, as the API server applies it: either
+                            // the whole patch lands on a copy of the live object
+                            // or none of it does — a failed `test` answers 422
+                            // and leaves the stored object untouched.
+                            assert!(is_configmap, "unexpected PATCH {path}");
+                            let patch: json_patch::Patch =
+                                serde_json::from_slice(&body).map_err(std::io::Error::other)?;
+                            state.configmap_proven_patches += 1;
+                            let mut document =
+                                serde_json::to_value(state.configmap.clone().unwrap_or_default())
+                                    .map_err(std::io::Error::other)?;
+                            if let Err(error) = json_patch::patch(&mut document, &patch) {
+                                return Ok::<_, std::io::Error>(
+                                    axum::http::Response::builder()
+                                        .status(422)
+                                        .body(kube::client::Body::from(
+                                            serde_json::to_vec(&serde_json::json!({
+                                                "kind": "Status",
+                                                "apiVersion": "v1",
+                                                "status": "Failure",
+                                                "message": error.to_string(),
+                                                "reason": "Invalid",
+                                                "code": 422,
+                                            }))
+                                            .unwrap(),
+                                        ))
+                                        .unwrap(),
+                                );
+                            }
+                            document["metadata"]["resourceVersion"] =
+                                serde_json::json!(resource_version);
+                            state.next_resource_version += 1;
+                            let updated: ConfigMap = serde_json::from_value(document.clone())
+                                .map_err(std::io::Error::other)?;
+                            state.configmap = Some(updated);
+                            document
                         } else if method == axum::http::Method::PUT {
                             let mut value: serde_json::Value =
                                 serde_json::from_slice(&body).map_err(std::io::Error::other)?;
@@ -5899,6 +6155,81 @@ resource_bindings := {
             self.0.lock().await.configmap_writes
         }
 
+        /// JSON patches the reconciler sent to the ConfigMap.
+        async fn configmap_proven_patches(&self) -> usize {
+            self.0.lock().await.configmap_proven_patches
+        }
+
+        /// The remembered proof on the ConfigMap, as annotated:
+        /// (proven sha256, proven generation).
+        async fn configmap_proven_reload(&self) -> Option<(String, String)> {
+            let state = self.0.lock().await;
+            let annotations = state
+                .configmap
+                .as_ref()
+                .and_then(|configmap| configmap.metadata.annotations.as_ref())?;
+            Some((
+                annotations.get(POLICY_PROVEN_SHA256_ANNOTATION)?.clone(),
+                annotations
+                    .get(POLICY_PROVEN_GENERATION_ANNOTATION)?
+                    .clone(),
+            ))
+        }
+
+        /// Leave the remembered proof by hand, as a previous publication's
+        /// Proven arm would have.
+        async fn annotate_proven_reload(&self, sha256: &str, generation: i64) {
+            let mut state = self.0.lock().await;
+            let annotations = state
+                .configmap
+                .as_mut()
+                .expect("a stored ConfigMap")
+                .metadata
+                .annotations
+                .get_or_insert_with(BTreeMap::new);
+            annotations.insert(
+                POLICY_PROVEN_SHA256_ANNOTATION.to_string(),
+                sha256.to_string(),
+            );
+            annotations.insert(
+                POLICY_PROVEN_GENERATION_ANNOTATION.to_string(),
+                generation.to_string(),
+            );
+        }
+
+        /// A superseding writer rewrites the ConfigMap's publication token —
+        /// and, like the API server, its resourceVersion — while a fence
+        /// waits.
+        async fn rewrite_configmap_publication_token(&self, token: &str) {
+            let mut state = self.0.lock().await;
+            let resource_version = state.next_resource_version.to_string();
+            state.next_resource_version += 1;
+            let configmap = state.configmap.as_mut().expect("a stored ConfigMap");
+            configmap
+                .metadata
+                .annotations
+                .get_or_insert_with(BTreeMap::new)
+                .insert(
+                    POLICY_PUBLICATION_TOKEN_ANNOTATION.to_string(),
+                    token.to_string(),
+                );
+            configmap.metadata.resource_version = Some(resource_version);
+        }
+
+        /// A stale legacy writer changes only the policy data and leaves
+        /// every annotation as it was.
+        async fn overwrite_configmap_policy_body(&self, policy: &str) {
+            let mut state = self.0.lock().await;
+            let resource_version = state.next_resource_version.to_string();
+            state.next_resource_version += 1;
+            let configmap = state.configmap.as_mut().expect("a stored ConfigMap");
+            configmap
+                .data
+                .get_or_insert_with(BTreeMap::new)
+                .insert("resource-policy".to_string(), policy.to_string());
+            configmap.metadata.resource_version = Some(resource_version);
+        }
+
         async fn configmap_policy(&self) -> Option<String> {
             self.0
                 .lock()
@@ -5984,6 +6315,8 @@ resource_bindings := {
             &token,
             false,
             PolicyReloadBaseline::NotProbing,
+            false,
+            None,
         )
         .await
         .expect("converge Trustee")
@@ -6105,6 +6438,8 @@ resource_bindings := {
             "forged-token",
             false,
             PolicyReloadBaseline::NotProbing,
+            false,
+            None,
         )
         .await
         .expect("stale Trustee convergence");
@@ -6517,6 +6852,101 @@ resource_bindings := {
             hashes,
             vec![stored.metadata.descriptor_core_hash.as_str()],
             "the final body must carry the eligible artifact: {hashes:?}"
+        );
+    }
+
+    #[test]
+    fn served_body_short_circuit_applies_only_where_the_fence_would_arm() {
+        use PolicyReloadBaseline::{Counts, NotProbing, Unreadable};
+        let applies = |decision, served_body_proof, allow_generation_reset, baseline| {
+            served_body_short_circuit_applies(
+                decision,
+                served_body_proof,
+                allow_generation_reset,
+                baseline,
+            )
+        };
+
+        // The one case the remembered proof exists for.
+        assert!(applies(GenerationDecision::Replace, true, false, Counts(5)));
+        // Nothing left to short-circuit: #533's template rule or a superseded
+        // writer already decided.
+        assert!(!applies(
+            GenerationDecision::Current,
+            true,
+            false,
+            Counts(5)
+        ));
+        assert!(!applies(
+            GenerationDecision::Superseded,
+            true,
+            false,
+            Counts(5)
+        ));
+        // No proof of THIS body.
+        assert!(!applies(
+            GenerationDecision::Replace,
+            false,
+            false,
+            Counts(5)
+        ));
+        // Where the fence is not armed today, the deterministic roll stays.
+        assert!(!applies(GenerationDecision::Replace, true, true, Counts(5)));
+        assert!(!applies(
+            GenerationDecision::Replace,
+            true,
+            false,
+            NotProbing
+        ));
+        assert!(!applies(
+            GenerationDecision::Replace,
+            true,
+            false,
+            Unreadable("reload probe endpoint unreachable")
+        ));
+    }
+
+    #[test]
+    fn annotated_proven_policy_reload_reads_only_a_well_formed_pair() {
+        let sha256 = "ab".repeat(32);
+        let pair = |sha256: &str, generation: &str| {
+            BTreeMap::from([
+                (
+                    POLICY_PROVEN_SHA256_ANNOTATION.to_string(),
+                    sha256.to_string(),
+                ),
+                (
+                    POLICY_PROVEN_GENERATION_ANNOTATION.to_string(),
+                    generation.to_string(),
+                ),
+            ])
+        };
+        assert_eq!(
+            annotated_proven_policy_reload(Some(&pair(&sha256, "13967"))),
+            Some((sha256.clone(), 13967))
+        );
+        assert_eq!(annotated_proven_policy_reload(None), None);
+        let only_sha256 =
+            BTreeMap::from([(POLICY_PROVEN_SHA256_ANNOTATION.to_string(), sha256.clone())]);
+        assert_eq!(
+            annotated_proven_policy_reload(Some(&only_sha256)),
+            None,
+            "a sha256 without its generation is no proof"
+        );
+        assert_eq!(
+            annotated_proven_policy_reload(Some(&pair(&"zz".repeat(32), "13967"))),
+            None,
+            "a non-hex sha256 is no proof"
+        );
+        assert_eq!(
+            annotated_proven_policy_reload(Some(&pair(&sha256, "soon"))),
+            None,
+            "a non-numeric generation is no proof"
+        );
+        assert_eq!(
+            annotated_proven_policy_reload(Some(&pair(&sha256, "-1"))),
+            None,
+            "a negative generation is no proof"
         );
     }
 
@@ -6984,6 +7414,543 @@ resource_bindings := {
         .fetch_one(pool)
         .await
         .expect("load reconciliation state")
+    }
+
+    /// A fresh enqueue: the next generation over an unchanged candidate set,
+    /// so the published body stays byte-identical.
+    async fn enqueue_next_signed_policy_generation(pool: &sqlx::PgPool) -> i64 {
+        let mut tx = pool.begin().await.expect("begin enqueue transaction");
+        let generation = enqueue_signed_policy_reconciliation(&mut tx)
+            .await
+            .expect("enqueue signed-policy reconciliation");
+        tx.commit().await.expect("commit enqueue");
+        generation
+    }
+
+    /// One more artifact under one more deployment, then a fresh enqueue: the
+    /// published body changes.
+    async fn publish_one_more_artifact(pool: &sqlx::PgPool, glyph: &str) -> i64 {
+        let (org_id, app_id): (Uuid, Uuid) =
+            sqlx::query_as("SELECT org_id, app_id FROM deployments LIMIT 1")
+                .fetch_one(pool)
+                .await
+                .expect("the fixture's app");
+        let deployment_id = Uuid::new_v4();
+        insert_test_deployment(pool, org_id, app_id, deployment_id, "healthy", Utc::now()).await;
+        set_test_setup_state(pool, deployment_id, "accepted").await;
+        let stored = insert_test_artifact(pool, app_id, deployment_id, glyph).await;
+        insert_test_job(
+            pool,
+            org_id,
+            app_id,
+            deployment_id,
+            deployment_id,
+            Some((deployment_id, &stored)),
+        )
+        .await;
+        enqueue_next_signed_policy_generation(pool).await
+    }
+
+    /// Drive the pending generation through the production entry point and
+    /// assert it was already served: one ConfigMap write, the pre-write
+    /// baseline capture and nothing else from the probe, no roll, the pair
+    /// untouched, the generation recorded as applied.
+    async fn assert_same_body_generation_is_already_served(
+        metrics: &ReloadMetricsServer,
+        fake: &FakeKubeState,
+        config: &KbsPolicyConfig,
+        pool: &sqlx::PgPool,
+        proven: &(String, String),
+        rolls_before: usize,
+        generation: i64,
+    ) {
+        assert_eq!(
+            enqueue_next_signed_policy_generation(pool).await,
+            generation
+        );
+        let requests_before = metrics.requests();
+        let writes_before = fake.configmap_writes().await;
+        reconcile_pending_signed_policy_artifacts_with_client(pool, config, None, fake.client())
+            .await
+            .expect("the same body is already served");
+
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before,
+            "generation {generation}: no roll"
+        );
+        assert_eq!(
+            fake.configmap_writes().await,
+            writes_before + 1,
+            "generation {generation}: the generation annotation still advances"
+        );
+        assert_eq!(
+            metrics.requests(),
+            requests_before + 1,
+            "generation {generation}: only the pre-write baseline capture consults the probe; the fence itself is never polled"
+        );
+        assert_eq!(
+            fake.configmap_publication().await.0,
+            generation.to_string(),
+            "generation {generation}: published"
+        );
+        assert_eq!(
+            fake.configmap_proven_reload().await.as_ref(),
+            Some(proven),
+            "generation {generation}: the pair still present afterwards"
+        );
+        assert_eq!(
+            reconciliation_state(pool).await,
+            (generation, generation),
+            "generation {generation}: recorded as applied"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_body_generation_after_a_proven_reload_is_current_without_arming_the_fence() {
+        // Index 0 is publication A's baseline, index 1 its proof.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_proven_same_body", metrics.probe_config()).await;
+
+        // Publication A proves in place and is remembered.
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("publication A proves through the live-reload fence");
+        let proven = fake
+            .configmap_proven_reload()
+            .await
+            .expect("the fake's ConfigMap carries the proven pair");
+        let (_, published_sha256, _) = fake.configmap_publication().await;
+        assert_eq!(proven.0, published_sha256, "it names the proved body");
+        assert_eq!(proven.1, "2", "and the generation that proved it");
+        assert_eq!(fake.configmap_proven_patches().await, 1);
+        let rolls_after_proof = fake.trustee_rolls().await;
+
+        // The same body at generation 3: a fresh enqueue, no new artifact.
+        assert_same_body_generation_is_already_served(
+            &metrics,
+            &fake,
+            &config,
+            &pool,
+            &proven,
+            rolls_after_proof,
+            3,
+        )
+        .await;
+        assert_eq!(
+            fake.configmap_proven_patches().await,
+            1,
+            "nothing new was proved, so nothing new was recorded"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_body_generations_stay_current_until_the_body_changes() {
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_proven_same_body_streak", metrics.probe_config())
+                .await;
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("publication A proves through the live-reload fence");
+        let proven = fake
+            .configmap_proven_reload()
+            .await
+            .expect("the fake's ConfigMap carries the proven pair");
+        let rolls_after_proof = fake.trustee_rolls().await;
+
+        // Generation 3, then generation 4: each token-retained write keeps the
+        // pair. This is the test that fails if the reset rule of D3(b) were
+        // "absent after every write": generation 4 would then arm the fence
+        // for a body the KBS already serves, wait out its window and roll.
+        for generation in [3, 4] {
+            assert_same_body_generation_is_already_served(
+                &metrics,
+                &fake,
+                &config,
+                &pool,
+                &proven,
+                rolls_after_proof,
+                generation,
+            )
+            .await;
+        }
+        assert_eq!(fake.configmap_proven_patches().await, 1);
+    }
+
+    #[tokio::test]
+    async fn changed_body_after_a_proven_reload_still_fences_and_proves() {
+        // Request index 0 is publication A's baseline and index 1 its proof;
+        // the same-body generations 3 and 4 each capture one baseline (indices
+        // 2 and 3); body B's baseline is index 4, its fence polls from index 5
+        // on, and the counter advances on the fourth poll.
+        let mut counts = vec![6; 9];
+        counts[0] = 5;
+        counts[8] = 7;
+        let metrics = ReloadMetricsServer::spawn(counts).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_proven_changed_body", metrics.probe_config())
+                .await;
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("publication A proves through the live-reload fence");
+        let proven = fake
+            .configmap_proven_reload()
+            .await
+            .expect("the fake's ConfigMap carries the proven pair");
+        let rolls_after_proof = fake.trustee_rolls().await;
+        for generation in [3, 4] {
+            assert_same_body_generation_is_already_served(
+                &metrics,
+                &fake,
+                &config,
+                &pool,
+                &proven,
+                rolls_after_proof,
+                generation,
+            )
+            .await;
+        }
+
+        // Body B, under generation 5.
+        assert_eq!(publish_one_more_artifact(&pool, "9e").await, 5);
+        let requests_before = metrics.requests();
+        let writes_before = fake.configmap_writes().await;
+        let patches_before = fake.configmap_proven_patches().await;
+        let reconcile = reconcile_pending_signed_policy_artifacts_with_client(
+            &pool,
+            &config,
+            None,
+            fake.client(),
+        );
+        let after_the_write = async {
+            while fake.configmap_writes().await == writes_before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                fake.configmap_proven_reload().await,
+                None,
+                "both proven keys are absent on the ConfigMap right after the body-changing write, before the fence answers"
+            );
+        };
+        let (result, ()) = tokio::join!(reconcile, after_the_write);
+        result.expect("body B proves through the fence");
+
+        assert_eq!(fake.configmap_writes().await, writes_before + 1);
+        assert!(
+            metrics.requests() >= requests_before + 5,
+            "the fence polled for the new body"
+        );
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_after_proof,
+            "proved in place: no roll"
+        );
+        assert_eq!(
+            fake.configmap_proven_patches().await,
+            patches_before + 1,
+            "recorded once for body B"
+        );
+        let proven_b = fake
+            .configmap_proven_reload()
+            .await
+            .expect("body B's proof is recorded");
+        let (_, published_sha256, _) = fake.configmap_publication().await;
+        assert_eq!(proven_b.0, published_sha256, "proven-sha256 = sha(B)");
+        assert_eq!(proven_b.1, "5", "proven-generation = that generation");
+        assert_ne!(proven_b, proven);
+        assert_eq!(reconciliation_state(&pool).await, (5, 5));
+    }
+
+    #[tokio::test]
+    async fn stale_proven_pair_does_not_short_circuit_a_different_body() {
+        // Index 0 is publication A's baseline and index 1 its proof; from
+        // index 2 on the counter never advances again.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_proven_stale_pair", metrics.probe_config()).await;
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("publication A proves through the live-reload fence");
+        assert!(
+            fake.configmap_proven_reload().await.is_some(),
+            "the ConfigMap carries proven-sha256 = sha(A)"
+        );
+        let rolls_before = fake.trustee_rolls().await;
+        let fallbacks_before =
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed);
+
+        // Body B while the pair still names body A: the production caller
+        // compares the remembered sha with the body it is publishing, finds
+        // them different, and the fence is armed exactly as before.
+        publish_one_more_artifact(&pool, "9e").await;
+        let requests_before = metrics.requests();
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("the fallback roll converges body B");
+
+        assert!(
+            metrics.requests() >= requests_before + 2,
+            "the fence was requested"
+        );
+        assert_eq!(
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed),
+            fallbacks_before + 1,
+            "the fallback is recorded"
+        );
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before + 1,
+            "exactly one roll"
+        );
+        assert_eq!(
+            fake.configmap_proven_reload().await,
+            None,
+            "no proof is recorded for a body the fence did not prove"
+        );
+        assert_eq!(reconciliation_state(&pool).await, (3, 3));
+    }
+
+    #[tokio::test]
+    async fn proven_record_is_refused_for_a_superseded_publication() {
+        // Index 0 is the baseline; the counter stays put for the next four
+        // polls and advances on the fifth, which leaves the test time to
+        // rewrite the publication token while the fence waits.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 5, 5, 5, 5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_proven_superseded", metrics.probe_config()).await;
+        // As in the unproven-body test, the fallback roll cannot land: what is
+        // observed is which path the reconciler took.
+        fake.0.lock().await.fail_deployment_writes = true;
+
+        let reconcile = reconcile_pending_signed_policy_artifacts_with_client(
+            &pool,
+            &config,
+            None,
+            fake.client(),
+        );
+        let supersede = async {
+            while metrics.requests() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            fake.rewrite_configmap_publication_token("superseding-writer")
+                .await;
+        };
+        let (result, ()) = tokio::join!(reconcile, supersede);
+        assert!(
+            result.is_err(),
+            "the fallback roll fails, as for an unproven body"
+        );
+
+        assert_eq!(
+            fake.configmap_proven_patches().await,
+            1,
+            "the Proven arm attempted its record exactly once"
+        );
+        assert_eq!(
+            fake.configmap_proven_reload().await,
+            None,
+            "the patch's test refused it: no proven key afterwards"
+        );
+        assert_eq!(
+            fake.0.lock().await.deployment_write_failures,
+            1,
+            "the publication went on to today's fallback roll exactly once: the refused record did not fail it"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (2, 1),
+            "applied stays unrecorded, as for an unproven body"
+        );
+    }
+
+    #[tokio::test]
+    async fn bump_and_reset_generations_ignore_the_proven_record() {
+        // The post-proof shape: the ConfigMap carries generation 2 of a body
+        // the pods were never rolled onto (the template still serves
+        // generation 1), and it remembers a proof of that body.
+        let staged = || async {
+            let fake = FakeKubeState::new();
+            publish(&fake, 1, "policy-a").await;
+            publish_configmap(&fake, 2, "policy-b").await;
+            fake.annotate_proven_reload(&policy_sha("policy-b"), 2)
+                .await;
+            let token = fake.configmap_publication().await.2;
+            (fake, token)
+        };
+        let sha256 = policy_sha("policy-b");
+
+        // A bump generation: no readable baseline, so today's immediate roll.
+        let (fake, token) = staged().await;
+        let decision = converge_trustee_policy_generation(
+            fake.client(),
+            &fake_kbs_config(),
+            2,
+            &sha256,
+            &token,
+            false,
+            PolicyReloadBaseline::NotProbing,
+            true,
+            Some(1),
+        )
+        .await
+        .expect("a bump generation converges");
+        assert_eq!(decision, GenerationDecision::Replace);
+        assert_eq!(fake.trustee_rolls().await, 2, "exactly one roll");
+
+        // A bootstrap reset: the deterministic roll.
+        let (fake, token) = staged().await;
+        let decision = converge_trustee_policy_generation(
+            fake.client(),
+            &fake_kbs_config(),
+            2,
+            &sha256,
+            &token,
+            true,
+            PolicyReloadBaseline::Counts(5),
+            true,
+            Some(1),
+        )
+        .await
+        .expect("a reset generation converges");
+        assert_eq!(decision, GenerationDecision::Replace);
+        assert_eq!(fake.trustee_rolls().await, 2, "exactly one roll");
+    }
+
+    #[tokio::test]
+    async fn proven_pair_is_kept_by_a_token_retained_replace_and_removed_by_a_reminted_write() {
+        let fake = FakeKubeState::new();
+        let token = match publish_configmap(&fake, 2, "policy-a").await {
+            ConfigMapConvergence::Replaced {
+                publication_token,
+                proven_sha256,
+                proven_generation,
+                ..
+            } => {
+                assert_eq!((proven_sha256, proven_generation), (None, None));
+                publication_token
+            }
+            _ => panic!("a first publication replaces the ConfigMap"),
+        };
+        let sha256 = policy_sha("policy-a");
+        fake.annotate_proven_reload(&sha256, 2).await;
+
+        // Same body, higher generation: the token is retained and the pair
+        // travels on the Replaced variant.
+        match publish_configmap(&fake, 3, "policy-a").await {
+            ConfigMapConvergence::Replaced {
+                publication_token,
+                proven_sha256,
+                proven_generation,
+                ..
+            } => {
+                assert_eq!(publication_token, token, "the token is retained");
+                assert_eq!(proven_sha256.as_deref(), Some(sha256.as_str()));
+                assert_eq!(proven_generation, Some(2));
+            }
+            _ => panic!("a newer generation replaces the ConfigMap"),
+        }
+        assert_eq!(
+            fake.configmap_proven_reload().await,
+            Some((sha256.clone(), "2".to_string())),
+            "the written object still carries the pair"
+        );
+
+        // An unchanged pass reads the pair back on the Current variant.
+        match publish_configmap(&fake, 3, "policy-a").await {
+            ConfigMapConvergence::Current {
+                proven_sha256,
+                proven_generation,
+                ..
+            } => {
+                assert_eq!(proven_sha256.as_deref(), Some(sha256.as_str()));
+                assert_eq!(proven_generation, Some(2));
+            }
+            _ => panic!("the same generation and body is Current"),
+        }
+
+        // A changed body mints a new token and removes the pair in the same
+        // write.
+        match publish_configmap(&fake, 4, "policy-b").await {
+            ConfigMapConvergence::Replaced {
+                publication_token,
+                proven_sha256,
+                proven_generation,
+                ..
+            } => {
+                assert_ne!(publication_token, token, "the token is re-minted");
+                assert_eq!((proven_sha256, proven_generation), (None, None));
+            }
+            _ => panic!("a changed body replaces the ConfigMap"),
+        }
+        assert_eq!(
+            fake.configmap_proven_reload().await,
+            None,
+            "the written object carries neither key"
+        );
+    }
+
+    #[tokio::test]
+    async fn repair_rewrite_and_bootstrap_reset_remove_the_proven_pair() {
+        // A same-generation repair: a stale legacy writer changed only the
+        // data, so the converger rewrites the right bytes and mints a fresh
+        // token.
+        let fake = FakeKubeState::new();
+        publish_configmap(&fake, 4, "policy-a").await;
+        let token = fake.configmap_publication().await.2;
+        fake.annotate_proven_reload(&policy_sha("policy-a"), 4)
+            .await;
+        fake.overwrite_configmap_policy_body("policy-legacy").await;
+        match publish_configmap(&fake, 4, "policy-a").await {
+            ConfigMapConvergence::Replaced {
+                publication_token,
+                proven_sha256,
+                proven_generation,
+                ..
+            } => {
+                assert_ne!(publication_token, token, "a repair re-mints the token");
+                assert_eq!((proven_sha256, proven_generation), (None, None));
+            }
+            _ => panic!("a repair rewrite replaces the ConfigMap"),
+        }
+        assert_eq!(
+            fake.configmap_proven_reload().await,
+            None,
+            "the repair leaves neither key"
+        );
+
+        // A bootstrap reset writes under allow_generation_reset.
+        let fake = FakeKubeState::new();
+        publish_configmap(&fake, 4, "policy-a").await;
+        fake.annotate_proven_reload(&policy_sha("policy-a"), 4)
+            .await;
+        let config = fake_kbs_config();
+        let cm_api: Api<ConfigMap> = Api::namespaced(fake.client(), &config.namespace);
+        match converge_signed_policy_configmap(
+            &cm_api,
+            &config,
+            1,
+            "policy-a",
+            &policy_sha("policy-a"),
+            true,
+        )
+        .await
+        .expect("a bootstrap reset replaces the ConfigMap")
+        {
+            ConfigMapConvergence::Replaced {
+                proven_sha256,
+                proven_generation,
+                ..
+            } => assert_eq!((proven_sha256, proven_generation), (None, None)),
+            _ => panic!("a reset replaces the ConfigMap"),
+        }
+        assert_eq!(fake.configmap_publication().await.0, "1");
+        assert_eq!(
+            fake.configmap_proven_reload().await,
+            None,
+            "the reset leaves neither key"
+        );
     }
 
     #[tokio::test]
