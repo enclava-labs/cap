@@ -1939,6 +1939,19 @@ const TRANSIENT_RETRY_CONFLICT_MESSAGES: &[&str] = &[
     "current deployment generation is still in progress",
     "an earlier deployment is still completing setup; retry after setup is reconciled",
     "an earlier deployment rollout is still in progress; retry after it settles",
+    // cap#512 follow-up: the probe-before-transaction's publication refusal
+    // at the three supersession sites (deployment create, rollback, unlock)
+    // and at each site's in-transaction re-check. Both fire BEFORE any
+    // mutation is accepted — the probe runs outside the authority
+    // transaction and the re-check refuses ahead of
+    // `supersede_incomplete_deployments`, so the apply job holds nothing —
+    // the delete pre-flight's reasoning (cap#438 part 3) applied to a 503.
+    // Unlike the entries above these arrive as SERVICE_UNAVAILABLE, so
+    // `idempotency_error_disposition` honours a listed text at 503 as well
+    // as 409; every unlisted 5xx stays outcome-unknown.
+    "live workload publication could not be verified; retry the deployment",
+    "live workload publication could not be verified; retry the rollback",
+    "live workload publication could not be verified; retry",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1948,16 +1961,19 @@ enum IdempotencyErrorDisposition {
     Completed,
 }
 
+/// A listed text is known-not-applied at the two statuses the routes emit
+/// it with: the 409 conflicts, and cap#512's 503 publication refusals. Every
+/// other post-lease failure defaults to completed (non-5xx) or outcome-unknown
+/// (5xx); status text alone never grants re-execution authority.
 fn idempotency_error_disposition(
     status: StatusCode,
     body: &serde_json::Value,
 ) -> IdempotencyErrorDisposition {
-    if status == StatusCode::CONFLICT
-        && body
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|message| TRANSIENT_RETRY_CONFLICT_MESSAGES.contains(&message))
-    {
+    let listed = body
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|message| TRANSIENT_RETRY_CONFLICT_MESSAGES.contains(&message));
+    if listed && (status == StatusCode::CONFLICT || status == StatusCode::SERVICE_UNAVAILABLE) {
         return IdempotencyErrorDisposition::KnownNotApplied;
     }
     if status.is_server_error() {
@@ -2141,6 +2157,14 @@ async fn complete_app_delete_result(
                 defer_idempotent_request(lease, None).await;
             if teardown_locked && deferred_status == StatusCode::CONFLICT {
                 deferred_body["cause"] = serde_json::json!("app_delete_teardown_locked");
+            }
+            // paas#521 (CAP half): the teardown branch states on the failure
+            // body that the app has no KBS owner binding (`unclaimed: true`),
+            // so the hosted caller can release the dispatch it holds. Copy it
+            // as `reason` below is copied, and only as the boolean `true`:
+            // never fabricated, and a body without it defers unchanged.
+            if teardown_locked && body.get("unclaimed") == Some(&serde_json::Value::Bool(true)) {
+                deferred_body["unclaimed"] = serde_json::json!(true);
             }
             if budget_conflict && deferred_status == StatusCode::CONFLICT {
                 deferred_body["cause"] = serde_json::json!("app_delete_kbs_policy_budget_exceeded");
@@ -4170,6 +4194,43 @@ async fn begin_app_delete_request(
     }
     tx.rollback().await.map_err(|_| db_error())?;
     begin_idempotent_request(state, key, "DELETE", path, &hash).await
+}
+
+/// Read one hosted app for the paas worker's custom-domain reconciliation
+/// (issue #453 F1): the worker GETs this path, compares CAP's
+/// `custom_domain` against its projection, and writes only on drift.
+/// Read-only, so no idempotency envelope — the DELETE on this path keeps
+/// its own.
+pub async fn get_paas_app(
+    _auth: InternalAuth,
+    State(state): State<AppState>,
+    Path((paas_org_id, app_name)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    validate_external_id(&paas_org_id, "paas_org_id")?;
+    crate::routes::apps::validate_app_name_for_existing(&app_name)
+        .map_err(|error| json_error(StatusCode::BAD_REQUEST, error))?;
+    let (cap_org_id, _org_name, _org_slug) = mapped_cap_org(&state, &paas_org_id).await?;
+    let row: Option<(Uuid, String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, name, status::text, domain, tee_domain, custom_domain
+           FROM apps
+          WHERE org_id = $1
+            AND name = $2",
+    )
+    .bind(cap_org_id)
+    .bind(&app_name)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| db_error())?;
+    let (id, name, status, domain, tee_domain, custom_domain) =
+        row.ok_or_else(|| json_error(StatusCode::NOT_FOUND, "app not found"))?;
+    Ok(Json(serde_json::json!({
+        "cap_app_id": id,
+        "name": name,
+        "status": status,
+        "domain": domain,
+        "tee_domain": tee_domain,
+        "custom_domain": custom_domain,
+    })))
 }
 
 pub async fn delete_paas_app(

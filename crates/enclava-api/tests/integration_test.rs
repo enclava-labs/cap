@@ -2406,6 +2406,15 @@ fn desired_state_kube_response(status: StatusCode, body: Value) -> Response<Body
 }
 
 fn desired_state_kube_client(state: Arc<Mutex<Value>>) -> kube::Client {
+    desired_state_kube_client_with_readiness(state, true)
+}
+
+/// `simulate_readiness=false` keeps `readyReplicas` at zero while the pod
+/// exists — the password-mode locked-TEE shape the start gate must ride out.
+fn desired_state_kube_client_with_readiness(
+    state: Arc<Mutex<Value>>,
+    simulate_readiness: bool,
+) -> kube::Client {
     kube::Client::new(
         service_fn(move |request: Request<Body>| {
             let state = Arc::clone(&state);
@@ -2468,7 +2477,7 @@ fn desired_state_kube_client(state: Arc<Mutex<Value>>) -> kube::Client {
                 );
                 resource["status"] = serde_json::json!({
                     "currentReplicas": replicas,
-                    "readyReplicas": replicas,
+                    "readyReplicas": if simulate_readiness { replicas } else { 0 },
                     "updatedReplicas": replicas,
                 });
                 Ok(desired_state_kube_response(
@@ -2982,6 +2991,7 @@ async fn desired_state_replica_convergence_stops_resumes_and_retains_configurati
         0,
         std::time::Duration::from_secs(1),
         MutationGeneration::new(2).unwrap(),
+        true,
     )
     .await
     .expect("stop converges");
@@ -3006,6 +3016,7 @@ async fn desired_state_replica_convergence_stops_resumes_and_retains_configurati
         0,
         std::time::Duration::from_secs(1),
         MutationGeneration::new(3).unwrap(),
+        true,
     )
     .await
     .expect("no-op stop advances generation fence");
@@ -3021,10 +3032,66 @@ async fn desired_state_replica_convergence_stops_resumes_and_retains_configurati
         1,
         std::time::Duration::from_secs(1),
         MutationGeneration::new(4).unwrap(),
+        true,
     )
     .await
     .expect("resume converges");
     assert_eq!(state.lock().unwrap()["status"]["readyReplicas"], 1);
+}
+
+#[tokio::test]
+async fn desired_state_start_settles_while_a_password_tee_parks_locked() {
+    // A password-mode start cannot wait for readiness: the restarted TEE
+    // parks locked until the owner's unlock, which arrives after the start
+    // op settles. With the pod up but never Ready, the unlocked gate
+    // (require_ready=false) must settle and the readiness gate must keep
+    // failing — the staging P8 start-after-stop deadlock (Dec 11).
+    use enclava_engine::apply::{
+        cleanup::set_statefulset_desired_replicas, engine::ApplyEngine,
+        generation::MutationGeneration,
+    };
+
+    let state = Arc::new(Mutex::new(desired_statefulset(0)));
+    let engine = ApplyEngine::new(
+        desired_state_kube_client_with_readiness(Arc::clone(&state), false),
+        Default::default(),
+    );
+
+    set_statefulset_desired_replicas(
+        &engine,
+        "desired-state-test",
+        "desired-state",
+        1,
+        std::time::Duration::from_secs(1),
+        MutationGeneration::new(2).unwrap(),
+        false,
+    )
+    .await
+    .expect("locked-TEE start settles once the pod exists");
+    {
+        let started = state.lock().unwrap();
+        assert_eq!(started["spec"]["replicas"], 1);
+        assert_eq!(started["status"]["readyReplicas"], 0);
+    }
+
+    let still_waiting = set_statefulset_desired_replicas(
+        &engine,
+        "desired-state-test",
+        "desired-state",
+        1,
+        std::time::Duration::from_millis(20),
+        MutationGeneration::new(2).unwrap(),
+        true,
+    )
+    .await;
+    let error = still_waiting.expect_err("readiness gate must keep waiting on the unlock");
+    assert!(
+        matches!(
+            error,
+            enclava_engine::apply::engine::ApplyError::CleanupStepFailed { .. }
+        ),
+        "unexpected gate error: {error:?}"
+    );
 }
 
 #[tokio::test]

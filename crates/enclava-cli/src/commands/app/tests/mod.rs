@@ -7419,3 +7419,703 @@ async fn a_destroy_that_finds_the_app_already_gone_clears_the_authority_receipt_
         app_name
     ));
 }
+
+#[test]
+fn transport_setup_errors_classify_for_retry() {
+    use enclava_cli::tee_client::{TeeError, is_tee_transport_setup_error};
+    for message in [
+        "TEE TCP connect failed: connection refused",
+        "TEE TCP connect timed out",
+        "TEE TLS handshake failed: tls handshake eof",
+        "TEE TLS handshake timed out",
+    ] {
+        assert!(
+            is_tee_transport_setup_error(&TeeError::Attestation(message.to_string())),
+            "a transport setup failure must retry: {message}"
+        );
+    }
+    for error in [
+        // The TEE answered: retrying cannot change the answer.
+        TeeError::Attestation("nonce mismatch".to_string()),
+        TeeError::Tee {
+            status: 503,
+            message: "unavailable".to_string(),
+        },
+    ] {
+        assert!(
+            !is_tee_transport_setup_error(&error),
+            "a TEE-answered or semantic error must never retry"
+        );
+    }
+}
+
+/// The incident replay: the tenant edge accepts the TCP link, then drops it
+/// before any TLS byte (its backend health check still holds the fresh boot
+/// down), so the first handshake dies with "tls handshake eof". The very
+/// next attempt must ride the window out and attest.
+#[tokio::test]
+async fn attest_receipt_key_rides_out_a_dropped_handshake() {
+    use enclava_cli::tee_client::TEE_SETUP_RETRY_INTERVAL;
+    // IsolatedStateEnv carries the env lock so no raw MutexGuard is held across
+    // the awaits below.
+    let _env = isolated_state_env("http://127.0.0.1:1", false);
+    enable_dev_json_attestation();
+
+    let certificate = base64::engine::general_purpose::STANDARD
+        .decode(SYNTHETIC_LOCALHOST_CERT_B64)
+        .unwrap();
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(SYNTHETIC_LOCALHOST_KEY_B64)
+        .unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![rustls::pki_types::CertificateDer::from(certificate)],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(key).into(),
+    )
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accept_count = accepts.clone();
+    tokio::spawn(async move {
+        let mut connections = 0usize;
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            connections += 1;
+            accept_count.store(connections, std::sync::atomic::Ordering::SeqCst);
+            if connections == 1 {
+                // Edge accepted; backend still down; the link dies before the
+                // handshake completes.
+                drop(stream);
+                continue;
+            }
+            let Ok(mut tls) = acceptor.accept(stream).await else {
+                continue;
+            };
+            use tokio::io::AsyncReadExt as _;
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                match tls.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        request.extend_from_slice(&chunk[..read]);
+                        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let path = String::from_utf8_lossy(&request)
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .to_string();
+            if path.starts_with("/.well-known/confidential/attestation") {
+                let body = dev_json_attestation_body(&path);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                use tokio::io::AsyncWriteExt as _;
+                let _ = tls.write_all(response.as_bytes()).await;
+                let _ = tls.shutdown().await;
+            }
+        }
+    });
+
+    let tee = TeeClient::new_with_resolve_ip(
+        &format!("https://localhost:{}", address.port()),
+        Some(address.ip()),
+    );
+    let started = std::time::Instant::now();
+    tee.attest_receipt_key()
+        .await
+        .expect("a dropped first handshake must ride out the connection-setup retry");
+    // One retry interval passed between the dropped handshake and the
+    // successful attempt, which used exactly two connections: the leaf SPKI
+    // fetch and the attestation GET.
+    assert!(started.elapsed() >= TEE_SETUP_RETRY_INTERVAL);
+    assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn attest_receipt_key_setup_retry_is_bounded() {
+    use enclava_cli::tee_client::TEE_SETUP_RETRY_ATTEMPTS;
+    // IsolatedStateEnv carries the env lock so no raw MutexGuard is held across
+    // the awaits below.
+    let _env = isolated_state_env("http://127.0.0.1:1", false);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accept_count = accepts.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            accept_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let tee = TeeClient::new_with_resolve_ip(
+        &format!("https://localhost:{}", address.port()),
+        Some(address.ip()),
+    );
+    let error = match tee.attest_receipt_key().await {
+        Ok(_) => panic!("a permanently dropped endpoint must fail"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("TEE TLS handshake failed"),
+        "unexpected error: {error}"
+    );
+    // Exactly one connection per attempt: the bound holds, no runaway.
+    assert_eq!(
+        accepts.load(std::sync::atomic::Ordering::SeqCst),
+        TEE_SETUP_RETRY_ATTEMPTS as usize
+    );
+}
+// ---- cap#547 (plan B1 + B3) ------------------------------------------
+
+/// A landed history answer inside the probe, without a server: the
+/// request is fresh, so the next pump issues nothing, and its task has
+/// finished before the helper returns (a spawned task is not polled until
+/// the caller yields).
+async fn landed_history_answer(
+    history: &mut DeploymentHistoryProbe,
+    result: Result<Vec<DeploymentEntry>, ApiError>,
+) {
+    let handle = AbortOnDropHandle::new(tokio::spawn(async move { result }));
+    while !handle.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    history.in_flight.push_back(HistoryRequest {
+        issued_at: std::time::Instant::now(),
+        handle,
+    });
+}
+
+fn unreadable_record_error(status: u16, code: &str) -> ApiError {
+    ApiError::Api {
+        status,
+        code: Some(code.to_string()),
+        message: "the platform could not read the deployment record".to_string(),
+        idempotency_disposition: None,
+    }
+}
+
+fn history_entry(id: &str, status: &str, code: Option<&str>) -> DeploymentEntry {
+    DeploymentEntry {
+        id: id.to_string(),
+        status: status.to_string(),
+        image_digest: None,
+        error_message: code.map(str::to_string),
+        template_slug: None,
+        template_version: None,
+        template_expected: Default::default(),
+        created_at: "2026-12-14T20:00:00Z".to_string(),
+        completed_at: Some("2026-12-14T20:01:00Z".to_string()),
+        reconciled_status: None,
+    }
+}
+
+fn failed_history_entry(id: &str, code: &str) -> DeploymentEntry {
+    history_entry(id, "failed", Some(code))
+}
+
+#[tokio::test]
+async fn swallowed_probe_error_is_logged_once() {
+    let api = ApiClient::new("http://127.0.0.1:9", Some("test".to_string()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut history = DeploymentHistoryProbe::new();
+
+    // The issue #547 case: the record read lands as a retryable error.
+    landed_history_answer(
+        &mut history,
+        Err(unreadable_record_error(503, "kubernetes_api_error")),
+    )
+    .await;
+    fail_if_template_deployment_failed(&api, "demo", "deploy-1", deadline, &mut history)
+        .await
+        .expect("a retryable read error is swallowed, never the wait's verdict");
+    assert_eq!(
+        history
+            .take_warning()
+            .expect("the swallowed error is named once"),
+        "WARNING: deployment record unreadable: kubernetes_api_error; still waiting"
+    );
+    assert!(
+        history.take_warning().is_none(),
+        "nothing is pending until another error is swallowed"
+    );
+
+    // The same code again, for the whole window: no second line.
+    landed_history_answer(
+        &mut history,
+        Err(unreadable_record_error(503, "kubernetes_api_error")),
+    )
+    .await;
+    fail_if_template_deployment_failed(&api, "demo", "deploy-1", deadline, &mut history)
+        .await
+        .unwrap();
+    assert!(
+        history.take_warning().is_none(),
+        "the same error code is logged once per wait"
+    );
+
+    // A different failure is a different line: a status without a code,
+    // then a transport failure by its class.
+    landed_history_answer(&mut history, Err(unreadable_record_error(429, ""))).await;
+    fail_if_template_deployment_failed(&api, "demo", "deploy-1", deadline, &mut history)
+        .await
+        .unwrap();
+    assert_eq!(
+        history.take_warning().unwrap(),
+        "WARNING: deployment record unreadable: http_429; still waiting"
+    );
+    // A real transport failure from this reqwest: a refused connect.
+    let transport = reqwest::get("http://127.0.0.1:9/")
+        .await
+        .expect_err("nothing listens on port 9");
+    landed_history_answer(&mut history, Err(ApiError::Http(transport))).await;
+    fail_if_template_deployment_failed(&api, "demo", "deploy-1", deadline, &mut history)
+        .await
+        .unwrap();
+    assert_eq!(
+        history.take_warning().unwrap(),
+        "WARNING: deployment record unreadable: transport_error; still waiting"
+    );
+}
+
+#[tokio::test]
+async fn deployment_history_failure_ends_the_wait_on_a_failed_record() {
+    let api = ApiClient::new("http://127.0.0.1:9", Some("test".to_string()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut history = DeploymentHistoryProbe::new();
+    // The redeploy cases of issue #547: the row is `failed` with the
+    // apply failure's code, for the id the wait expects.
+    landed_history_answer(
+        &mut history,
+        Ok(vec![
+            failed_history_entry("deploy-1", "kubernetes_api_error"),
+            failed_history_entry("deploy-0", "kubernetes_api_error"),
+        ]),
+    )
+    .await;
+    let error =
+        fail_if_template_deployment_failed(&api, "demo", "deploy-1", deadline, &mut history)
+            .await
+            .expect_err("a failed record for the waited id ends the wait");
+    assert_eq!(
+        error.to_string(),
+        "deployment deploy-1 failed: kubernetes_api_error"
+    );
+    assert!(
+        history.take_warning().is_none(),
+        "a terminal record is a verdict, not a swallowed error"
+    );
+}
+
+#[tokio::test]
+async fn non_retryable_read_error_is_neither_swallowed_nor_named() {
+    let api = ApiClient::new("http://127.0.0.1:9", Some("test".to_string()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut history = DeploymentHistoryProbe::new();
+    landed_history_answer(
+        &mut history,
+        Err(unreadable_record_error(400, "bad_request")),
+    )
+    .await;
+    assert!(
+        fail_if_template_deployment_failed(&api, "demo", "deploy-1", deadline, &mut history)
+            .await
+            .is_err(),
+        "a non-retryable error is the wait's verdict, as before"
+    );
+    assert!(history.take_warning().is_none());
+}
+
+#[tokio::test]
+async fn success_gate_names_the_read_error_it_swallows() {
+    // The gate forces a fresh request of its own; a listener that accepts
+    // and never answers keeps that one in flight for the whole test, so the
+    // only landed answer is the swallowed error below.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((_stream, _)) = listener.accept().await {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    });
+    let api = ApiClient::new(&format!("http://{address}"), Some("test".to_string()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut history = DeploymentHistoryProbe::new();
+    landed_history_answer(
+        &mut history,
+        Err(unreadable_record_error(503, "kubernetes_api_error")),
+    )
+    .await;
+    let gate =
+        reconcile_success_with_deployment_history(&api, "demo", "deploy-1", deadline, &mut history)
+            .await
+            .expect("a retryable read error leaves the gate inconclusive, not failed");
+    assert_eq!(gate, SuccessGate::Inconclusive);
+    assert_eq!(
+        history.take_warning().unwrap(),
+        "WARNING: deployment record unreadable: kubernetes_api_error; still waiting"
+    );
+}
+
+#[test]
+fn status_names_the_newest_deployments_recorded_failure() {
+    // B3: the newest entry is failed - the issue's redeploy cases.
+    let line = latest_deployment_failure_line(&[
+        failed_history_entry("deploy-7", "kubernetes_api_error"),
+        history_entry("deploy-6", "succeeded", None),
+    ])
+    .expect("a failed newest deployment is named");
+    assert_eq!(
+        line,
+        "Deployment: latest deployment deploy-7: failed - kubernetes_api_error"
+    );
+    // Only the newest counts: an older failure behind a healthy or
+    // rolling newest deployment adds nothing (history, not current state).
+    assert!(
+        latest_deployment_failure_line(&[
+            history_entry("deploy-7", "succeeded", None),
+            failed_history_entry("deploy-6", "signed_policy_budget_exceeded"),
+        ])
+        .is_none()
+    );
+    assert!(
+        latest_deployment_failure_line(&[
+            history_entry("deploy-7", "watching", None),
+            failed_history_entry("deploy-6", "signed_policy_budget_exceeded"),
+        ])
+        .is_none()
+    );
+    assert!(latest_deployment_failure_line(&[]).is_none());
+    // A failed record without a message still names the failure.
+    let mut bare = history_entry("deploy-8", "failed", None);
+    bare.completed_at = None;
+    assert_eq!(
+        latest_deployment_failure_line(&[bare]).unwrap(),
+        "Deployment: latest deployment deploy-8: failed - deployment failed"
+    );
+    // Bounded like every rendered field: controls stripped, length capped.
+    let mut hostile = failed_history_entry("deploy-9", "kubernetes_api_error");
+    hostile.id = "deploy-9\u{1b}[31m".to_string();
+    hostile.error_message = Some("x".repeat(TEE_ERROR_MAX_CHARS + 40));
+    let line = latest_deployment_failure_line(&[hostile]).unwrap();
+    assert!(line.contains("deploy-9[31m: failed - "));
+    assert_eq!(line.matches('x').count(), TEE_ERROR_MAX_CHARS);
+}
+
+#[tokio::test]
+async fn swallowed_probe_errors_are_reported_in_note_order() {
+    // cap#552 return round (S1): two distinct codes noted before one
+    // print - the success gate's back-to-back loop is exactly this shape -
+    // both print, in note order; neither prints again in this wait.
+    let api = ApiClient::new("http://127.0.0.1:9", Some("test".to_string()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut history = DeploymentHistoryProbe::new();
+    landed_history_answer(
+        &mut history,
+        Err(unreadable_record_error(503, "kubernetes_api_error")),
+    )
+    .await;
+    fail_if_template_deployment_failed(&api, "demo", "deploy-1", deadline, &mut history)
+        .await
+        .unwrap();
+    let transport = reqwest::get("http://127.0.0.1:9/")
+        .await
+        .expect_err("nothing listens on port 9");
+    landed_history_answer(&mut history, Err(ApiError::Http(transport))).await;
+    fail_if_template_deployment_failed(&api, "demo", "deploy-1", deadline, &mut history)
+        .await
+        .unwrap();
+    assert_eq!(
+        history.take_warning().unwrap(),
+        "WARNING: deployment record unreadable: kubernetes_api_error; still waiting"
+    );
+    assert_eq!(
+        history.take_warning().unwrap(),
+        "WARNING: deployment record unreadable: transport_error; still waiting"
+    );
+    assert!(
+        history.take_warning().is_none(),
+        "the queue holds one line per distinct code"
+    );
+    // A repeat of either code: nothing more in this wait.
+    landed_history_answer(
+        &mut history,
+        Err(unreadable_record_error(503, "kubernetes_api_error")),
+    )
+    .await;
+    fail_if_template_deployment_failed(&api, "demo", "deploy-1", deadline, &mut history)
+        .await
+        .unwrap();
+    assert!(history.take_warning().is_none());
+}
+
+fn deployment_record_answer(status: &str) -> String {
+    http_answer(
+        "200 OK",
+        &format!(
+            "[{{\"id\":\"deploy-1\",\"status\":\"{status}\",\"created_at\":\"2026-12-14T20:00:00Z\"}}]"
+        ),
+    )
+}
+
+fn unreadable_record_answer(status: u16, code: &str) -> String {
+    http_answer(
+        &format!("{status} Error"),
+        &format!(
+            "{{\"error\":\"{code}\",\"message\":\"the platform could not read the deployment record\"}}"
+        ),
+    )
+}
+
+fn http_answer(status_line: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// A loopback API whose `/apps/demo/deployments` answers from `answers`, in
+/// order (then 404), and answers 404 to every other path - the diagnostic
+/// probe of the health wait reads that as "no terminal diagnostic".
+async fn spawn_deployment_record_stub(mut answers: std::collections::VecDeque<String>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = stream.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&head).to_string();
+            let path = head.split_whitespace().nth(1).unwrap_or("");
+            let answer =
+                if path.starts_with("/apps/demo/deployments") && !path.contains("/diagnostics") {
+                    answers
+                        .pop_front()
+                        .unwrap_or_else(|| unreadable_record_answer(404, "not_found"))
+                } else {
+                    unreadable_record_answer(404, "not_found")
+                };
+            let _ = stream.write_all(answer.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    format!("http://{address}")
+}
+
+fn wait_progress_bar() -> indicatif::ProgressBar {
+    indicatif::ProgressBar::hidden()
+}
+
+const RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const RETRY_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+async fn run_apply_start_wait(
+    api: &ApiClient,
+    pb: &indicatif::ProgressBar,
+) -> Result<(), Box<dyn std::error::Error>> {
+    wait_for_deployment_apply_start(api, "demo", "deploy-1", RETRY_WAIT, RETRY_POLL, pb).await
+}
+
+async fn run_completion_wait(
+    api: &ApiClient,
+    pb: &indicatif::ProgressBar,
+) -> Result<(), Box<dyn std::error::Error>> {
+    wait_for_deployment_completion(
+        api,
+        "demo",
+        DeploymentWait::new("deploy-1"),
+        RETRY_WAIT,
+        RETRY_POLL,
+        pb,
+    )
+    .await
+}
+
+const GATE_WARNING: &str =
+    "WARNING: deployment record unreadable: kubernetes_api_error; still waiting";
+
+/// Scenario runner for both `enclava deploy` waits (cap#552 return round,
+/// S2): the answers are what the record read returns, iteration by
+/// iteration; the last answer is always a failed record so the wait ends in
+/// a verdict. Yields the WARN lines printed and the error. (The progress
+/// line is not observable after the wait: the waits pick answers up without
+/// blocking, so the line set on any one iteration is overwritten by the
+/// next iteration's "waiting for record" before the verdict - the retrying
+/// line itself is unit-tested in `retrying_line_names_a_retryable_code_once`.)
+macro_rules! deploy_wait_scenario {
+    ($run:ident, [$($answer:expr),* $(,)?] $(,)?) => {{
+        let mut answers: Vec<String> = vec![$($answer),*];
+        answers.push(deployment_record_answer("failed"));
+        let base = spawn_deployment_record_stub(answers.into()).await;
+        let api = ApiClient::new(&base, Some("test".to_string()));
+        let pb = wait_progress_bar();
+        let _ = take_reported_warnings();
+        let error = $run(&api, &pb)
+            .await
+            .expect_err("the failed record ends every scenario");
+        (take_reported_warnings(), error.to_string())
+    }};
+}
+
+#[tokio::test]
+async fn apply_start_wait_reports_the_gates_swallowed_error_once() {
+    let (warnings, error) = deploy_wait_scenario!(
+        run_apply_start_wait,
+        [
+            deployment_record_answer("applying"),
+            unreadable_record_answer(503, "kubernetes_api_error"),
+        ],
+    );
+    assert_eq!(
+        error,
+        "deployment deploy-1 failed: deployment failed before apply"
+    );
+    assert_eq!(
+        warnings,
+        vec![GATE_WARNING],
+        "the gate's line prints exactly once"
+    );
+}
+
+#[tokio::test]
+async fn apply_start_wait_names_a_retryable_read_error_once() {
+    // One retryable 503: named on the retrying line, and the WARN line
+    // prints once.
+    let (warnings, _) = deploy_wait_scenario!(
+        run_apply_start_wait,
+        [unreadable_record_answer(503, "kubernetes_api_error")],
+    );
+    assert_eq!(warnings, vec![GATE_WARNING]);
+    // The same code again on the next check: no second line, and the
+    // retrying line is the bare one again.
+    let (warnings, _) = deploy_wait_scenario!(
+        run_apply_start_wait,
+        [
+            unreadable_record_answer(503, "kubernetes_api_error"),
+            unreadable_record_answer(503, "kubernetes_api_error"),
+        ],
+    );
+    assert_eq!(warnings, vec![GATE_WARNING], "once per code per wait");
+}
+
+#[tokio::test]
+async fn apply_start_wait_keeps_the_bare_line_for_a_non_retryable_error() {
+    let (warnings, _) = deploy_wait_scenario!(
+        run_apply_start_wait,
+        [unreadable_record_answer(400, "bad_request")],
+    );
+    assert!(warnings.is_empty(), "a non-retryable error is not named");
+}
+
+#[tokio::test]
+async fn completion_wait_reports_the_gates_swallowed_error_once() {
+    let (warnings, error) = deploy_wait_scenario!(
+        run_completion_wait,
+        [
+            deployment_record_answer("healthy"),
+            unreadable_record_answer(503, "kubernetes_api_error"),
+        ],
+    );
+    assert_eq!(error, "deployment deploy-1 failed: deployment failed");
+    assert_eq!(
+        warnings,
+        vec![GATE_WARNING],
+        "the gate's line prints exactly once"
+    );
+}
+
+#[tokio::test]
+async fn completion_wait_names_a_retryable_read_error_once() {
+    let (warnings, _) = deploy_wait_scenario!(
+        run_completion_wait,
+        [unreadable_record_answer(503, "kubernetes_api_error")],
+    );
+    assert_eq!(warnings, vec![GATE_WARNING]);
+    let (warnings, _) = deploy_wait_scenario!(
+        run_completion_wait,
+        [
+            unreadable_record_answer(503, "kubernetes_api_error"),
+            unreadable_record_answer(503, "kubernetes_api_error"),
+        ],
+    );
+    assert_eq!(warnings, vec![GATE_WARNING], "once per code per wait");
+}
+
+#[tokio::test]
+async fn completion_wait_keeps_the_bare_line_for_a_non_retryable_error() {
+    let (warnings, _) = deploy_wait_scenario!(
+        run_completion_wait,
+        [unreadable_record_answer(400, "bad_request")],
+    );
+    assert!(warnings.is_empty(), "a non-retryable error is not named");
+}
+
+#[test]
+fn retrying_line_names_a_retryable_code_once() {
+    // The two `enclava deploy` waits' retrying line (cap#552 return round,
+    // S2): a retryable read error is named by code, once per wait; a repeat
+    // of the code and a non-retryable error keep the bare line.
+    let mut history = DeploymentHistoryProbe::new();
+    let prefix = "Applying deployment: status check retrying";
+    assert_eq!(
+        deployment_status_retrying_line(
+            prefix,
+            &unreadable_record_error(503, "kubernetes_api_error"),
+            &mut history
+        ),
+        "Applying deployment: status check retrying (deployment record unreadable: kubernetes_api_error)"
+    );
+    assert_eq!(
+        history.take_warning().unwrap(),
+        "WARNING: deployment record unreadable: kubernetes_api_error; still waiting",
+        "the same note feeds the WARN line"
+    );
+    assert_eq!(
+        deployment_status_retrying_line(
+            prefix,
+            &unreadable_record_error(503, "kubernetes_api_error"),
+            &mut history
+        ),
+        prefix,
+        "the same code again: the bare line, and nothing new queued"
+    );
+    assert!(history.take_warning().is_none());
+    assert_eq!(
+        deployment_status_retrying_line(
+            prefix,
+            &unreadable_record_error(400, "bad_request"),
+            &mut history
+        ),
+        prefix,
+        "a non-retryable error is neither named nor queued"
+    );
+    assert!(history.take_warning().is_none());
+}

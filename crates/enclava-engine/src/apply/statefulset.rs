@@ -491,7 +491,7 @@ mod tests {
                                         )
                                     }
                                 }
-                                _ => panic!("Unexpected Kubernetes request: {} {}", method, path),
+                                _ => panic!("Unexpected Kubernetes request: {method} {path}"),
                             };
                         Ok::<_, std::io::Error>(
                             Response::builder()
@@ -628,7 +628,7 @@ mod tests {
                                         }),
                                     )
                                 }
-                                _ => panic!("Unexpected Kubernetes request: {} {}", method, path),
+                                _ => panic!("Unexpected Kubernetes request: {method} {path}"),
                             };
                         Ok::<_, std::io::Error>(
                             Response::builder()

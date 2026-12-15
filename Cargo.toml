@@ -7,6 +7,7 @@ members = [
     "crates/enclava-appraiser",
     "crates/enclava-cli",
     "crates/enclava-init",
+    "crates/enclava-server-common",
     "crates/enclava-snp",
     "crates/enclava-verifier",
     "crates/enclava-verifier-wasm",
@@ -26,6 +27,9 @@ strip = true
 # vendored copy carries the minimal cfg fix. Drop when sev moves to rdrand 0.9+.
 [patch.crates-io]
 rdrand = { path = "vendor/rdrand-0.8.3" }
+# nostr 0.45.4 is yanked on crates.io; the servers pin it in their
+# lockfiles. Vendored so enclava-server-common can resolve it here too.
+nostr = { path = "vendor/nostr-0.45.4" }
 
 [workspace.dependencies]
 anyhow = "1"
@@ -37,7 +41,7 @@ hex = "0.4"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 k8s-openapi = { version = "0.27", features = ["v1_35"] }
-kube = { version = "3.1", features = ["runtime", "client", "derive", "rustls-tls", "aws-lc-rs"] }
+kube = { version = "3.1", features = ["runtime", "client", "derive", "rustls-tls", "aws-lc-rs", "jsonpatch"] }
 futures = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
 tracing = "0.1"

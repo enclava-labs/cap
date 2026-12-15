@@ -518,6 +518,37 @@ fn verify_provenance(
     expected_image_digest: &str,
     policy: &SigstorePolicy,
 ) -> Result<(), SigstoreError> {
+    let (statements, referenced) = provenance_statements(material, expected_image_digest)?;
+    let expected = ProvenanceIdentities::of_policy(policy);
+    // cap#549: the three policy equalities live in ONE place,
+    // `ProvenanceIdentities`; a statement is accepted when its identities
+    // are exactly the policy's, and must be bound to every referenced digest.
+    let accepts =
+        |statement: &Value| ProvenanceIdentities::read(statement).as_ref() == Some(&expected);
+    if referenced.iter().all(|digest| {
+        statements
+            .iter()
+            .any(|statement| accepts(statement) && statement_has_subject(statement, digest))
+    }) {
+        Ok(())
+    } else {
+        Err(SigstoreError::InvalidProvenance)
+    }
+}
+
+/// The SLSA v1 provenance statements the policy can appraise, and the
+/// digests they must be bound to (cap#549: the shared selector). Decodes the
+/// provenance material, requires the index to bind the expected image and to
+/// carry attestation manifests (the same errors at the same sites as before
+/// the split), and returns every parsed SLSA v1 statement among the trusted
+/// attestation manifests, in bundle order. The three policy equalities are
+/// NOT applied here: `verify_provenance` and `provenance_identity_mismatch`
+/// both read this list and apply `ProvenanceIdentities` - one selector, one
+/// copy of the rule.
+fn provenance_statements(
+    material: &[u8],
+    expected_image_digest: &str,
+) -> Result<(Vec<Value>, Vec<String>), SigstoreError> {
     let records = ce_v1_decode(material).map_err(|_| SigstoreError::Malformed)?;
     let source_record = records
         .iter()
@@ -569,36 +600,101 @@ fn verify_provenance(
     if !image_bound || referenced.is_empty() || attestation_manifests.is_empty() {
         return Err(SigstoreError::InvalidProvenance);
     }
-    let provenances = provenance_candidates(&records, &attestation_manifests)
+    let statements = select_provenance_statements(&records, &attestation_manifests);
+    Ok((statements, referenced))
+}
+
+/// The selector proper: every statement among the trusted attestation
+/// manifests whose `_type` and `predicateType` are the SLSA v1 ones, in
+/// bundle order.
+fn select_provenance_statements<'a>(
+    records: &'a [enclava_common::canonical::CeV1Record<'a>],
+    trusted_manifests: &[String],
+) -> Vec<Value> {
+    provenance_candidates(records, trusted_manifests)
         .filter_map(|blob| serde_json::from_slice::<Value>(blob).ok())
-        .filter(|provenance| {
-            provenance.pointer("/_type").and_then(Value::as_str)
-                == Some("https://in-toto.io/Statement/v1")
-                && provenance.pointer("/predicateType").and_then(Value::as_str)
-                    == Some("https://slsa.dev/provenance/v1")
-                && provenance
-                    .pointer("/predicate/buildDefinition/internalParameters/github_repository")
-                    .and_then(Value::as_str)
-                    == Some(policy.source_repository.as_str())
-                && provenance
-                    .pointer("/predicate/buildDefinition/internalParameters/github_workflow_ref")
-                    .and_then(Value::as_str)
-                    == Some(policy.workflow_ref.as_str())
-                && provenance
-                    .pointer("/predicate/runDetails/builder/id")
-                    .and_then(Value::as_str)
-                    == Some(policy.provenance_builder_id.as_str())
-        })
-        .collect::<Vec<_>>();
-    if referenced.iter().all(|digest| {
-        provenances
-            .iter()
-            .any(|provenance| statement_has_subject(provenance, digest))
-    }) {
-        Ok(())
-    } else {
-        Err(SigstoreError::InvalidProvenance)
+        .filter(is_slsa_v1_statement)
+        .collect()
+}
+
+fn is_slsa_v1_statement(statement: &Value) -> bool {
+    statement.pointer("/_type").and_then(Value::as_str) == Some("https://in-toto.io/Statement/v1")
+        && statement.pointer("/predicateType").and_then(Value::as_str)
+            == Some("https://slsa.dev/provenance/v1")
+}
+
+/// The three identities of a SLSA v1 provenance statement that the trust
+/// policy pins (cap#549): `buildDefinition.internalParameters.github_repository`,
+/// `buildDefinition.internalParameters.github_workflow_ref` and
+/// `runDetails.builder.id`, compared with the policy by exact string equality.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvenanceIdentities {
+    pub source_repository: String,
+    pub workflow_ref: String,
+    pub builder_id: String,
+}
+
+impl ProvenanceIdentities {
+    fn of_policy(policy: &SigstorePolicy) -> Self {
+        Self {
+            source_repository: policy.source_repository.clone(),
+            workflow_ref: policy.workflow_ref.clone(),
+            builder_id: policy.provenance_builder_id.clone(),
+        }
     }
+
+    /// The statement's three values, or `None` when any is missing or not a
+    /// string (such a statement never equals the policy's).
+    fn read(statement: &Value) -> Option<Self> {
+        let field = |pointer: &str| {
+            statement
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        Some(Self {
+            source_repository: field(
+                "/predicate/buildDefinition/internalParameters/github_repository",
+            )?,
+            workflow_ref: field(
+                "/predicate/buildDefinition/internalParameters/github_workflow_ref",
+            )?,
+            builder_id: field("/predicate/runDetails/builder/id")?,
+        })
+    }
+
+    /// One readable format, the same on both sides of a mismatch.
+    pub fn readable(&self) -> String {
+        format!(
+            "source_repository={}; workflow_ref={}; provenance_builder_id={}",
+            self.source_repository, self.workflow_ref, self.builder_id
+        )
+    }
+}
+
+/// The mismatch class of cap#549: the first selected statement in bundle
+/// order whose subject is one of the referenced digests but whose three
+/// identities are not exactly the policy's. Returns that statement's
+/// identities (`observed`) and the policy's (`expected`); `None` for every
+/// other outcome - no such statement, or material that fails earlier.
+pub fn provenance_identity_mismatch(
+    material: &[u8],
+    expected_image_digest: &str,
+    policy: &SigstorePolicy,
+) -> Result<Option<(ProvenanceIdentities, ProvenanceIdentities)>, SigstoreError> {
+    let (statements, referenced) = provenance_statements(material, expected_image_digest)?;
+    let expected = ProvenanceIdentities::of_policy(policy);
+    Ok(statements
+        .iter()
+        .filter(|statement| {
+            referenced
+                .iter()
+                .any(|digest| statement_has_subject(statement, digest))
+        })
+        .find_map(|statement| {
+            ProvenanceIdentities::read(statement).filter(|observed| observed != &expected)
+        })
+        .map(|observed| (observed, expected)))
 }
 
 fn provenance_candidates<'a>(
