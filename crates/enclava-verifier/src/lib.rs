@@ -49,7 +49,10 @@ pub use result::{
 use sha2::{Digest, Sha256};
 #[cfg(feature = "fuzzing")]
 pub use sigstore::verify_inclusion_proof_for_fuzzing;
-pub use sigstore::{SigstoreError, rfc6962_inclusion_root, verify_sigstore_and_provenance};
+pub use sigstore::{
+    ProvenanceIdentities, SigstoreError, provenance_identity_mismatch, rfc6962_inclusion_root,
+    verify_sigstore_and_provenance,
+};
 pub use snp::{SNP_REPORT_BYTES, SnpReport, SnpReportError, parse_snp_report};
 pub use supply_chain::{SupplyChainError, verify_portable_material};
 
@@ -896,17 +899,37 @@ fn static_material_checks(
                 .is_ok(),
                 "PORTABLE_SUPPLY_CHAIN_MATERIAL_INVALID",
             ));
-            checks.push(simple_check(
-                "supply_chain.signatures",
-                verify_sigstore_and_provenance(
-                    material.sigstore_material,
+            let sigstore = verify_sigstore_and_provenance(
+                material.sigstore_material,
+                material.provenance_oci_material,
+                &artifacts.descriptor.image_digest,
+                &policy.sigstore,
+            );
+            // cap#549: on the mismatch class - a SLSA v1 statement bound to
+            // the expected digest whose repository, workflow ref or builder
+            // id is not the policy's - the check says which identity failed:
+            // the statement's three values and the policy's, one readable
+            // format. Every other failure keeps both empty; a PASS result is
+            // byte-identical to before.
+            let mismatch = match &sigstore {
+                Err(SigstoreError::InvalidProvenance) => provenance_identity_mismatch(
                     material.provenance_oci_material,
                     &artifacts.descriptor.image_digest,
                     &policy.sigstore,
                 )
-                .is_ok(),
-                "SUPPLY_CHAIN_SIGNATURE_INVALID",
-            ));
+                .ok()
+                .flatten(),
+                _ => None,
+            };
+            checks.push(CheckResult {
+                observed: mismatch.as_ref().map(|(observed, _)| observed.readable()),
+                expected: mismatch.as_ref().map(|(_, expected)| expected.readable()),
+                ..simple_check(
+                    "supply_chain.signatures",
+                    sigstore.is_ok(),
+                    "SUPPLY_CHAIN_SIGNATURE_INVALID",
+                )
+            });
         }
         Err(error) => {
             warning = Some(error.to_string());
