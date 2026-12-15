@@ -1831,8 +1831,10 @@ pub(crate) struct DeploymentHistoryProbe {
     /// swallowed and named so far - each distinct code is reported once per
     /// wait, so an endpoint failing for the whole window costs one line.
     swallowed_error_codes: Vec<String>,
-    /// The WARN line the next progress update prints (B1).
-    pending_warning: Option<String>,
+    /// The WARN lines the next progress update prints (B1), oldest first:
+    /// a queue, so two distinct codes noted before one print both print
+    /// (cap#552 return round, S1).
+    pending_warnings: VecDeque<String>,
 }
 
 impl DeploymentHistoryProbe {
@@ -1847,7 +1849,7 @@ impl DeploymentHistoryProbe {
             in_flight: VecDeque::new(),
             refresh_age,
             swallowed_error_codes: Vec::new(),
-            pending_warning: None,
+            pending_warnings: VecDeque::new(),
         }
     }
 
@@ -1855,20 +1857,22 @@ impl DeploymentHistoryProbe {
     /// user could not tell "no failure recorded" from "could not read the
     /// record". Each distinct error code is reported once per wait; the
     /// caller prints the line through [`report_swallowed_probe_error`].
-    fn note_swallowed_error(&mut self, error: &ApiError) {
+    /// Returns whether the code was new to this wait (and a line queued).
+    fn note_swallowed_error(&mut self, error: &ApiError) -> bool {
         let code = swallowed_probe_error_code(error);
         if self.swallowed_error_codes.contains(&code) {
-            return;
+            return false;
         }
         self.swallowed_error_codes.push(code.clone());
-        self.pending_warning = Some(format!(
+        self.pending_warnings.push_back(format!(
             "WARNING: deployment record unreadable: {code}; still waiting"
         ));
+        true
     }
 
-    /// Take the pending B1 warning, if any.
+    /// Take the oldest pending B1 warning, if any.
     fn take_warning(&mut self) -> Option<String> {
-        self.pending_warning.take()
+        self.pending_warnings.pop_front()
     }
 
     /// Keep the observation current: issue a detached request when none is
@@ -2069,12 +2073,52 @@ pub(crate) async fn fail_if_template_deployment_failed(
     }
 }
 
-/// Print the probe's pending swallowed-read warning, if any, on the progress
-/// line (cap#547, plan B1); called right after every probe check so the
-/// line lands while the wait is still running, never after its verdict.
+/// Print the probe's pending swallowed-read warnings, oldest first, on the
+/// progress line (cap#547, plan B1); called right after every probe check so
+/// the lines land while the wait is still running, never after its verdict.
+/// Every queued line prints: two distinct codes noted before one print are
+/// two lines, in note order (cap#552 return round, S1).
 pub(crate) fn report_swallowed_probe_error(history: &mut DeploymentHistoryProbe, pb: &ProgressBar) {
-    if let Some(warning) = history.take_warning() {
+    while let Some(warning) = history.take_warning() {
+        #[cfg(test)]
+        REPORTED_WARNINGS.with(|lines| lines.borrow_mut().push(warning.clone()));
         pb.suspend(|| eprintln!("{warning}"));
+    }
+}
+
+// Test-only: the lines `report_swallowed_probe_error` printed on this
+// thread. Stderr is not readable from inside the process, and the deploy
+// waits' tests must assert what the user saw (cap#552 return round, S2).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REPORTED_WARNINGS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Test-only: take the lines printed on this thread so far (see
+/// [`REPORTED_WARNINGS`]).
+#[cfg(test)]
+pub(crate) fn take_reported_warnings() -> Vec<String> {
+    REPORTED_WARNINGS.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
+}
+
+/// The progress line for a failed deployment-status check in the two
+/// `enclava deploy` waits (cap#552 return round, S2). A retryable read
+/// error is swallowed like the probe check swallows it - and named, once
+/// per code per wait like the WARN line, by code only; any other error
+/// keeps the bare line.
+fn deployment_status_retrying_line(
+    prefix: &str,
+    error: &ApiError,
+    history: &mut DeploymentHistoryProbe,
+) -> String {
+    if should_retry_template_deployment_status_error(error) && history.note_swallowed_error(error) {
+        format!(
+            "{prefix} (deployment record unreadable: {})",
+            swallowed_probe_error_code(error)
+        )
+    } else {
+        prefix.to_string()
     }
 }
 
@@ -2407,6 +2451,7 @@ async fn wait_for_deployment_apply_start(
                     )
                     .await?
                     {
+                        report_swallowed_probe_error(&mut history, pb);
                         return Ok(());
                     }
                     pb.set_message(timed_progress(
@@ -2421,12 +2466,19 @@ async fn wait_for_deployment_apply_start(
                 start.elapsed(),
                 max_wait,
             )),
-            Err(_) => pb.set_message(timed_progress(
-                "Applying deployment: status check retrying",
+            Err(error) => pb.set_message(timed_progress(
+                &deployment_status_retrying_line(
+                    "Applying deployment: status check retrying",
+                    &error,
+                    &mut history,
+                ),
                 start.elapsed(),
                 max_wait,
             )),
         }
+        // cap#552 return round (S2): a line the success gate queued prints
+        // here, before the next check - this loop has no probe check.
+        report_swallowed_probe_error(&mut history, pb);
 
         tokio::time::sleep(poll_interval).await;
     }
@@ -2492,6 +2544,7 @@ async fn wait_for_deployment_completion(
                     )
                     .await?
                     {
+                        report_swallowed_probe_error(&mut history, pb);
                         return Ok(());
                     }
                     pb.set_message(timed_progress(
@@ -2527,12 +2580,18 @@ async fn wait_for_deployment_completion(
                 start.elapsed(),
                 max_wait,
             )),
-            Err(_) => pb.set_message(timed_progress(
-                "Workload health: status check retrying",
+            Err(error) => pb.set_message(timed_progress(
+                &deployment_status_retrying_line(
+                    "Workload health: status check retrying",
+                    &error,
+                    &mut history,
+                ),
                 start.elapsed(),
                 max_wait,
             )),
         }
+        // cap#552 return round (S2): as in the apply-start wait above.
+        report_swallowed_probe_error(&mut history, pb);
 
         tokio::time::sleep(poll_interval).await;
     }
