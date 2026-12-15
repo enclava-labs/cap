@@ -34,10 +34,23 @@ export function appraise(proof, policy, context) {
 
 export function hex(bytes) { return [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join(''); }
 
+// Stops at the limit instead of buffering first: the target is untrusted
+// and chooses how much it sends.
 async function body(response) {
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (bytes.byteLength > 1048576) throw new Error('Proof endpoint response exceeds the size limit.');
-  return bytes;
+  if (!response.body) return new Uint8Array();
+  const reader = response.body.getReader();
+  const chunks = [];
+  for (let size = 0; ;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > 1048576) {
+      await reader.cancel();
+      throw new Error('Proof endpoint response exceeds the size limit.');
+    }
+    chunks.push(value);
+  }
+  return new Uint8Array(await new Blob(chunks).arrayBuffer());
 }
 
 // CE-v1 record: u16 label length, label, u32 value length, value.

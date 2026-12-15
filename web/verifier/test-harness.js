@@ -86,6 +86,18 @@
     };
   }
 
+  // An endless response is refused once it passes the size limit, not after
+  // the browser has buffered all it can.
+  async function refusesOversized() {
+    let sent = 0;
+    const endless = new ReadableStream({
+      pull(controller) { sent += 65536; controller.enqueue(new Uint8Array(65536)); }
+    });
+    const oversized = async () => new Response(endless, { headers: { 'content-type': 'application/vnd.enclava.proof-bundle.v2' } });
+    try { await fetchProof('https://oversized.invalid', new Uint8Array(32), oversized); } catch { return sent <= 2 * 1048576; }
+    return false;
+  }
+
   async function loadCase() {
     if (!target) {
       const encoded = (await (await trackedFetch('../../crates/enclava-verifier/tests/fixtures/prove-it-live.bundle.b64')).text())
@@ -145,7 +157,10 @@
       expectedResult = expectedResult && rejected.verdict === 'FAIL' &&
         rejected.checks.some(check => check.reason_code === 'SNP_MEASUREMENT_REJECTED');
     }
-    if (params.get('v2')) expectedResult = expectedResult && result.checks.filter(check => check.outcome === 'FAIL').length === 1;
+    if (params.get('v2')) {
+      expectedResult = expectedResult && result.checks.filter(check => check.outcome === 'FAIL').length === 1 &&
+        await refusesOversized();
+    }
     const fixtureHash = ({
       measurement: '237db3c80fba0247300bd3f1c7a0c8dcb5eab466abed7f4ef77ac3d800a57171',
       snp_report: '126aebf601addab6ba59042e0af6876d620a8fe45712409cbea4a8c5c719aec2',
