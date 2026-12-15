@@ -469,7 +469,7 @@ async fn unlock_if_locked(
     tee.unlock(&password)
         .await
         .map_err(|error| UnlockFailure::AfterPassword(error.to_string()))?;
-    super::ownership::wait_for_unlock_completion(&tee, name)
+    super::ownership::wait_for_unlock_completion(&tee, &super::app::unlock_next_step(name))
         .await
         .map_err(|error| UnlockFailure::AfterPassword(error.to_string()))?;
     Ok(UnlockOutcome::Unlocked)

@@ -73,7 +73,7 @@ pub async fn current_user(
             id,
             name,
             display_name,
-            role: format!("{role:?}").to_lowercase(),
+            role: role.as_str().to_string(),
             is_personal,
             entitlement_class,
             deploy_allowed: decision.deploy_allowed,

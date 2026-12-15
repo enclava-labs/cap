@@ -596,7 +596,7 @@ async fn unlock(args: &TeeArgs) -> CommandResult<serde_json::Value> {
 
 async fn unlock_over_attested_tee(tee: &TeeClient, password: &str) -> CommandResult<()> {
     tee.unlock(password).await?;
-    wait_for_unlock_completion(tee).await
+    wait_for_unlock_completion(tee, "run `enclava partner unlock` again to retry").await
 }
 
 async fn config_set(args: &ConfigSetArgs) -> CommandResult<serde_json::Value> {

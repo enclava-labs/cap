@@ -872,14 +872,6 @@ fn parse_role(role: &str) -> Result<Role, (StatusCode, Json<serde_json::Value>)>
     }
 }
 
-fn role_as_str(role: Role) -> &'static str {
-    match role {
-        Role::Owner => "owner",
-        Role::Admin => "admin",
-        Role::Member => "member",
-    }
-}
-
 const PAAS_USER_MAPPING_LANE_DOMAIN: i32 = 0x5055_5345;
 
 fn paas_user_mapping_lane_key(paas_user_id: &str) -> i32 {
@@ -2946,7 +2938,7 @@ pub async fn sync_paas_member(
         None
     };
 
-    let role_name = role_as_str(role);
+    let role_name = role.as_str();
     if existing
         .as_ref()
         .is_some_and(|(stored_paas_user_id, _, _, _)| stored_paas_user_id != &paas_user_id)
@@ -3130,7 +3122,7 @@ pub async fn sync_paas_member(
         "cap_user_id": cap_user_id,
         "paas_org_id": paas_org_id,
         "paas_user_id": paas_user_id,
-        "role": role_as_str(role),
+        "role": role.as_str(),
         "active": body.active,
     });
     finish_membership_idempotent_request_in_tx(&mut tx, key, StatusCode::OK, &response).await?;

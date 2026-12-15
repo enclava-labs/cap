@@ -1159,14 +1159,16 @@ pub async fn unlock(args: UnlockArgs) -> Result<(), Box<dyn std::error::Error>> 
 
     println!("Unlocking {app_name}...");
     tee.unlock(&password).await?;
-    wait_for_unlock_completion(&tee, &app_name).await?;
+    wait_for_unlock_completion(&tee, &super::app::unlock_next_step(&app_name)).await?;
     println!("Storage unlocked. App is starting.");
     Ok(())
 }
 
+/// `next_step` ends the timeout message: what the caller's command family
+/// should run next.
 pub(crate) async fn wait_for_unlock_completion(
     tee: &TeeClient,
-    app_name: &str,
+    next_step: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let deadline = Instant::now() + Duration::from_secs(300);
     loop {
@@ -1195,7 +1197,7 @@ pub(crate) async fn wait_for_unlock_completion(
             _ => {}
         }
         if Instant::now() >= deadline {
-            return Err(super::app::unlock_wait_timeout_message(app_name, state).into());
+            return Err(super::app::unlock_wait_timeout_message(state, next_step).into());
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
