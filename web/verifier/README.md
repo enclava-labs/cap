@@ -2,8 +2,10 @@
 
 Build the static release with `./web/verifier/build.sh`, then serve the repository root with
 `python3 -m http.server 8000` and open `http://localhost:8000/web/verifier/`. The page loads only
-local assets and fetches the target's reserved proof endpoint directly. Do not run it with
-`file://`, whose module and fetch behavior differs between browsers.
+local assets and fetches the target's reserved proof endpoints directly: the proof bundle, and the
+three material blobs it names when the target answers with proof bundle v2. A target without v2
+answers v1 and is verified as before. Do not run it with `file://`, whose module and fetch behavior
+differs between browsers.
 
 Tagged GitHub releases publish the deterministic archive, its hashes, bundled schemas/version, and
 an independently signed example policy. Verify either artifact with:
