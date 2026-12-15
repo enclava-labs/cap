@@ -2158,6 +2158,14 @@ async fn complete_app_delete_result(
             if teardown_locked && deferred_status == StatusCode::CONFLICT {
                 deferred_body["cause"] = serde_json::json!("app_delete_teardown_locked");
             }
+            // paas#521 (CAP half): the teardown branch states on the failure
+            // body that the app has no KBS owner binding (`unclaimed: true`),
+            // so the hosted caller can release the dispatch it holds. Copy it
+            // as `reason` below is copied, and only as the boolean `true`:
+            // never fabricated, and a body without it defers unchanged.
+            if teardown_locked && body.get("unclaimed") == Some(&serde_json::Value::Bool(true)) {
+                deferred_body["unclaimed"] = serde_json::json!(true);
+            }
             if budget_conflict && deferred_status == StatusCode::CONFLICT {
                 deferred_body["cause"] = serde_json::json!("app_delete_kbs_policy_budget_exceeded");
             }
