@@ -57,6 +57,22 @@ pub struct KbsPolicyConfig {
     /// route call paths — stays at its pre-fence size: the api-lib test
     /// threads run close to their 2 MiB stack budget.
     pub policy_probe: Option<Box<PolicyReloadProbe>>,
+    /// Stability window before writing a changed signed-policy body
+    /// (burst coalescing). One tenant operation can flip an app's
+    /// artifact in and out of the candidate set within a minute of the
+    /// operation completing, and every body change that the live-reload
+    /// fence cannot prove rolls the Trustee pod. Holding the body for
+    /// this long before the ConfigMap write lets a burst settle into one
+    /// publication — staging measured three publications (three rolls)
+    /// for a single deploy when the window was missing. The window is
+    /// opt-in: `Duration::ZERO` (the default) keeps today's inline
+    /// publication latency; environments that prefer fewer Trustee rolls
+    /// while the Trustee image lacks reload instrumentation set
+    /// `KBS_POLICY_PUBLISH_QUIESCENCE_SECS` (staging uses 60). The
+    /// reconciliation runs under the global `kbs_policy` lease, so this
+    /// window extends that lease's hold by at most
+    /// `POLICY_PUBLISH_QUIESCENCE_MAX_WINDOWS` windows per convergence.
+    pub publish_quiescence: Duration,
 }
 
 /// The Trustee listener probe backing the live policy-reload fence.
@@ -126,6 +142,8 @@ pub enum KbsPolicyError {
     RolloutTimedOut,
     #[error("legacy publication obligation sentinel row is missing; migration invariant broken")]
     MissingPublicationSentinel,
+    #[error("quarantined artifact's metadata does not identify its deployment: {0}")]
+    QuarantineTargetInvalid(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2623,17 +2641,91 @@ async fn reconcile_pending_signed_policy_artifacts_inner(
 tokio::task_local! {
     pub(crate) static TEST_KUBE_CLIENT: kube::Client;
 }
-
 /// Capture the baseline the live-reload fence compares against, at the top
 /// of a CAS iteration (before any ConfigMap write of this iteration).
 async fn capture_policy_reload_baseline(config: &KbsPolicyConfig) -> PolicyReloadBaseline {
     match config.policy_probe.as_ref() {
         None => PolicyReloadBaseline::NotProbing,
         Some(probe) => match probe_policy_reload_count(probe).await {
-            Some(count) => PolicyReloadBaseline::Counts(count),
-            None => PolicyReloadBaseline::Unreadable,
+            PolicyReloadProbeRead::Count(count) => PolicyReloadBaseline::Counts(count),
+            PolicyReloadProbeRead::EndpointUnreachable => {
+                PolicyReloadBaseline::Unreadable("reload probe endpoint unreachable")
+            }
+            PolicyReloadProbeRead::CounterAbsent => PolicyReloadBaseline::Unreadable(
+                "reload counter absent from Trustee metrics (Trustee image lacks the \
+                 reload instrumentation; upgrade the Trustee image for in-place reloads)",
+            ),
         },
     }
+}
+
+/// True when the live ConfigMap policy body differs from the body this
+/// iteration is about to publish, i.e. the convergence is about to write
+/// (and possibly roll). A missing ConfigMap counts as pending — it will be
+/// created by the write.
+async fn publication_body_pending(
+    cm_api: &Api<ConfigMap>,
+    config: &KbsPolicyConfig,
+    desired_policy: &str,
+) -> Result<bool, KbsPolicyError> {
+    let configmap = match cm_api.get(&config.configmap_name).await {
+        Ok(configmap) => configmap,
+        Err(error) if is_kubernetes_not_found(&error) => return Ok(true),
+        Err(error) => return Err(KbsPolicyError::Kube(error)),
+    };
+    let current = configmap
+        .data
+        .as_ref()
+        .and_then(|data| data.get(&config.policy_key))
+        .map(String::as_str)
+        .unwrap_or_default();
+    Ok(current != desired_policy)
+}
+
+/// Burst coalescing stability window: recompute the desired policy body
+/// from fresh candidates every poll until it has stayed byte-identical to
+/// the body this iteration is about to publish for the whole window.
+/// Returns `true` when the body changed mid-window — the caller must
+/// re-converge from fresh state (the newest body supersedes the one held).
+/// A zero window returns immediately without a DB read.
+async fn wait_for_policy_body_quiescence(
+    db: &PgPool,
+    config: &KbsPolicyConfig,
+    pending_policy_sha256_hex: &str,
+) -> Result<bool, KbsPolicyError> {
+    if config.publish_quiescence.is_zero() {
+        return Ok(false);
+    }
+    let poll = (config.publish_quiescence / 4).max(Duration::from_millis(50));
+    let deadline = Instant::now() + config.publish_quiescence;
+    loop {
+        tokio::time::sleep(poll).await;
+        let candidates = quarantine_unpublishable_candidates(
+            db,
+            load_signed_policy_candidates(db, config.signed_policy_retention).await?,
+        )
+        .await?;
+        let artifacts = select_signed_policy_artifacts_for_policy_body(
+            candidates,
+            config.signed_policy_max_bytes,
+        )?;
+        let body = signed_policy_artifact_policy_body(&artifacts)?;
+        let sha = hex::encode(Sha256::digest(body.as_bytes()));
+        if sha != pending_policy_sha256_hex {
+            tracing::info!(
+                "signed KBS policy body changed inside the publication stability window; \
+                 re-converging on the newest body"
+            );
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+    }
+}
+
+fn is_kubernetes_not_found(error: &kube::Error) -> bool {
+    matches!(error, kube::Error::Api(status) if status.code == 404)
 }
 
 fn reconcile_kube_client(shared_client: &kube::Client) -> kube::Client {
@@ -2654,7 +2746,13 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
     clear_stray_policy_debts(db).await?;
     let cm_api: Api<ConfigMap> = Api::namespaced(client.clone(), &config.namespace);
     let mut publication_recovered = false;
-    for _ in 0..KUBERNETES_CAS_ATTEMPTS {
+    // The burst-coalescing window budget sits above the CAS loop: sustained
+    // churn — a body that changes inside every window — restarts CAS
+    // iterations but cannot reopen the window per iteration, so the
+    // `kbs_policy` lease hold stays bounded by
+    // POLICY_PUBLISH_QUIESCENCE_MAX_WINDOWS windows in total.
+    let mut windows_opened = 0usize;
+    'publication_cas: for _ in 0..KUBERNETES_CAS_ATTEMPTS {
         let state = load_signed_policy_reconciliation(db).await?;
         if state.desired_generation == 0 {
             // A pre-0041 installation may have deleted every artifact while a
@@ -2742,7 +2840,11 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
                 }
             }
         }
-        let candidates = load_signed_policy_candidates(db, config.signed_policy_retention).await?;
+        let candidates = quarantine_unpublishable_candidates(
+            db,
+            load_signed_policy_candidates(db, config.signed_policy_retention).await?,
+        )
+        .await?;
         // Every signed authority is withheld behind an unreleased
         // customer-config hold: publishing the empty body would flip a
         // legacy Rego install into fail-closed signed mode and revoke the
@@ -2804,15 +2906,46 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
             "converging bounded signed KBS policy artifacts"
         );
 
-        let cm_result = converge_signed_policy_configmap(
-            &cm_api,
-            config,
-            generation,
-            &next_policy,
-            &policy_sha256_hex,
-            reset_bootstrap,
-        )
-        .await?;
+        let cm_result = {
+            // Burst coalescing: hold the changed body for a stability
+            // window so an add-then-withdraw burst (one tenant op flips
+            // its artifact in and out of the eligible set within a
+            // minute) lands as ONE publication instead of two or three
+            // Trustee rolls. A body that changes inside the window
+            // restarts this CAS iteration on the newest candidates,
+            // drawing from the shared window budget above.
+            let mut changed_mid_window = false;
+            while !changed_mid_window
+                && !reset_bootstrap
+                && !config.publish_quiescence.is_zero()
+                && windows_opened < POLICY_PUBLISH_QUIESCENCE_MAX_WINDOWS
+                && publication_body_pending(&cm_api, config, &next_policy).await?
+            {
+                windows_opened += 1;
+                tracing::info!(
+                    policy_generation = generation,
+                    window = windows_opened,
+                    "holding a changed signed KBS policy body for the publication stability window"
+                );
+                if wait_for_policy_body_quiescence(db, config, &policy_sha256_hex).await? {
+                    // The body changed mid-window: re-converge from fresh
+                    // state so the newest body supersedes the held one.
+                    changed_mid_window = true;
+                }
+            }
+            if changed_mid_window {
+                continue 'publication_cas;
+            }
+            converge_signed_policy_configmap(
+                &cm_api,
+                config,
+                generation,
+                &next_policy,
+                &policy_sha256_hex,
+                reset_bootstrap,
+            )
+            .await?
+        };
         let (configmap_replaced, resource_version, publication_token) = match cm_result {
             ConfigMapConvergence::Current {
                 resource_version,
@@ -3203,6 +3336,21 @@ async fn converge_trustee_policy_generation(
             .and_then(|spec| spec.template.metadata.as_ref())
             .and_then(|metadata| metadata.annotations.as_ref());
         let existing = annotated_policy_generation(template_annotations)?;
+        // The running Trustee pods already serve exactly the published body:
+        // the pod template carries the body's sha256, stamped only after
+        // that body's ConfigMap write succeeded, so the pods started with
+        // these bytes mounted. A same-body republication — a newer
+        // generation minted for an unchanged candidate set, or a
+        // stale-overwrite repair that rewrote identical bytes — changes
+        // nothing the pods read, whatever its publication token. Rolling
+        // would restart Trustee onto the policy it is already serving.
+        // Staging measured publication bursts where the add and the
+        // matching withdraw of one tenant operation each forced such a
+        // pointless roll (cap#439 route O2, kbs_policy_reload_fallback_rolls_total).
+        // Only a bootstrap reset must roll, to restamp the template's
+        // generation lineage after a retired database.
+        let same_body_already_served =
+            !allow_generation_reset && template_matches_body_hash(existing, policy_sha256_hex);
         let mut decision = generation_decision(
             existing,
             existing.map(|(_, policy_hash)| policy_hash),
@@ -3210,11 +3358,15 @@ async fn converge_trustee_policy_generation(
             policy_sha256_hex,
             allow_generation_reset,
         )?;
+        if decision == GenerationDecision::Replace && same_body_already_served {
+            decision = GenerationDecision::Current;
+        }
         let existing_publication_token = template_annotations
             .and_then(|annotations| annotations.get(POLICY_PUBLICATION_TOKEN_ANNOTATION))
             .map(String::as_str);
         if decision == GenerationDecision::Current
             && existing_publication_token != Some(publication_token)
+            && !same_body_already_served
         {
             decision = GenerationDecision::Replace;
         }
@@ -3247,8 +3399,10 @@ async fn converge_trustee_policy_generation(
         // cap#439 route O2: the happy path no longer patches the pod
         // template per publication. When the live-reload fence can prove the
         // running Trustee re-read and accepted the newly published body
-        // (the counter advanced past the pre-write baseline), the reload IS
-        // the convergence and the patch below is skipped. Every other
+        // (the counter advanced past the pre-write baseline AND the
+        // served-policy-hash gauge, when the image exports it, reads the
+        // published body's hash — cap#469 D-C), the reload IS the
+        // convergence and the patch below is skipped. Every other
         // outcome — probe absent, baseline unreadable, or the bounded wait
         // elapsing without a reload — falls through to the deterministic
         // pod-template roll, so a Trustee without the reload task (or with
@@ -3261,26 +3415,45 @@ async fn converge_trustee_policy_generation(
         // delayed reload of the previous body as its proof of effect.
         if !reload_fence_attempted {
             reload_fence_attempted = true;
-            let fence_proven = if let PolicyReloadBaseline::Counts(baseline) =
+            let fence_outcome = if let PolicyReloadBaseline::Counts(baseline) =
                 policy_reload_baseline
                 && let Some(probe) = config.policy_probe.as_deref()
             {
-                Box::pin(wait_for_trustee_policy_reload(probe, baseline)).await
+                Some(
+                    Box::pin(wait_for_trustee_policy_reload(
+                        probe,
+                        baseline,
+                        policy_sha256_hex,
+                    ))
+                    .await,
+                )
             } else {
-                false
+                None
             };
-            if fence_proven {
+            if matches!(fence_outcome, Some(PolicyReloadFenceOutcome::Proven)) {
                 return Ok(GenerationDecision::Current);
             }
             match policy_reload_baseline {
                 PolicyReloadBaseline::NotProbing => {}
-                PolicyReloadBaseline::Unreadable => {
-                    record_policy_reload_fallback("reload baseline unreadable", generation);
+                PolicyReloadBaseline::Unreadable(reason) => {
+                    record_policy_reload_fallback(reason, generation);
                 }
                 PolicyReloadBaseline::Counts(_) => {
-                    record_policy_reload_fallback("reload fence timed out", generation);
+                    record_policy_reload_fallback(
+                        reload_fence_timeout_reason(fence_outcome),
+                        generation,
+                    );
                 }
             }
+            // The fence waited up to its full window on the copy read at the
+            // top of this iteration. Re-read and re-decide before the
+            // template replace below, so the full-object write cannot clobber
+            // a concurrent template writer with that stale copy (observed
+            // live: it reverted an external policy-body mirror patch
+            // mid-fence). The fresh copy's resourceVersion still
+            // conflict-serializes the replace; a further iteration re-arms
+            // nothing (the fence is attempted once per converge call).
+            continue;
         }
 
         let template = &mut deployment
@@ -3361,6 +3534,21 @@ fn template_serves_publication(
     ) && template_publication_token == Some(desired_publication_token)
 }
 
+/// True when the Trustee pod template carries the published body's sha256.
+///
+/// The template annotation is stamped only after the ConfigMap write of
+/// exactly those bytes succeeded, so pods created from the template started
+/// with the published body mounted. Unlike `template_serves_publication`
+/// this deliberately ignores the publication token and the generation: the
+/// token names the write that stamped the template, not the bytes the pods
+/// read, so a same-body republication under a fresh token (a newer
+/// generation minted for an unchanged candidate set, or a stale-overwrite
+/// repair that wrote identical bytes back) is already served and must not
+/// roll the pod template again.
+fn template_matches_body_hash(template: Option<(i64, &str)>, desired_hash: &str) -> bool {
+    matches!(template, Some((_, policy_hash)) if policy_hash == desired_hash)
+}
+
 fn deployment_rollout_is_ready(deployment: &Deployment) -> bool {
     let desired = deployment
         .spec
@@ -3405,13 +3593,21 @@ async fn wait_for_deployment_policy_generation(
         let publication_token = template_annotations
             .and_then(|annotations| annotations.get(POLICY_PUBLICATION_TOKEN_ANNOTATION))
             .map(String::as_str);
+        // Same-body convergence (see `template_matches_body_hash` in the
+        // converge step): pods started with exactly these bytes mounted, so
+        // a template at an older generation or naming a different
+        // publication still serves the desired body and must not be
+        // restarted nor treated as superseded.
+        let same_body_already_served =
+            !allow_generation_reset && template_matches_body_hash(annotated, desired_hash);
         let decision = if template_serves_publication(
             annotated,
             publication_token,
             desired_generation,
             desired_hash,
             desired_publication_token,
-        ) {
+        ) || same_body_already_served
+        {
             GenerationDecision::Current
         } else {
             generation_decision(
@@ -3427,6 +3623,7 @@ async fn wait_for_deployment_policy_generation(
         }
         if decision == GenerationDecision::Current
             && publication_token != Some(desired_publication_token)
+            && !same_body_already_served
         {
             return Ok(GenerationDecision::Superseded);
         }
@@ -3505,6 +3702,85 @@ fn is_signed_policy_artifact_body(policy: &str) -> bool {
         .get("artifacts")
         .is_some_and(serde_json::Value::is_array);
     is_single || is_set
+}
+
+/// Structural gate on an artifact's Rego before it may enter a published
+/// body: published `rego_text` must BE Rego — never an embedded artifact/set
+/// JSON (the corruption class that poisons the shared policy body for every
+/// tenant) — and must carry a `package` declaration so the KBS engine can
+/// evaluate it. Full syntax checking stays the KBS's own reload gate.
+pub(crate) fn artifact_rego_is_publishable(rego_text: &str) -> bool {
+    if is_signed_policy_artifact_body(rego_text) {
+        return false;
+    }
+    rego_text.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("package ") || line.starts_with("package\t")
+    })
+}
+
+/// Quarantine candidates whose Rego fails [`artifact_rego_is_publishable`]
+/// before body composition: a corrupt artifact must fail that ONE app's
+/// authority, never poison the shared policy for every tenant. Quarantine
+/// records a signer-withdrawal row (the selector then refuses the hash on
+/// every path) plus the owning deploy's `error_message`, and drops the
+/// artifact from this pass's body.
+async fn quarantine_unpublishable_candidates(
+    db: &PgPool,
+    candidates: Vec<SignedPolicyArtifactCandidate>,
+) -> Result<Vec<SignedPolicyArtifactCandidate>, KbsPolicyError> {
+    let mut publishable = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if artifact_rego_is_publishable(&candidate.artifact.rego_text) {
+            publishable.push(candidate);
+            continue;
+        }
+        let artifact = &candidate.artifact;
+        let reason = format!(
+            "signed policy artifact rejected: rego_text is not Rego ({} bytes); \
+             artifact quarantined and excluded from the published policy body",
+            artifact.rego_text.len(),
+        );
+        let app_id: Uuid = artifact.metadata.app_id.parse().map_err(|_| {
+            KbsPolicyError::QuarantineTargetInvalid(artifact.metadata.app_id.clone())
+        })?;
+        let deploy_id: Uuid = artifact.metadata.deploy_id.parse().map_err(|_| {
+            KbsPolicyError::QuarantineTargetInvalid(artifact.metadata.deploy_id.clone())
+        })?;
+        let descriptor_core_hash =
+            hex::decode(&artifact.metadata.descriptor_core_hash).map_err(|_| {
+                KbsPolicyError::QuarantineTargetInvalid(
+                    artifact.metadata.descriptor_core_hash.clone(),
+                )
+            })?;
+        let mut tx = db.begin().await?;
+        sqlx::query(
+            "INSERT INTO withdrawn_signer_artifacts (descriptor_core_hash, app_id)
+             VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(descriptor_core_hash)
+        .bind(app_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE deployments SET error_message = $2
+              WHERE id = $1 AND (error_message IS NULL OR error_message <> $2)",
+        )
+        .bind(deploy_id)
+        .bind(&reason)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        tracing::warn!(
+            app_id = %artifact.metadata.app_id,
+            deploy_id = %artifact.metadata.deploy_id,
+            descriptor_core_hash = %artifact.metadata.descriptor_core_hash,
+            bytes = artifact.rego_text.len(),
+            "quarantined unpublishable signed policy artifact; excluded from the published body"
+        );
+    }
+    Ok(publishable)
 }
 
 // Legacy tokens must not populate the signed generation/hash annotations.
@@ -4020,7 +4296,7 @@ fn optional_string_array(value: Option<&str>) -> String {
         .unwrap_or_else(|| "[]".to_string())
 }
 
-pub fn config_from_env() -> Option<KbsPolicyConfig> {
+pub fn config_from_env() -> anyhow::Result<Option<KbsPolicyConfig>> {
     let required = std::env::var("KBS_POLICY_MANAGEMENT_REQUIRED")
         .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
         .unwrap_or(false);
@@ -4030,10 +4306,16 @@ pub fn config_from_env() -> Option<KbsPolicyConfig> {
             .unwrap_or(false);
 
     if !enabled {
-        return None;
+        return Ok(None);
     }
 
-    Some(KbsPolicyConfig {
+    let quiescence_secs = match std::env::var("KBS_POLICY_PUBLISH_QUIESCENCE_SECS") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => anyhow::bail!("KBS_POLICY_PUBLISH_QUIESCENCE_SECS must be valid UTF-8"),
+    };
+
+    Ok(Some(KbsPolicyConfig {
         namespace: std::env::var("KBS_POLICY_NAMESPACE")
             .unwrap_or_else(|_| "trustee-operator-system".to_string()),
         configmap_name: std::env::var("KBS_POLICY_CONFIGMAP")
@@ -4053,7 +4335,24 @@ pub fn config_from_env() -> Option<KbsPolicyConfig> {
             .filter(|value| *value > 0)
             .unwrap_or(DEFAULT_SIGNED_POLICY_MAX_BYTES),
         policy_probe: policy_reload_probe_from_env(),
-    })
+        publish_quiescence: parse_publish_quiescence_secs(quiescence_secs.as_deref())?,
+    }))
+}
+
+/// `KBS_POLICY_PUBLISH_QUIESCENCE_SECS`: unset or `0` disables the
+/// stability window (today's inline publication latency); a positive
+/// integer arms it. Invalid values fail startup like the other duration
+/// envs (e.g. `ACME_DNS_LOOKUP_TIMEOUT_SECONDS`).
+fn parse_publish_quiescence_secs(value: Option<&str>) -> anyhow::Result<Duration> {
+    let Some(value) = value else {
+        return Ok(Duration::ZERO);
+    };
+    let secs = value.parse::<u64>().map_err(|_| {
+        anyhow::anyhow!(
+            "KBS_POLICY_PUBLISH_QUIESCENCE_SECS must be a non-negative integer number of seconds"
+        )
+    })?;
+    Ok(Duration::from_secs(secs))
 }
 
 /// The Trustee policy body route suffix that identifies the KBS listener
@@ -4071,6 +4370,14 @@ const POLICY_RELOAD_FENCE_TIMEOUT: Duration = Duration::from_secs(10 * 30);
 /// Poll cadence of the live policy-reload fence, matching
 /// `wait_for_deployment_policy_generation`.
 const POLICY_RELOAD_FENCE_POLL: Duration = Duration::from_secs(2);
+
+/// Maximum stability windows per convergence pass, bounding the added
+/// latency (and the `kbs_policy` lease hold) to at most four windows,
+/// shared across the CAS attempts of one convergence. Staging armed the
+/// window at 60 s (`KBS_POLICY_PUBLISH_QUIESCENCE_SECS=60`): generations
+/// 13745, 13747 and 13748 were published within 33 s around one delete —
+/// two rolls for body changes that cancelled each other.
+const POLICY_PUBLISH_QUIESCENCE_MAX_WINDOWS: usize = 4;
 
 /// Process-local count of publications that fell back to the Trustee
 /// pod-template roll after the live policy-reload fence could not prove the
@@ -4090,8 +4397,10 @@ enum PolicyReloadBaseline {
     /// exactly as before (D-B). Not a fallback event.
     NotProbing,
     /// The probe is configured but its counter could not be read: the fence
-    /// cannot prove anything, so the publication takes the fallback.
-    Unreadable,
+    /// cannot prove anything, so the publication takes the fallback. The
+    /// reason names which of the two operator-actionable shapes it was
+    /// (endpoint unreachable vs. Trustee image without the series).
+    Unreadable(&'static str),
     /// Counter value observed before this iteration's ConfigMap write.
     Counts(u64),
 }
@@ -4140,17 +4449,108 @@ fn policy_reload_probe_from_env() -> Option<Box<PolicyReloadProbe>> {
     }))
 }
 
-/// Read the Trustee's `kbs_policy_reloads_total` counter from `/metrics`.
-/// `None` means the counter is not observable right now (endpoint
-/// unreachable, non-200, metric line absent on an image without the reload
-/// task, or unparseable) — the fence treats that as "no reload proven yet".
-async fn probe_policy_reload_count(probe: &PolicyReloadProbe) -> Option<u64> {
-    let response = probe.client.get(&probe.metrics_url).send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
+/// The read of the Trustee's served-policy-hash gauge (cap#469 D-C,
+/// decision D4). The gauge line is
+/// `kbs_served_policy_sha256{sha256="<64 lowercase hex>"} 1`, exported by
+/// the Trustee reload task with exactly one child for the policy body its
+/// storage currently serves.
+///
+/// `Absent` is a missing series — an old Trustee image without the gauge —
+/// and means byte-for-byte today's counter-only fence: never fail closed,
+/// never roll merely because the gauge is missing (D5). `Equal`/`NotEqual`
+/// compare the single value-1 child's label against the published hash:
+/// a present-but-different hash keeps waiting, then takes the existing
+/// fallback roll with `applied` unrecorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServedPolicyHash {
+    /// No `kbs_served_policy_sha256` child reads value 1 (an old Trustee
+    /// image without the gauge).
+    Absent,
+    /// Exactly one child reads value 1 and its label equals the published
+    /// policy hash.
+    Equal,
+    /// One child reads value 1 with a different label, more than one child
+    /// reads value 1, or a matching line is malformed: the conservative
+    /// reading (wait, then the existing fallback roll — never record
+    /// `applied` on an ambiguous read).
+    NotEqual,
+}
+
+/// Opening token of the served-policy-hash gauge line; a metric that
+/// merely shares the name prefix (no `{`) or carries another label set is
+/// not this series and is ignored (or malformed, per D4, when it does
+/// open the brace).
+const SERVED_POLICY_HASH_LINE_PREFIX: &str = "kbs_served_policy_sha256{";
+
+/// Parse `kbs_served_policy_sha256{sha256="<64 lowercase hex>"}` from a
+/// matching line's first whitespace token, returning the label hash.
+/// `None` marks the line malformed (a non-`sha256` label set, a hash that
+/// is not 64 lowercase hex, or trailing junk before the closing brace).
+fn served_policy_hash_label(token: &str) -> Option<&str> {
+    let rest = token.strip_prefix(SERVED_POLICY_HASH_LINE_PREFIX)?;
+    let rest = rest.strip_suffix('}')?;
+    let rest = rest.strip_prefix("sha256=\"")?;
+    let label = rest.strip_suffix('"')?;
+    (label.len() == 64
+        && label
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(label)
+}
+
+/// Read the served-policy-hash gauge from a `/metrics` body (decision
+/// D4): consider only the lines whose FIRST whitespace token starts with
+/// `kbs_served_policy_sha256{`. When exactly one matching line reads
+/// value 1, compare its label to the published hash; when no matching
+/// line does, `Absent`; more than one value-1 line or any malformed
+/// matching line reads `NotEqual` — the conservative reading. Lines of
+/// other metrics (including a name that merely shares the prefix) are
+/// ignored by both this reader and the counter reader.
+fn parse_served_policy_sha256(
+    metrics_text: &str,
+    published_policy_sha256_hex: &str,
+) -> ServedPolicyHash {
+    let mut served: Option<&str> = None;
+    let mut ambiguous = false;
+    for line in metrics_text.lines() {
+        let mut tokens = line.split_whitespace();
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        if !first.starts_with(SERVED_POLICY_HASH_LINE_PREFIX) {
+            continue;
+        }
+        let Some(value_token) = tokens.next() else {
+            ambiguous = true;
+            continue;
+        };
+        let (Some(label), Ok(value)) =
+            (served_policy_hash_label(first), value_token.parse::<u64>())
+        else {
+            ambiguous = true;
+            continue;
+        };
+        if value == 1 && served.replace(label).is_some() {
+            // Two value-1 children: an ambiguous gauge, never a proof.
+            ambiguous = true;
+        }
     }
-    let text = response.text().await.ok()?;
-    let line = text
+    if ambiguous {
+        return ServedPolicyHash::NotEqual;
+    }
+    match served {
+        None => ServedPolicyHash::Absent,
+        Some(label) if label == published_policy_sha256_hex => ServedPolicyHash::Equal,
+        Some(_) => ServedPolicyHash::NotEqual,
+    }
+}
+
+/// Read the Trustee's `kbs_policy_reloads_total` counter from a `/metrics`
+/// body. `None` means the counter is not observable right now (metric line
+/// absent on an image without the reload task, or unparseable) — the fence
+/// treats that as "no reload proven yet".
+fn parse_policy_reload_count(metrics_text: &str) -> Option<u64> {
+    let line = metrics_text
         .lines()
         .find(|line| line.split_whitespace().next() == Some("kbs_policy_reloads_total"))?;
     line.split_whitespace()
@@ -4158,21 +4558,117 @@ async fn probe_policy_reload_count(probe: &PolicyReloadProbe) -> Option<u64> {
         .and_then(|value| value.parse::<u64>().ok())
 }
 
-/// Wait, bounded, for the Trustee's reload counter to advance past the
-/// pre-write baseline: proof that the running Trustee re-read (and, per the
-/// reload task's Rego parse gate, accepted) a newly mounted policy body.
-/// False means the fence could not prove the reload within its bound and
-/// the caller must take the pod-template roll fallback.
-async fn wait_for_trustee_policy_reload(probe: &PolicyReloadProbe, baseline: u64) -> bool {
+/// Fetch the Trustee's `/metrics` body once. `None` means the endpoint is
+/// unreachable or not serving success right now — the fence treats that
+/// as "no proof yet" and keeps polling within its bound.
+async fn fetch_policy_metrics_text(probe: &PolicyReloadProbe) -> Option<String> {
+    let response = probe.client.get(&probe.metrics_url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.text().await.ok()
+}
+
+/// Why the pre-write reload-counter baseline could not be read. The two
+/// shapes call for different operator actions, so the fallback WARN names
+/// them: an unreachable endpoint may be a network/TLS problem, while a
+/// reachable endpoint without the series means the deployed Trustee image
+/// predates the reload instrumentation and must be upgraded before the
+/// fence can ever prove an in-place publication on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyReloadProbeRead {
+    /// `/metrics` served the `kbs_policy_reloads_total` counter.
+    Count(u64),
+    /// `/metrics` did not answer with success.
+    EndpointUnreachable,
+    /// `/metrics` answered, but carries no `kbs_policy_reloads_total`
+    /// series: the Trustee image exports only the upstream attestation and
+    /// auth counters (verified on staging 2026-12-10 via port-forward:
+    /// HTTP 200 with `kbs_attestation_*`/`kbs_auth_*` only).
+    CounterAbsent,
+}
+
+/// One-shot read of the reload counter for the pre-write baseline
+/// capture: one GET, the counter parsed from its body.
+async fn probe_policy_reload_count(probe: &PolicyReloadProbe) -> PolicyReloadProbeRead {
+    let Some(metrics_text) = fetch_policy_metrics_text(probe).await else {
+        return PolicyReloadProbeRead::EndpointUnreachable;
+    };
+    match parse_policy_reload_count(&metrics_text) {
+        Some(count) => PolicyReloadProbeRead::Count(count),
+        None => PolicyReloadProbeRead::CounterAbsent,
+    }
+}
+
+/// Outcome of the bounded live policy-reload fence wait (cap#469 D-C).
+/// `Proven` = the reload counter advanced past the pre-write baseline AND
+/// the served-policy-hash gauge, when present, reads equal to the
+/// published hash. The two timeout shapes distinguish the fallback's
+/// reason (D6): the counter never advanced, versus it advanced but the
+/// served hash never equalled the published body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyReloadFenceOutcome {
+    Proven,
+    /// The reload counter never advanced past the baseline.
+    TimedOutCounterSilent,
+    /// The counter advanced but the served-policy-hash gauge never read
+    /// equal to the published body (a late kubelet sync reloading the
+    /// PREVIOUS body, or a stalled swap).
+    TimedOutServedHashMismatch,
+}
+
+/// The fallback reason for a fence timeout (D6): one log shape, two
+/// causes, so the operator can tell WHICH proof failed.
+fn reload_fence_timeout_reason(outcome: Option<PolicyReloadFenceOutcome>) -> &'static str {
+    match outcome {
+        Some(PolicyReloadFenceOutcome::TimedOutServedHashMismatch) => {
+            "reload fence timed out (served policy hash mismatch)"
+        }
+        _ => "reload fence timed out",
+    }
+}
+
+/// Wait, bounded, for the live policy-reload fence (cap#469 D-C, D5):
+/// the reload counter must advance past the pre-write baseline AND the
+/// served-policy-hash gauge — when the Trustee exports it — must read
+/// equal to the published hash. The counter requirement STAYS (a
+/// hash-only proof would trust a startup-set gauge while the reload task
+/// is dead); a missing gauge line (`Absent`, an old Trustee image) keeps
+/// byte-for-byte today's counter-only proof. A present-but-different hash
+/// keeps waiting until the fence timeout, then the existing fallback
+/// roll, `applied` not recorded — that is the ambiguity this closes: a
+/// counter advance belonging to a late kubelet sync of the PREVIOUS body
+/// no longer stamps this generation applied while the old body serves.
+/// One GET per poll (D4): both readers take the same body.
+async fn wait_for_trustee_policy_reload(
+    probe: &PolicyReloadProbe,
+    baseline: u64,
+    published_policy_sha256_hex: &str,
+) -> PolicyReloadFenceOutcome {
     let start = Instant::now();
+    let mut counter_advanced = false;
     loop {
-        if let Some(current) = probe_policy_reload_count(probe).await
-            && current > baseline
-        {
-            return true;
+        if let Some(metrics_text) = fetch_policy_metrics_text(probe).await {
+            let current = parse_policy_reload_count(&metrics_text);
+            let served = parse_served_policy_sha256(&metrics_text, published_policy_sha256_hex);
+            if let Some(current) = current
+                && current > baseline
+            {
+                counter_advanced = true;
+                // The hash veto (D5): an old Trustee without the gauge
+                // (Absent) keeps today's proof; a present line must read
+                // the published body's hash.
+                if matches!(served, ServedPolicyHash::Absent | ServedPolicyHash::Equal) {
+                    return PolicyReloadFenceOutcome::Proven;
+                }
+            }
         }
         if start.elapsed() >= probe.fence_timeout {
-            return false;
+            return if counter_advanced {
+                PolicyReloadFenceOutcome::TimedOutServedHashMismatch
+            } else {
+                PolicyReloadFenceOutcome::TimedOutCounterSilent
+            };
         }
         tokio::time::sleep(probe.fence_poll).await;
     }
@@ -4721,6 +5217,133 @@ resource_bindings := {
         );
         assert!(compact.get("agent_policy_text").is_none());
         assert!(!body.contains("BEGIN CAP MANAGED"));
+    }
+
+    #[test]
+    fn artifact_rego_gate_rejects_envelopes_and_packageless_text() {
+        let artifact = test_signed_policy_artifact("aa", 16);
+        let set_body = signed_policy_artifact_policy_body(std::slice::from_ref(&artifact)).unwrap();
+        let artifact_body = serde_json::to_string(&artifact).unwrap();
+
+        assert!(!artifact_rego_is_publishable(&set_body));
+        assert!(!artifact_rego_is_publishable(&artifact_body));
+        assert!(!artifact_rego_is_publishable(""));
+        assert!(!artifact_rego_is_publishable(
+            "# only a comment, no package\n"
+        ));
+        assert!(artifact_rego_is_publishable(&artifact.rego_text));
+        assert!(artifact_rego_is_publishable(
+            "# leading comment\n\npackage other\n\ndefault deny := true\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn quarantine_withdraws_unpublishable_artifact_and_marks_its_deploy() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap_quarantine_rego").await;
+        let (_org_id, app_id) = insert_test_app(&pool, "running").await;
+        let deploy_id = Uuid::new_v4();
+        let created_at = Utc::now();
+        sqlx::query(
+            "INSERT INTO deployments (id, org_id, app_id, status, spec_snapshot, created_at)
+             VALUES ($1, (SELECT org_id FROM apps WHERE id = $2), $2, 'healthy'::deploy_status_enum, '{}'::jsonb, $3)",
+        )
+        .bind(deploy_id)
+        .bind(app_id)
+        .bind(created_at)
+        .execute(&pool)
+        .await
+        .expect("insert quarantine test deployment");
+
+        // The corruption class: rego_text holding the published body itself.
+        let mut healthy = test_signed_policy_artifact("aa", 16);
+        healthy.metadata.app_id = app_id.to_string();
+        healthy.metadata.deploy_id = deploy_id.to_string();
+        let corrupt_deploy_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO deployments (id, org_id, app_id, status, spec_snapshot, created_at)
+             VALUES ($1, (SELECT org_id FROM apps WHERE id = $2), $2, 'healthy'::deploy_status_enum, '{}'::jsonb, $3)",
+        )
+        .bind(corrupt_deploy_id)
+        .bind(app_id)
+        .bind(created_at)
+        .execute(&pool)
+        .await
+        .expect("insert corrupt artifact test deployment");
+        let mut corrupt = test_signed_policy_artifact("bb", 16);
+        corrupt.metadata.app_id = app_id.to_string();
+        corrupt.metadata.deploy_id = corrupt_deploy_id.to_string();
+        let corrupt_body = signed_policy_artifact_policy_body(std::slice::from_ref(&healthy))
+            .expect("compose corrupt rego_text");
+        corrupt.rego_text = corrupt_body;
+        for artifact in [&healthy, &corrupt] {
+            sqlx::query(
+                "INSERT INTO workload_artifacts (
+                     descriptor_core_hash, app_id, deploy_id, descriptor_payload,
+                     descriptor_signature, descriptor_signing_key_id,
+                     org_keyring_payload, org_keyring_signature, signed_policy_artifact
+                 ) VALUES ($1, $2, $3, '{}'::jsonb, $4, 'test-key', '{}'::jsonb, $5, $6)",
+            )
+            .bind(hex::decode(&artifact.metadata.descriptor_core_hash).unwrap())
+            .bind(
+                artifact
+                    .metadata
+                    .app_id
+                    .parse::<Uuid>()
+                    .expect("fixture app id"),
+            )
+            .bind(
+                artifact
+                    .metadata
+                    .deploy_id
+                    .parse::<Uuid>()
+                    .expect("fixture deploy id"),
+            )
+            .bind(vec![1u8; 64])
+            .bind(vec![2u8; 64])
+            .bind(serde_json::to_value(artifact).unwrap())
+            .execute(&pool)
+            .await
+            .expect("insert quarantine test artifact");
+        }
+
+        let candidates = vec![
+            signed_policy_candidate(healthy.clone(), true),
+            signed_policy_candidate(corrupt.clone(), true),
+        ];
+        let publishable = quarantine_unpublishable_candidates(&pool, candidates)
+            .await
+            .expect("quarantine candidates");
+        assert_eq!(publishable.len(), 1);
+        assert_eq!(
+            publishable[0].artifact.metadata.descriptor_core_hash,
+            healthy.metadata.descriptor_core_hash
+        );
+
+        // The corrupt hash is refused on every later selection path.
+        let hash = hex::decode(&corrupt.metadata.descriptor_core_hash).unwrap();
+        let withdrawn: (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM withdrawn_signer_artifacts WHERE descriptor_core_hash = $1",
+        )
+        .bind(&hash)
+        .fetch_one(&pool)
+        .await
+        .expect("query withdrawal row");
+        assert_eq!(withdrawn.0, 1);
+
+        // The owning deploy carries the clear error.
+        let (error_message,): (String,) =
+            sqlx::query_as("SELECT error_message FROM deployments WHERE id = $1")
+                .bind(corrupt_deploy_id)
+                .fetch_one(&pool)
+                .await
+                .expect("query deploy error message");
+        assert!(
+            error_message.contains("rego_text is not Rego"),
+            "{error_message}"
+        );
+
+        crate::test_support::drop_isolated_database("cap_quarantine_rego", pool).await;
     }
 
     #[test]
@@ -5314,6 +5937,7 @@ resource_bindings := {
             signed_policy_retention: 1,
             signed_policy_max_bytes: 900 * 1024,
             policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
         }
     }
 
@@ -5536,31 +6160,46 @@ resource_bindings := {
     }
 
     #[tokio::test]
-    async fn same_hash_under_a_different_publication_token_still_rolls() {
+    async fn revert_to_the_template_body_under_a_fresh_token_skips_the_roll() {
         let fake = FakeKubeState::new();
         publish(&fake, 1, "policy-a").await;
         let (_, _, first_token) = fake.configmap_publication().await;
 
         // policy-b reaches only the ConfigMap, then the desired body reverts
-        // to policy-a. The template's hash matches again, but it names a
-        // publication the ConfigMap no longer carries: what the pods mounted
-        // in between is unknown, so Trustee must restart.
+        // to policy-a. The template's hash matches the reverted body, and the
+        // pods started with exactly these bytes mounted, so the publication
+        // is already served whatever the ConfigMap said in between.
+        // Deliberate tradeoff (this used to roll): a kubelet sync that
+        // delivered policy-b in between is not detectable without a readable
+        // reload fence; the publication stability window upstream keeps such
+        // intermediate bodies from being written at all, and the reconciler's
+        // next convergence repairs any residual drift.
         publish_configmap(&fake, 2, "policy-b").await;
         assert_eq!(
             publish(&fake, 3, "policy-a").await,
-            GenerationDecision::Replace
+            GenerationDecision::Current
         );
         let (generation, sha, token) = fake.configmap_publication().await;
-        assert_eq!((generation.as_str(), sha), ("3", policy_sha("policy-a")));
+        let expected_sha = policy_sha("policy-a");
+        assert_eq!(
+            (generation.as_str(), sha.as_str()),
+            ("3", expected_sha.as_str())
+        );
         assert_ne!(token, first_token);
-        assert_eq!(fake.trustee_rolls().await, 2);
+        assert_eq!(
+            fake.trustee_rolls().await,
+            1,
+            "the same-body revert must not roll the Trustee"
+        );
         assert_eq!(
             fake.template_publication().await,
-            fake.configmap_publication().await
+            ("1".to_string(), sha, "1".to_string()),
+            "the pod template is left untouched"
         );
 
         // A same-generation repair of a body overwritten behind CAP's
-        // annotations also re-mints the token and rolls.
+        // annotations is equally a same-body republication: no roll, the
+        // template stays untouched.
         {
             let mut state = fake.0.lock().await;
             let configmap = state.configmap.as_mut().unwrap();
@@ -5572,11 +6211,313 @@ resource_bindings := {
         }
         assert_eq!(
             publish(&fake, 4, "policy-a").await,
-            GenerationDecision::Replace
+            GenerationDecision::Current
         );
-        assert_ne!(fake.configmap_publication().await.2, token);
         assert_eq!(fake.configmap_policy().await.as_deref(), Some("policy-a"));
-        assert_eq!(fake.trustee_rolls().await, 3);
+        assert_eq!(fake.trustee_rolls().await, 1);
+    }
+
+    #[test]
+    fn template_matches_body_hash_ignores_generation_and_token() {
+        let hash = "aa".repeat(32);
+        let other = "bb".repeat(32);
+        assert!(template_matches_body_hash(Some((1, &hash)), &hash));
+        assert!(template_matches_body_hash(Some((9, &hash)), &hash));
+        assert!(!template_matches_body_hash(Some((9, &other)), &hash));
+        assert!(!template_matches_body_hash(None, &hash));
+    }
+
+    #[test]
+    fn quiescence_window_is_opt_in_and_defaults_to_zero() {
+        // Unset (and explicit 0) keep today's inline publication latency;
+        // only environments that arm the window pay it.
+        assert_eq!(
+            parse_publish_quiescence_secs(None).expect("unset"),
+            Duration::ZERO
+        );
+        assert_eq!(
+            parse_publish_quiescence_secs(Some("0")).expect("zero"),
+            Duration::ZERO
+        );
+        assert_eq!(
+            parse_publish_quiescence_secs(Some("60")).expect("staging value"),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn quiescence_window_rejects_invalid_values() {
+        for invalid in ["", "60s", "1.5", "-1", "abc"] {
+            assert!(
+                parse_publish_quiescence_secs(Some(invalid)).is_err(),
+                "{invalid} must fail startup"
+            );
+        }
+    }
+
+    /// One eligible app with a keyring, deployment and signed artifact:
+    /// the unit a publication burst is built from.
+    async fn insert_burst_app(
+        pool: &PgPool,
+        signer: &str,
+        hash_byte: &str,
+    ) -> crate::signing_service::SignedPolicyArtifact {
+        let (org_id, app_id) = insert_test_app(pool, "creating").await;
+        insert_test_keyring_version(pool, org_id, 1, &[signer]).await;
+        let deployment_id = Uuid::new_v4();
+        insert_test_deployment(pool, org_id, app_id, deployment_id, "healthy", Utc::now()).await;
+        set_test_setup_state(pool, deployment_id, "accepted").await;
+        let stored = insert_test_artifact(pool, app_id, deployment_id, hash_byte).await;
+        insert_test_job(
+            pool,
+            org_id,
+            app_id,
+            deployment_id,
+            deployment_id,
+            Some((deployment_id, &stored)),
+        )
+        .await;
+        stored
+    }
+
+    async fn enqueue_burst_reconciliation(pool: &PgPool) {
+        let mut tx = pool.begin().await.expect("begin enqueue transaction");
+        enqueue_signed_policy_reconciliation(&mut tx)
+            .await
+            .expect("enqueue reconciliation");
+        tx.commit().await.expect("commit enqueue");
+    }
+
+    async fn published_artifact_hashes(fake: &FakeKubeState) -> Vec<String> {
+        let body = fake.configmap_policy().await.expect("published body");
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("signed artifact set");
+        parsed["artifacts"]
+            .as_array()
+            .expect("artifact set")
+            .iter()
+            .map(|a| {
+                a["metadata"]["descriptor_core_hash"]
+                    .as_str()
+                    .expect("hash")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn burst_committed_before_convergence_lands_as_one_publication() {
+        // One tenant op's artifact flips in and out of the eligible set
+        // within a minute of the op settling (staging 2026-12-09: three
+        // publications inside 33 s, two Trustee rolls for body changes
+        // that cancelled each other). With the stability window armed,
+        // a burst — several candidate-set changes committing between two
+        // convergences — must settle into ONE publication carrying the
+        // final body. Every burst member commits before the reconcile
+        // starts, so the outcome is deterministic; changes committing
+        // while a convergence is already running are covered by
+        // `sustained_mid_window_churn_is_bounded_by_the_shared_window_budget`.
+        let (_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("kbs_publish_quiescence").await;
+        let signer = "bb".repeat(32);
+        let stored_first = insert_burst_app(&pool, &signer, "9c").await;
+        sqlx::query(
+            "UPDATE kbs_signed_policy_reconciliation
+                SET desired_generation = 0, configmap_generation = 0,
+                    applied_generation = 0, configmap_policy_sha256 = NULL,
+                    applied_policy_sha256 = NULL, configmap_resource_version = NULL
+              WHERE singleton",
+        )
+        .execute(&pool)
+        .await
+        .expect("reset reconciliation singleton");
+        enqueue_burst_reconciliation(&pool).await;
+        let mut config = fake_kbs_config();
+        config.publish_quiescence = Duration::from_millis(600);
+        let fake = FakeKubeState::new();
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("bootstrap publication");
+        assert_eq!(reconciliation_state(&pool).await, (1, 1));
+        let writes_after_bootstrap = fake.configmap_writes().await;
+
+        // The burst: two more apps join the candidate set before the
+        // convergence starts (what staging saw as publications 13747 and
+        // 13748 landing 33 s after 13745).
+        let stored_second = insert_burst_app(&pool, &signer, "9d").await;
+        let stored_third = insert_burst_app(&pool, &signer, "9e").await;
+        enqueue_burst_reconciliation(&pool).await;
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("burst converge");
+        let (desired, applied) = reconciliation_state(&pool).await;
+        assert_eq!(desired, applied, "the burst settles in one convergence");
+        assert!(
+            desired >= 3,
+            "all burst enqueues advanced the durable generation: {desired}"
+        );
+        assert_eq!(
+            fake.configmap_writes().await,
+            writes_after_bootstrap + 1,
+            "the burst must land as exactly one ConfigMap write"
+        );
+        let hashes = published_artifact_hashes(&fake).await;
+        for (label, stored) in [
+            ("first", &stored_first),
+            ("second", &stored_second),
+            ("third", &stored_third),
+        ] {
+            assert!(
+                hashes.contains(&stored.metadata.descriptor_core_hash),
+                "the published body must carry the {label} app's artifact: {hashes:?}"
+            );
+        }
+        assert_eq!(
+            hashes.len(),
+            3,
+            "the published body must carry the final three-app set: {hashes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sustained_mid_window_churn_is_bounded_by_the_shared_window_budget() {
+        // windows_opened sits above the CAS loop: a body that changes
+        // inside every window restarts CAS iterations but cannot reopen
+        // the window per iteration. Under continuous churn the convergence
+        // must finish within the four-window budget (~4 x 600 ms here);
+        // per-iteration windows would multiply it by the 8 CAS attempts.
+        let (_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("kbs_quiescence_budget").await;
+        let (org_id, app_id) = insert_test_app(&pool, "creating").await;
+        let signer = "bb".repeat(32);
+        insert_test_keyring_version(&pool, org_id, 1, &[&signer]).await;
+        let deployment_id = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, deployment_id, "healthy", Utc::now()).await;
+        set_test_setup_state(&pool, deployment_id, "accepted").await;
+        let stored = insert_test_artifact(&pool, app_id, deployment_id, "9c").await;
+        insert_test_job(
+            &pool,
+            org_id,
+            app_id,
+            deployment_id,
+            deployment_id,
+            Some((deployment_id, &stored)),
+        )
+        .await;
+        let mut config = fake_kbs_config();
+        // 600 ms window, 150 ms poll; the app's eligibility flips every
+        // 150 ms, so every poll of every window sees a changed body and
+        // every window restarts the CAS iteration.
+        config.publish_quiescence = Duration::from_millis(600);
+        let fake = FakeKubeState::new();
+        sqlx::query(
+            "UPDATE kbs_signed_policy_reconciliation
+                SET desired_generation = 0, configmap_generation = 0,
+                    applied_generation = 0, configmap_policy_sha256 = NULL,
+                    applied_policy_sha256 = NULL, configmap_resource_version = NULL
+              WHERE singleton",
+        )
+        .execute(&pool)
+        .await
+        .expect("reset reconciliation singleton");
+        let mut tx = pool.begin().await.expect("begin bootstrap transaction");
+        enqueue_signed_policy_reconciliation(&mut tx)
+            .await
+            .expect("enqueue bootstrap reconciliation");
+        tx.commit().await.expect("commit bootstrap");
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("bootstrap publication");
+
+        // Enqueue the owed generation the churn runs against (a flip alone
+        // does not advance the durable desired generation), and make the
+        // first flip precede the convergence so the recomputed body starts
+        // out different from the ConfigMap (a pending publication).
+        sqlx::query("UPDATE deployments SET status = 'failed' WHERE id = $1")
+            .bind(deployment_id)
+            .execute(&pool)
+            .await
+            .expect("pre-flip eligibility");
+        {
+            let mut tx = pool.begin().await.expect("begin churn transaction");
+            enqueue_signed_policy_reconciliation(&mut tx)
+                .await
+                .expect("enqueue churn reconciliation");
+            tx.commit().await.expect("commit churn");
+        }
+
+        // Flip the app's eligibility forever (until aborted): the
+        // recomputed body changes inside every window, exercising the
+        // mid-window restart for longer than the budget could ever cover.
+        let churn_pool = pool.clone();
+        let churn = tokio::spawn(async move {
+            // The app is 'failed' right now; the first toggle restores
+            // eligibility, then eligibility flips every 150 ms — faster
+            // than the poll cadence, so every window sees a change.
+            let mut eligible = false;
+            loop {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                eligible = !eligible;
+                sqlx::query("UPDATE deployments SET status = $1::deploy_status_enum WHERE id = $2")
+                    .bind(if eligible { "healthy" } else { "failed" })
+                    .bind(deployment_id)
+                    .execute(&churn_pool)
+                    .await
+                    .expect("flip eligibility");
+            }
+        });
+        let started = Instant::now();
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("bounded churn converge");
+        let elapsed = started.elapsed();
+        churn.abort();
+        let _ = churn.await;
+        // Hang guard only: the convergence must terminate under sustained
+        // churn because the window budget (windows_opened, hoisted above
+        // the CAS loop) is shared across iterations. Per-iteration windows
+        // would multiply the four-window budget by the eight CAS attempts.
+        // The bound is generous: CI runners stretch every DB round-trip.
+        assert!(
+            elapsed < Duration::from_secs(60),
+            "the convergence must terminate within the shared window budget, took {elapsed:?}"
+        );
+
+        // Nothing is lost: with churn stopped, the next convergence
+        // publishes the eligible body.
+        sqlx::query("UPDATE deployments SET status = 'healthy' WHERE id = $1")
+            .bind(deployment_id)
+            .execute(&pool)
+            .await
+            .expect("restore eligibility");
+        {
+            let mut tx = pool.begin().await.expect("begin final transaction");
+            enqueue_signed_policy_reconciliation(&mut tx)
+                .await
+                .expect("enqueue final reconciliation");
+            tx.commit().await.expect("commit final");
+        }
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("post-churn converge");
+        let (desired, applied) = reconciliation_state(&pool).await;
+        assert_eq!(desired, applied, "post-churn convergence settles");
+        let body = fake.configmap_policy().await.expect("published body");
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let hashes: Vec<&str> = parsed["artifacts"]
+            .as_array()
+            .expect("artifact set")
+            .iter()
+            .map(|a| {
+                a["metadata"]["descriptor_core_hash"]
+                    .as_str()
+                    .expect("hash")
+            })
+            .collect();
+        assert_eq!(
+            hashes,
+            vec![stored.metadata.descriptor_core_hash.as_str()],
+            "the final body must carry the eligible artifact: {hashes:?}"
+        );
     }
 
     #[test]
@@ -5736,6 +6677,7 @@ resource_bindings := {
             signed_policy_retention: 1,
             signed_policy_max_bytes: 900 * 1024,
             policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
         };
 
         // The fixture has an eligible artifact but no pending generation. The
@@ -5807,21 +6749,31 @@ resource_bindings := {
     /// One-shot HTTP server standing in for the Trustee `/metrics` endpoint:
     /// serves `kbs_policy_reloads_total <counts[n]>` for the n-th GET,
     /// repeating the last entry, so a test scripts the baseline capture
-    /// (request 0, before the ConfigMap write) and any later advance.
+    /// (request 0, before the ConfigMap write) and any later advance. The
+    /// served-policy-hash gauge line (cap#469 D-C) is scripted separately:
+    /// `serve_served_policy_hashes` sets, per GET index, either a gauge
+    /// child `kbs_served_policy_sha256{sha256="<hash>"} 1` or no gauge line
+    /// at all (an old Trustee image); the script is settable AFTER spawn so
+    /// a test can first run its fixture and compute the exact published
+    /// hash the real Trustee would serve. An unset script serves no gauge
+    /// line for every GET.
     struct ReloadMetricsServer {
         url: String,
         requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        served_hashes: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
     }
 
     impl ReloadMetricsServer {
         async fn spawn(counts: Vec<u64>) -> Self {
             assert!(!counts.is_empty(), "script at least the baseline");
             let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let served_hashes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind metrics server");
             let port = listener.local_addr().expect("metrics port").port();
             let served_requests = requests.clone();
+            let served_hash_script = served_hashes.clone();
             tokio::spawn(async move {
                 loop {
                     let Ok((mut socket, _)) = listener.accept().await else {
@@ -5829,6 +6781,7 @@ resource_bindings := {
                     };
                     let counts = counts.clone();
                     let requests = served_requests.clone();
+                    let served_hashes = served_hash_script.clone();
                     tokio::spawn(async move {
                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
                         let mut buffer = [0u8; 2048];
@@ -5847,7 +6800,15 @@ resource_bindings := {
                         }
                         let index = requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let count = counts[index.min(counts.len() - 1)];
-                        let body = format!(
+                        let served_hash = {
+                            let script = served_hashes.lock().expect("served-hash script");
+                            script
+                                .get(index)
+                                .or_else(|| script.last())
+                                .cloned()
+                                .flatten()
+                        };
+                        let mut body = format!(
                             "# HELP kbs_policy_reloads_total Total accepted policy reloads.\n\
                              # TYPE kbs_policy_reloads_total counter\n\
                              kbs_policy_reloads_total {count}\n\
@@ -5855,6 +6816,13 @@ resource_bindings := {
                              # TYPE kbs_policy_reload_failures_total counter\n\
                              kbs_policy_reload_failures_total 0\n"
                         );
+                        if let Some(hash) = served_hash {
+                            body.push_str(&format!(
+                                "# HELP kbs_served_policy_sha256 The SHA-256 of the policy body the policy storage currently serves.\n\
+                                 # TYPE kbs_served_policy_sha256 gauge\n\
+                                 kbs_served_policy_sha256{{sha256=\"{hash}\"}} 1\n"
+                            ));
+                        }
                         let response = format!(
                             "HTTP/1.1 200 OK\r\ncontent-type: text/plain; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                             body.len(),
@@ -5867,7 +6835,19 @@ resource_bindings := {
             Self {
                 url: format!("http://127.0.0.1:{port}/metrics"),
                 requests,
+                served_hashes,
             }
+        }
+
+        /// Script the served-policy-hash gauge line per GET index (D4/D11),
+        /// repeating the last entry exactly as the counter script does:
+        /// `Some(hash)` serves `kbs_served_policy_sha256{sha256="<hash>"} 1`
+        /// for that GET; `None` serves no gauge line — an old Trustee image
+        /// without the gauge (an empty script serves no line for every
+        /// GET). Must be called before the reconcile that consults the
+        /// probe.
+        fn serve_served_policy_hashes(&self, script: Vec<Option<String>>) {
+            *self.served_hashes.lock().expect("served-hash script") = script;
         }
 
         fn probe_config(&self) -> PolicyReloadProbe {
@@ -5941,6 +6921,7 @@ resource_bindings := {
             signed_policy_retention: 1,
             signed_policy_max_bytes: 900 * 1024,
             policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
         };
         let fake = FakeKubeState::new();
         reconcile_pending_signed_policy_artifacts_with_client(
@@ -5989,6 +6970,7 @@ resource_bindings := {
         tx.commit().await.expect("commit second acceptance");
         let config = KbsPolicyConfig {
             policy_probe: Some(Box::new(probe)),
+            publish_quiescence: std::time::Duration::ZERO,
             ..bootstrap_config
         };
         (fake, config, pool, cleanup)
@@ -6049,6 +7031,316 @@ resource_bindings := {
         assert_eq!(fake.trustee_rolls().await, rolls_before);
         assert_eq!(fake.configmap_writes().await, writes_before + 1);
         assert!(metrics.requests() <= requests_before + 1);
+    }
+
+    #[tokio::test]
+    async fn reload_fence_wait_proves_on_counter_advance_with_equal_or_absent_served_hash() {
+        // (a) The gauge-present happy path: the counter advances AND the
+        // served hash equals the published body -> Proven, exactly two
+        // GETs (one per poll, D4).
+        let published = "aa".repeat(32);
+        let previous = "11".repeat(32);
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        metrics.serve_served_policy_hashes(vec![Some(previous), Some(published.clone())]);
+        let outcome = wait_for_trustee_policy_reload(&metrics.probe_config(), 5, &published).await;
+        assert_eq!(
+            outcome,
+            PolicyReloadFenceOutcome::Proven,
+            "counter advance + equal served hash must prove the reload"
+        );
+        assert_eq!(
+            metrics.requests(),
+            2,
+            "one GET per poll: the first poll reads the pre-advance body, the second proves"
+        );
+
+        // (c) The gauge-ABSENT old-Trustee regression pin: the line missing,
+        // the counter advances -> Proven exactly as today (the fence never
+        // fails closed on a missing series, D5).
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        metrics.serve_served_policy_hashes(vec![None, None]);
+        let outcome = wait_for_trustee_policy_reload(&metrics.probe_config(), 5, &published).await;
+        assert_eq!(
+            outcome,
+            PolicyReloadFenceOutcome::Proven,
+            "an old Trustee without the gauge keeps today's counter-only proof"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_fence_wait_with_a_present_mismatched_hash_keeps_waiting_and_names_the_mismatch()
+    {
+        // (b) Present mismatch: the counter advances but the served hash
+        // differs (a late kubelet sync of the PREVIOUS body — the ambiguity
+        // this closes) -> keeps waiting to the fence timeout, then the
+        // existing fallback roll: TimedOutServedHashMismatch.
+        let published = "aa".repeat(32);
+        let served = "bb".repeat(32);
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        metrics.serve_served_policy_hashes(vec![Some(served)]);
+        let probe = metrics.probe_config();
+        let outcome = wait_for_trustee_policy_reload(&probe, 5, &published).await;
+        assert_eq!(
+            outcome,
+            PolicyReloadFenceOutcome::TimedOutServedHashMismatch,
+            "a counter advance for the previous body must not prove this publication"
+        );
+        // D4: ONE GET per poll — both readers take the same body. The 600 ms
+        // bound with a 50 ms poll is at most ~13 polls; a double-fetching
+        // loop (one GET per reader) would need twice that.
+        assert!(
+            metrics.requests() < 20,
+            "one GET per poll expected, got {} requests",
+            metrics.requests()
+        );
+        // The counter requirement stays (D5): without an advance the hash
+        // alone proves nothing — (d) the conjunction.
+        let metrics = ReloadMetricsServer::spawn(vec![5]).await;
+        metrics.serve_served_policy_hashes(vec![Some(published.clone())]);
+        let outcome = wait_for_trustee_policy_reload(&metrics.probe_config(), 5, &published).await;
+        assert_eq!(
+            outcome,
+            PolicyReloadFenceOutcome::TimedOutCounterSilent,
+            "a startup-set gauge reading the published hash must not prove a reload (a hash-only proof would trust a dead reload task)"
+        );
+    }
+
+    #[test]
+    fn reload_fence_timeout_reason_distinguishes_the_two_shapes() {
+        // D6: one log shape, two causes.
+        assert_eq!(
+            reload_fence_timeout_reason(Some(PolicyReloadFenceOutcome::TimedOutCounterSilent)),
+            "reload fence timed out"
+        );
+        assert_eq!(
+            reload_fence_timeout_reason(Some(PolicyReloadFenceOutcome::TimedOutServedHashMismatch)),
+            "reload fence timed out (served policy hash mismatch)"
+        );
+        // A probe-less or vanished-probe timeout keeps the plain reason.
+        assert_eq!(reload_fence_timeout_reason(None), "reload fence timed out");
+        assert_eq!(
+            reload_fence_timeout_reason(Some(PolicyReloadFenceOutcome::Proven)),
+            "reload fence timed out"
+        );
+    }
+
+    #[test]
+    fn served_policy_hash_reader_parses_the_exact_series_text() {
+        // (e) Reader units, against the exact series text the Trustee
+        // exports (D11): one value-1 child parses.
+        let published = "aa".repeat(32);
+        let other = "bb".repeat(32);
+        let body = format!(
+            "# HELP kbs_served_policy_sha256 The SHA-256 of the policy body the policy storage currently serves.\n\
+             # TYPE kbs_served_policy_sha256 gauge\n\
+             kbs_served_policy_sha256{{sha256=\"{published}\"}} 1\n"
+        );
+        assert_eq!(
+            parse_served_policy_sha256(&body, &published),
+            ServedPolicyHash::Equal
+        );
+        assert_eq!(
+            parse_served_policy_sha256(&body, &other),
+            ServedPolicyHash::NotEqual
+        );
+
+        // Two value-1 lines -> NotEqual (an ambiguous gauge, never a proof).
+        let churned = format!(
+            "kbs_served_policy_sha256{{sha256=\"{published}\"}} 1\n\
+             kbs_served_policy_sha256{{sha256=\"{other}\"}} 1\n"
+        );
+        assert_eq!(
+            parse_served_policy_sha256(&churned, &published),
+            ServedPolicyHash::NotEqual
+        );
+
+        // A malformed label set (a label that is not `sha256`) -> NotEqual.
+        let malformed = format!("kbs_served_policy_sha256{{digest=\"{published}\"}} 1\n");
+        assert_eq!(
+            parse_served_policy_sha256(&malformed, &published),
+            ServedPolicyHash::NotEqual
+        );
+
+        // Uppercase hex -> NotEqual (the contract is 64 LOWERCASE hex).
+        let uppercase = format!(
+            "kbs_served_policy_sha256{{sha256=\"{}\"}} 1\n",
+            published.to_uppercase()
+        );
+        assert_eq!(
+            parse_served_policy_sha256(&uppercase, &published),
+            ServedPolicyHash::NotEqual
+        );
+
+        // A missing value token -> NotEqual (malformed).
+        let valueless = format!("kbs_served_policy_sha256{{sha256=\"{published}\"}}\n");
+        assert_eq!(
+            parse_served_policy_sha256(&valueless, &published),
+            ServedPolicyHash::NotEqual
+        );
+
+        // No gauge line at all -> Absent (an old Trustee image).
+        let gaugeless = "kbs_policy_reloads_total 7\n";
+        assert_eq!(
+            parse_served_policy_sha256(gaugeless, &published),
+            ServedPolicyHash::Absent
+        );
+
+        // A differently named series sharing the prefix is ignored: not
+        // this gauge (no brace), not the counter.
+        let prefix_sharing = format!(
+            "kbs_served_policy_sha256_seconds 9\n\
+             kbs_policy_reloads_total_ever 5\n\
+             kbs_served_policy_sha256{{sha256=\"{published}\"}} 1\n\
+             kbs_policy_reloads_total 7\n"
+        );
+        assert_eq!(
+            parse_served_policy_sha256(&prefix_sharing, &published),
+            ServedPolicyHash::Equal
+        );
+        assert_eq!(parse_policy_reload_count(&prefix_sharing), Some(7));
+
+        // (f) The existing counter reader is unaffected by a labeled line
+        // placed before and after it (the exact-name find, byte-for-byte).
+        let labeled_around = format!(
+            "kbs_served_policy_sha256{{sha256=\"{published}\"}} 1\n\
+             kbs_policy_reloads_total 7\n\
+             kbs_served_policy_sha256{{sha256=\"{other}\"}} 1\n"
+        );
+        assert_eq!(parse_policy_reload_count(&labeled_around), Some(7));
+    }
+
+    #[tokio::test]
+    async fn gauge_present_and_equal_proves_the_publication_without_a_roll() {
+        // (a-int) The gauge-present happy path through the full reconciler:
+        // counter advances AND the served hash equals the published body
+        // -> Current, applied recorded, no pod-template roll, no fallback.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_gauge_happy", metrics.probe_config()).await;
+        let published = expected_published_policy_sha256_hex(&pool, &config).await;
+        metrics.serve_served_policy_hashes(vec![Some("11".repeat(32)), Some(published)]);
+        let rolls_before = fake.trustee_rolls().await;
+        let writes_before = fake.configmap_writes().await;
+        let fallbacks_before =
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed);
+
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("reconcile through the reload fence with the served hash equal");
+
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before,
+            "the hash-equal proof must not patch the Trustee pod template"
+        );
+        assert_eq!(
+            fake.configmap_writes().await,
+            writes_before + 1,
+            "the signed ConfigMap write is kept: exactly one publication"
+        );
+        assert_eq!(
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed),
+            fallbacks_before,
+            "a proven publication records no fallback"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (2, 2),
+            "applied_generation is recorded once the served body is proven equal"
+        );
+    }
+
+    #[tokio::test]
+    async fn gauge_mismatch_with_the_counter_advanced_keeps_applied_unrecorded_until_the_roll() {
+        // (b-int) The ambiguity this closes: the counter advances (a late
+        // kubelet sync reloading the PREVIOUS body) but the served hash
+        // differs -> the fence keeps waiting, times out, falls back to the
+        // pod-template roll; applied_generation is recorded only after the
+        // roll converges, never on the counter alone.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_gauge_mismatch", metrics.probe_config()).await;
+        metrics.serve_served_policy_hashes(vec![Some("22".repeat(32))]);
+        let rolls_before = fake.trustee_rolls().await;
+        let writes_before = fake.configmap_writes().await;
+        let fallbacks_before =
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed);
+
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("the fallback roll converges the publication despite the veto");
+
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before + 1,
+            "the veto must fall back to the existing pod-template roll"
+        );
+        assert_eq!(
+            fake.configmap_writes().await,
+            writes_before + 1,
+            "the signed ConfigMap write is kept: one publication, then the fallback"
+        );
+        assert!(
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed)
+                > fallbacks_before,
+            "the mismatch timeout records the fallback (exact +1 is pinned by the counter-silent test; cap#399 lands the suite-wide serialization of this process-global counter)"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (2, 2),
+            "applied_generation is recorded only after the fallback roll converged"
+        );
+    }
+
+    /// The policy body the fixture's next reconcile will publish, hashed
+    /// exactly as the reconciler will hash it (`policy_sha256_hex`,
+    /// decision D3's cross-repo equality): the same candidate selection and
+    /// the same body render over the same committed rows.
+    async fn expected_published_policy_sha256_hex(
+        pool: &sqlx::PgPool,
+        config: &KbsPolicyConfig,
+    ) -> String {
+        let candidates = load_signed_policy_candidates(pool, config.signed_policy_retention)
+            .await
+            .expect("load signed policy candidates");
+        let selected = select_signed_policy_artifacts_for_policy_body(
+            candidates,
+            config.signed_policy_max_bytes,
+        )
+        .expect("select signed policy artifacts");
+        let body =
+            signed_policy_artifact_policy_body(&selected).expect("render signed policy body");
+        hex::encode(Sha256::digest(body.as_bytes()))
+    }
+
+    #[tokio::test]
+    async fn gauge_present_and_equal_does_not_prove_a_silent_counter() {
+        // (d-int) The conjunction through the full reconciler: the served
+        // hash equals the published body but the counter never advances
+        // (a startup-set gauge while the reload task is dead) -> timeout,
+        // fallback roll, applied recorded only after the roll.
+        let metrics = ReloadMetricsServer::spawn(vec![5]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_gauge_counter_silent", metrics.probe_config())
+                .await;
+        let published = expected_published_policy_sha256_hex(&pool, &config).await;
+        metrics.serve_served_policy_hashes(vec![Some(published)]);
+        let rolls_before = fake.trustee_rolls().await;
+
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("the counter-silent timeout falls back to the roll");
+
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before + 1,
+            "a hash-only proof must not skip the roll (the counter requirement stays)"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (2, 2),
+            "applied_generation is recorded after the fallback roll converged"
+        );
     }
 
     #[tokio::test]
@@ -8098,6 +9390,7 @@ resource_bindings := {
             signed_policy_retention: 6,
             signed_policy_max_bytes: 900 * 1024,
             policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
         }
     }
 
@@ -9366,6 +10659,7 @@ resource_bindings := {
             signed_policy_retention: 6,
             signed_policy_max_bytes: max_policy_bytes,
             policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
         }
     }
 
@@ -13671,6 +14965,7 @@ resource_bindings := {
             signed_policy_retention: 8,
             signed_policy_max_bytes: 1024 * 1024,
             policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
         };
 
         let deferred = reconcile_pending_signed_policy_artifacts_with_client(

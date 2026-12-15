@@ -10,6 +10,7 @@ pub mod interactive;
 pub mod key;
 pub mod org;
 pub mod ownership;
+pub mod partner;
 pub mod prepare;
 pub mod template;
 pub mod unlock_agent;
@@ -105,6 +106,8 @@ pub enum Command {
     Recover(ownership::RecoverArgs),
     /// Change unlock password (password mode)
     ChangePassword(ownership::ChangePasswordArgs),
+    /// Re-export the one-time recovery mnemonic over the attested ownership channel (password mode)
+    ExportMnemonic(ownership::ExportMnemonicArgs),
     /// Manage auto-unlock
     #[command(subcommand)]
     AutoUnlock(ownership::AutoUnlockCommand),
@@ -124,6 +127,9 @@ pub enum Command {
     /// Manage local recovery and deployment keys
     #[command(subcommand)]
     Key(key::KeyCommand),
+    /// Sign, claim and unlock for a backend that holds an organization's keys (no login session)
+    #[command(subcommand)]
+    Partner(partner::PartnerCommand),
     /// Inspect a deployment descriptor (debug; phase 7 groundwork)
     #[command(subcommand)]
     Descriptor(descriptor::DescriptorCommand),
@@ -159,12 +165,14 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::UnlockStatus(args) => unlock_status::run(args).await,
         Command::Recover(args) => ownership::recover(args).await,
         Command::ChangePassword(args) => ownership::change_password(args).await,
+        Command::ExportMnemonic(args) => ownership::export_mnemonic(args).await,
         Command::AutoUnlock(cmd) => ownership::auto_unlock(cmd).await,
         Command::Rollback(args) => app::rollback(args).await,
         Command::Destroy(args) => app::destroy(args).await,
         Command::Signer(cmd) => app::signer(cmd).await,
         Command::Org(cmd) => org::run(cmd).await,
         Command::Key(cmd) => key::run(cmd).await,
+        Command::Partner(cmd) => partner::run(cmd).await,
         Command::Descriptor(cmd) => descriptor::run(cmd).await,
         Command::Verify(args) => verify::run(args).await,
         Command::Describe(args) => describe::run(args).await,

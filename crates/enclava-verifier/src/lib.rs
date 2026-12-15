@@ -4,6 +4,7 @@ mod amd;
 mod artifacts;
 mod bundle;
 mod bundle_v2;
+mod cache;
 mod evidence;
 mod policy;
 mod receipt;
@@ -29,6 +30,8 @@ pub use bundle_v2::{
     MAX_NONCE_INCLUSION_PATH_LEN, MAX_NONCE_TREE_SIZE, PROOF_BUNDLE_V2_MEDIA_TYPE, ProofBundleV2,
     StaticMaterial, parse_proof_bundle_v2, parse_static_material,
 };
+pub use cache::VerificationCache;
+use cache::{ChainOutcome, ReportOutcome, StaticOutcome, memo};
 pub use evidence::{
     AmdEndorsements, EvidenceError, expected_report_data, expected_report_data_v2,
     expected_report_data_with_pubkey_sha256, nonce_merkle_leaf_hash, parse_amd_endorsements,
@@ -134,7 +137,15 @@ pub fn verify(
     };
 
     if let (Some(bundle), Some(policy)) = (bundle.as_ref(), policy.as_ref()) {
-        verify_evidence(bundle, policy, &context, &mut checks, &mut warnings, None);
+        verify_evidence(
+            bundle,
+            policy,
+            &context,
+            &mut checks,
+            &mut warnings,
+            None,
+            None,
+        );
         push_unsupported_required_checks(policy, &mut checks);
     }
 
@@ -268,8 +279,39 @@ pub fn verify_v2(
     policy_bytes: &[u8],
     context: VerificationContext,
 ) -> AppraisalResult {
+    verify_v2_with(bundle_v2_bytes, material, policy_bytes, context, None)
+}
+
+/// [`verify_v2`] for a caller that verifies repeatedly: the same result,
+/// with the checks whose every input is content-addressed taken from
+/// `cache` when it holds them (see [`VerificationCache`]). The digest,
+/// binding, inclusion, policy-target and clock checks run on every call.
+pub fn verify_v2_cached(
+    bundle_v2_bytes: &[u8],
+    material: ProofMaterial<'_>,
+    policy_bytes: &[u8],
+    context: VerificationContext,
+    cache: &VerificationCache,
+) -> AppraisalResult {
+    verify_v2_with(
+        bundle_v2_bytes,
+        material,
+        policy_bytes,
+        context,
+        Some(cache),
+    )
+}
+
+fn verify_v2_with(
+    bundle_v2_bytes: &[u8],
+    material: ProofMaterial<'_>,
+    policy_bytes: &[u8],
+    context: VerificationContext,
+    cache: Option<&VerificationCache>,
+) -> AppraisalResult {
     let bundle_sha256 = hex::encode(Sha256::digest(bundle_v2_bytes));
-    let policy_sha256 = hex::encode(Sha256::digest(policy_bytes));
+    let policy_digest: [u8; 32] = Sha256::digest(policy_bytes).into();
+    let policy_sha256 = hex::encode(policy_digest);
     let challenge_nonce = hex::encode(context.challenge_nonce);
     let mut checks = Vec::new();
     let mut warnings = Vec::new();
@@ -442,6 +484,14 @@ pub fn verify_v2(
                 leaf_index: v2.nonce_leaf_index,
                 inclusion_path: &v2.nonce_inclusion_path,
             }),
+            // Every `material.*` check passed to get here, so the digests
+            // the response names are the blobs' own.
+            cache.map(|cache| Memoized {
+                cache,
+                amd_endorsements_sha256: v2.amd_endorsements_sha256,
+                static_material_sha256: v2.static_material_sha256,
+                policy_sha256: policy_digest,
+            }),
         );
         push_unsupported_required_checks(policy, &mut checks);
     }
@@ -460,6 +510,15 @@ pub fn verify_v2(
     }
 }
 
+/// A caller's cache and the digests its keys are built from: the v2 arm of
+/// [`verify_evidence`] for a caller that verifies repeatedly.
+struct Memoized<'a> {
+    cache: &'a VerificationCache,
+    amd_endorsements_sha256: [u8; 32],
+    static_material_sha256: [u8; 32],
+    policy_sha256: [u8; 32],
+}
+
 fn verify_evidence(
     bundle: &ProofBundle<'_>,
     policy: &policy::TrustPolicy,
@@ -467,6 +526,7 @@ fn verify_evidence(
     checks: &mut Vec<CheckResult>,
     warnings: &mut Vec<String>,
     nonce_proof: Option<NonceProofView<'_>>,
+    memoized: Option<Memoized<'_>>,
 ) {
     let report = parse_snp_report(bundle.snp_report);
     checks.push(simple_check(
@@ -488,52 +548,85 @@ fn verify_evidence(
     ));
 
     if let (Ok(report), Ok(endorsements)) = (&report, &endorsements) {
-        let chain_valid = policy.amd.trusted_ark_sha256.iter().any(|trusted| {
-            policy::decode_32(trusted).is_some_and(|trusted| {
-                verify_amd_certificate_chain(
-                    endorsements.ark_der,
-                    endorsements.ask_der,
-                    endorsements.vcek_der,
-                    &trusted,
+        let chain = memo(
+            memoized.as_ref().map(|memoized| {
+                (
+                    &memoized.cache.chains,
+                    (memoized.amd_endorsements_sha256, memoized.policy_sha256),
                 )
-                .is_ok()
-            })
-        });
+            }),
+            || {
+                let chain_valid = policy.amd.trusted_ark_sha256.iter().any(|trusted| {
+                    policy::decode_32(trusted).is_some_and(|trusted| {
+                        verify_amd_certificate_chain(
+                            endorsements.ark_der,
+                            endorsements.ask_der,
+                            endorsements.vcek_der,
+                            &trusted,
+                        )
+                        .is_ok()
+                    })
+                });
+                // Only policy-pinned ARKs may perform revocation math: decode the
+                // trusted hashes once and hand them to the CRL verification so an
+                // unpinned (attacker-supplied) ARK is rejected before any `modpow`.
+                let trusted_ark_hashes: Vec<[u8; 32]> = policy
+                    .amd
+                    .trusted_ark_sha256
+                    .iter()
+                    .filter_map(|trusted| policy::decode_32(trusted))
+                    .collect();
+                ChainOutcome {
+                    chain_valid,
+                    revocation: amd::revocation_facts(
+                        endorsements.ark_der,
+                        endorsements.ask_der,
+                        endorsements.vcek_der,
+                        endorsements.crl_der,
+                        &trusted_ark_hashes,
+                    ),
+                }
+            },
+        );
         checks.push(simple_check(
             "amd.certificate_chain",
-            chain_valid,
+            chain.chain_valid,
             "AMD_CHAIN_INVALID_OR_UNTRUSTED",
         ));
+        let report_outcome = memo(
+            memoized.as_ref().map(|memoized| {
+                (
+                    &memoized.cache.reports,
+                    (
+                        Sha256::digest(bundle.snp_report).into(),
+                        memoized.amd_endorsements_sha256,
+                    ),
+                )
+            }),
+            || ReportOutcome {
+                signature_valid: verify_snp_signature(report, endorsements.vcek_der).is_ok(),
+                vcek_binding_valid: verify_vcek_report_binding(report, endorsements.vcek_der)
+                    .is_ok(),
+            },
+        );
         checks.push(simple_check(
             "amd.report_signature",
-            verify_snp_signature(report, endorsements.vcek_der).is_ok(),
+            report_outcome.signature_valid,
             "SNP_REPORT_SIGNATURE_INVALID",
         ));
         checks.push(simple_check(
             "amd.vcek_binding",
-            verify_vcek_report_binding(report, endorsements.vcek_der).is_ok(),
+            report_outcome.vcek_binding_valid,
             "VCEK_REPORT_BINDING_INVALID",
         ));
-        // Only policy-pinned ARKs may perform revocation math: decode the
-        // trusted hashes once and hand them to the CRL verification so an
-        // unpinned (attacker-supplied) ARK is rejected before any `modpow`.
-        let trusted_ark_hashes: Vec<[u8; 32]> = policy
-            .amd
-            .trusted_ark_sha256
-            .iter()
-            .filter_map(|trusted| policy::decode_32(trusted))
-            .collect();
-        let revocation = verify_amd_revocation(
-            endorsements.ark_der,
-            endorsements.ask_der,
-            endorsements.vcek_der,
-            endorsements.crl_der,
-            context.now_unix_seconds,
-            policy.amd.revocation_max_age_seconds,
-            &trusted_ark_hashes,
-        );
+        // The clock gates run on the kept facts on every call.
         checks.push(revocation_freshness_check(
-            revocation,
+            chain.revocation.and_then(|facts| {
+                facts.evaluate(
+                    context.now_unix_seconds,
+                    policy.amd.revocation_max_age_seconds,
+                )
+            }),
             context.now_unix_seconds,
             policy.amd.revocation_max_age_seconds,
         ));
@@ -643,15 +736,58 @@ fn verify_evidence(
             .any(|origin| origins_equivalent(origin, bundle.target_origin)),
         "TARGET_ORIGIN_REJECTED",
     ));
-    let artifacts = report
+    let report_fields = report
         .as_ref()
-        .map_err(|_| ArtifactError::RelationshipMismatch)
-        .and_then(|report| {
+        .ok()
+        .map(|report| (report.host_data, report.measurement));
+    let static_outcome = memo(
+        memoized.as_ref().map(|memoized| {
+            (
+                &memoized.cache.statics,
+                (
+                    memoized.static_material_sha256,
+                    memoized.policy_sha256,
+                    report_fields,
+                ),
+            )
+        }),
+        || {
+            static_material_checks(
+                &StaticMaterial {
+                    cc_init_data_toml: bundle.cc_init_data_toml,
+                    workload_artifacts_json: bundle.workload_artifacts_json,
+                    trustee_policy_json: bundle.trustee_policy_json,
+                    sigstore_material: bundle.sigstore_material,
+                    provenance_oci_material: bundle.provenance_oci_material,
+                },
+                policy,
+                report_fields.as_ref(),
+            )
+        },
+    );
+    warnings.extend(static_outcome.warning);
+    checks.extend(static_outcome.checks);
+}
+
+/// The checks that read only the static material, the policy, and the
+/// report's `host_data` and `measurement`: exactly the inputs of
+/// [`cache::StaticKey`], which is why the outcome can be kept under it. A
+/// new input here has to join that key.
+fn static_material_checks(
+    material: &StaticMaterial<'_>,
+    policy: &policy::TrustPolicy,
+    report_fields: Option<&([u8; 32], [u8; 48])>,
+) -> StaticOutcome {
+    let mut checks = Vec::new();
+    let mut warning = None;
+    let artifacts = report_fields
+        .ok_or(ArtifactError::RelationshipMismatch)
+        .and_then(|(host_data, _)| {
             verify_workload_artifacts(
-                bundle.workload_artifacts_json,
-                bundle.trustee_policy_json,
-                bundle.cc_init_data_toml,
-                &report.host_data,
+                material.workload_artifacts_json,
+                material.trustee_policy_json,
+                material.cc_init_data_toml,
+                host_data,
                 &policy.trusted_org_keyring_sha256,
                 &policy.trusted_policy_signing_pubkeys,
             )
@@ -670,11 +806,11 @@ fn verify_evidence(
             ));
             checks.push(simple_check(
                 "artifacts.descriptor_measurement",
-                report.as_ref().is_ok_and(|report| {
+                report_fields.is_some_and(|(_, measurement)| {
                     artifacts
                         .descriptor
                         .expected_firmware_measurement
-                        .matches_report(&report.measurement)
+                        .matches_report(measurement)
                 }),
                 "DESCRIPTOR_MEASUREMENT_MISMATCH",
             ));
@@ -753,8 +889,8 @@ fn verify_evidence(
             checks.push(simple_check(
                 "supply_chain.portable_integrity",
                 verify_portable_material(
-                    bundle.sigstore_material,
-                    bundle.provenance_oci_material,
+                    material.sigstore_material,
+                    material.provenance_oci_material,
                     &artifacts.descriptor.image_digest,
                 )
                 .is_ok(),
@@ -763,8 +899,8 @@ fn verify_evidence(
             checks.push(simple_check(
                 "supply_chain.signatures",
                 verify_sigstore_and_provenance(
-                    bundle.sigstore_material,
-                    bundle.provenance_oci_material,
+                    material.sigstore_material,
+                    material.provenance_oci_material,
                     &artifacts.descriptor.image_digest,
                     &policy.sigstore,
                 )
@@ -773,10 +909,11 @@ fn verify_evidence(
             ));
         }
         Err(error) => {
-            warnings.push(error.to_string());
+            warning = Some(error.to_string());
             checks.extend(artifact_failure_checks(&error));
         }
     }
+    StaticOutcome { checks, warning }
 }
 
 fn artifact_failure_checks(error: &ArtifactError) -> [CheckResult; 2] {
@@ -1734,5 +1871,193 @@ mod tests {
             "AMD_REVOCATION_INVALID"
         );
         assert_eq!(revocation_reason_code(None), "AMD_REVOCATION_INVALID");
+    }
+
+    // ---- cap#459: outcomes kept between verifications ----
+
+    fn encode_v2(bundle: &ProofBundleV2<'_>) -> Vec<u8> {
+        ce_v1_bytes(&[
+            ("purpose", b"enclava-proof-bundle"),
+            ("schema_version", b"2"),
+            ("target_origin", bundle.target_origin.as_bytes()),
+            ("challenge_nonce", &bundle.challenge_nonce),
+            (
+                "created_at_unix_seconds",
+                bundle.created_at_unix_seconds.to_string().as_bytes(),
+            ),
+            ("snp_report", bundle.snp_report),
+            (
+                "nonce_tree_size",
+                bundle.nonce_tree_size.to_string().as_bytes(),
+            ),
+            (
+                "nonce_leaf_index",
+                bundle.nonce_leaf_index.to_string().as_bytes(),
+            ),
+            (
+                "nonce_inclusion_path",
+                bundle.nonce_inclusion_path.concat().as_slice(),
+            ),
+            ("proxy_receipt_public_key", bundle.proxy_receipt_public_key),
+            ("tls_leaf_sha256", &bundle.tls_leaf_sha256),
+            ("amd_endorsements_sha256", &bundle.amd_endorsements_sha256),
+            ("static_material_sha256", &bundle.static_material_sha256),
+        ])
+    }
+
+    #[test]
+    fn cached_verification_returns_the_uncached_result() {
+        let (v2_bytes, tls_leaf_der, amd_endorsements, static_material, _root) =
+            v2_fixture_twin(2, 1);
+        let material = ProofMaterial {
+            tls_leaf_der: &tls_leaf_der,
+            amd_endorsements: &amd_endorsements,
+            static_material: &static_material,
+        };
+        let policy = fixture_policy();
+        let v2 = parse_proof_bundle_v2(&v2_bytes).unwrap();
+        let context = VerificationContext {
+            challenge_nonce: v2.challenge_nonce,
+            expected_target_origin: v2.target_origin.to_owned(),
+            now_unix_seconds: v2.created_at_unix_seconds,
+            observed_channel_spki_sha256: None,
+        };
+        let outcome = |result: &AppraisalResult, id: &str| {
+            result
+                .checks
+                .iter()
+                .find(|check| check.id == id)
+                .map(|check| check.outcome)
+        };
+
+        // A miss, then a hit: both are the stateless result.
+        let cache = VerificationCache::default();
+        let uncached = verify_v2(&v2_bytes, material, &policy, context.clone());
+        for _ in 0..2 {
+            assert_eq!(
+                verify_v2_cached(&v2_bytes, material, &policy, context.clone(), &cache),
+                uncached
+            );
+        }
+        for kept in [
+            "amd.certificate_chain",
+            "amd.report_signature",
+            "amd.revocation.freshness",
+            "artifacts.signatures",
+            "supply_chain.signatures",
+        ] {
+            assert_eq!(outcome(&uncached, kept), Some(CheckOutcome::Pass), "{kept}");
+        }
+
+        // The kept outcomes must not reach a verification they do not
+        // belong to: the request and clock checks run on every call, and
+        // different content is a different key.
+        let wrong_request = VerificationContext {
+            challenge_nonce: [9; 32],
+            expected_target_origin: "https://other.example".into(),
+            observed_channel_spki_sha256: Some([1; 32]),
+            ..context.clone()
+        };
+        let ten_years_later = VerificationContext {
+            now_unix_seconds: context.now_unix_seconds + 10 * 365 * 86_400,
+            ..context.clone()
+        };
+        let mut tampered_report = v2.snp_report.to_vec();
+        tampered_report[0x2a0] ^= 1;
+        let tampered_report_bytes = encode_v2(&ProofBundleV2 {
+            snp_report: &tampered_report,
+            ..v2.clone()
+        });
+        let statics = parse_static_material(&static_material).unwrap();
+        let mut init_data = statics.cc_init_data_toml.to_vec();
+        init_data.push(b'\n');
+        let tampered_static = ce_v1_bytes(&[
+            ("cc_init_data_toml", &init_data),
+            ("workload_artifacts_json", statics.workload_artifacts_json),
+            ("trustee_policy_json", statics.trustee_policy_json),
+            ("sigstore_material", statics.sigstore_material),
+            ("provenance_oci_material", statics.provenance_oci_material),
+        ]);
+        let tampered_static_bytes = encode_v2(&ProofBundleV2 {
+            static_material_sha256: Sha256::digest(&tampered_static).into(),
+            ..v2.clone()
+        });
+        let tampered_material = ProofMaterial {
+            static_material: &tampered_static,
+            ..material
+        };
+        let mut other_policy: serde_json::Value = serde_json::from_slice(&policy).unwrap();
+        other_policy["amd"]["trusted_ark_sha256"] = serde_json::json!(["00".repeat(32)]);
+        let other_policy = serde_json::to_vec(&other_policy).unwrap();
+
+        for (name, bytes, material, policy, context, failing) in [
+            (
+                "request",
+                v2_bytes.as_slice(),
+                material,
+                policy.as_slice(),
+                &wrong_request,
+                "binding.challenge_nonce",
+            ),
+            (
+                "clock",
+                v2_bytes.as_slice(),
+                material,
+                policy.as_slice(),
+                &ten_years_later,
+                "amd.revocation.freshness",
+            ),
+            (
+                "report",
+                tampered_report_bytes.as_slice(),
+                material,
+                policy.as_slice(),
+                &context,
+                "amd.report_signature",
+            ),
+            (
+                "static material",
+                tampered_static_bytes.as_slice(),
+                tampered_material,
+                policy.as_slice(),
+                &context,
+                "artifacts.relationships",
+            ),
+            (
+                "policy",
+                v2_bytes.as_slice(),
+                material,
+                other_policy.as_slice(),
+                &context,
+                "amd.certificate_chain",
+            ),
+        ] {
+            let uncached = verify_v2(bytes, material, policy, context.clone());
+            assert_eq!(
+                outcome(&uncached, failing),
+                Some(CheckOutcome::Fail),
+                "{name}"
+            );
+            assert_eq!(
+                verify_v2_cached(bytes, material, policy, context.clone(), &cache),
+                uncached,
+                "{name}"
+            );
+        }
+
+        // A hit returns what is stored instead of recomputing it.
+        cache::lock(&cache.chains)[0].1.chain_valid = false;
+        cache::lock(&cache.reports)[0].1.signature_valid = false;
+        cache::lock(&cache.statics)[0].1.checks[0].reason_code = "KEPT".into();
+        let kept = verify_v2_cached(&v2_bytes, material, &policy, context, &cache);
+        assert_eq!(
+            outcome(&kept, "amd.certificate_chain"),
+            Some(CheckOutcome::Fail)
+        );
+        assert_eq!(
+            outcome(&kept, "amd.report_signature"),
+            Some(CheckOutcome::Fail)
+        );
+        assert!(kept.checks.iter().any(|check| check.reason_code == "KEPT"));
     }
 }

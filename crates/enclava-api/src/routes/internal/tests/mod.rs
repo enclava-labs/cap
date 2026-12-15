@@ -3445,7 +3445,7 @@ async fn whitelisted_known_not_applied_outcomes_preserve_binding_and_re_execute(
     let messages: Vec<&str> = TRANSIENT_RETRY_CONFLICT_MESSAGES.to_vec();
     assert_eq!(
         messages.len(),
-        9,
+        12,
         "whitelist drift: update this count when editing the constant"
     );
     // Hand-written literals pinning BOTH directions against the hosted
@@ -3530,6 +3530,104 @@ async fn whitelisted_known_not_applied_outcomes_preserve_binding_and_re_execute(
             IdempotencyBegin::Execute(_) => { /* re-executed as intended */ }
             IdempotencyBegin::Replay((status, body)) => {
                 panic!("same-key retry should re-execute, not replay {status}: {body}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn publication_refusal_503_defers_and_same_key_reexecutes() {
+    // cap#512's probe-before-transaction refuses supersession with a 503 at
+    // three sites (deployment create, rollback, unlock) and at each site's
+    // in-transaction re-check, always BEFORE any mutation is accepted: the
+    // probe runs outside the authority transaction and the re-check refuses
+    // ahead of `supersede_incomplete_deployments`, so the apply job holds
+    // nothing. The refusal is therefore known-not-applied in the same sense
+    // as the delete pre-flight's authority re-check (cap#438 part 3): a
+    // same-key retry must RE-EXECUTE once publication can be classified,
+    // never answer the recovery_required receipt that the 5xx default would
+    // otherwise terminalize (poisoning every same-key retry afterwards).
+    let refusal_texts = [
+        "live workload publication could not be verified; retry the deployment",
+        "live workload publication could not be verified; retry the rollback",
+        "live workload publication could not be verified; retry",
+    ];
+    for message in refusal_texts {
+        assert_eq!(
+            idempotency_error_disposition(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &serde_json::json!({"error": message}),
+            ),
+            IdempotencyErrorDisposition::KnownNotApplied,
+            "{message}: fires before any mutation, so it is known-not-applied"
+        );
+    }
+    // The 5xx default is unchanged for everything not on the exact list.
+    assert_eq!(
+        idempotency_error_disposition(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &serde_json::json!({"error": "database error"}),
+        ),
+        IdempotencyErrorDisposition::OutcomeUnknown,
+        "an unlisted 5xx stays outcome-unknown: fail closed"
+    );
+
+    let pool = database_test_pool().await;
+    let state = idempotency_test_state(pool.clone());
+    let suffix = Uuid::new_v4().simple().to_string();
+    for (i, message) in refusal_texts.iter().enumerate() {
+        let key = format!("publication-refusal-{suffix}-{i}");
+        let path = format!("/internal/test/publication-refusal-{suffix}/{i}");
+        let hash =
+            Sha256::digest(format!("publication-refusal-body-{suffix}-{i}").as_bytes()).to_vec();
+        let lease = expect_idempotency_execution(
+            begin_idempotent_request(&state, &key, "POST", &path, &hash)
+                .await
+                .expect("reserve the publication-refusal handler"),
+        );
+        let result: Result<IdempotencyResponse, InternalRouteError> = async {
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": message})),
+            ))
+        }
+        .await;
+        let deferred = complete_idempotent_result(lease, result)
+            .await
+            .expect_err("a publication-refusal 503 releases and returns the deferred body");
+        assert_eq!(deferred.0, StatusCode::CONFLICT);
+        assert_eq!(deferred.1["idempotency_disposition"], "deferred");
+        assert_eq!(deferred.1["retryable"], true);
+
+        // No fail-closed receipt exists: the reservation is released with
+        // the known-not-applied marker and the row stays open.
+        let marker: (bool, bool) = sqlx::query_as(
+            "SELECT known_not_applied, completed_at IS NOT NULL
+               FROM cap_internal_idempotency
+              WHERE idempotency_key = $1",
+        )
+        .bind(&key)
+        .fetch_one(&pool)
+        .await
+        .expect("inspect the released row");
+        assert!(
+            marker.0,
+            "the known-not-applied authority marker must persist"
+        );
+        assert!(
+            !marker.1,
+            "no terminal receipt: a same-key retry re-executes"
+        );
+
+        match begin_idempotent_request(&state, &key, "POST", &path, &hash)
+            .await
+            .expect("re-begin the released exact request")
+        {
+            IdempotencyBegin::Execute(_) => {}
+            IdempotencyBegin::Replay((status, body)) => {
+                panic!(
+                    "same-key retry after a publication-refusal 503 must re-execute, not replay {status}: {body}"
+                );
             }
         }
     }
@@ -3642,6 +3740,60 @@ async fn permanent_conflicts_are_stamped_completed_and_cached() {
 async fn app_delete_fixture() -> (AppState, AuthContext, String, Uuid) {
     let pool = database_test_pool().await;
     app_delete_fixture_on(pool).await
+}
+
+#[tokio::test]
+async fn get_paas_app_serves_custom_domain_for_reconciliation() {
+    // The paas worker's domain reconciliation GETs
+    // /internal/paas/orgs/{org}/apps/{app} and compares `custom_domain`
+    // against its projection (issue #453 F1); a DELETE-only registration
+    // on this path 405s every worker tick.
+    let pool = database_test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let org_id = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let app_id = Uuid::new_v4();
+    let org_name = format!("readorg{}", &suffix[..8]);
+    let paas_org_id = format!("paas-read-org-{suffix}");
+    let app_name = format!("readapp{}", &suffix[..8]);
+    insert_config_token_test_actor(
+        &pool,
+        org_id,
+        &org_name,
+        &paas_org_id,
+        user_id,
+        &format!("paas-read-user-{suffix}"),
+    )
+    .await;
+    insert_config_token_test_app(&pool, org_id, &org_name, app_id, &app_name, "a").await;
+    let custom_domain = format!("custom-{suffix}.example.test");
+    sqlx::query("UPDATE apps SET status = 'running', custom_domain = $2 WHERE id = $1")
+        .bind(app_id)
+        .bind(&custom_domain)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let state = idempotency_test_state(pool.clone());
+    let Json(body) = get_paas_app(
+        internal_test_auth(),
+        State(state),
+        Path((paas_org_id.clone(), app_name.clone())),
+    )
+    .await
+    .expect("app read for domain reconciliation");
+    assert_eq!(body["cap_app_id"], app_id.to_string());
+    assert_eq!(body["status"], "running");
+    assert_eq!(body["custom_domain"], custom_domain);
+
+    let (missing_status, missing_body) = get_paas_app(
+        internal_test_auth(),
+        State(idempotency_test_state(pool)),
+        Path((paas_org_id, format!("absent-{suffix}"))),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(missing_status, StatusCode::NOT_FOUND);
+    assert_eq!(missing_body.0["error"], "app not found");
 }
 
 async fn app_delete_fixture_on(pool: sqlx::PgPool) -> (AppState, AuthContext, String, Uuid) {
@@ -3885,6 +4037,157 @@ async fn app_delete_partial_failure_defers_and_same_key_reexecutes() {
                 .unwrap(),
         ),
         response
+    );
+}
+
+#[tokio::test]
+async fn app_delete_deferral_forwards_the_publication_refusal_code() {
+    // piece i-b: the direct delete path answers a 5xx refusal with a
+    // machine-readable `code` beside the sentence (piece i); the hosted
+    // deferral used to drop it, so a hosted (PaaS) caller only ever saw the
+    // uniform in-progress shape and lost the code half of the refusal. The
+    // copy is keyed on the PRESENCE of a string `code` in the original
+    // body, so this test injects the body directly through the wrapper —
+    // it does not depend on the classifier producing it, and it passes
+    // with or without piece i's producer.
+    let (state, auth, app_name, _) = app_delete_fixture().await;
+    let key = format!("publication-code-{}", Uuid::new_v4());
+    let headers = idempotency_headers(&key);
+    let path = format!("/internal/paas/orgs/{}/apps/{app_name}", auth.org_id);
+    let body = serde_json::json!({});
+    let lease = expect_idempotency_execution(
+        begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+            .await
+            .unwrap(),
+    );
+    let operation_id = lease.operation_id();
+    let refusal = serde_json::json!({
+        "error": "live workload publication could not be verified; retry deletion. abandon_teardown skips this check and selects teardown authority without a classified live spec",
+        "code": "workload_publication_unclassified",
+    });
+    let failure =
+        complete_app_delete_result(lease, Err((StatusCode::SERVICE_UNAVAILABLE, Json(refusal))))
+            .await
+            .unwrap_err();
+    assert_eq!(failure.0, StatusCode::CONFLICT);
+    assert_eq!(
+        failure.1.0["code"], "workload_publication_unclassified",
+        "the refusal code rides the deferral: {:?}",
+        failure.1.0
+    );
+    assert_eq!(
+        failure.1.0["error"], "idempotency_request_in_progress",
+        "the deferral shape stays intact: {:?}",
+        failure.1.0
+    );
+    // The receipt stays incomplete: same-key retryability is unchanged —
+    // a retry re-runs admission rather than replaying the refusal.
+    let receipt: (bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT completed_at IS NULL, response_status IS NULL,
+                    response_body IS NULL, known_not_applied
+               FROM cap_internal_idempotency WHERE idempotency_key = $1",
+    )
+    .bind(&key)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(receipt, (true, true, true, false));
+    let busy = begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+        .await
+        .err()
+        .expect("live lease must defer");
+    assert_eq!(busy.0, StatusCode::CONFLICT);
+    assert_eq!(
+        busy.1.0["error"], "idempotency_request_in_progress",
+        "a same-key retry re-runs admission: {:?}",
+        busy.1.0
+    );
+    expire_idempotency_lease(&state.db, &key).await;
+    let retry = expect_idempotency_execution(
+        begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+            .await
+            .unwrap(),
+    );
+    assert!(retry.reclaimed());
+    assert_eq!(retry.operation_id(), operation_id);
+    let response = (
+        StatusCode::NO_CONTENT,
+        serde_json::json!({"status": "deleted"}),
+    );
+    complete_app_delete_result(retry, Ok(response.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        expect_idempotency_replay(
+            begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+                .await
+                .unwrap(),
+        ),
+        response
+    );
+}
+
+#[tokio::test]
+async fn app_delete_deferral_without_code_stays_byte_identical() {
+    // piece i-b's negative proof: a refusal body WITHOUT a string `code`
+    // must defer exactly as before the copy existed. Pin the whole body —
+    // key set and values — for a code-less 5xx that DOES carry a `reason`
+    // (so both the pre-existing `reason` copy and the new `code` copy are
+    // exercised: the former still applies, the latter must not add a key).
+    let (state, auth, app_name, _) = app_delete_fixture().await;
+    let key = format!("code-less-deferral-{}", Uuid::new_v4());
+    let headers = idempotency_headers(&key);
+    let path = format!("/internal/paas/orgs/{}/apps/{app_name}", auth.org_id);
+    let body = serde_json::json!({});
+    let lease = expect_idempotency_execution(
+        begin_app_delete_request(&state, &headers, &path, &auth, &body, &app_name)
+            .await
+            .unwrap(),
+    );
+    let refusal = serde_json::json!({
+        "error": "app_delete_namespace_unavailable",
+        "reason": "namespace unavailable",
+    });
+    let failure = complete_app_delete_result(lease, Err((StatusCode::BAD_GATEWAY, Json(refusal))))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.0, StatusCode::CONFLICT);
+    // Pin the key set: the uniform in-progress contract plus the copied
+    // `reason` — and NOTHING else. Before piece i-b this was the exact
+    // body; it must stay the exact body when the refusal carries no code.
+    let mut keys: Vec<String> = failure
+        .1
+        .0
+        .as_object()
+        .expect("object body")
+        .keys()
+        .map(|k| k.to_string())
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "disposition".to_string(),
+            "error".to_string(),
+            "idempotency_disposition".to_string(),
+            "reason".to_string(),
+            "retry_after".to_string(),
+            "retryable".to_string(),
+        ],
+        "the code-less deferral body must stay byte-identical: {:?}",
+        failure.1.0
+    );
+    assert_eq!(failure.1.0["error"], "idempotency_request_in_progress");
+    assert_eq!(failure.1.0["retryable"], true);
+    assert_eq!(failure.1.0["disposition"], "retry_same_key");
+    assert_eq!(failure.1.0["idempotency_disposition"], "deferred");
+    assert_eq!(failure.1.0["reason"], "namespace unavailable");
+    let retry_after = failure.1.0["retry_after"].as_i64().expect("retry hint");
+    assert!((1..=IDEMPOTENCY_RETRY_HINT_MAX_SECONDS).contains(&retry_after));
+    assert!(
+        failure.1.0.get("code").is_none(),
+        "no `code` key may appear when the refusal carried none: {:?}",
+        failure.1.0
     );
 }
 
@@ -4748,6 +5051,7 @@ async fn app_delete_retry_finishes_after_namespace_removal() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     for _ in 0..2 {
         let (status, _) = delete_paas_app(
@@ -4963,6 +5267,7 @@ async fn app_delete_retry_finishes_after_teardown_completion_marker() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     // The TEE is unreachable for both attempts; only the durable marker
     // can let the retry through.
@@ -5297,6 +5602,7 @@ async fn abandoned_destroy_records_waiver_and_blocks_recreate() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     state.tee_http_client = reqwest::Client::builder()
         .no_proxy()
@@ -7615,6 +7921,7 @@ async fn rotate_signer_committed_pending_defers_and_same_key_retry_is_publicatio
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     let provider = std::sync::Arc::new(tokio::sync::Mutex::new(
         crate::test_support::KbsPolicyProvider::new(false),
@@ -7838,6 +8145,7 @@ async fn rotate_signer_publication_retry_publishes_after_kbs_recovery() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     let previous_subject =
         "https://github.com/enclava/test/.github/workflows/build.yml@refs/heads/main";
@@ -8051,6 +8359,7 @@ async fn rotate_signer_retry_after_superseding_rotation_is_terminal_conflict() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     let previous_subject =
         "https://github.com/enclava/test/.github/workflows/build.yml@refs/heads/main";
@@ -8261,6 +8570,7 @@ async fn rotate_signer_retry_after_app_removal_is_terminal_conflict() {
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     let previous_subject =
         "https://github.com/enclava/test/.github/workflows/build.yml@refs/heads/main";
@@ -8484,6 +8794,7 @@ async fn signer_rotation_publication_state(
         signed_policy_retention: 1,
         signed_policy_max_bytes: 1_048_576,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
     let provider = std::sync::Arc::new(tokio::sync::Mutex::new(
         crate::test_support::KbsPolicyProvider::new(false),
@@ -9992,4 +10303,134 @@ async fn outcome_unknown_5xx_is_logged_and_carries_the_cause() {
     );
     assert_eq!(replay.0, StatusCode::CONFLICT);
     assert_eq!(replay.1, masked.1.0);
+}
+
+// --- cap#414 test debt F-2: the internal wrapper forwards the public
+// domains route's delegation pair ---
+
+#[tokio::test]
+async fn create_paas_domain_challenge_forwards_the_public_routes_delegation_pair() {
+    // F-2 (cap#414 test debt, design section 6 item 8): the internal
+    // relay wrapper must forward the same ChallengeResponse delegation
+    // fields (acme_cname_name / acme_cname_target) the public domains
+    // route returns for a delegated (out-of-zone) hostname. The PaaS
+    // tenant publishes the CNAME from the CLI's rendering of THIS
+    // response, so a wrapper that dropped the pair would surface one
+    // step later as an unactionable acme_delegation_missing refusal.
+    let pool = database_test_pool().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let org_id = Uuid::new_v4();
+    let app_id = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let org_name = format!("parity-org-{suffix}");
+    let paas_org_id = format!("paas-org-{suffix}");
+    let paas_user_id = format!("paas-user-{suffix}");
+    let app_name = format!("domains-parity-{suffix}");
+    insert_config_token_test_actor(
+        &pool,
+        org_id,
+        &org_name,
+        &paas_org_id,
+        user_id,
+        &paas_user_id,
+    )
+    .await;
+    insert_config_token_test_app(&pool, org_id, &org_name, app_id, &app_name, &suffix).await;
+
+    let mut state = idempotency_test_state(pool.clone());
+    state.management_mode = crate::state::CapManagementMode::PaasManaged;
+    // The delegated-hostname fixture: a Cloudflare zone the challenge
+    // hostname is NOT inside, with the ACME broker configured (the pair
+    // is only demanded when a certificate is issued through the zone).
+    state.dns = Some(crate::dns::DnsConfig {
+        cloudflare_api_token: "token".to_string(),
+        cloudflare_api_base_url: "https://synthetic.invalid".to_string(),
+        cloudflare_zone_id: None,
+        cloudflare_zone_name: "managed.test".to_string(),
+        target: "192.0.2.10".to_string(),
+        required: true,
+    });
+    state.acme = Some(crate::acme::AcmeConfig {
+        directory_url: "https://synthetic.invalid/dir".to_string(),
+        account_credentials_path: None,
+        dns_propagation_wait: std::time::Duration::from_secs(30),
+        dns_lookup_prefer_system: false,
+        dns_lookup_timeout: None,
+    });
+
+    // The public route on the exact same state pins the pair this
+    // fixture yields; the internal wrapper must forward it unchanged.
+    let auth = AuthContext {
+        user_id,
+        org_id,
+        org_name: org_name.clone(),
+        role: Role::Owner,
+        api_key: None,
+        management_origin: ManagementOrigin::PaasInternal,
+    };
+    let Json(public_response) = crate::routes::domains::create_challenge(
+        auth,
+        State(state.clone()),
+        Path(app_name.clone()),
+        Json(crate::routes::domains::CreateChallengeRequest {
+            domain: "app.example.com".to_string(),
+            replace: false,
+        }),
+    )
+    .await
+    .expect("public challenge route succeeds on the fixture");
+    let public_json = serde_json::to_value(&public_response).expect("serialize public response");
+
+    let (status, Json(internal_response)) = create_paas_domain_challenge(
+        internal_test_auth(),
+        State(state.clone()),
+        Path((paas_org_id, app_name)),
+        config_token_actor_headers(&format!("domains-parity-{suffix}"), &paas_user_id),
+        Json(serde_json::json!({"domain": "app.example.com"})),
+    )
+    .await
+    .expect("internal challenge wrapper succeeds on the fixture");
+    assert_eq!(status, StatusCode::OK, "the relay wrapper is a 200 route");
+
+    // The wrapper forwards the pair the public route computed.
+    assert_eq!(
+        internal_response["acme_cname_name"], "_acme-challenge.app.example.com",
+        "the wrapper must forward acme_cname_name for a delegated hostname"
+    );
+    assert_eq!(
+        internal_response["acme_cname_target"], "app.example.com.acme.managed.test",
+        "the wrapper must forward acme_cname_target for a delegated hostname"
+    );
+    assert_eq!(
+        internal_response["txt_record_name"], "_enclava-challenge.app.example.com",
+        "the ownership TXT name travels with the pair"
+    );
+    assert!(
+        internal_response["instructions"]
+            .as_str()
+            .expect("instructions are text")
+            .contains("CNAME record named _acme-challenge.app.example.com"),
+        "the both-records instructions travel with the pair: {}",
+        internal_response["instructions"]
+    );
+
+    // Field parity with the public route, computed live on the same state.
+    assert_eq!(
+        internal_response["acme_cname_name"], public_json["acme_cname_name"],
+        "internal acme_cname_name must equal the public route's"
+    );
+    assert_eq!(
+        internal_response["acme_cname_target"], public_json["acme_cname_target"],
+        "internal acme_cname_target must equal the public route's"
+    );
+    assert_eq!(
+        internal_response["txt_record_name"], public_json["txt_record_name"],
+        "internal txt_record_name must equal the public route's"
+    );
+
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(org_id)
+        .execute(&pool)
+        .await
+        .expect("clean up the parity fixture");
 }

@@ -60,6 +60,9 @@ required_checks:
   - rustup run stable cargo audit --ignore RUSTSEC-2023-0071
   - rustup run stable cargo deny check advisories sources
   - rustup run stable cargo build --workspace
+  # Regenerates the pinned status-vocabulary fixture the CLI tests assert
+  # against (and its enclava-paas twin when a sibling checkout exists).
+  - bash scripts/gen-template-deployment-status-vocabulary.sh
   - cargo run --locked -p enclava-cli --example platform-release -- verify-profiles crates/enclava-common/platform-release-profiles.json
   - rustup run stable cargo build --release --bin enclava-api --features prod-strict
   - rustup run stable cargo build --release --bin enclava --features prod-strict

@@ -98,6 +98,9 @@ jobs:
           python3 scripts/check-no-rust-source-tests.py --self-test
           python3 scripts/check-no-rust-source-tests.py
 
+      - name: Pin the D2 ownership-key call sites
+        run: python3 scripts/check-ownership-app-key-sites.py
+
       - name: Install native build dependencies
         run: |
           sudo apt-get update
@@ -342,6 +345,10 @@ jobs:
               > "/tmp/enclava-verifier-${field}-dom.html"
             grep -E '<pre id="result">PASS [0-9a-f]{64}</pre>' "/tmp/enclava-verifier-${field}-dom.html"
           done
+          google-chrome --headless --no-sandbox --disable-gpu --virtual-time-budget=30000 \
+            --dump-dom 'http://127.0.0.1:8000/web/verifier/test.html?v2=1&expected=FAIL&reason=REPORT_DATA_MISMATCH' \
+            > /tmp/enclava-verifier-v2-dom.html
+          grep -E '<pre id="result">PASS [0-9a-f]{64}</pre>' /tmp/enclava-verifier-v2-dom.html
 
       - name: Assert panic isolation on the real wasm target
         # cap#141 review: wasm32-unknown-unknown uses the abort panic

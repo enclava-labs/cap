@@ -107,8 +107,9 @@ fn small_app_renders_small_pod_shape() {
         memory_of(container(spec, "tenant-ingress")),
         ("128Mi".into(), "256Mi".into())
     );
-    // enclava-init keeps the 512Mi ceiling (Argon2 cost is not weakened);
-    // it is a regular container alongside the app, not an init container.
+    // enclava-init keeps a fixed ceiling (Argon2 cost is not weakened); the
+    // 768Mi limit covers two concurrent volume pipelines' keyslot derivations.
+    // It is a regular container alongside the app, not an init container.
     let init = container(spec, "enclava-init");
     let init_resources = init.resources.as_ref().unwrap();
     assert_eq!(
@@ -119,7 +120,7 @@ fn small_app_renders_small_pod_shape() {
             .get("memory")
             .unwrap()
             .0,
-        "512Mi"
+        enclava_engine::manifest::shape::INIT_MEMORY_LIMIT
     );
 }
 
@@ -145,7 +146,7 @@ fn small_app_cross_artifact_agreement() {
 
     // ResourceQuota agrees with the small shape: app request 128 + sidecars
     // 128+128 + init 64 + RuntimeClass overhead 1536 = 1984Mi requested;
-    // limits 128+256+256+512+1536 = 2688Mi.
+    // limits 128+256+256+768+1536 = 2944Mi.
     let hard = manifests
         .resource_quota
         .spec
@@ -153,7 +154,7 @@ fn small_app_cross_artifact_agreement() {
         .and_then(|s| s.hard.as_ref())
         .expect("quota hard limits");
     assert_eq!(hard.get("requests.memory").unwrap().0, "1984Mi");
-    assert_eq!(hard.get("limits.memory").unwrap().0, "2688Mi");
+    assert_eq!(hard.get("limits.memory").unwrap().0, "2944Mi");
 }
 
 #[test]
@@ -270,7 +271,9 @@ fn standard_app_output_is_unchanged() {
         .and_then(|s| s.hard.as_ref())
         .expect("quota hard limits");
     assert_eq!(hard.get("requests.memory").unwrap().0, "4928Mi");
-    assert_eq!(hard.get("limits.memory").unwrap().0, "6Gi");
+    // limits.memory includes shape::INIT_MEMORY_LIMIT (768Mi, parallel volume
+    // pipelines), up from the 512Mi that summed to 6Gi.
+    assert_eq!(hard.get("limits.memory").unwrap().0, "6400Mi");
 
     // Standard apps do not patch the gateway deployment.
     assert!(
@@ -292,55 +295,80 @@ fn standard_app_output_is_unchanged() {
 /// boot the approved measurement.
 #[test]
 fn vm_vcpu_model_matches_rendered_pod_cpu_limits() {
-    for memory in ["1Gi", "128Mi"] {
-        let mut app = sample_app();
-        app.resources.memory = memory.to_string();
-        app.resources.cpu = "1".to_string();
-        let manifests = generate_all_manifests(&app);
-        let spec = pod_spec(&manifests.statefulset);
+    let cpu_limit = |c: &Container| -> String {
+        c.resources
+            .as_ref()
+            .and_then(|r| r.limits.as_ref())
+            .and_then(|l| l.get("cpu"))
+            .unwrap_or_else(|| panic!("container {} must carry a cpu limit", c.name))
+            .0
+            .clone()
+    };
+    let millis = |quantity: &str| {
+        shape::cpu_quantity_millis(quantity)
+            .unwrap_or_else(|| panic!("unparseable cpu limit {quantity}"))
+    };
 
-        let rendered_millis: u64 = spec
-            .containers
-            .iter()
-            .map(|c| {
-                let limit = &c
+    for memory in ["1Gi", "128Mi"] {
+        // A padded pod, one where tenant-ingress has a spare core, and the
+        // largest admissible application limit.
+        for (cpu, ingress_limit) in [("100m", "500m"), ("1", "1"), ("1.5", "500m")] {
+            let mut app = sample_app();
+            app.resources.memory = memory.to_string();
+            app.resources.cpu = cpu.to_string();
+            let manifests = generate_all_manifests(&app);
+            let spec = pod_spec(&manifests.statefulset);
+            let case = format!("memory={memory} cpu={cpu}");
+
+            assert_eq!(
+                cpu_limit(container(spec, "tenant-ingress")),
+                ingress_limit,
+                "{case}"
+            );
+            let rendered_millis: u64 = spec.containers.iter().map(|c| millis(&cpu_limit(c))).sum();
+            let modelled_millis =
+                shape::platform_container_cpu_limit_millis(cpu, false) + millis(cpu);
+            assert_eq!(rendered_millis, modelled_millis, "{case}");
+
+            // Kubernetes charges the RuntimeClass overhead to the quota on top
+            // of the containers, so a quota short of that sum refuses the pod.
+            let (rc_cpu, _) = shape::rc_overhead(shape::shape_for_app(&app));
+            let hard = manifests
+                .resource_quota
+                .spec
+                .as_ref()
+                .and_then(|s| s.hard.as_ref())
+                .expect("quota hard limits");
+            assert_eq!(
+                millis(&hard["limits.cpu"].0),
+                rendered_millis + millis(rc_cpu),
+                "{case}"
+            );
+
+            // Regular init containers run before the long-running set and only
+            // raise the pod limit when one exceeds that set's sum.
+            for init in spec.init_containers.iter().flatten() {
+                let limit = init
                     .resources
                     .as_ref()
                     .and_then(|r| r.limits.as_ref())
                     .and_then(|l| l.get("cpu"))
-                    .unwrap_or_else(|| panic!("container {} must carry a cpu limit", c.name))
-                    .0;
-                shape::cpu_quantity_millis(limit)
-                    .unwrap_or_else(|| panic!("unparseable cpu limit {limit}"))
-            })
-            .sum();
-        let modelled_millis = shape::platform_container_cpu_limit_millis(false)
-            + shape::cpu_quantity_millis(&app.resources.cpu).unwrap();
-        assert_eq!(rendered_millis, modelled_millis, "memory={memory}");
+                    .map(|q| millis(&q.0))
+                    .unwrap_or(0);
+                assert!(limit <= rendered_millis, "init container {}", init.name);
+                assert_ne!(
+                    init.restart_policy.as_deref(),
+                    Some("Always"),
+                    "a restartable init container adds to the pod CPU limit"
+                );
+            }
 
-        // Regular init containers run before the long-running set and only
-        // raise the pod limit when one exceeds that set's sum.
-        for init in spec.init_containers.iter().flatten() {
-            let limit = init
-                .resources
-                .as_ref()
-                .and_then(|r| r.limits.as_ref())
-                .and_then(|l| l.get("cpu"))
-                .map(|q| shape::cpu_quantity_millis(&q.0).unwrap())
-                .unwrap_or(0);
-            assert!(limit <= rendered_millis, "init container {}", init.name);
-            assert_ne!(
-                init.restart_policy.as_deref(),
-                Some("Always"),
-                "a restartable init container adds to the pod CPU limit"
+            assert_eq!(
+                shape::snp_vm_vcpus(cpu, false),
+                Some(shape::APPROVED_SNP_VM_VCPUS),
+                "{case}"
             );
         }
-
-        assert_eq!(
-            shape::snp_vm_vcpus(&app.resources.cpu, false),
-            Some(shape::APPROVED_SNP_VM_VCPUS),
-            "the default cpu limit must boot the approved vCPU count"
-        );
     }
 }
 

@@ -620,9 +620,8 @@ mod tests {
             );
         } else {
             eprintln!(
-                "epoch-origin pin degraded: monotonic offset {:?} is below the \
-                 discrimination floor; asserting the weak inequality only",
-                epoch_offset
+                "epoch-origin pin degraded: monotonic offset {epoch_offset:?} is below the \
+                 discrimination floor; asserting the weak inequality only"
             );
             assert!(from_epoch.waited >= from_entry.waited);
         }

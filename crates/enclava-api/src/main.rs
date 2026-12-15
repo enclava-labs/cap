@@ -966,7 +966,7 @@ async fn main() {
     .expect("failed to load attestation config");
     let dns = load_dns_config().expect("failed to load DNS config");
     let acme = load_acme_config(attestation.as_ref()).expect("failed to load ACME config");
-    let kbs_policy = enclava_api::kbs::config_from_env();
+    let kbs_policy = enclava_api::kbs::config_from_env().expect("failed to load KBS policy config");
     let trustee_required = attestation
         .as_ref()
         .map(|cfg| cfg.trustee_policy_read_available)
@@ -1212,6 +1212,10 @@ async fn main() {
         enclava_api::edge::spawn_custom_domain_swap_settler(state.clone(), shutdown.clone());
     }
     enclava_api::kbs::spawn_signed_policy_reconciler(state.clone(), shutdown.clone());
+    enclava_api::compensation_reconcile::spawn_unresolved_compensation_reconciler(
+        state.clone(),
+        shutdown.clone(),
+    );
     enclava_api::routes::auth::spawn_device_login_reaper(state.db.clone(), shutdown.clone());
     enclava_api::auth::nostr::spawn_nip98_replay_cache_reaper(state.db.clone(), shutdown.clone());
     enclava_api::routes::internal::spawn_idempotency_reaper(state.db.clone(), shutdown.clone());
