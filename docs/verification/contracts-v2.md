@@ -172,6 +172,13 @@ beyond the v1 field limit, rejected before any parsing),
 - **Wasm verifier**: `verify_bundle_v2(bundle_v2, tls_leaf_der,
   amd_endorsements, static_material, policy, context_json)`; the JS
   host fetches the material route.
+- **Browser verifier** (`web/verifier`): the page negotiates v2-first
+  like the CLI and fetches the three blobs from the target's material
+  route; its download button saves the response bytes of whichever
+  version the target answered.
+- **Hosted console relay**: stays on v1. It hands a visitor one
+  self-contained bundle for offline appraisal, and a v2 response is not
+  self-contained.
 
 ## Bounds (the v2 route is admission-light)
 
@@ -193,11 +200,45 @@ strict: under sustained attestation load a v1 proof-bundle request waits
 behind every attestation request, and the 5 s `quote_busy` refusal is
 what bounds that wait.
 
-## Not established here
+## Measured capacity
 
-Every figure quoted from the issues (190/218 quotes/s, 24/5 ms, 75 ms,
-330/360 KB, 352,416 static bytes, 21 ms tree build) remains UNMEASURED
-until the DEV acceptance run in the ops piece. A full-PASS v2
-verification requires a real v2 quote (the tests pin every construction
-against the live v1 fixture's real material and the reference trees;
-the report-data PASS arm lands with the DEV acceptance).
+Measured on the development cluster on 14 and 15 December 2026: one
+SNP host, one deployment replica, an idle tenant application, clients
+outside the cluster. These are measurements, not a service level.
+
+The in-pod ingress sets the rate, not the proxy or the quote pacer. It
+spends its CPU limit on proof requests and on the application's own
+traffic alike, and that limit follows the application's CPU limit:
+
+| Application CPU limit | Ingress CPU limit | v2 responses per second |
+|---|---|---:|
+| above 500m and at most 1 | 1 | about 4,950 |
+| any other | 500m | about 2,460 |
+
+The first row is a ten-minute run at 1,024 connections: 2,972,033
+responses, each one verified `PASS`, no refusal and no error. Across
+all runs, at request rates from 539 to 7,210 per second, the deployment
+produced between 9.3 and 9.9 quotes per second. A second deployment on
+the same host kept its v1 verification time during the load (p95 242 ms
+idle, 246 ms under load).
+
+What a client needs for a given rate:
+
+- **Connections.** A client that waits for each answer before it sends
+  the next request gets about one answer per connection per pacer turn.
+  N verifications per second need at least N/10 connections.
+- **CPU.** With `verify_v2_cached` one core spends 0.94 ms on a
+  verification under a new quote and 0.26 ms on a further nonce under
+  the same quote; without the cache, 6.9 ms.
+- **Bytes.** A response was 1,720 bytes against 327,463 for v1; the
+  three blobs were 997, 5,701 and 319,250 bytes, fetched once.
+
+Not measured: a busy application in the same VM; more than 1,536
+connections; about 1,000 clients starting at once, which produced
+request errors in two runs for a reason not yet found; and the host
+figures quoted in the issue (190 and 218 quotes per second).
+
+The checked-in tests pin every construction against the live v1
+fixture's real material and the reference trees, so they stop at
+`REPORT_DATA_MISMATCH`. Full-`PASS` v2 verifications are the acceptance
+run above.
