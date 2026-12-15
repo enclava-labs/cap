@@ -258,6 +258,9 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=api-release
           cache-to: type=gha,mode=max,scope=api-release
+          # Why: the apk-upgrade layer was replayed from the shared GHA cache on tags v0.1.23 and v0.1.24,
+          # so the published images carried the 2026-12-03 package set. Keeps: the compile stages' cache scopes untouched.
+          no-cache-filters: runtime-release
           provenance: true
 
       - name: Set up Kustomize
@@ -355,6 +358,9 @@ jobs:
           labels: ${{ steps.appraiser-meta.outputs.labels }}
           cache-from: type=gha,scope=appraiser
           cache-to: type=gha,mode=max,scope=appraiser
+          # Why: the apk-upgrade layer was replayed from the shared GHA cache on tags v0.1.23 and v0.1.24,
+          # so the published images carried the 2026-12-03 package set. Keeps: the compile stages' cache scopes untouched.
+          no-cache-filters: runtime
           provenance: true
 
       - name: Install cosign
