@@ -3825,11 +3825,20 @@ mod tests {
             summarize_per_pod(&["a".to_string(), "b".to_string()]),
             "a; b"
         );
-        // Each observation ends in a 3-byte character, so byte 256 falls
-        // inside one whichever way the list is cut.
+        // Each observation is 50 bytes and ends in a 3-byte character, so
+        // observation 4 spans bytes 208..258 and its checkmark sits at
+        // 255..258: byte 256 falls inside it, where a cut made without the
+        // char-boundary backup panics. (The first form of this data used
+        // 38-byte observations, in which byte 256 was a boundary - the cut
+        // never reached a multi-byte character and a bare truncate(256)
+        // stayed green.)
         let observations: Vec<String> = (0..80)
-            .map(|index| format!("haproxy-tenant-{index}: no applied stamp ✓"))
+            .map(|index| format!("haproxy-tenant-{index:04}: no applied stamp: missing ✓"))
             .collect();
+        assert!(
+            !observations.join("; ").is_char_boundary(256),
+            "the data must put a multi-byte character across byte 256"
+        );
         let text = EdgeRouteError::DaemonSetRolloutTimeout { observations }.to_string();
         let prefix = "HAProxy DaemonSet rollout did not converge within 5 minutes (per-pod: [";
         assert!(text.starts_with(prefix), "{text}");
@@ -4096,8 +4105,19 @@ mod tests {
 
     const STARTUP_WAIT_INFO: &str = "startup is waiting on the edge_config mutation fence";
 
+    /// `warn_claim_busy` logs through one process-global window
+    /// (`BUSY_CLAIM_LOGGED_AT`), and both leg-C tests reset and arm it at
+    /// their start: run concurrently at the default thread count, the first
+    /// to arm it suppressed the other's WARN. Each holds this lock for its
+    /// whole body, so the two never share the window at the same time. The
+    /// lock is tokio's: its guard may be held across the tests' await points
+    /// (clippy's `await_holding_lock` is about `std` guards), and it
+    /// serializes across the tests' separate runtimes.
+    static LEG_C_LOG_WINDOW: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn startup_wait_names_the_edge_fence_holder_at_warn() {
+        let _serialized = LEG_C_LOG_WINDOW.lock().await;
         crate::mutation_leases::reset_busy_claim_log_window_for_tests();
         let pool = startup_test_pool().await;
         let state = startup_test_state(pool.clone());
@@ -4141,6 +4161,7 @@ mod tests {
 
     #[tokio::test]
     async fn busy_arm_logs_at_most_once_per_thirty_seconds() {
+        let _serialized = LEG_C_LOG_WINDOW.lock().await;
         crate::mutation_leases::reset_busy_claim_log_window_for_tests();
         let pool = startup_test_pool().await;
         let state = startup_test_state(pool.clone());
@@ -4157,6 +4178,31 @@ mod tests {
             lines <= 2,
             "20 Busy polls announce once and name the holder once:\n{text}"
         );
+        // "At most once" bounds the WARN that names the holder, so that WARN
+        // must be present: exactly one line carrying the error code and the
+        // holder fields of the leg-C contract. (Without this, a wait that
+        // named no holder at all passed - QA's S5 removed the warn_claim_busy
+        // call and this test stayed green.)
+        let warns: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("error_code=\"mutation_fence_busy\""))
+            .collect();
+        assert_eq!(warns.len(), 1, "one WARN names the holder:\n{text}");
+        let warn = warns[0];
+        assert!(warn.contains(" WARN "), "a WARN line:\n{warn}");
+        for field in [
+            "waiter=\"edge_config_reconcile\"",
+            "fence_scope=edge_config",
+            "fence_key=global",
+            "holder_operation_kind=",
+            "holder_operation_id=Some(",
+            "holder_generation=",
+            "holder_heartbeat_live=",
+            "holder_seconds_since_renewal=",
+            "reclaimable_in_seconds=Some(",
+        ] {
+            assert!(warn.contains(field), "the WARN carries {field}:\n{warn}");
+        }
         assert_eq!(
             text.lines()
                 .filter(|line| line.contains(STARTUP_WAIT_INFO))
