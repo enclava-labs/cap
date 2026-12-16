@@ -3555,12 +3555,16 @@ async fn converge_trustee_policy_generation(
         // Where the remembered proof would answer, confirm it first: one
         // read of the served-policy-hash gauge (cap#541 hardening). A veto
         // sends the publication on to the fence below, as for an unproven body.
-        let mut short_circuit = served_body_short_circuit_applies(
-            decision,
-            served_body_proof,
-            allow_generation_reset,
-            policy_reload_baseline,
-        );
+        // Consulted once per converge call, before the first fence attempt: a
+        // veto — or a fence that timed out after it — must not be reopened by
+        // the Deployment reread of the next CAS iteration (cap#561 review).
+        let mut short_circuit = !reload_fence_attempted
+            && served_body_short_circuit_applies(
+                decision,
+                served_body_proof,
+                allow_generation_reset,
+                policy_reload_baseline,
+            );
         if short_circuit
             && served_hash_vetoes_the_short_circuit(
                 config,
@@ -8192,27 +8196,41 @@ resource_bindings := {
         )
     }
 
-    /// cap#541 hardening, the rollback shape. A pre-#541 binary does not know
-    /// the two proven keys, so its writer — a full-object PUT of the fetched
-    /// ConfigMap — carries them across its own body changes. It publishes body
-    /// B, then body A again, while the Trustee keeps serving B; the ConfigMap
-    /// that comes back reads Current for body A with a pair that vouches for
-    /// A. Before this change that pair short-circuited the publication: no
-    /// fence, no roll, the Trustee left on B. The confirming gauge read must
-    /// veto it, and the publication must take the fence and its fallback roll.
-    #[tokio::test]
-    async fn rollback_shaped_stale_pair_is_vetoed_by_the_served_hash_gauge() {
-        // Index 0 is publication A's baseline and index 1 its proof (the
-        // gauge is absent there: the counter alone proves A); from index 3 on
-        // — the short-circuit's confirming read and every fence poll — the
-        // Trustee serves body B. The counter never advances again.
-        let body_b = "package policy\nresource_bindings := {}\nowner_resource_bindings := {}\ndefault allow := false\n";
-        let served_b = policy_sha(body_b);
+    /// Body B for the rollback shape: what the pre-#541 binary publishes
+    /// between its two publications of body A.
+    const LEGACY_BODY_B: &str = "package policy\nresource_bindings := {}\nowner_resource_bindings := {}\ndefault allow := false\n";
+
+    /// The rollback shape's staging (cap#541 hardening): publication A proves
+    /// and is remembered at generation 2. A pre-#541 binary does not know the
+    /// two proven keys, so its writer — a full-object PUT of the fetched
+    /// ConfigMap — carries them across its own body changes: it puts body B
+    /// on the ConfigMap, then body A again, while the Trustee keeps serving
+    /// B. The durable line moves to generation 4 by two enqueues over the
+    /// unchanged candidate set, so this binary's next pass publishes body A
+    /// at generation 4 to a ConfigMap that is already Current for it: no
+    /// write of ours clears the pair first. `gauge` scripts the served hash
+    /// per GET index; index 0 is publication A's baseline, index 1 its proof
+    /// (the gauge absent there: the counter alone proves A), index 2 the next
+    /// pass's baseline and index 3 the short-circuit's confirming read.
+    #[allow(clippy::type_complexity)]
+    async fn stage_rollback_shaped_stale_pair(
+        fixture: &str,
+        gauge: Vec<Option<String>>,
+    ) -> (
+        ReloadMetricsServer,
+        FakeKubeState,
+        KbsPolicyConfig,
+        sqlx::PgPool,
+        (String, String),
+        String,
+        usize,
+        u64,
+        crate::test_support::IsolatedDatabaseCleanup,
+    ) {
         let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
-        metrics.serve_served_policy_hashes(vec![None, None, None, Some(served_b.clone())]);
-        let (fake, config, pool, _cleanup) =
-            reload_fence_publication_fixture("kbs_proven_rollback_pair", metrics.probe_config())
-                .await;
+        metrics.serve_served_policy_hashes(gauge);
+        let (fake, config, pool, cleanup) =
+            reload_fence_publication_fixture(fixture, metrics.probe_config()).await;
         reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
             .await
             .expect("publication A proves through the live-reload fence");
@@ -8221,28 +8239,51 @@ resource_bindings := {
             .await
             .expect("the ConfigMap carries the proven pair");
         let body_a = fake.configmap_policy().await.expect("the published body");
-        assert_ne!(body_a, body_b);
+        assert_ne!(body_a, LEGACY_BODY_B);
         assert_eq!(proven.0, policy_sha(&body_a), "the pair names body A");
         let rolls_after_proof = fake.trustee_rolls().await;
         let fallbacks_before =
             KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed);
 
-        // ROLLBACK, as the pre-#541 binary leaves it: body B at generation 3,
-        // body A again at generation 4, both durable. This binary then
-        // converges generation 4 — no write of its own clears the pair first,
-        // the ConfigMap is already Current for that body.
         assert_eq!(enqueue_next_signed_policy_generation(&pool).await, 3);
         assert_eq!(enqueue_next_signed_policy_generation(&pool).await, 4);
-        fake.legacy_publish_configmap(3, body_b).await;
+        fake.legacy_publish_configmap(3, LEGACY_BODY_B).await;
         fake.legacy_publish_configmap(4, &body_a).await;
         assert_eq!(
             fake.configmap_proven_reload().await,
             Some(proven.clone()),
             "the pre-#541 writer carried the pair across both body changes"
         );
+        (
+            metrics,
+            fake,
+            config,
+            pool,
+            proven,
+            body_a,
+            rolls_after_proof,
+            fallbacks_before,
+            cleanup,
+        )
+    }
+
+    /// Drive the staged publication and assert it did NOT short-circuit: the
+    /// fence was armed and timed out, the fallback roll put the Trustee on
+    /// body A — exactly one roll — and the generation was recorded applied.
+    #[allow(clippy::too_many_arguments)]
+    async fn assert_stale_pair_takes_the_fallback_roll(
+        metrics: &ReloadMetricsServer,
+        fake: &FakeKubeState,
+        config: &KbsPolicyConfig,
+        pool: &sqlx::PgPool,
+        proven: &(String, String),
+        served_a: &str,
+        rolls_after_proof: usize,
+        fallbacks_before: u64,
+    ) {
         let requests_before = metrics.requests();
         let writes_before = fake.configmap_writes().await;
-        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+        reconcile_pending_signed_policy_artifacts_with_client(pool, config, None, fake.client())
             .await
             .expect("the vetoed publication converges through the fence's fallback");
 
@@ -8272,10 +8313,51 @@ resource_bindings := {
         );
         assert_eq!(
             fake.template_publication().await.1,
-            policy_sha(&body_a),
+            served_a,
             "the pod template names body A"
         );
-        assert_eq!(reconciliation_state(&pool).await, (4, 4));
+        assert_eq!(reconciliation_state(pool).await, (4, 4));
+    }
+
+    /// cap#541 hardening, the rollback shape. A pre-#541 binary does not know
+    /// the two proven keys, so its writer — a full-object PUT of the fetched
+    /// ConfigMap — carries them across its own body changes. It publishes body
+    /// B, then body A again, while the Trustee keeps serving B; the ConfigMap
+    /// that comes back reads Current for body A with a pair that vouches for
+    /// A. Before this change that pair short-circuited the publication: no
+    /// fence, no roll, the Trustee left on B. The confirming gauge read must
+    /// veto it, and the publication must take the fence and its fallback roll.
+    #[tokio::test]
+    async fn rollback_shaped_stale_pair_is_vetoed_by_the_served_hash_gauge() {
+        // From index 3 on — the confirming read and every fence poll — the
+        // Trustee serves body B. The counter never advances again.
+        let served_b = policy_sha(LEGACY_BODY_B);
+        let (
+            metrics,
+            fake,
+            config,
+            pool,
+            proven,
+            body_a,
+            rolls_after_proof,
+            fallbacks_before,
+            _cleanup,
+        ) = stage_rollback_shaped_stale_pair(
+            "kbs_proven_rollback_pair",
+            vec![None, None, None, Some(served_b)],
+        )
+        .await;
+        assert_stale_pair_takes_the_fallback_roll(
+            &metrics,
+            &fake,
+            &config,
+            &pool,
+            &proven,
+            &policy_sha(&body_a),
+            rolls_after_proof,
+            fallbacks_before,
+        )
+        .await;
 
         // The Trustee is on body A and its template says so: the next
         // same-body generation converges on #533's template rule with no
@@ -8296,6 +8378,47 @@ resource_bindings := {
             "only the pre-write baseline capture: the template already names this body"
         );
         assert_eq!(reconciliation_state(&pool).await, (5, 5));
+    }
+
+    /// cap#561 review: a veto stays in force for the rest of the converge
+    /// call. After the mismatch the fence times out, and the Deployment
+    /// reread of the next CAS iteration must not consult the record again: a
+    /// gauge gone absent at that moment — or an endpoint that cannot be read
+    /// — would otherwise let the same stale pair short-circuit and stamp the
+    /// generation applied without the roll. The proof is evaluated once per
+    /// call, before the first fence attempt.
+    #[tokio::test]
+    async fn a_veto_is_not_reopened_by_the_reread_after_the_fence_times_out() {
+        // As in the rollback-shaped test, but the gauge is absent from the
+        // fence's polls on (index 4 onwards): only the confirming read at
+        // index 3 ever sees body B.
+        let served_b = policy_sha(LEGACY_BODY_B);
+        let (
+            metrics,
+            fake,
+            config,
+            pool,
+            proven,
+            body_a,
+            rolls_after_proof,
+            fallbacks_before,
+            _cleanup,
+        ) = stage_rollback_shaped_stale_pair(
+            "kbs_proven_veto_sticks",
+            vec![None, None, None, Some(served_b), None],
+        )
+        .await;
+        assert_stale_pair_takes_the_fallback_roll(
+            &metrics,
+            &fake,
+            &config,
+            &pool,
+            &proven,
+            &policy_sha(&body_a),
+            rolls_after_proof,
+            fallbacks_before,
+        )
+        .await;
     }
 
     /// cap#541 hardening: a record the API server refuses with something
