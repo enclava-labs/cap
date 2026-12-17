@@ -63,6 +63,63 @@ pub enum DeployStatus {
     RolledBack,
 }
 
+// Wire/database spellings. API responses must use these rather than the
+// `Debug` name, which silently diverges for multi-word variants
+// (`RolledBack` would render as `rolledback`, not `rolled_back`).
+impl Role {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Role::Owner => "owner",
+            Role::Admin => "admin",
+            Role::Member => "member",
+        }
+    }
+}
+
+impl UnlockMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            UnlockMode::Auto => "auto",
+            UnlockMode::Password => "password",
+        }
+    }
+}
+
+impl AppStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AppStatus::Creating => "creating",
+            AppStatus::Running => "running",
+            AppStatus::Stopped => "stopped",
+            AppStatus::Failed => "failed",
+            AppStatus::Deleting => "deleting",
+        }
+    }
+}
+
+impl Trigger {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Trigger::Api => "api",
+            Trigger::Cli => "cli",
+            Trigger::Rollback => "rollback",
+        }
+    }
+}
+
+impl DeployStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DeployStatus::Pending => "pending",
+            DeployStatus::Applying => "applying",
+            DeployStatus::Watching => "watching",
+            DeployStatus::Healthy => "healthy",
+            DeployStatus::Failed => "failed",
+            DeployStatus::RolledBack => "rolled_back",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Organization {
     pub id: Uuid,
@@ -241,5 +298,48 @@ mod tests {
                 "deploy status `{name}` classification drifted"
             );
         }
+    }
+
+    /// `as_str()` is what the API puts on the wire; serde is what the same
+    /// enums serialize to everywhere else. They must not diverge.
+    #[test]
+    fn as_str_matches_the_serde_spelling_for_every_variant() {
+        fn serde_name<T: Serialize>(value: T) -> String {
+            serde_json::to_value(value)
+                .expect("enum serializes")
+                .as_str()
+                .expect("enum serializes to a string")
+                .to_string()
+        }
+
+        for role in [Role::Owner, Role::Admin, Role::Member] {
+            assert_eq!(role.as_str(), serde_name(role));
+        }
+        for mode in [UnlockMode::Auto, UnlockMode::Password] {
+            assert_eq!(mode.as_str(), serde_name(mode));
+        }
+        for status in [
+            AppStatus::Creating,
+            AppStatus::Running,
+            AppStatus::Stopped,
+            AppStatus::Failed,
+            AppStatus::Deleting,
+        ] {
+            assert_eq!(status.as_str(), serde_name(status));
+        }
+        for trigger in [Trigger::Api, Trigger::Cli, Trigger::Rollback] {
+            assert_eq!(trigger.as_str(), serde_name(trigger));
+        }
+        for status in [
+            DeployStatus::Pending,
+            DeployStatus::Applying,
+            DeployStatus::Watching,
+            DeployStatus::Healthy,
+            DeployStatus::Failed,
+            DeployStatus::RolledBack,
+        ] {
+            assert_eq!(status.as_str(), serde_name(status));
+        }
+        assert_eq!(DeployStatus::RolledBack.as_str(), "rolled_back");
     }
 }
