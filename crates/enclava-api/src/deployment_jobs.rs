@@ -4718,6 +4718,58 @@ pub(crate) mod tests {
                 .boxed(),
         )
     }
+    #[test]
+    fn deferred_pull_secret_reconciliation_requeues_after_apply() {
+        let deferred =
+            DeploymentJobError::Apply(crate::deploy::DeployError::PullSecretReconcileDeferred(
+                "newer scope generation".to_string(),
+            ));
+        assert!(deferred.should_requeue_without_terminal_failure());
+        assert_eq!(deferred.code(), "pull_secret_reconcile_deferred");
+    }
+
+    #[test]
+    fn trustee_rollout_timeout_is_retryable_and_kbs_failures_classify_the_fence() {
+        use crate::kbs::KbsPolicyError;
+        let from_apply = DeploymentJobError::Apply(crate::deploy::DeployError::KbsPolicy(
+            KbsPolicyError::RolloutTimedOut,
+        ));
+        assert!(from_apply.is_trustee_rollout_timeout());
+        assert!(
+            DeploymentJobError::Kbs(KbsPolicyError::RolloutTimedOut).is_trustee_rollout_timeout()
+        );
+        // Every other KBS failure keeps failing the deployment terminally.
+        for terminal in [
+            KbsPolicyError::ArtifactNotCurrent,
+            KbsPolicyError::ProviderWriteTimeout,
+            KbsPolicyError::PolicyCasExhausted,
+            KbsPolicyError::InvalidPolicyGeneration,
+        ] {
+            let error = DeploymentJobError::Apply(crate::deploy::DeployError::KbsPolicy(terminal));
+            assert!(!error.is_trustee_rollout_timeout());
+            assert!(!error.should_requeue_without_terminal_failure());
+        }
+
+        // The global fence is released on success and on a failure that
+        // provably left no KBS write in flight; an uncertain write or a lost
+        // lease keeps the reclaim quarantine.
+        assert!(kbs_fence_is_releasable(&Ok(())));
+        assert!(kbs_fence_is_releasable(&Err(DeploymentJobError::Kbs(
+            KbsPolicyError::RolloutTimedOut
+        ))));
+        assert!(kbs_fence_is_releasable(&Err(DeploymentJobError::Kbs(
+            KbsPolicyError::PublicationDeferredByHold
+        ))));
+        assert!(!kbs_fence_is_releasable(&Err(DeploymentJobError::Kbs(
+            KbsPolicyError::ProviderWriteTimeout
+        ))));
+        assert!(!kbs_fence_is_releasable(&Err(DeploymentJobError::Kbs(
+            KbsPolicyError::ProviderWriteFailed(api_error(500))
+        ))));
+        assert!(!kbs_fence_is_releasable(&Err(
+            DeploymentJobError::Mutation(crate::mutation_leases::MutationLeaseError::Lost)
+        )));
+    }
 
     /// cap#517 round 2 (R5, plan C-D1): the retiring_hosts pin rides the
     /// existing `deployments.spec_snapshot` jsonb, and the job's own
