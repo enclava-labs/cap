@@ -1232,6 +1232,46 @@ fn parses_each_recognized_terminal_bootstrap_error() {
 }
 
 #[test]
+fn backoff_deferred_publication_parses_as_the_rate_limit_with_the_sibling_ignored() {
+    // cap#446 C1: the init's persisted-backoff DEFER arm renders the
+    // closed contract (acme_rate_limited, terminal, the deadline in
+    // retry_after) plus one additive sibling, `deferred_by_backoff`:
+    // true — the exact literal enclava-init's render_json emits on that
+    // arm, written here as a literal so the publication and the consumer
+    // are pinned together without a cross-crate dependency. The parser
+    // reads named keys only, so the unknown sibling is ignored — never a
+    // parse failure, never a lost fast terminal path — and the CLI
+    // recognizes the code exactly as before the sibling existed.
+    // A deadline inside the parser's 365-day bound (the init's backoff
+    // horizon is 30 minutes; this literal only needs to parse and stay
+    // bounded).
+    let deadline = "2027-01-02T00:00:00Z";
+    let body = serde_json::json!({
+        "ownership_state": "unclaimed",
+        "unlock_state": "locked",
+        "bootstrap_error": {
+            "error": "acme_rate_limited",
+            "terminal": true,
+            "retry_after": deadline,
+            "failed_stage": serde_json::Value::Null,
+            "failed_step": serde_json::Value::Null,
+            "deferred_by_backoff": true,
+            "transport_attempts": serde_json::Value::Null,
+            "transport_elapsed_ms": serde_json::Value::Null,
+        },
+    });
+    let diagnostic =
+        super::parse_terminal_bootstrap_error(&body).expect("the deferred render must parse");
+    assert_eq!(diagnostic.code(), "acme_rate_limited");
+    // The CLI's stable summary carries the deadline an operator waits out
+    // — the deferred marker's own retry horizon.
+    assert_eq!(
+        diagnostic.stable_summary(),
+        "acme_rate_limited (retry_after 2027-01-02T00:00:00Z)"
+    );
+}
+
+#[test]
 fn absent_or_malformed_bootstrap_error_field_is_not_a_diagnostic() {
     // Absent field is the backward-compatible pre-proxy shape.
     assert!(
