@@ -2082,6 +2082,25 @@ async fn complete_idempotent_result(
             Ok((status, body))
         }
         Err((status, Json(mut body))) => {
+            // cap#551 follow-up FU2 (tom-h's ruling): a 422 whose reason is
+            // the unreadable RuntimeClass list is a failed read, not a
+            // verdict on the request -- defer like the delete route's
+            // deferrals so the same key re-executes once the lease frees,
+            // carrying the reason. `small_runtime_class_unavailable` stays
+            // completed: a missing class is a configuration condition, and
+            // a same-key retry loop against it would spin; the CLI mints a
+            // fresh key per run.
+            if status == StatusCode::UNPROCESSABLE_ENTITY
+                && body.get("reason").and_then(serde_json::Value::as_str)
+                    == Some(crate::shape_admission::RUNTIME_CLASS_UNREADABLE)
+            {
+                let (deferred_status, Json(mut deferred_body)) =
+                    defer_idempotent_request(lease, None).await;
+                if let Some(reason) = body.get("reason") {
+                    deferred_body["reason"] = reason.clone();
+                }
+                return Err((deferred_status, Json(deferred_body)));
+            }
             match idempotency_error_disposition(status, &body) {
                 IdempotencyErrorDisposition::KnownNotApplied => {
                     release_known_not_applied_idempotent_request(lease).await?;
@@ -3975,6 +3994,18 @@ pub async fn create_paas_app(
             &state, app_id, cap_org_id, &org_name, &org_slug, &create,
         )
         .await?;
+
+        // cap#551 follow-up FU1 (tom-h's ruling on the PR): the hosted
+        // create persists the small memory override, so it takes the same
+        // live admission as the deploy site -- after every read-only check
+        // and before the first write, so a refusal leaves no row behind and
+        // a replayed successful create never re-admits. The refusal is the
+        // existing 422 (`deployment_validation_error` + `reason`).
+        let admission =
+            crate::shape_admission::admit_shape(&state.kube_client, &resources.memory_limit).await;
+        if let Some(refusal) = crate::shape_admission::refusal_response(admission) {
+            return Err(refusal);
+        }
 
         let mut tx = state.db.begin().await.map_err(|_| db_error())?;
         crate::routes::apps::create_app_inner(
