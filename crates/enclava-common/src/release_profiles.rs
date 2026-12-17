@@ -25,7 +25,6 @@ pub struct ReleaseProfile {
 #[serde(deny_unknown_fields)]
 pub struct ReleaseProfiles {
     dev: ReleaseProfile,
-    preprod: ReleaseProfile,
     production: ReleaseProfile,
 }
 
@@ -132,7 +131,6 @@ impl ReleaseProfiles {
     pub fn named(&self, name: &str) -> Result<&ReleaseProfile, ProfileError> {
         match name {
             "dev" => Ok(&self.dev),
-            "preprod" => Ok(&self.preprod),
             "production" => Ok(&self.production),
             _ => Err(ProfileError(format!("unknown profile {name:?}"))),
         }
@@ -147,12 +145,7 @@ impl ReleaseProfiles {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &ReleaseProfile)> {
-        [
-            ("dev", &self.dev),
-            ("preprod", &self.preprod),
-            ("production", &self.production),
-        ]
-        .into_iter()
+        [("dev", &self.dev), ("production", &self.production)].into_iter()
     }
 }
 
@@ -188,7 +181,7 @@ pub fn server_profile(name: Option<&str>) -> Result<&'static ReleaseProfile, Pro
         None if !cfg!(feature = "prod-strict") => "dev",
         _ => {
             return Err(ProfileError(
-                "ENCLAVA_PLATFORM_RELEASE_PROFILE must select dev, preprod or production".into(),
+                "ENCLAVA_PLATFORM_RELEASE_PROFILE must select dev or production".into(),
             ));
         }
     };
@@ -204,16 +197,16 @@ mod tests {
         let profiles = ReleaseProfiles::parse(BUNDLED_PROFILES, false).unwrap();
         assert!(std::ptr::eq(
             profiles
-                .for_api("https://CAP.PREPROD.ENCLAVA.DEV:443/api/v1")
+                .for_api("https://CAP.DEV.ENCLAVA.WORK:443/api/v1")
                 .unwrap(),
-            profiles.named("preprod").unwrap(),
+            profiles.named("dev").unwrap(),
         ));
         for target in [
-            "https://cap.preprod.enclava.dev.attacker.test",
-            "https://attacker@cap.preprod.enclava.dev",
-            "https://cap.preprod.enclava.dev?profile=production",
-            "http://cap.preprod.enclava.dev",
-            "https://cap.preprod.enclava.dev:444",
+            "https://cap.dev.enclava.work.attacker.test",
+            "https://attacker@cap.dev.enclava.work",
+            "https://cap.dev.enclava.work?profile=production",
+            "http://cap.dev.enclava.work",
+            "https://cap.dev.enclava.work:444",
         ] {
             assert!(profiles.for_api(target).is_err(), "{target}");
         }
@@ -237,10 +230,10 @@ mod tests {
         missing.as_object_mut().unwrap().remove("production");
         assert!(ReleaseProfiles::parse(&missing.to_string(), false).is_err());
         let mut ambiguous = original.clone();
-        ambiguous["production"]["api_origins"] = original["preprod"]["api_origins"].clone();
+        ambiguous["production"]["api_origins"] = original["dev"]["api_origins"].clone();
         assert!(ReleaseProfiles::parse(&ambiguous.to_string(), false).is_err());
         ambiguous = original.clone();
-        ambiguous["production"]["baseline"] = original["preprod"]["baseline"].clone();
+        ambiguous["production"]["baseline"] = original["dev"]["baseline"].clone();
         assert!(ReleaseProfiles::parse(&ambiguous.to_string(), false).is_err());
     }
 }

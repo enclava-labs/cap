@@ -10,7 +10,7 @@ CAP is not a turnkey install. Two facts shape everything below:
 
 - **The trust roots are compiled in.** Every CLI and API binary embeds
   `crates/enclava-common/platform-release-profiles.json`, a bundle with exactly
-  three profiles (`dev`, `preprod`, `production`). Each profile lists the API
+  two profiles (`dev`, `production`). Each profile lists the API
   origins it applies to, a root public key, and a signed baseline release. The
   CLI selects a profile from the API origin it talks to and refuses any origin
   that is not listed. Binaries and images released from
@@ -68,8 +68,8 @@ they are: live workloads and signed artifacts depend on them.
 
 ## Build Your Trust Bundle
 
-The bundle format requires all three profile names. An installation with a
-single environment still fills in `dev`, `preprod`, and `production`; each
+The bundle format requires both profile names. An installation with a
+single environment still fills in `dev` and `production`; each
 profile needs its own API origins, and profiles that share a root key need
 distinct installation identities (signing-service key and Trustee CA).
 
