@@ -1150,6 +1150,13 @@ pub(crate) async fn warn_claim_busy(
     }
 }
 
+/// Test-only: forget the last busy-claim WARN, so a test asserting on that
+/// line does not depend on which test logged within the previous window.
+#[cfg(test)]
+pub(crate) fn reset_busy_claim_log_window_for_tests() {
+    *BUSY_CLAIM_LOGGED_AT.lock().expect("busy-claim log window") = None;
+}
+
 /// Sweep snapshot of every `kubernetes_namespace` lease.
 ///
 /// Returns `(resource_key, generation, lease_held)`. `lease_held` is retained

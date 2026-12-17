@@ -14,6 +14,8 @@
 //!   lowered to the limit, standard sidecar budgets, a 1536Mi Kata baseline via
 //!   the allow-listed `default_memory` annotation, the dedicated small
 //!   RuntimeClass, and that class's 1536Mi/500m overhead in the quota.
+//!   The class is installed per cluster: the API admits this shape, at
+//!   deploy time, only where the cluster lists it (`kata-qemu-snp-small`).
 //!
 //! Everything here is a pure function of `app.resources.memory`, which flows
 //! through the signed descriptor and the deployment record, so the descriptor's
@@ -22,9 +24,12 @@
 
 use crate::types::ConfidentialApp;
 
-/// RuntimeClass used by small-shape workloads. The class is provisioned per
-/// test window (existing SNP handler, scoped scheduling); it is never a valid
-/// deployment-global default.
+/// RuntimeClass used by small-shape workloads. The class is installed per
+/// cluster by the installation's operator (existing SNP handler, scoped
+/// scheduling): a deployment on the small shape is admitted only where the
+/// cluster lists it, read live by the API before anything is signed or
+/// written — never from settings, environment or a startup declaration. It
+/// is not a deployment-global default.
 pub const SMALL_RUNTIME_CLASS: &str = "kata-qemu-snp-small";
 
 /// Kata `default_memory` annotation (MiB) for small-shape pods. Matches the

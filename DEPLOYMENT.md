@@ -229,7 +229,7 @@ exhaustive reference: the source of truth is the startup code in
 | `SIGSTORE_TUF_ROOT_PATH` | unset | Path to the pinned Sigstore trusted root. Release images ship it at `/etc/enclava/sigstore/trusted_root.json`; an empty value fails closed. |
 | `TENANT_HAPROXY_NAMESPACE` | `tenant-envoy` | Namespace of the tenant edge HAProxy that CAP reconciles. |
 | `TENANT_HAPROXY_CONFIGMAP` | `haproxy-tenant` | ConfigMap holding the tenant edge HAProxy configuration. |
-| `TENANT_HAPROXY_DAEMONSET` | `haproxy-tenant` | DaemonSet whose top-level `config.enclava.dev/haproxy-sha256` annotation CAP merge-patches after each tenant-edge config publication. The pod template is static: config changes reach the running HAProxy as in-place reloads driven by the in-pod watcher sidecar (see the haproxy-tenant substrate role in enclava-infra). **Upgrade order is forced:** the enclava-infra haproxy-tenant substrate change (init + watcher sidecar + RBAC) must be applied BEFORE this CAP image rolls - the in-pod watcher is what writes the per-pod `…-sha256-applied` stamps this CAP's rollout wait polls. The reverse order makes every route write time out. The RBAC keeps `update` alongside `patch` for the rollback window - an image-only rollback to a pre-patch CAP leaves the old binary PUTting (update) the DaemonSet, and without the verb its route writes would fail; it may be dropped once operators no longer support rollback to a pre-patch image. |
+| `TENANT_HAPROXY_DAEMONSET` | `haproxy-tenant` | DaemonSet whose top-level `config.enclava.dev/haproxy-sha256` annotation CAP merge-patches after each tenant-edge config publication. The pod template is static: config changes reach the running HAProxy as in-place reloads driven by the in-pod watcher sidecar (see the haproxy-tenant substrate role in enclava-infra). **Upgrade order is forced:** see [Tenant edge HAProxy upgrade order](#tenant-edge-haproxy-upgrade-order) - the substrate before this CAP image. The RBAC keeps `update` alongside `patch` for the rollback window - an image-only rollback to a pre-patch CAP leaves the old binary PUTting (update) the DaemonSet, and without the verb its route writes would fail; it may be dropped once operators no longer support rollback to a pre-patch image. |
 | `TENANT_TEE_CA_CERT_PEM` or `TENANT_TEE_CA_CERT_PATH` | unset | Additional root certificates for the API's tenant TEE client. |
 | `TLS_CERTIFICATE_TRUST_ANCHORS_PEM` | unset | Fallback TLS trust anchors rendered into `cc_init_data` when the signed release installs none. Absent, the guest uses the public WebPKI roots. |
 | `CLUSTER_POD_CIDR`, `CLUSTER_SERVICE_CIDR` | unset | Comma-separated CIDRs added to the outbound-request blocklist, so tenant-chosen registry hosts cannot resolve into the cluster. |
@@ -266,6 +266,41 @@ exactly `dev`, `preprod`, and `production`, each with `api_origins`,
 `root_pubkey_hex`, and a signed `baseline` envelope. The CLI selects the profile
 from the configured API origin, never from a server-supplied root. The API
 requires `ENCLAVA_PLATFORM_RELEASE_PROFILE` and a matching `API_URL`.
+
+### Tenant edge HAProxy upgrade order
+
+The tenant edge HAProxy (`TENANT_HAPROXY_DAEMONSET`) runs with a static pod
+template: config changes reach the running HAProxy as in-place reloads
+driven by the in-pod watcher container `haproxy-config-watcher` (the
+enclava-infra haproxy-tenant substrate role; its init container is
+`haproxy-config-init`). **Upgrade order is forced:** the enclava-infra
+haproxy-tenant substrate change (init + watcher sidecar + RBAC) must be
+applied BEFORE this CAP image rolls - the in-pod watcher is what writes the
+per-pod `config.enclava.dev/haproxy-sha256-applied` stamps this CAP's
+rollout wait polls. The reverse order makes every route write time out.
+
+When the watcher is missing, CAP's startup refuses in one of two shapes:
+
+- `HAProxy DaemonSet rollout did not converge within 5 minutes` - the
+  rollout wait ran its full 300 s. The line ends with ` (per-pod: [...])`,
+  one observation per pod that lacked the expected stamp (`<pod>: no
+  applied stamp`, `<pod>: applied <generation>`, `<pod>: reload-error:
+  <error>`), or with ` (no per-pod observation was collected)` when a hung
+  poll was cancelled.
+- `no tenant HAProxy pod runs the reload watcher (container haproxy-config-watcher)`
+  - every owned pod is Ready on a settled DaemonSet and none runs the
+  container named above: the stamps are never written, so startup fails
+  fast within one poll instead of waiting out the timeout.
+
+`CAP_DISABLE_EDGE_RECONCILIATION` starts the API without the edge
+reconciliation at all - the emergency bypass when the substrate cannot be
+applied first. Its consequence: route writes do not converge.
+
+After a refused start, the next start's edge_config mutation fence is
+reclaimable about 9 minutes after the refusal (LEASE_SECONDS 180 s +
+RECLAIM_QUARANTINE_SECONDS 360 s = 540 s from the holder's last renewal).
+While it waits, startup logs one INFO line and names the holder at WARN at
+most every 30 s.
 Unknown origins, missing/unknown production profiles, and credential-bearing
 URLs fail closed.
 

@@ -1374,6 +1374,7 @@ pub struct ApiErrorBody {
     pub error: Option<String>,
     pub message: Option<String>,
     pub detail: Option<String>,
+    #[serde(default)]
     pub reason: Option<String>,
     /// Fixed, CAP-authored deferral cause (e.g. a locked confidential
     /// workload blocking app delete). Never tenant-controlled data.

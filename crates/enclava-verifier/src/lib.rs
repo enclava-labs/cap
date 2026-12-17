@@ -50,8 +50,8 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "fuzzing")]
 pub use sigstore::verify_inclusion_proof_for_fuzzing;
 pub use sigstore::{
-    ProvenanceIdentities, SigstoreError, provenance_identity_mismatch, rfc6962_inclusion_root,
-    verify_sigstore_and_provenance,
+    ProvenanceIdentities, SigstoreError, provenance_identities, provenance_identity_mismatch,
+    rfc6962_inclusion_root, verify_sigstore_and_provenance,
 };
 pub use snp::{SNP_REPORT_BYTES, SnpReport, SnpReportError, parse_snp_report};
 pub use supply_chain::{SupplyChainError, verify_portable_material};
