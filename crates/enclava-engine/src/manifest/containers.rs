@@ -663,7 +663,12 @@ pub fn build_enclava_init_container(app: &ConfidentialApp) -> Container {
             }),
             limits: Some({
                 let mut m = std::collections::BTreeMap::new();
-                m.insert("memory".to_string(), Quantity("512Mi".to_string()));
+                // Single definition lives in shape::INIT_MEMORY_LIMIT: it also
+                // feeds the namespace ResourceQuota sum in resource_quota.rs.
+                m.insert(
+                    "memory".to_string(),
+                    Quantity(crate::manifest::shape::INIT_MEMORY_LIMIT.to_string()),
+                );
                 m.insert(
                     "cpu".to_string(),
                     Quantity(crate::manifest::shape::INIT_CPU_LIMIT.to_string()),
@@ -1148,7 +1153,13 @@ pub fn build_caddy_container(app: &ConfidentialApp) -> Container {
                     m.insert("memory".to_string(), Quantity(mem_lim.to_string()));
                     m.insert(
                         "cpu".to_string(),
-                        Quantity(crate::manifest::shape::SIDECAR_CPU_LIMIT.to_string()),
+                        Quantity(
+                            crate::manifest::shape::tenant_ingress_cpu_limit(
+                                &app.resources.cpu,
+                                legacy,
+                            )
+                            .to_string(),
+                        ),
                     );
                     m
                 }),

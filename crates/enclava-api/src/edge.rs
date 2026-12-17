@@ -27,6 +27,12 @@ const KUBERNETES_CAS_ATTEMPTS: usize = 8;
 const KUBERNETES_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const HAPROXY_ROLLOUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 const HAPROXY_ROLLOUT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+/// The in-pod reload watcher's container name in enclava-infra's
+/// haproxy-tenant substrate (the container after `haproxy-config-init`).
+/// Only the substrate can put it on a pod, so a settled DaemonSet whose
+/// pods all lack it never writes the stamps the rollout wait polls. Pinned
+/// by test against the template's name; never read from the environment.
+const WATCHER_CONTAINER: &str = "haproxy-config-watcher";
 
 #[derive(Debug, thiserror::Error)]
 pub enum EdgeRouteError {
@@ -59,8 +65,51 @@ pub enum EdgeRouteError {
         expected: String,
         actual: Option<String>,
     },
-    #[error("HAProxy DaemonSet rollout did not converge within 5 minutes")]
-    DaemonSetRolloutTimeout,
+    #[error(
+        "HAProxy DaemonSet rollout did not converge within 5 minutes{}",
+        per_pod_suffix(.observations)
+    )]
+    DaemonSetRolloutTimeout { observations: Vec<String> },
+    #[error(
+        "no tenant HAProxy pod runs the reload watcher (container {container}): the per-pod \
+         reload stamps this CAP polls are never written; apply the enclava-infra \
+         haproxy-tenant substrate BEFORE this CAP image (DEPLOYMENT.md, \
+         \"Tenant edge HAProxy upgrade order\"), or set \
+         CAP_DISABLE_EDGE_RECONCILIATION as the emergency bypass - with it, \
+         route writes do not converge{}",
+        per_pod_suffix(.observations)
+    )]
+    WatcherAbsent {
+        container: String,
+        observations: Vec<String>,
+    },
+}
+
+/// The per-pod suffix both startup diagnostics share: ` (per-pod: [a; b; c])`
+/// through the 256-byte char-boundary summariser, or the named empty form
+/// when a hung poll was cancelled before any observation existed.
+fn per_pod_suffix(observations: &[String]) -> String {
+    if observations.is_empty() {
+        return " (no per-pod observation was collected)".to_string();
+    }
+    format!(" (per-pod: [{}])", summarize_per_pod(observations))
+}
+
+/// One summariser for every per-pod list an operator reads: the
+/// observations joined with `; `, cut to 256 bytes on a char boundary (byte
+/// 256 may fall inside a multi-byte character; `String::truncate` panics
+/// otherwise) and marked with an ellipsis when cut.
+fn summarize_per_pod(observations: &[String]) -> String {
+    let mut summary = observations.join("; ");
+    if summary.len() > 256 {
+        let mut end = 256;
+        while end > 0 && !summary.is_char_boundary(end) {
+            end -= 1;
+        }
+        summary.truncate(end);
+        summary.push('…');
+    }
+    summary
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -198,12 +247,15 @@ pub async fn remove_haproxy_routes(
 }
 
 /// Rebuild every CAP-owned route from current Postgres and Kubernetes state.
-pub async fn reconcile_all_haproxy_routes(state: &AppState) -> Result<(), EdgeReconciliationError> {
+pub async fn reconcile_all_haproxy_routes(
+    state: &AppState,
+    operation_id: Uuid,
+) -> Result<(), EdgeReconciliationError> {
     let fence = crate::mutation_leases::ResourceFence::edge_config();
     let lease = crate::mutation_leases::claim_resources(
         state,
         "edge_config_reconcile",
-        Uuid::new_v4(),
+        operation_id,
         vec![fence.clone()],
     )
     .await?;
@@ -242,14 +294,53 @@ async fn reconcile_all_haproxy_routes_for_generation(
 pub async fn reconcile_all_haproxy_routes_at_startup(
     state: &AppState,
 ) -> Result<(), EdgeReconciliationError> {
+    // One operation id for the whole wait, so every holder line of this
+    // start names the same waiter (the background reconciler mints one per
+    // attempt, as before).
+    let operation_id = Uuid::new_v4();
+    let mut announced = false;
     loop {
-        match reconcile_all_haproxy_routes(state).await {
+        match reconcile_all_haproxy_routes(state, operation_id).await {
             Err(EdgeReconciliationError::Mutation(
                 crate::mutation_leases::MutationLeaseError::Busy,
-            )) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+            )) => {
+                startup_wait_on_busy_fence(state, operation_id, &mut announced).await;
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
             result => return result,
         }
     }
+}
+
+/// One Busy arm of the startup wait: says once that the wait began, then
+/// names the holder at WARN through `warn_claim_busy`'s process-global 30 s
+/// window (its database read runs only when that window is due, so a poll
+/// every 2 s never floods the log). The holder may be a previous dead
+/// start or a live other replica, hence the neutral wording.
+///
+/// The wait's length, from source: LEASE_SECONDS 180 + RECLAIM_QUARANTINE_SECONDS 360 = 540 s from the holder's LAST renewal. Every claim sets
+/// `reclaim_after = now + 540 s` and `renew_resources` re-arms it on each
+/// heartbeat; `Drop` only stops the heartbeat (the row keeps its
+/// owner_token), and the next claim succeeds only on `owner_token IS NULL
+/// OR reclaim_after <= clock_timestamp()`. No `owner_token = NULL` writer
+/// shortens the edge_config wait and RETAINED_FENCE_SETTLE_SECONDS is not
+/// in this path - so a refused start's fence is reclaimable 510-540 s
+/// after its death (about 9 minutes).
+async fn startup_wait_on_busy_fence(state: &AppState, operation_id: Uuid, announced: &mut bool) {
+    if !*announced {
+        *announced = true;
+        tracing::info!(
+            "startup is waiting on the edge_config mutation fence; the holder is named at most every 30 s"
+        );
+    }
+    crate::mutation_leases::warn_claim_busy(
+        &state.db,
+        "edge_config_reconcile",
+        operation_id,
+        None,
+        &[crate::mutation_leases::ResourceFence::edge_config()],
+    )
+    .await;
 }
 
 /// The shared 30 s cadence of the edge background loops (the HAProxy
@@ -269,7 +360,7 @@ pub fn spawn_haproxy_reconciler(state: AppState, shutdown: tokio_util::sync::Can
                     continue;
                 }
             }
-            match reconcile_all_haproxy_routes(&state).await {
+            match reconcile_all_haproxy_routes(&state, Uuid::new_v4()).await {
                 Ok(()) => {}
                 Err(EdgeReconciliationError::Mutation(
                     crate::mutation_leases::MutationLeaseError::Busy,
@@ -528,7 +619,8 @@ async fn haproxy_routes_need_reconciliation(state: &AppState) -> Result<bool, Ed
 
     Ok(
         !haproxy_daemonset_rollout_complete(client, &config, &haproxy_config_generation(current))
-            .await?,
+            .await?
+            .complete,
     )
 }
 
@@ -887,18 +979,49 @@ async fn wait_for_haproxy_daemonset_rollout(
     config: &EdgeRouteConfig,
     expected_generation: &str,
 ) -> Result<(), EdgeRouteError> {
-    tokio::time::timeout(HAPROXY_ROLLOUT_TIMEOUT, async {
+    wait_for_haproxy_daemonset_rollout_within(
+        client,
+        config,
+        expected_generation,
+        HAPROXY_ROLLOUT_TIMEOUT,
+    )
+    .await
+}
+
+/// The rollout wait under a caller-given bound (the public form passes the
+/// 300 s constant; tests pass shorter ones). The bound is enforced twice by
+/// design: the loop returns the informative `DaemonSetRolloutTimeout` with
+/// the observations of the poll it just made as soon as the NEXT poll could
+/// no longer finish before the deadline, and `tokio::time::timeout` stays
+/// the hard arm that cancels a hung poll - which reports the empty form,
+/// since that poll's observations never existed.
+async fn wait_for_haproxy_daemonset_rollout_within(
+    client: Client,
+    config: &EdgeRouteConfig,
+    expected_generation: &str,
+    limit: std::time::Duration,
+) -> Result<(), EdgeRouteError> {
+    let deadline = tokio::time::Instant::now() + limit;
+    tokio::time::timeout(limit, async {
         loop {
-            if haproxy_daemonset_rollout_complete(client.clone(), config, expected_generation)
-                .await?
-            {
+            let poll =
+                haproxy_daemonset_rollout_complete(client.clone(), config, expected_generation)
+                    .await?;
+            if poll.complete {
                 return Ok(());
+            }
+            if tokio::time::Instant::now() + HAPROXY_ROLLOUT_POLL_INTERVAL >= deadline {
+                return Err(EdgeRouteError::DaemonSetRolloutTimeout {
+                    observations: poll.observations,
+                });
             }
             tokio::time::sleep(HAPROXY_ROLLOUT_POLL_INTERVAL).await;
         }
     })
     .await
-    .map_err(|_| EdgeRouteError::DaemonSetRolloutTimeout)?
+    .map_err(|_| EdgeRouteError::DaemonSetRolloutTimeout {
+        observations: Vec::new(),
+    })?
 }
 
 async fn current_haproxy_config_generation(
@@ -918,21 +1041,39 @@ async fn current_haproxy_config_generation(
     Ok(haproxy_config_generation(current))
 }
 
+/// One poll of the rollout: the verdict, and the per-pod observations it
+/// was built from (empty when the DaemonSet status itself was not complete
+/// - the pods are not inspected before that).
+#[derive(Debug)]
+struct RolloutPoll {
+    complete: bool,
+    observations: Vec<String>,
+}
+
 async fn haproxy_daemonset_rollout_complete(
     client: Client,
     config: &EdgeRouteConfig,
     expected_generation: &str,
-) -> Result<bool, EdgeRouteError> {
+) -> Result<RolloutPoll, EdgeRouteError> {
     let daemonsets: Api<DaemonSet> = Api::namespaced(client.clone(), &config.namespace);
     let daemonset = daemonsets.get(&config.daemonset_name).await?;
     if !daemonset_rollout_status_complete(&daemonset, expected_generation) {
-        return Ok(false);
+        return Ok(RolloutPoll {
+            complete: false,
+            observations: Vec::new(),
+        });
     }
     let pods: Api<Pod> = Api::namespaced(client, &config.namespace);
     let pods = pods.list(&ListParams::default()).await?;
     match daemonset_pods_rollout_complete(&daemonset, &pods.items, expected_generation)? {
-        DaemonSetPodsRollout::Complete => Ok(true),
-        DaemonSetPodsRollout::Incomplete => Ok(false),
+        DaemonSetPodsRollout::Complete => Ok(RolloutPoll {
+            complete: true,
+            observations: Vec::new(),
+        }),
+        DaemonSetPodsRollout::Incomplete { observations } => Ok(RolloutPoll {
+            complete: false,
+            observations,
+        }),
     }
 }
 
@@ -971,7 +1112,7 @@ fn daemonset_rollout_status_complete(daemonset: &DaemonSet, expected_generation:
 #[derive(Debug)]
 enum DaemonSetPodsRollout {
     Complete,
-    Incomplete,
+    Incomplete { observations: Vec<String> },
 }
 fn daemonset_pods_rollout_complete(
     daemonset: &DaemonSet,
@@ -979,7 +1120,9 @@ fn daemonset_pods_rollout_complete(
     expected_generation: &str,
 ) -> Result<DaemonSetPodsRollout, EdgeRouteError> {
     let Some(uid) = daemonset.metadata.uid.as_deref() else {
-        return Ok(DaemonSetPodsRollout::Incomplete);
+        return Ok(DaemonSetPodsRollout::Incomplete {
+            observations: Vec::new(),
+        });
     };
     let Some(desired) = daemonset
         .status
@@ -987,7 +1130,9 @@ fn daemonset_pods_rollout_complete(
         .map(|status| status.desired_number_scheduled)
         .filter(|desired| *desired > 0)
     else {
-        return Ok(DaemonSetPodsRollout::Incomplete);
+        return Ok(DaemonSetPodsRollout::Incomplete {
+            observations: Vec::new(),
+        });
     };
     let owned = pods.iter().filter(|pod| {
         pod.metadata
@@ -1003,8 +1148,21 @@ fn daemonset_pods_rollout_complete(
     let mut observations: Vec<String> = Vec::new();
     let mut failed = false;
     let mut incomplete = false;
+    let mut watcher_present = false;
+    let mut unready_or_deleting = false;
     for pod in owned {
         count += 1;
+        // Only `spec.containers` counts: the substrate's init container
+        // (`haproxy-config-init`) is an initContainer, and a crashed
+        // watcher keeps its place in the spec.
+        if pod
+            .spec
+            .iter()
+            .flat_map(|spec| spec.containers.iter())
+            .any(|container| container.name == WATCHER_CONTAINER)
+        {
+            watcher_present = true;
+        }
         let annotations = pod.metadata.annotations.as_ref();
         let applied = annotations
             .and_then(|annotations| annotations.get(HAPROXY_CONFIG_APPLIED_ANNOTATION))
@@ -1055,29 +1213,33 @@ fn daemonset_pods_rollout_complete(
                     .any(|condition| condition.type_ == "Ready" && condition.status == "True")
             })
         });
+        if !ready || pod.metadata.deletion_timestamp.is_some() {
+            unready_or_deleting = true;
+        }
         if !exact_generation || !ready || pod.metadata.deletion_timestamp.is_some() {
             incomplete = true;
         }
     }
     if failed {
-        let mut summary = observations.join("; ");
-        if summary.len() > 256 {
-            // byte 256 may fall inside a multi-byte character: back up to
-            // a char boundary (String::truncate panics otherwise)
-            let mut end = 256;
-            while end > 0 && !summary.is_char_boundary(end) {
-                end -= 1;
-            }
-            summary.truncate(end);
-            summary.push('…');
-        }
         return Err(EdgeRouteError::GenerationNotApplied {
             expected: expected_generation.to_string(),
-            actual: Some(summary),
+            actual: Some(summarize_per_pod(&observations)),
+        });
+    }
+    // Fail fast only on a SETTLED set: count == desired, every owned pod
+    // Ready and not deleting (the status was already complete on this
+    // path). Every transient "not yet" - a mid-rollout status, an unready
+    // or deleting pod - returns Incomplete above/below instead; a settled
+    // set without the watcher container can never converge, because
+    // nothing will ever write the stamps.
+    if count == desired as usize && !unready_or_deleting && !watcher_present {
+        return Err(EdgeRouteError::WatcherAbsent {
+            container: WATCHER_CONTAINER.to_string(),
+            observations,
         });
     }
     if incomplete || count != desired as usize {
-        return Ok(DaemonSetPodsRollout::Incomplete);
+        return Ok(DaemonSetPodsRollout::Incomplete { observations });
     }
     Ok(DaemonSetPodsRollout::Complete)
 }
@@ -1463,6 +1625,7 @@ mod tests {
 
     const CONFIGMAP_PATH: &str = "/api/v1/namespaces/tenant-envoy/configmaps/haproxy-tenant";
     const DAEMONSET_PATH: &str = "/apis/apps/v1/namespaces/tenant-envoy/daemonsets/haproxy-tenant";
+    const PODS_PATH: &str = "/api/v1/namespaces/tenant-envoy/pods";
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum FakePatchOutcome {
@@ -1492,6 +1655,14 @@ mod tests {
         pause_next_configmap_replace: bool,
         configmap_replace_entered: Arc<tokio::sync::Notify>,
         configmap_replace_release: Arc<tokio::sync::Notify>,
+        /// The owned pods a pod LIST serves (cap#558): a fixed set, or one
+        /// set per poll from `pods_polls` while that queue is not empty.
+        pods: Vec<Value>,
+        pods_polls: VecDeque<Vec<Value>>,
+        /// Replaces the rendered DaemonSet `status` when set (mid-rollout
+        /// shapes).
+        daemonset_status: Option<Value>,
+        daemonset_gets: usize,
     }
 
     impl FakeKubeState {
@@ -1511,6 +1682,10 @@ mod tests {
                 pause_next_configmap_replace: false,
                 configmap_replace_entered: Arc::new(tokio::sync::Notify::new()),
                 configmap_replace_release: Arc::new(tokio::sync::Notify::new()),
+                pods: Vec::new(),
+                pods_polls: VecDeque::new(),
+                daemonset_status: None,
+                daemonset_gets: 0,
             }
         }
 
@@ -1563,16 +1738,18 @@ mod tests {
                         },
                     },
                 },
-                "status": {
-                    "currentNumberScheduled": 1,
-                    "desiredNumberScheduled": 1,
-                    "numberAvailable": 1,
-                    "numberMisscheduled": 0,
-                    "numberReady": 1,
-                    "numberUnavailable": 0,
-                    "observedGeneration": self.daemonset_resource_version,
-                    "updatedNumberScheduled": 1,
-                },
+                "status": self.daemonset_status.clone().unwrap_or_else(|| {
+                    json!({
+                        "currentNumberScheduled": 1,
+                        "desiredNumberScheduled": 1,
+                        "numberAvailable": 1,
+                        "numberMisscheduled": 0,
+                        "numberReady": 1,
+                        "numberUnavailable": 0,
+                        "observedGeneration": self.daemonset_resource_version,
+                        "updatedNumberScheduled": 1,
+                    })
+                }),
             })
         }
     }
@@ -1604,7 +1781,8 @@ mod tests {
             )),
             (Method::GET, DAEMONSET_PATH) => {
                 let response = {
-                    let locked = state.lock().expect("fake Kubernetes state poisoned");
+                    let mut locked = state.lock().expect("fake Kubernetes state poisoned");
+                    locked.daemonset_gets += 1;
                     json_response(locked.daemonset())
                 };
                 // One-shot intervening write (T-C3): the GET response
@@ -1622,6 +1800,19 @@ mod tests {
                     locked.daemonset_resource_version += 1;
                 }
                 Ok(response)
+            }
+            (Method::GET, PODS_PATH) => {
+                let mut locked = state.lock().expect("fake Kubernetes state poisoned");
+                let items = match locked.pods_polls.pop_front() {
+                    Some(pods) => pods,
+                    None => locked.pods.clone(),
+                };
+                Ok(json_response(json!({
+                    "apiVersion": "v1",
+                    "kind": "PodList",
+                    "metadata": { "resourceVersion": "1" },
+                    "items": items,
+                })))
             }
             (Method::PUT, CONFIGMAP_PATH) => {
                 let replacement: Value =
@@ -1857,6 +2048,13 @@ mod tests {
                     "controller": true,
                 }],
             },
+            "spec": {
+                "initContainers": [{ "name": "haproxy-config-init", "image": "haproxy:3" }],
+                "containers": [
+                    { "name": "haproxy", "image": "haproxy:3" },
+                    { "name": WATCHER_CONTAINER, "image": "haproxy:3" },
+                ],
+            },
             "status": { "conditions": [{ "type": "Ready", "status": "True" }] },
         }))
         .expect("valid ready HAProxy pod");
@@ -1882,7 +2080,7 @@ mod tests {
         assert!(matches!(
             daemonset_pods_rollout_complete(&ready, std::slice::from_ref(&legacy_only), &expected)
                 .expect("legacy-only pods verdict"),
-            DaemonSetPodsRollout::Incomplete
+            DaemonSetPodsRollout::Incomplete { .. }
         ));
 
         // A reload-error marker naming THIS generation fails fast with the
@@ -1940,7 +2138,7 @@ mod tests {
                 &expected,
             )
             .expect("stale-marker pods verdict"),
-            DaemonSetPodsRollout::Incomplete
+            DaemonSetPodsRollout::Incomplete { .. }
         ));
 
         // An unparseable marker (no hash prefix) is likewise not fresh.
@@ -1957,7 +2155,7 @@ mod tests {
                 &expected,
             )
             .expect("legacy-marker pods verdict"),
-            DaemonSetPodsRollout::Incomplete
+            DaemonSetPodsRollout::Incomplete { .. }
         ));
 
         let mut old_ready = ready_pod.clone();
@@ -1978,7 +2176,7 @@ mod tests {
         assert!(matches!(
             daemonset_pods_rollout_complete(&ready, &[old_ready, updated_unready], &expected)
                 .expect("mixed pods verdict"),
-            DaemonSetPodsRollout::Incomplete
+            DaemonSetPodsRollout::Incomplete { .. }
         ));
     }
 
@@ -2082,6 +2280,15 @@ mod tests {
                     "controller": true,
                 }],
             },
+            // The substrate's watcher rides every real pod (cap#558's
+            // fail-fast reads it); the marker cases below are about the
+            // stamp, not the container.
+            "spec": {
+                "containers": [
+                    { "name": "haproxy", "image": "haproxy:3" },
+                    { "name": WATCHER_CONTAINER, "image": "haproxy:3" },
+                ],
+            },
             "status": { "conditions": [{ "type": "Ready", "status": "True" }] },
         }))
         .expect("valid marker-shape pod");
@@ -2115,7 +2322,7 @@ mod tests {
         assert!(matches!(
             daemonset_pods_rollout_complete(&ready, std::slice::from_ref(&stale), &expected,)
                 .expect("stale-shape pods verdict"),
-            DaemonSetPodsRollout::Incomplete
+            DaemonSetPodsRollout::Incomplete { .. }
         ));
     }
 
@@ -3459,5 +3666,549 @@ mod tests {
                 .await
                 .expect("delete edge fixture organization");
         }
+    }
+
+    // ---- cap#558: say which pods lack the stamp when the edge wait times out ----
+
+    /// An owned, Ready HAProxy pod carrying the substrate's init container
+    /// and the `haproxy` container only - the watcher is added by
+    /// `with_watcher`.
+    fn fake_owned_pod(name: &str, stamp: Option<&str>) -> Value {
+        let annotations = match stamp {
+            Some(stamp) => json!({ HAPROXY_CONFIG_APPLIED_ANNOTATION: stamp }),
+            None => json!({}),
+        };
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": name,
+                "namespace": "tenant-envoy",
+                "annotations": annotations,
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "DaemonSet",
+                    "name": "haproxy-tenant",
+                    "uid": "fake-haproxy-daemonset",
+                    "controller": true,
+                }],
+            },
+            "spec": {
+                "initContainers": [{ "name": "haproxy-config-init", "image": "haproxy:3" }],
+                "containers": [{ "name": "haproxy", "image": "haproxy:3" }],
+            },
+            "status": { "conditions": [{ "type": "Ready", "status": "True" }] },
+        })
+    }
+
+    fn with_watcher(mut pod: Value) -> Value {
+        pod.pointer_mut("/spec/containers")
+            .and_then(Value::as_array_mut)
+            .expect("pod containers")
+            .push(json!({ "name": WATCHER_CONTAINER, "image": "haproxy:3" }));
+        pod
+    }
+
+    fn settled_fake_kube(pods: Vec<Value>) -> Arc<Mutex<FakeKubeState>> {
+        let state = Arc::new(Mutex::new(FakeKubeState::new("global\n")));
+        state.lock().expect("fake Kubernetes state poisoned").pods = pods;
+        state
+    }
+
+    async fn rollout_poll(
+        state: &Arc<Mutex<FakeKubeState>>,
+    ) -> Result<RolloutPoll, EdgeRouteError> {
+        let client = fake_kube_client(Arc::clone(state));
+        haproxy_daemonset_rollout_complete(
+            client,
+            &edge_config(),
+            &haproxy_config_generation("global\n"),
+        )
+        .await
+    }
+
+    /// A transient state must come back `Incomplete` with its observations,
+    /// never as a fail-fast.
+    fn expect_incomplete(poll: Result<RolloutPoll, EdgeRouteError>, case: &str) -> Vec<String> {
+        match poll {
+            Ok(RolloutPoll {
+                complete: false,
+                observations,
+            }) => observations,
+            Ok(RolloutPoll { complete: true, .. }) => panic!("{case}: the rollout is not complete"),
+            Err(error) => panic!("{case}: a transient state is not a fail-fast, got {error:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_with_zero_timeout_reports_the_last_polls_observations() {
+        let state = settled_fake_kube(vec![with_watcher(fake_owned_pod(
+            "haproxy-unstamped",
+            None,
+        ))]);
+        let client = fake_kube_client(Arc::clone(&state));
+        let expected = haproxy_config_generation("global\n");
+        match wait_for_haproxy_daemonset_rollout_within(
+            client,
+            &edge_config(),
+            &expected,
+            std::time::Duration::ZERO,
+        )
+        .await
+        {
+            Err(EdgeRouteError::DaemonSetRolloutTimeout { observations }) => {
+                assert_eq!(
+                    observations,
+                    vec!["haproxy-unstamped: no applied stamp".to_string()]
+                );
+            }
+            Err(error) => panic!("expected DaemonSetRolloutTimeout, got {error:?}"),
+            Ok(()) => panic!("a zero bound must not report convergence"),
+        }
+        assert_eq!(
+            state
+                .lock()
+                .expect("fake Kubernetes state poisoned")
+                .daemonset_gets,
+            1,
+            "exactly one poll runs"
+        );
+        let text = EdgeRouteError::DaemonSetRolloutTimeout {
+            observations: vec!["haproxy-unstamped: no applied stamp".to_string()],
+        }
+        .to_string();
+        assert!(
+            text.starts_with("HAProxy DaemonSet rollout did not converge within 5 minutes"),
+            "{text}"
+        );
+        assert!(
+            text.contains(" (per-pod: [haproxy-unstamped: no applied stamp])"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_returns_ok_once_the_stamps_converge() {
+        let expected = haproxy_config_generation("global\n");
+        let unstamped = vec![with_watcher(fake_owned_pod("haproxy-converging", None))];
+        let stamped = vec![with_watcher(fake_owned_pod(
+            "haproxy-converging",
+            Some(&expected),
+        ))];
+        let state = settled_fake_kube(unstamped.clone());
+        state
+            .lock()
+            .expect("fake Kubernetes state poisoned")
+            .pods_polls = VecDeque::from(vec![unstamped, stamped.clone(), stamped]);
+        let client = fake_kube_client(Arc::clone(&state));
+        wait_for_haproxy_daemonset_rollout_within(
+            client,
+            &edge_config(),
+            &expected,
+            HAPROXY_ROLLOUT_TIMEOUT,
+        )
+        .await
+        .expect("a converging rollout returns Ok");
+        assert_eq!(
+            state
+                .lock()
+                .expect("fake Kubernetes state poisoned")
+                .daemonset_gets,
+            2,
+            "the stamp appears on the second poll"
+        );
+    }
+
+    #[test]
+    fn rollout_timeout_summary_truncates_on_a_char_boundary() {
+        assert_eq!(
+            summarize_per_pod(&["a".to_string(), "b".to_string()]),
+            "a; b"
+        );
+        // Each observation is 50 bytes and ends in a 3-byte character, so
+        // observation 4 spans bytes 208..258 and its checkmark sits at
+        // 255..258: byte 256 falls inside it, where a cut made without the
+        // char-boundary backup panics. (The first form of this data used
+        // 38-byte observations, in which byte 256 was a boundary - the cut
+        // never reached a multi-byte character and a bare truncate(256)
+        // stayed green.)
+        let observations: Vec<String> = (0..80)
+            .map(|index| format!("haproxy-tenant-{index:04}: no applied stamp: missing ✓"))
+            .collect();
+        assert!(
+            !observations.join("; ").is_char_boundary(256),
+            "the data must put a multi-byte character across byte 256"
+        );
+        let text = EdgeRouteError::DaemonSetRolloutTimeout { observations }.to_string();
+        let prefix = "HAProxy DaemonSet rollout did not converge within 5 minutes (per-pod: [";
+        assert!(text.starts_with(prefix), "{text}");
+        let summary = text[prefix.len()..]
+            .strip_suffix("])")
+            .expect("the closing bracket");
+        let body = summary.strip_suffix('…').expect("a cut list is marked");
+        assert!(body.len() <= 256, "{} bytes", body.len());
+        assert!(
+            body.chars().all(|c| c != '�'),
+            "cut on a char boundary: {body}"
+        );
+        assert_eq!(
+            EdgeRouteError::DaemonSetRolloutTimeout {
+                observations: Vec::new()
+            }
+            .to_string(),
+            "HAProxy DaemonSet rollout did not converge within 5 minutes (no per-pod observation was collected)"
+        );
+    }
+
+    #[tokio::test]
+    async fn settled_pods_without_the_watcher_container_fail_fast_with_the_stamp_observations() {
+        let state = settled_fake_kube(vec![fake_owned_pod("haproxy-unstamped", None)]);
+        match rollout_poll(&state).await {
+            Err(EdgeRouteError::WatcherAbsent {
+                container,
+                observations,
+            }) => {
+                assert_eq!(container, "haproxy-config-watcher");
+                assert_eq!(
+                    observations,
+                    vec!["haproxy-unstamped: no applied stamp".to_string()]
+                );
+                let text = EdgeRouteError::WatcherAbsent {
+                    container,
+                    observations,
+                }
+                .to_string();
+                assert!(
+                    text.starts_with(
+                        "no tenant HAProxy pod runs the reload watcher (container haproxy-config-watcher)"
+                    ),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("DEPLOYMENT.md, \"Tenant edge HAProxy upgrade order\""),
+                    "{text}"
+                );
+                assert!(text.contains("CAP_DISABLE_EDGE_RECONCILIATION"), "{text}");
+                assert!(text.contains("route writes do not converge"), "{text}");
+                assert!(
+                    text.ends_with(" (per-pod: [haproxy-unstamped: no applied stamp])"),
+                    "{text}"
+                );
+            }
+            Err(error) => panic!("expected WatcherAbsent, got {error:?}"),
+            Ok(poll) => panic!("expected WatcherAbsent, got {poll:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_rollout_status_is_not_fail_fast() {
+        let state = settled_fake_kube(vec![fake_owned_pod("haproxy-unstamped", None)]);
+        {
+            let mut locked = state.lock().expect("fake Kubernetes state poisoned");
+            let mut status = locked
+                .daemonset()
+                .pointer("/status")
+                .cloned()
+                .expect("the fixture renders a status");
+            status["updatedNumberScheduled"] = json!(0);
+            status["numberReady"] = json!(0);
+            status["numberAvailable"] = json!(0);
+            status["numberUnavailable"] = json!(1);
+            locked.daemonset_status = Some(status);
+        }
+        let observations = expect_incomplete(rollout_poll(&state).await, "mid-rollout status");
+        assert!(
+            observations.is_empty(),
+            "pods are not inspected before the status is complete: {observations:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unready_owned_pod_is_not_fail_fast() {
+        let mut pod = fake_owned_pod("haproxy-unready", None);
+        pod["status"]["conditions"] = json!([{ "type": "Ready", "status": "False" }]);
+        let state = settled_fake_kube(vec![pod]);
+        let observations = expect_incomplete(rollout_poll(&state).await, "unready pod");
+        assert_eq!(
+            observations,
+            vec!["haproxy-unready: no applied stamp".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_pod_is_not_fail_fast() {
+        let mut pod = fake_owned_pod("haproxy-deleting", None);
+        pod["metadata"]["deletionTimestamp"] = json!("2026-12-16T00:00:00Z");
+        let state = settled_fake_kube(vec![pod]);
+        expect_incomplete(rollout_poll(&state).await, "deleting pod");
+    }
+
+    #[tokio::test]
+    async fn crashed_watcher_container_still_counts_as_present() {
+        // A crash changes containerStatuses (restartCount), never the spec:
+        // the container stays listed, so the pod is merely not Ready.
+        let mut pod = with_watcher(fake_owned_pod("haproxy-crashed-watcher", None));
+        pod["status"]["conditions"] = json!([{ "type": "Ready", "status": "False" }]);
+        let state = settled_fake_kube(vec![pod]);
+        expect_incomplete(rollout_poll(&state).await, "crashed watcher");
+    }
+
+    #[tokio::test]
+    async fn stale_pod_template_annotation_does_not_count_as_a_watcher() {
+        // A pod created from an old CAP's pod template carries the stamp key
+        // with a stale value: the key is present, the watcher is not.
+        let state = settled_fake_kube(vec![fake_owned_pod("haproxy-stale-stamp", Some("old"))]);
+        match rollout_poll(&state).await {
+            Err(EdgeRouteError::WatcherAbsent { observations, .. }) => assert_eq!(
+                observations,
+                vec!["haproxy-stale-stamp: applied old".to_string()]
+            ),
+            other => panic!("a stale stamp is not a watcher: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn watcher_container_name_pinned_to_the_infra_template() {
+        // enclava-infra ansible/roles/envoy-gateway/templates/haproxy-tenant.yaml.j2
+        // names the sidecar container `haproxy-config-watcher` (and its init
+        // container `haproxy-config-init`, which the predicate never counts).
+        assert_eq!(WATCHER_CONTAINER, "haproxy-config-watcher");
+        assert_ne!(WATCHER_CONTAINER, "haproxy-config-init");
+        let pod: Pod =
+            serde_json::from_value(fake_owned_pod("haproxy-init-only", None)).expect("valid pod");
+        assert!(
+            !pod.spec
+                .iter()
+                .flat_map(|spec| spec.containers.iter())
+                .any(|container| container.name == WATCHER_CONTAINER),
+            "an init container alone is not the watcher"
+        );
+    }
+
+    // ---- cap#558: the startup lease wait names its holder ----
+
+    fn startup_test_state(pool: PgPool) -> AppState {
+        let mut state = crate::test_support::lazy_state();
+        state.side_effect_admission = crate::state::side_effect_admission_for_pool(&pool);
+        state.db = pool;
+        state
+    }
+
+    async fn startup_test_pool() -> PgPool {
+        let database_url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://test:test@localhost:5432/test".to_string());
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&database_url)
+            .await
+            .expect("connect startup-wait test database");
+        crate::db::pool::run_migrations(&pool)
+            .await
+            .expect("migrate startup-wait test database");
+        pool
+    }
+
+    /// A start holding the edge fence, claimed through the production path
+    /// and handed back ALIVE: the test releases it through `finish` (the
+    /// holder's own release) before its assertions, because later tests in
+    /// this binary claim edge_config themselves - a row left owned for
+    /// LEASE_SECONDS + RECLAIM_QUARANTINE_SECONDS would refuse them.
+    async fn start_holding_the_edge_fence(
+        state: &AppState,
+    ) -> (Uuid, crate::mutation_leases::ResourceMutationLease) {
+        // The table's owner-shape constraint forbids a half-cleared row, so
+        // the fixture removes the row; the production claim recreates it.
+        sqlx::query(
+            "DELETE FROM external_resource_mutation_leases
+              WHERE resource_scope = 'edge_config' AND resource_key = 'global'",
+        )
+        .execute(&state.db)
+        .await
+        .expect("clear the edge_config fence fixture");
+        let operation_id = Uuid::new_v4();
+        let lease = crate::mutation_leases::claim_resources(
+            state,
+            "previous_start",
+            operation_id,
+            vec![crate::mutation_leases::ResourceFence::edge_config()],
+        )
+        .await
+        .expect("the fixture start claims the edge fence");
+        (operation_id, lease)
+    }
+
+    async fn release_edge_fence_fixture(
+        lease: crate::mutation_leases::ResourceMutationLease,
+        pool: &PgPool,
+    ) {
+        lease
+            .finish()
+            .await
+            .expect("the fixture holder finishes its lease");
+        sqlx::query(
+            "DELETE FROM external_resource_mutation_leases
+              WHERE resource_scope = 'edge_config' AND resource_key = 'global'",
+        )
+        .execute(pool)
+        .await
+        .expect("remove the edge_config fence fixture row");
+    }
+
+    struct CapturedStartupLogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedStartupLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("captured log mutex").extend(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn captured_startup_logs() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer({
+                let logs = Arc::clone(&logs);
+                move || CapturedStartupLogWriter(Arc::clone(&logs))
+            })
+            .finish();
+        (
+            Arc::clone(&logs),
+            tracing::subscriber::set_default(subscriber),
+        )
+    }
+
+    fn captured_startup_log_text(logs: &Arc<Mutex<Vec<u8>>>) -> String {
+        String::from_utf8(logs.lock().expect("captured log mutex").clone())
+            .expect("captured logs are UTF-8")
+    }
+
+    async fn wait_for_startup_log(logs: &Arc<Mutex<Vec<u8>>>, needle: &str) -> String {
+        for _ in 0..250 {
+            let text = captured_startup_log_text(logs);
+            if text.contains(needle) {
+                return text;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        panic!(
+            "no log line containing {needle:?}; captured:\n{}",
+            captured_startup_log_text(logs)
+        )
+    }
+
+    const STARTUP_WAIT_INFO: &str = "startup is waiting on the edge_config mutation fence";
+
+    /// `warn_claim_busy` logs through one process-global window
+    /// (`BUSY_CLAIM_LOGGED_AT`), and both leg-C tests reset and arm it at
+    /// their start: run concurrently at the default thread count, the first
+    /// to arm it suppressed the other's WARN. Each holds this lock for its
+    /// whole body, so the two never share the window at the same time. The
+    /// lock is tokio's: its guard may be held across the tests' await points
+    /// (clippy's `await_holding_lock` is about `std` guards), and it
+    /// serializes across the tests' separate runtimes.
+    static LEG_C_LOG_WINDOW: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn startup_wait_names_the_edge_fence_holder_at_warn() {
+        let _serialized = LEG_C_LOG_WINDOW.lock().await;
+        crate::mutation_leases::reset_busy_claim_log_window_for_tests();
+        let pool = startup_test_pool().await;
+        let state = startup_test_state(pool.clone());
+        let (holder, lease) = start_holding_the_edge_fence(&state).await;
+        let (logs, _guard) = captured_startup_logs();
+        let waiter =
+            tokio::spawn(async move { reconcile_all_haproxy_routes_at_startup(&state).await });
+        let text = wait_for_startup_log(&logs, "mutation_fence_busy").await;
+        waiter.abort();
+        release_edge_fence_fixture(lease, &pool).await;
+        let warns: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("error_code=\"mutation_fence_busy\""))
+            .collect();
+        assert_eq!(warns.len(), 1, "one WARN names the holder:\n{text}");
+        let warn = warns[0];
+        assert!(
+            warn.contains("fence_scope=edge_config") && warn.contains("fence_key=global"),
+            "{warn}"
+        );
+        assert!(
+            warn.contains(&format!("holder_operation_id=Some({holder})")),
+            "{warn}"
+        );
+        assert!(warn.contains("waiter=\"edge_config_reconcile\""), "{warn}");
+        let reclaimable = warn
+            .split("reclaimable_in_seconds=Some(")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .and_then(|number| number.parse::<f64>().ok())
+            .expect("a numeric reclaimable_in_seconds");
+        assert!((0.0..=540.0).contains(&reclaimable), "{reclaimable}");
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.contains(STARTUP_WAIT_INFO))
+                .count(),
+            1,
+            "one INFO:\n{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn busy_arm_logs_at_most_once_per_thirty_seconds() {
+        let _serialized = LEG_C_LOG_WINDOW.lock().await;
+        crate::mutation_leases::reset_busy_claim_log_window_for_tests();
+        let pool = startup_test_pool().await;
+        let state = startup_test_state(pool.clone());
+        let (_holder, lease) = start_holding_the_edge_fence(&state).await;
+        let (logs, _guard) = captured_startup_logs();
+        let mut announced = false;
+        for _ in 0..20 {
+            startup_wait_on_busy_fence(&state, Uuid::new_v4(), &mut announced).await;
+        }
+        let text = captured_startup_log_text(&logs);
+        release_edge_fence_fixture(lease, &pool).await;
+        let lines = text.lines().filter(|line| !line.trim().is_empty()).count();
+        assert!(
+            lines <= 2,
+            "20 Busy polls announce once and name the holder once:\n{text}"
+        );
+        // "At most once" bounds the WARN that names the holder, so that WARN
+        // must be present: exactly one line carrying the error code and the
+        // holder fields of the leg-C contract. (Without this, a wait that
+        // named no holder at all passed - QA's S5 removed the warn_claim_busy
+        // call and this test stayed green.)
+        let warns: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("error_code=\"mutation_fence_busy\""))
+            .collect();
+        assert_eq!(warns.len(), 1, "one WARN names the holder:\n{text}");
+        let warn = warns[0];
+        assert!(warn.contains(" WARN "), "a WARN line:\n{warn}");
+        for field in [
+            "waiter=\"edge_config_reconcile\"",
+            "fence_scope=edge_config",
+            "fence_key=global",
+            "holder_operation_kind=",
+            "holder_operation_id=Some(",
+            "holder_generation=",
+            "holder_heartbeat_live=",
+            "holder_seconds_since_renewal=",
+            "reclaimable_in_seconds=Some(",
+        ] {
+            assert!(warn.contains(field), "the WARN carries {field}:\n{warn}");
+        }
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.contains(STARTUP_WAIT_INFO))
+                .count(),
+            1,
+            "{text}"
+        );
     }
 }

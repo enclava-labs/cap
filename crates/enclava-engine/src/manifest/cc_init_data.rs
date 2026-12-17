@@ -67,8 +67,7 @@ pub fn cc_init_data_hash_mismatch_detail(
     rendered_hash_hex: &str,
 ) -> String {
     format!(
-        "expected_cc_init_data_hash mismatch: signed {expected_hash_hex}, platform rendered {rendered_hash_hex}, platform cc_init_data contract {version}; upgrade this CLI from a trusted source if the platform was upgraded, or wait for the platform rollout if you upgraded the CLI first",
-        version = CC_INIT_DATA_CONTRACT_VERSION,
+        "expected_cc_init_data_hash mismatch: signed {expected_hash_hex}, platform rendered {rendered_hash_hex}, platform cc_init_data contract {CC_INIT_DATA_CONTRACT_VERSION}; upgrade this CLI from a trusted source if the platform was upgraded, or wait for the platform rollout if you upgraded the CLI first",
     )
 }
 

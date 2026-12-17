@@ -39,10 +39,10 @@ use crate::commands::app::{
     deployment_bound_terminal_bootstrap_error_on_channel, ensure_manual_deploy_keyring,
     fail_if_template_deployment_failed, fetch_verified_platform_release, generate_log_key_for_app,
     parse_config_inputs, reconcile_rollout_with_deployment_history,
-    reconcile_success_with_deployment_history, resolve_current_user_org,
-    tee_supplemental_fields_are_consistent, tee_terminal_diagnostic_probe_due, tee_unlock_state,
-    terminal_bootstrap_failure_message, terminal_diagnostic_budget,
-    terminal_diagnostic_probe_with_budget,
+    reconcile_success_with_deployment_history, report_swallowed_probe_error,
+    resolve_current_user_org, tee_supplemental_fields_are_consistent,
+    tee_terminal_diagnostic_probe_due, tee_unlock_state, terminal_bootstrap_failure_message,
+    terminal_diagnostic_budget, terminal_diagnostic_probe_with_budget,
 };
 use crate::commands::config::CONFIG_APPLICATION_NOTE;
 use crate::commands::ownership::{MnemonicCapture, mnemonic_capture_from_flags};
@@ -2197,7 +2197,7 @@ async fn template_bootstrap_pubkey_hash(
     Ok(Some(derived.hash))
 }
 
-fn template_app_config(template: &HostedTemplate, instance_name: &str) -> AppConfig {
+pub(crate) fn template_app_config(template: &HostedTemplate, instance_name: &str) -> AppConfig {
     AppConfig {
         app: AppSection {
             name: instance_name.to_string(),
@@ -2228,7 +2228,7 @@ fn template_app_config(template: &HostedTemplate, instance_name: &str) -> AppCon
     }
 }
 
-fn template_workload_security_profile(
+pub(crate) fn template_workload_security_profile(
     template: &HostedTemplate,
 ) -> Result<WorkloadSecurityProfile, Box<dyn std::error::Error>> {
     template
@@ -2643,6 +2643,7 @@ async fn wait_for_template_bootstrap_endpoint(
             &mut history,
         )
         .await?;
+        report_swallowed_probe_error(&mut history, pb);
 
         pb.set_message(timed_progress(
             "TEE ownership: waiting for attested endpoint",
@@ -3683,6 +3684,7 @@ async fn wait_for_paas_managed_config_keys(
             &mut history,
         )
         .await?;
+        report_swallowed_probe_error(&mut history, progress);
 
         // TLS provisioning starts around the claim, so a terminal bootstrap
         // diagnostic must stop this post-claim wait promptly. The probe is
@@ -4654,6 +4656,7 @@ async fn wait_for_paas_ssh_command(
             &mut history,
         )
         .await?;
+        report_swallowed_probe_error(&mut history, progress);
         // Post-claim wait: one deployment-bound attested status read covers
         // both stop conditions -- a terminal bootstrap diagnostic, and a
         // password-mode relock (the pod rolled, the TEE came back locked, and

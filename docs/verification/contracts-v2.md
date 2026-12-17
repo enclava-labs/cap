@@ -97,7 +97,11 @@ in bundle order). A blob is verified against its digest and then
 through the UNCHANGED v1 checks; a blob that does not match its digest
 is rejected. The proxy keeps serving a hash for a while after it stops
 referencing it (the last-2 keep window), so a response issued just
-before a certificate renewal or CRL refresh can still be completed.
+before a certificate renewal or CRL refresh can still be completed. A
+`404` for a digest that a response named means the proxy no longer
+holds the blob: it left the keep window, or the proxy restarted and has
+not issued a quote since (the endorsements blob exists only after a
+quote). The client requests a new bundle; it does not retry the digest.
 
 ## Verification
 
@@ -117,13 +121,28 @@ A v2 verification (`enclava_verifier::verify_v2`) runs, in order:
    supply chain, and `binding.challenge_nonce`.
 
 `bundle_sha256` in the result is SHA-256 of the v2 response bytes,
-which commit to the three blobs by hash. A client that verifies
-repeatedly may keep the outcome of the static checks keyed by
-`(static_material_sha256, policy_sha256)` and of the certificate chain
-keyed by `amd_endorsements_sha256`; the time-dependent checks
-(revocation freshness, certificate validity) are re-evaluated every
-time. Per verification that leaves one inclusion proof and one P-384
-signature check.
+which commit to the three blobs by hash.
+
+A client that verifies repeatedly keeps check outcomes in a
+`VerificationCache` and calls `enclava_verifier::verify_v2_cached`,
+which returns the same result as `verify_v2`. Each kept outcome is
+keyed by the digests of every input it was computed from:
+
+- the certificate chain and the clock-independent revocation facts (CRL
+  signature, revoked serials, validity and update times), by
+  `(amd_endorsements_sha256, policy_sha256)`;
+- the report signature and VCEK binding, by
+  `(SHA-256 of snp_report, amd_endorsements_sha256)`;
+- the artifact, platform and supply-chain checks, by
+  `(static_material_sha256, policy_sha256)` plus the report's
+  `host_data` and `measurement`.
+
+The `material.*_sha256` digests, the nonce, origin, channel and
+inclusion bindings, `policy.target_origin`, and the time-dependent
+checks (revocation freshness, certificate validity) run on every call.
+A new quote therefore costs the three blob hashes, one inclusion proof
+and one P-384 signature check; a further nonce under the same quote
+skips the signature check.
 
 Check identifiers, the trust policy schema, and `VerificationContext`
 do not change; the v2-only check ids are `material.*_sha256`,
@@ -136,12 +155,16 @@ beyond the v1 field limit, rejected before any parsing),
 ## Consumers
 
 - **CLI**: `enclava verify <origin>` negotiates v2-first and dispatches
-  on the response media type; `--save-bundle` saves the exact v2
-  response bytes; a saved v2 bundle re-verifies by re-fetching its
-  material from the bundle's own origin (that fetch reveals the
-  operator's interest in that origin to that origin's server — the
-  digest is content-addressed, so nothing else leaks; a no-network
-  historical mode is a consumer decision, not a contract change).
+  on the response media type. With `--save-bundle` it advertises v1
+  ONLY, so the saved file is a standalone record; a v2 response is not,
+  because appraising it again needs the material route. `enclava verify
+  --bundle` still accepts a saved v2 response (one saved by CLI
+  `v0.1.23` or by the browser verifier) and re-verifies it by
+  re-fetching its material from the bundle's own origin (that fetch
+  reveals the operator's interest in that origin to that origin's
+  server — the digest is content-addressed, so nothing else leaks; a
+  no-network historical mode for v2 is a consumer decision, not a
+  contract change).
   `--describe` advertises v1 ONLY (a v2 proxy answers v1
   byte-identically, so describe keeps working across a proxy upgrade)
   and names a v2 answer explicitly if one arrives anyway.
@@ -153,6 +176,13 @@ beyond the v1 field limit, rejected before any parsing),
 - **Wasm verifier**: `verify_bundle_v2(bundle_v2, tls_leaf_der,
   amd_endorsements, static_material, policy, context_json)`; the JS
   host fetches the material route.
+- **Browser verifier** (`web/verifier`): the page negotiates v2-first
+  like the CLI and fetches the three blobs from the target's material
+  route; its download button saves the response bytes of whichever
+  version the target answered.
+- **Hosted console relay**: stays on v1. It hands a visitor one
+  self-contained bundle for offline appraisal, and a v2 response is not
+  self-contained.
 
 ## Bounds (the v2 route is admission-light)
 
@@ -165,11 +195,54 @@ for multi-replica deployments the deployment's budget multiplies by
 replica count — a documented bound, not a bug. Host-level limits stay
 out of scope, as in the issue.
 
-## Not established here
+A v2 request whose batch is not given a quote turn within 5 s is refused
+with `429 quote_busy` (no `Retry-After`), the backstop the v1 route also
+has. Among single-quote requests the attestation route (which CAP's
+unlock and teardown paths call) takes its turn before the v1
+proof-bundle route, first in, first out within each. The priority is
+strict: under sustained attestation load a v1 proof-bundle request waits
+behind every attestation request, and the 5 s `quote_busy` refusal is
+what bounds that wait.
 
-Every figure quoted from the issues (190/218 quotes/s, 24/5 ms, 75 ms,
-330/360 KB, 352,416 static bytes, 21 ms tree build) remains UNMEASURED
-until the DEV acceptance run in the ops piece. A full-PASS v2
-verification requires a real v2 quote (the tests pin every construction
-against the live v1 fixture's real material and the reference trees;
-the report-data PASS arm lands with the DEV acceptance).
+## Measured capacity
+
+Measured on the development cluster on 14 and 15 December 2026: one
+SNP host, one deployment replica, an idle tenant application, clients
+outside the cluster. These are measurements, not a service level.
+
+The in-pod ingress sets the rate, not the proxy or the quote pacer. It
+spends its CPU limit on proof requests and on the application's own
+traffic alike, and that limit follows the application's CPU limit:
+
+| Application CPU limit | Ingress CPU limit | v2 responses per second |
+|---|---|---:|
+| above 500m and at most 1 | 1 | about 4,950 |
+| any other | 500m | about 2,460 |
+
+The first row is a ten-minute run at 1,024 connections: 2,972,033
+responses, each one verified `PASS`, no refusal and no error. Across
+all runs, at request rates from 539 to 7,210 per second, the deployment
+produced between 9.3 and 9.9 quotes per second. A second deployment on
+the same host kept its v1 verification time during the load (p95 242 ms
+idle, 246 ms under load).
+
+What a client needs for a given rate:
+
+- **Connections.** A client that waits for each answer before it sends
+  the next request gets about one answer per connection per pacer turn.
+  N verifications per second need at least N/10 connections.
+- **CPU.** With `verify_v2_cached` one core spends 0.94 ms on a
+  verification under a new quote and 0.26 ms on a further nonce under
+  the same quote; without the cache, 6.9 ms.
+- **Bytes.** A response was 1,720 bytes against 327,463 for v1; the
+  three blobs were 997, 5,701 and 319,250 bytes, fetched once.
+
+Not measured: a busy application in the same VM; more than 1,536
+connections; about 1,000 clients starting at once, which produced
+request errors in two runs for a reason not yet found; and the host
+figures quoted in the issue (190 and 218 quotes per second).
+
+The checked-in tests pin every construction against the live v1
+fixture's real material and the reference trees, so they stop at
+`REPORT_DATA_MISMATCH`. Full-`PASS` v2 verifications are the acceptance
+run above.

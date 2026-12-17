@@ -48,10 +48,29 @@ pub enum ApiError {
 /// platform's CAP observation (observed live to exceed a 60-second span
 /// on the dev custom-domain certificate redeploy), not the deployment
 /// job itself, so this stays far below the deploy health timeout.
-const DEPLOY_SETTLE_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
+/// Passed by the production call site (the deploy command, a separate
+/// crate from this lib, so the constant is `pub`); tests inject their own
+/// values through `ApiClient::deploy`'s parameters.
+pub const DEPLOY_SETTLE_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(300);
 /// Poll spacing between settle replays; each replay is an idempotent
-/// hosted-operation lookup, not a new deployment.
-const DEPLOY_SETTLE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+/// hosted-operation lookup, not a new deployment. Passed by the production
+/// call site; tests inject their own values.
+pub const DEPLOY_SETTLE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+/// How many consecutive transport errors the settle-replay loop tolerates
+/// on RETRIES of the same request (never the first request) before handing
+/// back the last accepted response, so the command ends on the same
+/// durable-operation guidance as the window expiry instead of a raw
+/// transport error while the operation is still settling.
+const DEPLOY_SETTLE_TRANSPORT_RETRY_CAP: u32 = 3;
+
+/// A transport-category wire failure (connection reset, connect failure,
+/// timeout, or a request/body-stream error): the only errors the
+/// settle-replay tolerance matches. A decode failure of a 2xx body
+/// (`ApiError::Decode`) and every non-2xx answer (`ApiError::Api`) are
+/// different categories and never match this predicate.
+fn is_settle_transport_error(error: &reqwest::Error) -> bool {
+    error.is_connect() || error.is_request() || error.is_timeout() || error.is_body()
+}
 
 impl ApiClient {
     /// Create a new API client.
@@ -399,6 +418,8 @@ impl ApiClient {
         &self,
         app_name: &str,
         req: &DeployRequest,
+        settle_window: std::time::Duration,
+        settle_interval: std::time::Duration,
     ) -> Result<DeployResponse, ApiError> {
         // A hosted platform answers a deploy whose CAP observation is still
         // settling with HTTP 202 and an accepted body that has no
@@ -407,23 +428,78 @@ impl ApiClient {
         // so re-POST the same body until it settles or the retry window
         // expires, then return the (possibly still-unsettled) response for
         // the command layer to handle.
-        let deadline = std::time::Instant::now() + DEPLOY_SETTLE_RETRY_WINDOW;
+        //
+        // Transport-error tolerance, replay path only (cap#445 F3): a
+        // transient mid-loop transport failure (connection reset or timeout
+        // while polling the settle) used to abort the command although the
+        // durable operation was still settling and an identical retry
+        // replays the settled outcome. A transport-category error on a
+        // RETRY of the same request is tolerated, at most
+        // DEPLOY_SETTLE_TRANSPORT_RETRY_CAP times at the existing poll
+        // spacing: never the first request, never a non-2xx answer (a
+        // settled failure arrives non-2xx and must surface verbatim, as
+        // today), and never a decode failure of a 2xx body (a different
+        // error category, never matched here). When the cap is exhausted
+        // the last accepted body is returned so the command ends on the
+        // same durable-operation guidance as the window expiry.
+        let deadline = std::time::Instant::now() + settle_window;
         // One key per deploy invocation: every settle-replay POST in the
         // loop below reuses it, so a checkpointed CAP deferral is reclaimed
         // under the same lease instead of a fresh one per replay.
         let idempotency_key = hosted_mutation_idempotency_key("deploy");
+        let mut transport_retries: u32 = 0;
+        let mut completed_attempts: u32 = 0;
+        let mut last_accepted: Option<DeployResponse> = None;
         loop {
-            let resp = self
-                .http
-                .post(self.url(&format!("/apps/{app_name}/deploy")))
-                .headers(self.auth_headers()?)
-                .header("Idempotency-Key", &idempotency_key)
-                .json(req)
-                .send()
-                .await?;
-            let accepted = resp.status() == reqwest::StatusCode::ACCEPTED;
-            let resp = self.check_response(resp).await?;
-            let decoded: DeployResponse = read_bounded_json(resp).await?;
+            let attempt: Result<(bool, DeployResponse), ApiError> = async {
+                let resp = self
+                    .http
+                    .post(self.url(&format!("/apps/{app_name}/deploy")))
+                    .headers(self.auth_headers()?)
+                    .header("Idempotency-Key", &idempotency_key)
+                    .json(req)
+                    .send()
+                    .await?;
+                let accepted = resp.status() == reqwest::StatusCode::ACCEPTED;
+                let resp = self.check_response(resp).await?;
+                let decoded: DeployResponse = read_bounded_json(resp).await?;
+                Ok((accepted, decoded))
+            }
+            .await;
+            let (accepted, decoded) =
+                match attempt {
+                    Ok(attempt) => attempt,
+                    Err(ApiError::Http(error))
+                        if completed_attempts > 0 && is_settle_transport_error(&error) =>
+                    {
+                        if transport_retries >= DEPLOY_SETTLE_TRANSPORT_RETRY_CAP {
+                            // The cap is exhausted: the durable operation is
+                            // still settling, so hand back the last accepted
+                            // body - the surface the window expiry returns -
+                            // instead of a raw transport error. A retry always
+                            // follows an accepted decode, so it is in hand.
+                            return Ok(last_accepted
+                                .expect("a transport retry follows an accepted decode"));
+                        }
+                        transport_retries += 1;
+                        // Same deadline discipline as a normal replay: never
+                        // sleep once the window has passed, and re-check after
+                        // sleeping so a slow sleep cannot launch a late retry
+                        // either.
+                        if std::time::Instant::now() >= deadline {
+                            return Ok(last_accepted
+                                .expect("a transport retry follows an accepted decode"));
+                        }
+                        tokio::time::sleep(settle_interval).await;
+                        if std::time::Instant::now() >= deadline {
+                            return Ok(last_accepted
+                                .expect("a transport retry follows an accepted decode"));
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+            completed_attempts += 1;
             if !accepted || decoded.deployment_id.is_some() {
                 return Ok(decoded);
             }
@@ -434,10 +510,11 @@ impl ApiClient {
             if std::time::Instant::now() >= deadline {
                 return Ok(decoded);
             }
-            tokio::time::sleep(DEPLOY_SETTLE_RETRY_INTERVAL).await;
+            tokio::time::sleep(settle_interval).await;
             if std::time::Instant::now() >= deadline {
                 return Ok(decoded);
             }
+            last_accepted = Some(decoded);
         }
     }
 
@@ -1329,6 +1406,23 @@ fn accepted_idempotency_disposition(value: Option<String>) -> Option<String> {
     value.filter(|value| matches!(value.as_str(), "completed" | "deferred"))
 }
 
+/// The one actionable line for the small-shape admission refusals, or
+/// `None` for every other `reason` (and for a body without one).
+fn small_shape_refusal_hint(reason: Option<&str>) -> Option<&'static str> {
+    match reason {
+        Some("small_runtime_class_unavailable") => Some(
+            "memory below 512Mi needs the runtime class kata-qemu-snp-small, which this \
+             installation does not have: raise memory to 512Mi or above, or ask the \
+             installation operator for the class",
+        ),
+        Some("runtime_class_unreadable") => Some(
+            "memory below 512Mi needs the runtime class kata-qemu-snp-small, which could not \
+             be read from the cluster; retry or raise memory to 512Mi or above",
+        ),
+        _ => None,
+    }
+}
+
 fn compose_api_error(status_code: u16, body: ApiErrorBody) -> ComposedApiError {
     let idempotency_disposition = accepted_idempotency_disposition(body.idempotency_disposition);
     let code = body.code.or_else(|| body.error.clone());
@@ -1340,6 +1434,8 @@ fn compose_api_error(status_code: u16, body: ApiErrorBody) -> ComposedApiError {
         .or(body.detail)
         .unwrap_or_else(|| label.clone());
     let prefixed = message != label;
+    // Read before the generic append below moves the field.
+    let small_shape_hint = small_shape_refusal_hint(body.reason.as_deref());
     if let Some(reason) = body.reason {
         message = format!("{message} ({reason})");
     }
@@ -1369,6 +1465,12 @@ fn compose_api_error(status_code: u16, body: ApiErrorBody) -> ComposedApiError {
         && let (Some(name), Some(target)) = (&body.acme_cname_name, &body.acme_cname_target)
     {
         message = format!("{message} (publish CNAME {name} -> {target})");
+    }
+    // The small-shape admission refusal (enclava-labs/cap#545) carries its
+    // remediation the same way: matched on the `reason` FIELD value, never
+    // on message text, and printed as one actionable line.
+    if let Some(line) = small_shape_hint {
+        message = format!("{message}\nhint: {line}");
     }
     // Contract v1 (policy-templates#23): the typed guest-pull group
     // errors carry the missing groups — actionable remediation text, not
@@ -1715,6 +1817,57 @@ mod tests {
         .unwrap();
         let composed = compose_api_error(404, body);
         assert_eq!(composed.message, "app_not_found");
+    }
+
+    #[test]
+    fn small_shape_refusal_prints_one_actionable_line() {
+        // cap#545: the API answers 422 in the existing validation shape
+        // plus the additive `reason`; the CLI prints exactly one actionable
+        // line, matched on the FIELD value.
+        let compose = |reason: Option<&str>| {
+            let mut body = serde_json::json!({
+                "error": "deployment_validation_error",
+                "detail": "memory limits below 512Mi render with the RuntimeClass kata-qemu-snp-small"
+            });
+            if let Some(reason) = reason {
+                body["reason"] = serde_json::json!(reason);
+            }
+            compose_api_error(422, serde_json::from_value(body).unwrap())
+        };
+        let composed = compose(Some("small_runtime_class_unavailable"));
+        assert_eq!(
+            composed.code.as_deref(),
+            Some("deployment_validation_error")
+        );
+        assert_eq!(
+            composed.message,
+            "deployment_validation_error: memory limits below 512Mi render with the RuntimeClass \
+             kata-qemu-snp-small (small_runtime_class_unavailable)\nhint: memory below 512Mi needs \
+             the runtime class kata-qemu-snp-small, which this installation does not have: raise \
+             memory to 512Mi or above, or ask the installation operator for the class"
+        );
+        let composed = compose(Some("runtime_class_unreadable"));
+        assert_eq!(
+            composed.message,
+            "deployment_validation_error: memory limits below 512Mi render with the RuntimeClass \
+             kata-qemu-snp-small (runtime_class_unreadable)\nhint: memory below 512Mi needs the \
+             runtime class kata-qemu-snp-small, which could not be read from the cluster; retry or \
+             raise memory to 512Mi or above"
+        );
+        // Every other reason, and no reason at all, render exactly as today.
+        assert_eq!(
+            compose(Some("something_else")).message,
+            "deployment_validation_error: memory limits below 512Mi render with the RuntimeClass \
+             kata-qemu-snp-small (something_else)"
+        );
+        assert_eq!(
+            compose(None).message,
+            "deployment_validation_error: memory limits below 512Mi render with the RuntimeClass \
+             kata-qemu-snp-small"
+        );
+        // The line is matched on the field, never on text: the same words in
+        // the detail without the field print no hint.
+        assert!(!compose(None).message.contains("hint:"));
     }
 
     #[test]

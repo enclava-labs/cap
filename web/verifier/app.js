@@ -1,10 +1,10 @@
-import init, { verify_bundle } from './pkg/enclava_verifier_wasm.js';
+import init from './pkg/enclava_verifier_wasm.js';
+import { appraise, fetchProof, hex } from './proof.js';
 
-const mediaType = 'application/vnd.enclava.proof-bundle.v1';
 const form = document.querySelector('#verify-form');
 const status = document.querySelector('#status');
 const resultSection = document.querySelector('#result');
-let lastBundle;
+let lastProof;
 
 await init();
 
@@ -16,18 +16,12 @@ form.addEventListener('submit', async (event) => {
     const target = new URL(document.querySelector('#target').value);
     if (target.protocol !== 'https:' || target.origin + '/' !== target.href) throw new Error('Enter a bare HTTPS origin.');
     const nonce = crypto.getRandomValues(new Uint8Array(32));
-    const encodedNonce = base64url(nonce);
-    const response = await fetch(`${target.origin}/.well-known/confidential/proof-bundle?nonce=${encodedNonce}`, {
-      headers: { Accept: mediaType }, credentials: 'omit', cache: 'no-store', redirect: 'error'
-    });
-    if (!response.ok || response.headers.get('content-type') !== mediaType) throw new Error(`Proof endpoint returned ${response.status}.`);
-    lastBundle = new Uint8Array(await response.arrayBuffer());
-    if (lastBundle.byteLength > 1048576) throw new Error('Proof bundle exceeds the v1 limit.');
+    lastProof = await fetchProof(target.origin, nonce);
     const policy = new Uint8Array(await document.querySelector('#policy').files[0].arrayBuffer());
-    const appraisal = JSON.parse(verify_bundle(lastBundle, policy, JSON.stringify({
+    const appraisal = appraise(lastProof, policy, {
       challenge_nonce: hex(nonce), expected_target_origin: target.origin,
       now_unix_seconds: Math.floor(Date.now() / 1000), observed_channel_spki_sha256: null
-    })));
+    });
     render(appraisal);
     status.textContent = 'Verification complete.';
   } catch (error) {
@@ -36,9 +30,9 @@ form.addEventListener('submit', async (event) => {
 });
 
 document.querySelector('#download').addEventListener('click', () => {
-  if (!lastBundle) return;
+  if (!lastProof) return;
   const link = document.createElement('a');
-  link.href = URL.createObjectURL(new Blob([lastBundle], { type: mediaType }));
+  link.href = URL.createObjectURL(new Blob([lastProof.bundle], { type: lastProof.mediaType }));
   link.download = `enclava-proof-${Date.now()}.ce`;
   link.click();
   URL.revokeObjectURL(link.href);
@@ -58,10 +52,4 @@ function render(appraisal) {
   document.querySelector('#channel-warning').hidden = !appraisal.checks.some((check) =>
     check.id === 'transport.tls_channel_spki' && check.outcome === 'SKIPPED');
   resultSection.hidden = false;
-}
-
-function hex(bytes) { return [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join(''); }
-function base64url(bytes) {
-  let binary = ''; for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
 }

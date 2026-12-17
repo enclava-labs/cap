@@ -436,3 +436,77 @@ fn revocation_freshness_fails_closed_with_null_fields_when_expired() {
     assert_eq!(check.expected, None);
     assert_eq!(check.reason_code, "REVOCATION_DATA_EXPIRED");
 }
+
+/// cap#549: the mismatch class names which of the three provenance identities
+/// failed. `observed` is the statement's three values, `expected` the
+/// policy's, in one readable format; the reason code does not change.
+fn supply_chain_signatures(
+    result: &enclava_verifier::AppraisalResult,
+) -> &enclava_verifier::CheckResult {
+    result
+        .checks
+        .iter()
+        .find(|check| check.id == "supply_chain.signatures")
+        .expect("the check is always present")
+}
+
+fn policy_with_sigstore_field(field: &str, value: &str) -> Vec<u8> {
+    let mut policy: serde_json::Value =
+        serde_json::from_slice(include_bytes!("fixtures/prove-it-live.policy.json")).unwrap();
+    policy["sigstore"][field] = serde_json::Value::String(value.to_string());
+    serde_json::to_vec(&policy).unwrap()
+}
+
+const STATEMENT_IDENTITIES: &str = "source_repository=aljazceru/prove-it; workflow_ref=aljazceru/prove-it/.github/workflows/image.yml@refs/heads/feat/independent-verification; provenance_builder_id=https://github.com/aljazceru/prove-it/actions/runs/30857701854/attempts/1";
+
+#[test]
+fn wrong_provenance_builder_id_is_named_on_the_mismatch_class() {
+    let (bundle, _) = fixture();
+    let policy = policy_with_sigstore_field(
+        "provenance_builder_id",
+        "https://github.com/aljazceru/prove-it/actions/runs/30857701854/attempts/2",
+    );
+    let result = verify(&bundle, &policy, context());
+    assert_eq!(result.verdict, Verdict::Fail);
+    let check = supply_chain_signatures(&result);
+    assert_eq!(check.outcome, CheckOutcome::Fail);
+    assert_eq!(check.reason_code, "SUPPLY_CHAIN_SIGNATURE_INVALID");
+    assert_eq!(check.observed.as_deref(), Some(STATEMENT_IDENTITIES));
+    assert_eq!(
+        check.expected.as_deref(),
+        Some(
+            "source_repository=aljazceru/prove-it; workflow_ref=aljazceru/prove-it/.github/workflows/image.yml@refs/heads/feat/independent-verification; provenance_builder_id=https://github.com/aljazceru/prove-it/actions/runs/30857701854/attempts/2"
+        )
+    );
+}
+
+#[test]
+fn wrong_workflow_ref_is_named_on_the_mismatch_class() {
+    let (bundle, _) = fixture();
+    let policy = policy_with_sigstore_field(
+        "workflow_ref",
+        "aljazceru/prove-it/.github/workflows/image.yml@refs/heads/main",
+    );
+    let result = verify(&bundle, &policy, context());
+    assert_eq!(result.verdict, Verdict::Fail);
+    let check = supply_chain_signatures(&result);
+    assert_eq!(check.outcome, CheckOutcome::Fail);
+    assert_eq!(check.reason_code, "SUPPLY_CHAIN_SIGNATURE_INVALID");
+    assert_eq!(check.observed.as_deref(), Some(STATEMENT_IDENTITIES));
+    assert_eq!(
+        check.expected.as_deref(),
+        Some(
+            "source_repository=aljazceru/prove-it; workflow_ref=aljazceru/prove-it/.github/workflows/image.yml@refs/heads/main; provenance_builder_id=https://github.com/aljazceru/prove-it/actions/runs/30857701854/attempts/1"
+        )
+    );
+}
+
+#[test]
+fn a_pass_result_leaves_observed_and_expected_empty() {
+    let (bundle, policy) = fixture();
+    let result = verify(&bundle, &policy, context());
+    assert_eq!(result.verdict, Verdict::Pass, "{:#?}", result.checks);
+    let check = supply_chain_signatures(&result);
+    assert_eq!(check.outcome, CheckOutcome::Pass);
+    assert!(check.observed.is_none() && check.expected.is_none());
+}

@@ -549,7 +549,7 @@ pub struct ManagedConfigDeliveryStatusResponse {
     pub delivery_id: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct AgentPolicyRequest {
     pub descriptor: enclava_common::descriptor::DeploymentDescriptor,
     /// Contract v1 (policy-templates#23): sent only when the API declared
@@ -1351,6 +1351,7 @@ pub struct ApiErrorBody {
     pub error: Option<String>,
     pub message: Option<String>,
     pub detail: Option<String>,
+    #[serde(default)]
     pub reason: Option<String>,
     /// Fixed, CAP-authored deferral cause (e.g. a locked confidential
     /// workload blocking app delete). Never tenant-controlled data.
