@@ -697,6 +697,24 @@ pub fn provenance_identity_mismatch(
         .map(|observed| (observed, expected)))
 }
 
+/// A policy-free reader over the SAME selector (cap#549 piece 3, for `enclava
+/// describe`): the three identities of every selected SLSA v1 statement, in
+/// bundle order, `None` for a statement that lacks any of the three - so the
+/// count never lies about what the material holds. No second copy of the
+/// rule: this is `provenance_statements`, the one selector `verify_provenance`
+/// and `provenance_identity_mismatch` read. The errors are the selector's own,
+/// `Malformed` and `InvalidProvenance` exactly as piece 2 raises them.
+pub fn provenance_identities(
+    material: &[u8],
+    expected_image_digest: &str,
+) -> Result<Vec<Option<ProvenanceIdentities>>, SigstoreError> {
+    Ok(provenance_statements(material, expected_image_digest)?
+        .0
+        .iter()
+        .map(ProvenanceIdentities::read)
+        .collect())
+}
+
 fn provenance_candidates<'a>(
     records: &'a [enclava_common::canonical::CeV1Record<'a>],
     trusted_manifests: &[String],
