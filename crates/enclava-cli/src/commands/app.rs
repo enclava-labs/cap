@@ -4765,9 +4765,11 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
         spinner.finish_with_message(format!("App '{app_name}' destroyed."));
     }
 
-    if args.abandon_teardown {
-        println!("{}", abandon_teardown_success_note(&app_name));
-    }
+    // cap#527 return round (oracle LAND AFTER): the note asserts a completed
+    // teardown, so on a 202 it waits for the verdict - printed only when the
+    // queued delete settled as destroyed, never ahead of a verdict that says
+    // the destroy did not complete. The 204 answer destroyed the app.
+    let mut teardown_completed = queued.is_none();
 
     if let Some(accepted) = queued {
         // The queue message, verbatim from the accepted body, then the
@@ -4813,6 +4815,7 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
                 wait.finish_with_message(format!("Destroy of '{app_name}' did not complete."))
             }
         }
+        teardown_completed = matches!(&verdict, QueuedDestroyVerdict::Destroyed);
         match queued_destroy::queued_destroy_result(verdict, &app_name, &accepted.operation_id) {
             Ok(None) => {}
             Ok(Some(line)) => println!("{line}"),
@@ -4821,6 +4824,10 @@ pub async fn destroy(args: DestroyArgs) -> Result<(), Box<dyn std::error::Error>
                 return Err(line.into());
             }
         }
+    }
+
+    if args.abandon_teardown && teardown_completed {
+        println!("{}", abandon_teardown_success_note(&app_name));
     }
 
     Ok(())

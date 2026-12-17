@@ -8119,3 +8119,166 @@ fn retrying_line_names_a_retryable_code_once() {
     );
     assert!(history.take_warning().is_none());
 }
+
+/// cap#527 return round (the oracle's LAND AFTER, third item): the
+/// `--abandon-teardown` note on the queued (202) path, asserted on the
+/// printed lines. `destroy()` runs in the S6 stdio-worker shape - a child
+/// harness whose stdout/stderr are pipes this test owns - against the JSON
+/// API stub: the DELETE answers 202, then the app read answers 404 (the
+/// queued delete ran) or a settled-failed `app_delete` operation. The eleven
+/// queued-destroy tests drive the wait loop through its closure; none drives
+/// `destroy()` itself, which is where the note is printed.
+#[cfg(unix)]
+#[test]
+fn destroy_queued_prints_the_abandon_teardown_note_only_after_a_destroyed_settle() {
+    let (stdout, stderr, worker_passed) =
+        run_stdio_worker("commands::app::tests::destroy_queued_destroyed_settle_stdio_worker");
+    assert!(
+        worker_passed,
+        "the destroyed-settle worker must pass its own gate: {stdout}{stderr}"
+    );
+    let verdict_line = "App 'demo' destroyed (queued operation op-1).";
+    assert!(
+        stdout.contains(verdict_line),
+        "the destroyed verdict line must be printed: {stdout}"
+    );
+    assert_eq!(
+        stdout
+            .matches("Note: destroy completed with --abandon-teardown")
+            .count(),
+        1,
+        "on a Destroyed settle the success note appears exactly once: {stdout}"
+    );
+    assert!(
+        stdout.find(verdict_line) < stdout.find("Note: destroy completed with --abandon-teardown"),
+        "the note follows the verdict, never the other way round: {stdout}"
+    );
+
+    let (stdout, stderr, worker_passed) =
+        run_stdio_worker("commands::app::tests::destroy_queued_failed_settle_stdio_worker");
+    // The worker's own gate is that `destroy()` returned the error (the
+    // command failed); the parent reads what that failing run printed.
+    assert!(
+        worker_passed,
+        "the failed-settle worker must pass its own gate - destroy() returned the error: {stdout}{stderr}"
+    );
+    assert!(
+        stdout.contains("operation id: op-1"),
+        "the queue report still stands on stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Note: destroy completed with --abandon-teardown")
+            && !stderr.contains("Note: destroy completed with --abandon-teardown"),
+        "on a SettledFailed settle the success note is not printed: {stdout}{stderr}"
+    );
+    // The spinner's own closing message is not drawn to a pipe, so the
+    // verdict is read from the line `destroy()` returned - the one `main`
+    // prints on stderr before exiting non-zero.
+    assert!(
+        stderr.contains(
+            "Destroy of 'demo' did not complete. the queued delete failed at CAP: workload_publication_unclassified."
+        ),
+        "on a SettledFailed settle the run ends on the failed verdict: {stdout}{stderr}"
+    );
+}
+
+/// Drives `destroy()` with `--force --abandon-teardown` against the stub on
+/// the queued path. The first `/apps/demo` request is the DELETE (202 with
+/// the accepted body); every later one is the settle poll: `settle == 1`
+/// answers 404 (destroyed), anything else a settled-failed `app_delete`.
+async fn destroy_queued_abandon_teardown_worker_body(settle: u8) {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let org_id = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let app_requests = AtomicU8::new(0);
+    let address = spawn_json_api_stub(
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        move |path| match path {
+            "/users/me" => (
+                200,
+                serde_json::json!({
+                    "user_id": user_id.to_string(),
+                    "display_name": "tester",
+                    "active_org": {
+                        "id": org_id.to_string(),
+                        "name": "org-a",
+                        "display_name": null,
+                        "role": "owner",
+                        "is_personal": false,
+                    },
+                    "orgs": [],
+                }),
+            ),
+            "/apps/demo" => match app_requests.fetch_add(1, Ordering::SeqCst) {
+                0 => (
+                    202,
+                    serde_json::json!({
+                        "status": "queued",
+                        "operation_id": "op-1",
+                        "operation_kind": "app_delete",
+                        "app_name": "demo",
+                        "message": "Destroy of demo queued.",
+                    }),
+                ),
+                _ if settle == 1 => (404, serde_json::json!({ "error": "app not found" })),
+                _ => (
+                    200,
+                    serde_json::json!({
+                        "id": "11111111-1111-1111-1111-111111111111",
+                        "name": "demo",
+                        "namespace": "org-demo",
+                        "instance_id": "inst-demo",
+                        "domain": "demo.example.test",
+                        "custom_domain": null,
+                        "status": "deploying",
+                        "unlock_mode": "auto",
+                        "created_at": "2026-12-07T22:00:00Z",
+                        "operation": {
+                            "kind": "app_delete",
+                            "state": "settled_failed",
+                            "cap_status": null,
+                            "cap_error": "workload_publication_unclassified",
+                            "cap_deferral_cause": null,
+                        },
+                    }),
+                ),
+            },
+            _ => (404, serde_json::json!({})),
+        },
+    )
+    .await;
+    let _env = isolated_state_env(&format!("http://{address}"), false);
+    let result = destroy(DestroyArgs {
+        no_wait: false,
+        app: Some("demo".to_string()),
+        force: true,
+        abandon_teardown: true,
+    })
+    .await;
+    if settle == 1 {
+        result.expect("the queued destroy settled as destroyed");
+    } else {
+        // Printed as `main` prints it (stderr, exit non-zero), so the parent
+        // reads the verdict line verbatim.
+        let line = result.expect_err("the queued destroy settled as failed");
+        eprintln!("{line}");
+    }
+}
+
+/// The destroyed-settle worker: runs in a child harness (`--nocapture`,
+/// pipes owned by the parent test) so its prints are observable.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "driven by destroy_queued_prints_the_abandon_teardown_note_only_after_a_destroyed_settle"]
+async fn destroy_queued_destroyed_settle_stdio_worker() {
+    destroy_queued_abandon_teardown_worker_body(1).await;
+}
+
+/// The failed-settle worker, same shape.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "driven by destroy_queued_prints_the_abandon_teardown_note_only_after_a_destroyed_settle"]
+async fn destroy_queued_failed_settle_stdio_worker() {
+    destroy_queued_abandon_teardown_worker_body(2).await;
+}

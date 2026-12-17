@@ -75,7 +75,7 @@ fn action_lines(operation: &HostedOperation, app_name: &str) -> Vec<String> {
     let is_delete = operation.kind.as_deref() == Some("app_delete");
     match operation.state.as_deref() {
         Some("in_flight") if is_delete => vec![format!(
-            "A delete of this app is queued behind an earlier operation and runs once that settles. Do not re-run the deploy: this status read reports progress, and `enclava destroy --app {app_name}` answers with the reason it waits."
+            "A delete of this app is queued or waiting on the platform and runs once it can. Do not re-run the deploy: this status read reports progress, and `enclava destroy --app {app_name}` waits for its outcome and prints the verdict."
         )],
         Some("in_flight") => vec![format!(
             "The last operation ({kind}) is still settling; this status read reports its progress."
