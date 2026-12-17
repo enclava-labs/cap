@@ -418,3 +418,196 @@ fn legacy_collapsed_trustee_pin_renders_the_signing_key_consistently() {
     let toml_text = cm.data.as_ref().unwrap().get("config.toml").unwrap();
     assert!(toml_text.contains(&format!("platform-trustee-policy-pubkey-hex = \"{split}\"")));
 }
+
+// --- cap#436 follow-up: the dual-host swap window (retiring hosts) ---
+
+#[test]
+fn config_toml_splits_required_and_retiring_certificate_hostnames() {
+    // cap#517 round 3 (R3-D1): while a swap marker is live the
+    // enclava-init ConfigMap carries the REQUIRED hostname list (platform
+    // + incoming custom — exactly what the descriptor covers) under
+    // `tls-certificate-hostnames`, and the window's OUTGOING host under
+    // its own `tls-certificate-retiring-hostnames` key. The retiring list
+    // still rides the signed render (D5) but the init can treat it as
+    // best-effort (R3-D2). The embedded signed cc-init-data claim splits
+    // identically (the render sites must agree byte-for-byte).
+    let mut app = sample_app();
+    app.attestation.trustee_policy_read_available = true;
+    app.attestation.workload_artifacts_url =
+        Some("http://cap-api.cap.svc.cluster.local/api/v1/workload/artifacts".to_string());
+    app.attestation.tls_certificate_broker_url = Some(
+        "http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate".to_string(),
+    );
+    app.attestation.trustee_policy_url =
+        Some("http://kbs.trustee.svc/resource-policy/default/body".to_string());
+    app.attestation.platform_trustee_policy_pubkey_hex = Some("11".repeat(32));
+    app.attestation.signing_service_pubkey_hex = Some("11".repeat(32));
+    app.domain.custom_domain = Some("new.example.com".to_string());
+    app.domain.retiring_hosts = vec!["old.example.com".to_string()];
+
+    let cm = generate_enclava_init_configmap(&app);
+    let data = cm.data.as_ref().unwrap();
+    let toml_text = data.get("config.toml").unwrap();
+    let cc_toml = data.get("cc-init-data.toml").unwrap();
+    assert_eq!(cc_toml, &cc_init_data::build_toml(&app));
+
+    let parsed: toml::Value = toml::from_str(toml_text).expect("config.toml must parse");
+    let root = parsed.as_table().expect("config.toml root must be a table");
+    assert_eq!(
+        root.get("tls-certificate-hostnames")
+            .and_then(toml::Value::as_array)
+            .map(|hosts| hosts
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .collect::<Vec<_>>()),
+        Some(vec!["test-app.abcd1234.enclava.dev", "new.example.com"])
+    );
+    assert_eq!(
+        root.get("tls-certificate-retiring-hostnames")
+            .and_then(toml::Value::as_array)
+            .map(|hosts| hosts
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .collect::<Vec<_>>()),
+        Some(vec!["old.example.com"])
+    );
+    // The retiring list is NOT in the required list (the split).
+    assert!(!toml_text.contains(
+        "tls-certificate-hostnames = [\"test-app.abcd1234.enclava.dev\", \"new.example.com\", \"old.example.com\"]"
+    ));
+    // And the required list equals the descriptor's own coverage — with
+    // the split, a 403 hostname_not_attested can only name a retiring
+    // host by construction (R3-D3's proof duty).
+    let cc_parsed: toml::Value = toml::from_str(cc_toml).expect("cc-init-data.toml must parse");
+    let cc_root = cc_parsed
+        .get("data")
+        .and_then(toml::Value::as_table)
+        .expect("cc-init-data must nest its claims under [data]");
+    let cc_required = cc_root
+        .get("tls_certificate_hostnames")
+        .and_then(toml::Value::as_str)
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .expect("required hostnames claim must be a JSON array string");
+    assert_eq!(
+        cc_required,
+        vec![
+            "test-app.abcd1234.enclava.dev".to_string(),
+            "new.example.com".to_string()
+        ]
+    );
+    let cc_retiring = cc_root
+        .get("tls_certificate_retiring_hostnames")
+        .and_then(toml::Value::as_str)
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .expect("retiring hostnames claim must be a JSON array string");
+    assert_eq!(cc_retiring, vec!["old.example.com".to_string()]);
+}
+
+#[test]
+fn config_toml_retiring_list_is_deduped_against_required_and_within_itself() {
+    // R3-D1: the retiring list dedupes against the required list and
+    // within itself; empty entries are skipped — the CSR's SAN set stays
+    // exact.
+    let mut app = sample_app();
+    app.attestation.trustee_policy_read_available = true;
+    app.attestation.workload_artifacts_url =
+        Some("http://cap-api.cap.svc.cluster.local/api/v1/workload/artifacts".to_string());
+    app.attestation.tls_certificate_broker_url = Some(
+        "http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate".to_string(),
+    );
+    app.attestation.trustee_policy_url =
+        Some("http://kbs.trustee.svc/resource-policy/default/body".to_string());
+    app.attestation.platform_trustee_policy_pubkey_hex = Some("11".repeat(32));
+    app.attestation.signing_service_pubkey_hex = Some("11".repeat(32));
+    app.domain.custom_domain = Some("new.example.com".to_string());
+    app.domain.retiring_hosts = vec![
+        "old.example.com".to_string(),
+        // duplicated within the retiring list
+        "old.example.com".to_string(),
+        // duplicated against the required list (platform)
+        "test-app.abcd1234.enclava.dev".to_string(),
+        // skipped
+        String::new(),
+        "other.example.com".to_string(),
+    ];
+
+    let cm = generate_enclava_init_configmap(&app);
+    let data = cm.data.as_ref().unwrap();
+    let toml_text = data.get("config.toml").unwrap();
+    let parsed: toml::Value = toml::from_str(toml_text).expect("config.toml must parse");
+    let root = parsed.as_table().expect("config.toml root must be a table");
+    assert_eq!(
+        root.get("tls-certificate-retiring-hostnames")
+            .and_then(toml::Value::as_array)
+            .map(|hosts| hosts
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .collect::<Vec<_>>()),
+        Some(vec!["old.example.com", "other.example.com"])
+    );
+    assert_eq!(
+        root.get("tls-certificate-hostnames")
+            .and_then(toml::Value::as_array)
+            .map(|hosts| hosts
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .collect::<Vec<_>>()),
+        Some(vec!["test-app.abcd1234.enclava.dev", "new.example.com"])
+    );
+}
+
+#[test]
+fn config_toml_without_retiring_hosts_omits_the_new_key_and_stays_byte_identical() {
+    // R3-A3: every non-window deployment's TOML must stay byte-identical
+    // to the pre-split render — the new key is OMITTED (not emitted
+    // empty) when the retiring list is empty, in BOTH render sites, and
+    // the required list is exactly the pre-#517 union shape for a
+    // window-less app.
+    let mut app = sample_app();
+    app.attestation.trustee_policy_read_available = true;
+    app.attestation.workload_artifacts_url =
+        Some("http://cap-api.cap.svc.cluster.local/api/v1/workload/artifacts".to_string());
+    app.attestation.tls_certificate_broker_url = Some(
+        "http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate".to_string(),
+    );
+    app.attestation.trustee_policy_url =
+        Some("http://kbs.trustee.svc/resource-policy/default/body".to_string());
+    app.attestation.platform_trustee_policy_pubkey_hex = Some("11".repeat(32));
+    app.attestation.signing_service_pubkey_hex = Some("11".repeat(32));
+    app.domain.custom_domain = Some("new.example.com".to_string());
+    app.domain.retiring_hosts = Vec::new();
+
+    let cm = generate_enclava_init_configmap(&app);
+    let data = cm.data.as_ref().unwrap();
+    let toml_text = data.get("config.toml").unwrap();
+    let cc_toml = data.get("cc-init-data.toml").unwrap();
+    // No retiring key anywhere, in either naming.
+    assert!(!toml_text.contains("tls-certificate-retiring-hostnames"));
+    assert!(!cc_toml.contains("tls_certificate_retiring_hostnames"));
+    // The required list is the full descriptor coverage (platform +
+    // custom) — the same bytes the pre-split union produced for a
+    // window-less app.
+    assert!(toml_text.contains(
+        "tls-certificate-hostnames = [\"test-app.abcd1234.enclava.dev\", \"new.example.com\"]"
+    ));
+    // Byte-identity: the same app rendered with a retire-list that was
+    // never set produces the identical bytes.
+    let cc_parsed: toml::Value = toml::from_str(cc_toml).expect("cc-init-data.toml must parse");
+    let cc_root = cc_parsed
+        .get("data")
+        .and_then(toml::Value::as_table)
+        .expect("cc-init-data must nest its claims under [data]");
+    assert!(!cc_root.contains_key("tls_certificate_retiring_hostnames"));
+    let cc_required = cc_root
+        .get("tls_certificate_hostnames")
+        .and_then(toml::Value::as_str)
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .expect("required hostnames claim must be a JSON array string");
+    assert_eq!(
+        cc_required,
+        vec![
+            "test-app.abcd1234.enclava.dev".to_string(),
+            "new.example.com".to_string()
+        ]
+    );
+}

@@ -1127,6 +1127,18 @@ pub async fn verify_challenge(
             &state.api_url,
             &mutation,
             kubernetes_mutation_generation,
+            // cap#436 follow-up (dual-host window): the outgoing domain of
+            // the swap THIS request opens is not in a marker yet (the
+            // marker is inserted below, in the same transaction as the row
+            // swap), so it is passed explicitly and rendered alongside
+            // the incoming domain — the TEE keeps serving the outgoing
+            // through the restart instead of opening the zero-domain
+            // window while the edge route still points at it.
+            &previous_custom
+                .as_deref()
+                .filter(|outgoing| *outgoing != domain.as_str())
+                .map(|outgoing| vec![outgoing.to_string()])
+                .unwrap_or_default(),
         ))
         .await
     {
@@ -5197,4 +5209,420 @@ mod tests {
             );
         }
     }
+}
+
+/// A kube double that COMPLETES the replacement-verify flow and records
+/// every write: the tenant-ingress ConfigMap SSA apply, the rollout-
+/// restart StatefulSet patch, and the shared edge config write. GETs
+/// answer the restart-admission shapes (StatefulSet, pods, claims,
+/// Service). Used by the dual-host window tests to assert what the
+/// verify path actually rendered.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+fn recording_ingress_kube(
+    app: &App,
+) -> (
+    kube::Client,
+    std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+) {
+    use axum::http::{Request, Response};
+    use http_body_util::BodyExt;
+    use kube::client::Body;
+    use tower::service_fn;
+
+    let namespace = app.namespace.clone();
+    let workload = app.name.clone();
+    let claim = enclava_engine::manifest::volumes::provisioned_claim_name("state", &workload);
+    let tls_claim =
+        enclava_engine::manifest::volumes::provisioned_claim_name("tls-state", &workload);
+    let statefulset = serde_json::json!({
+        "apiVersion": "apps/v1",
+        "kind": "StatefulSet",
+        // The resourceVersion matters: apply_resource preconditions the
+        // restart patch on the live object's version (a real API server
+        // always assigns one).
+        "metadata": {
+            "name": workload,
+            "namespace": namespace,
+            "uid": format!("sts-{workload}"),
+            "resourceVersion": "1",
+        },
+    });
+    let pod_list = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "PodList",
+        "items": [{
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": format!("{workload}-0"),
+                "namespace": namespace,
+                "creationTimestamp": "2021-01-01T00:00:00Z",
+            },
+            "spec": {
+                "containers": [],
+                "volumes": [
+                    {"name": "v0", "persistentVolumeClaim": {"claimName": claim}},
+                    {"name": "v1", "persistentVolumeClaim": {"claimName": tls_claim}},
+                ],
+            },
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        }],
+    });
+    let pvc = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+            "name": claim,
+            "namespace": namespace,
+            "creationTimestamp": "2020-01-01T00:00:00Z",
+        },
+    });
+    let tls_pvc = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+            "name": tls_claim,
+            "namespace": namespace,
+            "creationTimestamp": "2020-01-01T00:00:00Z",
+        },
+    });
+    let service = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": workload, "namespace": namespace},
+        "spec": {"clusterIP": "10.0.0.1"},
+    });
+    // The shared edge config: a haproxy.cfg whose generation the
+    // daemonset already carries, so the reconcile's daemonset CAS
+    // converges without a rollout (the route publish completes).
+    let edge_config = "global\n";
+    let edge_generation = hex::encode({
+        use sha2::Digest as _;
+        sha2::Sha256::digest(edge_config.as_bytes())
+    });
+    let edge_configmap = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": "haproxy-tenant",
+            "namespace": "tenant-envoy",
+            "resourceVersion": "1",
+        },
+        "data": {"haproxy.cfg": edge_config},
+    });
+    let edge_daemonset = serde_json::json!({
+        "apiVersion": "apps/v1",
+        "kind": "DaemonSet",
+        "metadata": {
+            "name": "haproxy-tenant",
+            "namespace": "tenant-envoy",
+            "uid": "fake-haproxy-daemonset",
+            "resourceVersion": "1",
+            "annotations": {
+                "config.enclava.dev/haproxy-sha256": edge_generation,
+            },
+        },
+        "spec": {
+            "selector": {"matchLabels": {"app": "haproxy-tenant"}},
+        },
+    });
+    let writes: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorder = writes.clone();
+    let client = kube::Client::new(
+        service_fn(move |request: Request<Body>| {
+            let responses_seen = [
+                (
+                    format!("/apis/apps/v1/namespaces/{namespace}/statefulsets/{workload}"),
+                    statefulset.clone(),
+                ),
+                (
+                    format!("/api/v1/namespaces/{namespace}/pods"),
+                    pod_list.clone(),
+                ),
+                (
+                    format!("/api/v1/namespaces/{namespace}/persistentvolumeclaims/{claim}"),
+                    pvc.clone(),
+                ),
+                (
+                    format!("/api/v1/namespaces/{namespace}/persistentvolumeclaims/{tls_claim}"),
+                    tls_pvc.clone(),
+                ),
+                (
+                    format!("/api/v1/namespaces/{namespace}/services/{workload}"),
+                    service.clone(),
+                ),
+                (
+                    "/configmaps/tenant-envoy/".to_string(),
+                    edge_configmap.clone(),
+                ),
+            ]
+            .into_iter()
+            .collect::<std::collections::HashMap<String, serde_json::Value>>();
+            let method = request.method().clone();
+            let path = request.uri().path().to_string();
+            let recorder = recorder.clone();
+            let edge_reply = edge_configmap.clone();
+            let daemonset_reply = edge_daemonset.clone();
+            let sts_reply = statefulset.clone();
+            let pods_path = format!("/api/v1/namespaces/{namespace}/pods");
+            let pods_reply = pod_list.clone();
+            async move {
+                let body_bytes = request
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("collect the kube request body")
+                    .to_bytes()
+                    .to_vec();
+                let is_write =
+                    method == axum::http::Method::POST || method == axum::http::Method::PUT;
+                let is_write = is_write || method == axum::http::Method::PATCH;
+                // A write answers with the applied object: the request body
+                // (which carries the generation and creation-evidence
+                // annotations the apply stamped) plus server-assigned
+                // identity, exactly as a real SSA create/patch would echo.
+                let echoed = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                    .map(|mut value| {
+                        if let Some(object) = value.as_object_mut() {
+                            let metadata = object
+                                .entry("metadata")
+                                .or_insert_with(|| serde_json::json!({}));
+                            if let Some(meta) = metadata.as_object_mut() {
+                                meta.insert(
+                                    "uid".to_string(),
+                                    serde_json::json!(format!("echo-{path}")),
+                                );
+                                meta.insert("resourceVersion".to_string(), serde_json::json!("1"));
+                            }
+                        }
+                        value
+                    })
+                    .unwrap_or_else(|_| sts_reply.clone());
+                let (status, payload) = if path.contains("statefulsets") {
+                    if is_write {
+                        recorder.lock().expect("kube write recorder lock").push((
+                            format!("{method} {path}"),
+                            String::from_utf8_lossy(&body_bytes).to_string(),
+                        ));
+                        (200u16, echoed)
+                    } else {
+                        (
+                            200,
+                            responses_seen
+                                .get(&path)
+                                .cloned()
+                                .unwrap_or_else(|| sts_reply.clone()),
+                        )
+                    }
+                } else if path.contains("tenant-envoy") {
+                    if path.contains("daemonsets") {
+                        if is_write {
+                            recorder.lock().expect("kube write recorder lock").push((
+                                format!("{method} {path}"),
+                                String::from_utf8_lossy(&body_bytes).to_string(),
+                            ));
+                            (200, echoed)
+                        } else {
+                            (200, daemonset_reply)
+                        }
+                    } else if is_write {
+                        recorder.lock().expect("kube write recorder lock").push((
+                            format!("{method} {path}"),
+                            String::from_utf8_lossy(&body_bytes).to_string(),
+                        ));
+                        (200, echoed)
+                    } else {
+                        (200, edge_reply)
+                    }
+                } else if path.contains("configmaps") {
+                    if is_write {
+                        recorder.lock().expect("kube write recorder lock").push((
+                            format!("{method} {path}"),
+                            String::from_utf8_lossy(&body_bytes).to_string(),
+                        ));
+                        (200, echoed)
+                    } else {
+                        (
+                            404,
+                            serde_json::json!({
+                                "apiVersion": "v1",
+                                "kind": "Status",
+                                "status": "Failure",
+                                "reason": "NotFound",
+                                "code": 404,
+                            }),
+                        )
+                    }
+                } else if let Some(payload) = responses_seen.get(&path).cloned() {
+                    (200, payload)
+                } else if path.contains("pods") {
+                    (
+                        200,
+                        responses_seen
+                            .get(&pods_path)
+                            .cloned()
+                            .unwrap_or(pods_reply),
+                    )
+                } else {
+                    (200, serde_json::json!({}))
+                };
+                let response = Response::builder()
+                    .status(axum::http::StatusCode::from_u16(status).expect("valid kube status"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&payload).expect("serialize the kube response"),
+                    ))
+                    .expect("build the kube response");
+                Ok::<_, std::convert::Infallible>(response)
+            }
+        }),
+        "default",
+    );
+    (client, writes)
+}
+
+/// cap#436 follow-up (dual-host window): a replacement verify renders
+/// BOTH hosts in the tenant-ingress Caddyfile — the incoming domain
+/// (the row's new custom_domain) AND the outgoing domain (the swap this
+/// request opens; its marker is inserted only after the re-apply, so the
+/// handler passes it explicitly) — so the TEE keeps serving the outgoing
+/// domain through the verify restart instead of opening the ~14-minute
+/// zero-domain window while the edge route still points at it.
+#[sqlx::test]
+async fn replacement_verify_renders_both_hosts_through_the_window(pool: sqlx::PgPool) {
+    use crate::auth::middleware::ManagementOrigin;
+    use crate::models::Role;
+
+    let mut state = crate::test_support::lazy_state();
+    state.side_effect_admission = crate::state::side_effect_admission_for_pool(&pool);
+    state.db = pool.clone();
+    let (app, _deployment_id, _lease, _payload) =
+        crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    let (kube, writes) = recording_ingress_kube(&app);
+    state.kube_client = kube;
+
+    let old_domain = "dualhost-old.example-test.com";
+    let domain = "dualhost-new.example-test.com";
+    let platform_domain: String = sqlx::query_scalar("SELECT domain FROM apps WHERE id = $1")
+        .bind(app.id)
+        .fetch_one(&pool)
+        .await
+        .expect("read the app's platform domain");
+    sqlx::query("UPDATE apps SET custom_domain = $1 WHERE id = $2")
+        .bind(old_domain)
+        .bind(app.id)
+        .execute(&pool)
+        .await
+        .expect("pin the app to the old domain");
+    let user_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, display_name) VALUES ($1, 'dual-host tester')")
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("insert the verifying user");
+    sqlx::query("INSERT INTO memberships (user_id, org_id, role) VALUES ($1, $2, 'owner')")
+        .bind(user_id)
+        .bind(app.org_id)
+        .execute(&pool)
+        .await
+        .expect("insert the owner membership");
+    let token = "dual-host-window-token";
+    let challenge_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO custom_domain_challenges
+                 (id, app_id, domain, challenge_token, expires_at)
+             VALUES ($1, $2, $3, $4, now() + interval '1 hour')",
+    )
+    .bind(challenge_id)
+    .bind(app.id)
+    .bind(domain)
+    .bind(token)
+    .execute(&pool)
+    .await
+    .expect("insert the domain challenge");
+    let txt_name = format!("{CHALLENGE_PREFIX}{domain}");
+    TXT_TEST_ANSWERS.lock().expect("txt answers lock").push((
+        txt_name.clone(),
+        vec![format!("enclava-domain-verification={token}")],
+    ));
+
+    let auth = AuthContext {
+        user_id,
+        org_id: app.org_id,
+        org_name: format!("dualhost-{}", app.org_id),
+        role: Role::Owner,
+        api_key: None,
+        management_origin: ManagementOrigin::Public,
+    };
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        crate::routes::domains::verify_challenge(
+            auth,
+            State(state),
+            Path((app.name.clone(), domain.to_string())),
+            axum::extract::Query(crate::routes::domains::VerifyParams { replace: true }),
+        ),
+    )
+    .await
+    .expect("the verify must settle within the test deadline")
+    .expect("the replacement verify must succeed");
+    assert_eq!(response.domain, domain);
+
+    TXT_TEST_ANSWERS
+        .lock()
+        .expect("txt answers lock")
+        .retain(|(name, _)| *name != txt_name);
+
+    // The row moved to the incoming domain and the swap marker keeps
+    // the outgoing domain served (the existing cap F1/C3 behavior).
+    let row_domain: Option<String> =
+        sqlx::query_scalar("SELECT custom_domain FROM apps WHERE id = $1")
+            .bind(app.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the app row");
+    assert_eq!(row_domain.as_deref(), Some(domain));
+    let marker: Option<String> =
+        sqlx::query_scalar("SELECT outgoing_domain FROM custom_domain_swaps WHERE app_id = $1")
+            .bind(app.id)
+            .fetch_optional(&pool)
+            .await
+            .expect("read the swap marker");
+    assert_eq!(marker.as_deref(), Some(old_domain));
+
+    // THE WINDOW FIX: the tenant-ingress ConfigMap the verify applied
+    // renders ALL THREE hosts — platform, incoming, outgoing — so the
+    // replacement pod serves the outgoing domain's traffic through
+    // the window.
+    let recorded = writes.lock().expect("kube write recorder lock");
+    // The tenant-ingress ConfigMap write: the object name lives in the
+    // applied body's metadata (the URL is the collection endpoint).
+    let ingress_write = recorded
+        .iter()
+        .find(|(request, body)| {
+            request.contains("configmaps")
+                && !request.contains("tenant-envoy")
+                && body.contains("tenant-ingress")
+        })
+        .expect("the tenant-ingress ConfigMap write must be recorded");
+    let applied: serde_json::Value =
+        serde_json::from_str(&ingress_write.1).expect("the applied ConfigMap must be JSON");
+    let caddyfile = applied
+        .pointer("/data/Caddyfile")
+        .and_then(serde_json::Value::as_str)
+        .expect("the applied ConfigMap must carry the Caddyfile");
+    assert!(
+        caddyfile.contains(&platform_domain),
+        "the Caddyfile must keep serving the platform domain:\n{caddyfile}"
+    );
+    assert!(
+        caddyfile.contains(domain),
+        "the Caddyfile must serve the incoming domain:\n{caddyfile}"
+    );
+    assert!(
+        caddyfile.contains(old_domain),
+        "the Caddyfile must keep serving the OUTGOING domain through the window:\n{caddyfile}"
+    );
 }

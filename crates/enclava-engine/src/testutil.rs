@@ -55,6 +55,7 @@ pub fn sample_app() -> ConfidentialApp {
             platform_domain: "test-app.abcd1234.enclava.dev".to_string(),
             tee_domain: "test-app.abcd1234.tee.enclava.dev".to_string(),
             custom_domain: None,
+            retiring_hosts: Vec::new(),
         },
         api_signing_pubkey: "test-pubkey-placeholder".to_string(),
         api_url: "https://api.enclava.dev".to_string(),
