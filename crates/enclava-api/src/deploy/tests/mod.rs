@@ -11577,3 +11577,45 @@ async fn a_second_recovery_leaves_the_published_stamp_byte_identical() {
         .await
         .expect("delete the double-write fixture");
 }
+
+/// cap#371 D6.4(d): the renderer's image for a row that was deployed by TAG
+/// is the digest-pinned runtime form (registry/repository@digest, the tag
+/// stripped) - the same `pinned_image_ref` the unlock status signs through.
+/// Pinned here because no earlier test asserted the rendered image at all.
+#[test]
+fn build_confidential_app_pins_a_tagged_row_to_the_stored_digest() {
+    let digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let row = crate::models::AppContainer {
+        id: uuid::Uuid::nil(),
+        app_id: uuid::Uuid::nil(),
+        name: "app".to_string(),
+        image_ref: "ghcr.io/acme/app:v1".to_string(),
+        image_digest: Some(digest.to_string()),
+        port: Some(8080),
+        command: Some("[\"/bin/app\"]".to_string()),
+        storage_paths: Some(vec!["/data".to_string()]),
+        workload_security_profile: None,
+        is_primary: true,
+    };
+    let resources = crate::models::AppResources {
+        app_id: uuid::Uuid::nil(),
+        cpu_limit: "1".to_string(),
+        memory_limit: "1Gi".to_string(),
+        app_data_size: "5Gi".to_string(),
+        tls_data_size: "2Gi".to_string(),
+    };
+    let rendered_app = build_confidential_app_from_rows(
+        &queued_apply_app(),
+        uuid::Uuid::nil(),
+        &test_attestation_config(),
+        &"11".repeat(32),
+        "http://cap-api.internal",
+        &[row],
+        &resources,
+    )
+    .expect("render the tagged row");
+    let rendered = &rendered_app.containers[0].image;
+    assert_eq!(rendered.digest_ref(), format!("ghcr.io/acme/app@{digest}"));
+    assert_eq!(rendered.tag(), None, "the tag is stripped");
+    assert_eq!(rendered.full_ref(), format!("ghcr.io/acme/app@{digest}"));
+}

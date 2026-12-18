@@ -333,13 +333,25 @@ fn signed_workload_matches_locked_primary(
     Ok(())
 }
 
-fn signable_image_ref(image_ref: &str, digest: &str) -> bool {
-    let Some(repository) = image_ref.strip_suffix(&format!("@{digest}")) else {
-        return false;
-    };
-    !repository.is_empty()
-        && !repository.ends_with('@')
-        && enclava_common::validate::validate_image_digest(digest).is_ok()
+/// The signable image is the digest-pinned runtime form (`pinned_image_ref`,
+/// shared with the deploy renderer): a stored tag is stripped and the stored
+/// verified digest is the authority - it is never re-resolved here, so a
+/// moved tag cannot change what is signable (cap#371 D6.2). Today's refusals
+/// stay: an empty repository, a repository ending in '@', an invalid digest,
+/// and a digest-form reference whose embedded digest is not the stored one.
+fn signable_image_ref(image_ref: &str, digest: &str) -> Option<String> {
+    let image = enclava_common::image::ImageRef::parse(image_ref).ok()?;
+    if image.has_digest() && image.digest() != digest {
+        return None;
+    }
+    let repository = image.repository();
+    if repository.is_empty()
+        || repository.ends_with('@')
+        || enclava_common::validate::validate_image_digest(digest).is_err()
+    {
+        return None;
+    }
+    enclava_common::image::pinned_image_ref(image_ref, digest).ok()
 }
 
 /// Build the status object from the same rows the handler locks.
@@ -385,13 +397,13 @@ fn locked_generation_snapshot(
             "stored primary has no image digest",
         );
     };
-    if !signable_image_ref(&primary.image_ref, &digest) {
+    let Some(image) = signable_image_ref(&primary.image_ref, &digest) else {
         return refused_generation(
             Some(generation.0),
             Some(generation.1.clone()),
             "stored primary image is not digest-pinned to the locked generation",
         );
-    }
+    };
     let Some(port) = signable_port(primary.port) else {
         return refused_generation(
             Some(generation.0),
@@ -491,7 +503,7 @@ fn locked_generation_snapshot(
         deployment_id: Some(generation.0),
         status: Some(generation.1.clone()),
         image_digest: Some(digest),
-        image_ref: Some(primary.image_ref.clone()),
+        image_ref: Some(image),
         container_name: Some(primary.name.clone()),
         port: Some(port),
         command: Some(command),
@@ -7382,6 +7394,82 @@ mod tests {
             )
             .unwrap_err(),
             "signed descriptor memory limit does not match the locked resources"
+        );
+    }
+
+    /// cap#371 D6.4: the status's signable image is the digest-pinned runtime
+    /// form. A legacy app deployed by TAG stores `registry/repo:v1` plus the
+    /// verified digest; the gate used to refuse every such app because the
+    /// stored reference did not itself end in `@digest`.
+    #[test]
+    fn signable_image_is_the_digest_pinned_runtime_form() {
+        let digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut app = test_app();
+        app.signer_identity_subject = Some("cosign-subject".to_string());
+        app.signer_identity_issuer =
+            Some("https://token.actions.githubusercontent.com".to_string());
+        let (generation, mut primary, resources) = generation_fixture(
+            "healthy",
+            digest,
+            Some(8080),
+            Some("rootful-sudo"),
+            "rootful-sudo",
+        );
+        let pinned = format!("ghcr.io/acme/app@{digest}");
+
+        // (a) a stored TAGGED reference plus a valid digest is not refused on
+        // the image ground; the signable image is registry/repository@digest.
+        primary.image_ref = "ghcr.io/acme/app:v1".to_string();
+        let tagged =
+            locked_generation_snapshot(Some(&generation), Some(&primary), Some(&resources), &app);
+        assert!(tagged.acceptable, "{tagged:?}");
+        assert_eq!(tagged.refusal, None);
+        assert_eq!(tagged.image_ref.as_deref(), Some(pinned.as_str()));
+        assert_eq!(tagged.image_digest.as_deref(), Some(digest));
+
+        // (b) the same app with a digest-form stored reference yields the
+        // identical signable image.
+        primary.image_ref = pinned.clone();
+        let by_digest =
+            locked_generation_snapshot(Some(&generation), Some(&primary), Some(&resources), &app);
+        assert!(by_digest.acceptable, "{by_digest:?}");
+        assert_eq!(by_digest.image_ref, tagged.image_ref);
+
+        // (c) a stored tagged reference with an INVALID digest still refuses
+        // with today's reason (the fixture sets the job's and the primary's
+        // digest alike, so the digest agreement check is passed first).
+        let (invalid_generation, invalid_primary, invalid_resources) = generation_fixture(
+            "healthy",
+            "sha256:not-a-digest",
+            Some(8080),
+            Some("rootful-sudo"),
+            "rootful-sudo",
+        );
+        let invalid = locked_generation_snapshot(
+            Some(&invalid_generation),
+            Some(&invalid_primary),
+            Some(&invalid_resources),
+            &app,
+        );
+        assert!(!invalid.acceptable, "{invalid:?}");
+        assert_eq!(
+            invalid.refusal.as_deref(),
+            Some("stored primary image is not digest-pinned to the locked generation")
+        );
+        assert_eq!(invalid.image_ref, None);
+
+        // A digest-form reference whose embedded digest is not the stored one
+        // stays refused, as it was before the tag fix.
+        let mut rewritten = primary.clone();
+        rewritten.image_ref =
+            "ghcr.io/acme/app@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                .to_string();
+        let other =
+            locked_generation_snapshot(Some(&generation), Some(&rewritten), Some(&resources), &app);
+        assert!(!other.acceptable, "{other:?}");
+        assert_eq!(
+            other.refusal.as_deref(),
+            Some("stored primary image is not digest-pinned to the locked generation")
         );
     }
 
