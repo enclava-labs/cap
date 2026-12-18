@@ -480,6 +480,8 @@ async fn fetch_generated_agent_policy(
     api: &ApiClient,
     release: &PlatformRelease,
     descriptor: &enclava_cli::descriptor::DeploymentDescriptor,
+    log_encryption: Option<LogEncryptionConfig>,
+    pin_log_encryption: bool,
     supports_pod_supplemental_groups: bool,
 ) -> Result<GeneratedAgentPolicyFetch, Box<dyn std::error::Error>> {
     let response = api
@@ -487,6 +489,9 @@ async fn fetch_generated_agent_policy(
             &descriptor.app_name,
             &AgentPolicyRequest {
                 descriptor: descriptor.clone(),
+                // Pinning sends null for an explicit no-recipient. Omitting the
+                // field is the ordinary-deploy signal that a broker may select.
+                log_encryption: pin_log_encryption.then(|| log_encryption.clone()),
                 supports_pod_supplemental_groups,
             },
         )
@@ -542,16 +547,26 @@ pub(crate) struct GeneratedAgentPolicyFetch {
 /// verified inside `fetch_generated_agent_policy`); the caller computes
 /// every hash AFTER this function so the signed artifacts bind the final
 /// descriptor. `supports_pod_supplemental_groups = false` keeps the legacy
-/// single-call flow and never sends the field.
+/// single-call flow and never sends the field. `log_encryption` /
+/// `pin_log_encryption` reach both calls unchanged (unlock disable pins the
+/// stored recipient; the echo is checked by the caller).
 pub(crate) async fn fetch_policy_with_group_discovery(
     api: &ApiClient,
     release: &PlatformRelease,
     descriptor: &mut enclava_cli::descriptor::DeploymentDescriptor,
     supports_pod_supplemental_groups: bool,
+    log_encryption: Option<LogEncryptionConfig>,
+    pin_log_encryption: bool,
 ) -> Result<(GeneratedAgentPolicy, Option<LogEncryptionConfig>), Box<dyn std::error::Error>> {
-    let first =
-        fetch_generated_agent_policy(api, release, descriptor, supports_pod_supplemental_groups)
-            .await?;
+    let first = fetch_generated_agent_policy(
+        api,
+        release,
+        descriptor,
+        log_encryption.clone(),
+        pin_log_encryption,
+        supports_pod_supplemental_groups,
+    )
+    .await?;
     // Legacy capability: a single call, and any stray groups field on the
     // response is ignored — the descriptor bytes (and their core hash)
     // stay exactly legacy.
@@ -570,9 +585,15 @@ pub(crate) async fn fetch_policy_with_group_discovery(
     apply_discovered_pod_groups(descriptor, discovered)?;
     // The re-call DECLARES the groups, so the service must generate without
     // further discovery; anything else fails closed.
-    let second =
-        fetch_generated_agent_policy(api, release, descriptor, supports_pod_supplemental_groups)
-            .await?;
+    let second = fetch_generated_agent_policy(
+        api,
+        release,
+        descriptor,
+        log_encryption,
+        pin_log_encryption,
+        supports_pod_supplemental_groups,
+    )
+    .await?;
     if second.pod_supplemental_groups.is_some() {
         return Err(
             "signing service still reports pod_supplemental_groups after the descriptor declares them"
@@ -670,6 +691,15 @@ pub(crate) struct SignedDeployBlobParams<'a> {
     pub image: &'a str,
     pub target_unlock_mode: Option<&'a str>,
     pub workload_security_profile: WorkloadSecurityProfile,
+    /// Primary container name. Local project files have none and keep `web`.
+    pub container_name: &'a str,
+    /// Generation log recipient. `None` is an explicit no-recipient sign when
+    /// `pin_log_encryption` is set (unlock disable). Ordinary deploys leave
+    /// the pin unset so a policy broker may still select a recipient.
+    pub log_encryption: Option<LogEncryptionConfig>,
+    /// When true, the signing service must echo `log_encryption`. When false,
+    /// a broker-selected recipient is signed instead of failing the echo.
+    pub pin_log_encryption: bool,
 }
 
 pub(crate) struct SignedDeployBlobs {
@@ -706,6 +736,9 @@ pub(crate) async fn build_signed_deploy_blobs(
         image,
         target_unlock_mode,
         workload_security_profile,
+        container_name,
+        log_encryption,
+        pin_log_encryption,
     } = params;
     let image_ref = enclava_common::image::ImageRef::parse(image)?;
     let image_ref = if image_ref.has_digest() {
@@ -743,6 +776,7 @@ pub(crate) async fn build_signed_deploy_blobs(
         app,
         app_config,
         image_ref,
+        container_name,
         deploy_unlock_mode,
         workload_security_profile,
         deployment_context,
@@ -767,13 +801,30 @@ pub(crate) async fn build_signed_deploy_blobs(
     // used. Capability false = legacy single call, byte-for-byte.
     let context = &unsigned.deployment_context;
     let pod_supplemental_groups_supported = context.pod_supplemental_groups_supported;
-    let (generated_agent_policy, log_encryption) = fetch_policy_with_group_discovery(
+    let (generated_agent_policy, echoed_log_encryption) = fetch_policy_with_group_discovery(
         api,
         &unsigned.release,
         &mut unsigned.descriptor,
         pod_supplemental_groups_supported,
+        log_encryption.clone(),
+        pin_log_encryption,
     )
     .await?;
+    // Unlock disable pins the locked generation's recipient, including an
+    // explicit none. Ordinary deploys do not: a broker may select a key, and
+    // failing `None == response` would retire that contract.
+    let log_encryption = if pin_log_encryption {
+        if echoed_log_encryption != log_encryption {
+            return Err(
+                "policy signing service did not echo the locked generation log_encryption; refusing \
+                 to sign a descriptor that would drop encrypted logging"
+                    .into(),
+            );
+        }
+        log_encryption
+    } else {
+        echoed_log_encryption
+    };
     sign_deploy(unsigned, generated_agent_policy, log_encryption, Utc::now())
 }
 
@@ -842,6 +893,10 @@ pub(crate) struct UnsignedDeployParams<'a> {
     pub app_config: &'a AppConfig,
     /// Digest-pinned.
     pub image_ref: enclava_common::image::ImageRef,
+    /// Primary container name rendered into the signed OCI runtime spec.
+    /// Local project files have none and keep `web`; unlock disable passes
+    /// the locked primary's stored name.
+    pub container_name: &'a str,
     pub deploy_unlock_mode: &'a str,
     pub workload_security_profile: WorkloadSecurityProfile,
     pub deployment_context: DeploymentContextResponse,
@@ -887,6 +942,7 @@ pub(crate) fn unsigned_deploy(
         app,
         app_config,
         image_ref,
+        container_name,
         deploy_unlock_mode,
         workload_security_profile,
         deployment_context,
@@ -995,7 +1051,7 @@ pub(crate) fn unsigned_deploy(
         image_digest: image_ref.digest().to_string(),
         signer_identity,
         oci_runtime_spec: cap_app_oci_runtime_spec(CapAppOciRuntimeSpecInput {
-            container_name: "web".to_string(),
+            container_name: container_name.to_string(),
             port: app_config.app.port,
             workload_command: app_config.app.command.clone(),
             storage_paths: app_config.storage.paths.clone(),

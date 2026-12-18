@@ -437,6 +437,20 @@ pub(crate) fn select_local_signed_artifact_delivery(
     attestation.local_trustee_policy_json = Some("{}".to_string());
 }
 
+pub(crate) fn canonical_agent_policy_log_encryption(
+    log_encryption: Option<LogEncryptionConfig>,
+    pin_log_encryption: bool,
+) -> Option<Option<LogEncryptionConfig>> {
+    if pin_log_encryption {
+        // Unlock disable pins the stored recipient, including an explicit none.
+        Some(log_encryption)
+    } else {
+        // A concrete recipient on an ordinary deploy must stay pinned. Omitting
+        // the field is only the preflight signal that a broker may select one.
+        log_encryption.map(Some)
+    }
+}
+
 /// Acceptance-time gate mirroring the publisher's structural quarantine: a
 /// deploy request whose signed artifact's `rego_text` is not Rego (notably
 /// an embedded artifact/set JSON) is rejected here, on that deploy, instead
@@ -461,6 +475,7 @@ pub(crate) async fn resolve_signed_policy_artifact(
     provided_artifact: Option<String>,
     signing_service_pubkey_hex: Option<&str>,
     log_encryption: Option<LogEncryptionConfig>,
+    pin_log_encryption: bool,
     operation_id: Option<&str>,
 ) -> Result<crate::signing_service::SignedPolicyArtifact, (StatusCode, Json<serde_json::Value>)> {
     use crate::signing_service::validate_proof_bundle_budget;
@@ -493,7 +508,10 @@ pub(crate) async fn resolve_signed_policy_artifact(
     let generated = signing_service
         .agent_policy(&crate::signing_service::AgentPolicyRequest {
             descriptor: artifacts.descriptor.clone(),
-            log_encryption: log_encryption.clone(),
+            log_encryption: canonical_agent_policy_log_encryption(
+                log_encryption.clone(),
+                pin_log_encryption,
+            ),
             supports_pod_supplemental_groups: false,
         })
         .await
@@ -704,8 +722,14 @@ pub struct RollbackRequest {
 #[derive(Debug, Deserialize)]
 pub struct AgentPolicyRequest {
     pub descriptor: enclava_common::descriptor::DeploymentDescriptor,
-    #[serde(default)]
-    pub log_encryption: Option<LogEncryptionConfig>,
+    /// Omitted means the broker may select a recipient. Null is an explicit
+    /// no-recipient pin from unlock disable. JSON null must not collapse to
+    /// an omit: the stock `Option` deserializer does that for `Option<Option<T>>`.
+    #[serde(
+        default,
+        deserialize_with = "enclava_common::serde_util::deserialize_some"
+    )]
+    pub log_encryption: Option<Option<LogEncryptionConfig>>,
     /// Contract v1 (policy-templates#23): the caller understands the
     /// pod_supplemental_groups response field and will merge + re-call.
     /// Absent on older CLIs (serde default false).
@@ -1670,6 +1694,7 @@ async fn deploy_app_candidate(
             body.signed_policy_artifact.clone(),
             signing_service_pubkey_hex,
             log_encryption.clone(),
+            false,
             operation_id,
         )
         .await?;
@@ -3453,6 +3478,24 @@ mod tests {
             Some(PUBLIC_DEPLOYMENT_ERROR_MESSAGE)
         );
         assert_eq!(public_deployment_error_message(None), None);
+    }
+
+    #[test]
+    fn ordinary_deploy_pins_a_concrete_recipient_and_unlock_pins_null() {
+        let config = valid_log_encryption_config();
+        assert_eq!(
+            canonical_agent_policy_log_encryption(Some(config.clone()), false),
+            Some(Some(config.clone()))
+        );
+        assert_eq!(canonical_agent_policy_log_encryption(None, false), None);
+        assert_eq!(
+            canonical_agent_policy_log_encryption(None, true),
+            Some(None)
+        );
+        assert_eq!(
+            canonical_agent_policy_log_encryption(Some(config.clone()), true),
+            Some(Some(config))
+        );
     }
 
     #[test]

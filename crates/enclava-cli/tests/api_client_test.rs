@@ -1437,6 +1437,7 @@ fn invoke_generate_agent_policy(client: &ApiClient) -> MutationInvocation<'_> {
                 "shell",
                 &AgentPolicyRequest {
                     descriptor: fixed_agent_policy_descriptor(),
+                    log_encryption: None,
                     supports_pod_supplemental_groups: false,
                 },
             )
@@ -1547,6 +1548,7 @@ fn invoke_update_unlock_mode(client: &ApiClient) -> MutationInvocation<'_> {
                     customer_descriptor_blob: None,
                     org_keyring_blob: None,
                     signed_policy_artifact: None,
+                    validate_only: false,
                 },
             )
             .await
