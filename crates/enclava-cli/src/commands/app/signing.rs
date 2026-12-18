@@ -6,7 +6,7 @@ use super::*;
 fn parse_app_id(id: &str) -> Result<Uuid, Box<dyn std::error::Error>> {
     Uuid::parse_str(id).map_err(|err| {
         format!(
-            "app id returned by the platform is not a UUID (got {id:?}; {err}) -- the app              row may be incomplete; retry the deploy once any app quota or in-flight              operation clears, or contact the operator if it persists"
+            "app id returned by the platform is not a UUID (got {id:?}; {err}) -- the app row may be incomplete; retry the deploy once any app quota or in-flight operation clears, or contact the operator if it persists"
         )
         .into()
     })
@@ -46,12 +46,22 @@ pub(crate) async fn fetch_verified_platform_release(
 ) -> Result<(DeploymentContextResponse, PlatformRelease), Box<dyn std::error::Error>> {
     enclava_common::release_profiles::bundled()?.for_api(api.origin())?;
     let deployment_context = api.deployment_context().await?;
-    let release = match platform_release_from_deployment_context(&deployment_context, api.origin())?
-    {
+    let release = verified_platform_release(&deployment_context, api.origin(), paths)?;
+    Ok((deployment_context, release))
+}
+
+/// Verify the release a deployment context carries for `api_origin`: the
+/// whole of [`fetch_verified_platform_release`] after the context is read.
+pub(crate) fn verified_platform_release(
+    deployment_context: &DeploymentContextResponse,
+    api_origin: &str,
+    paths: &enclava_cli::config::CliPaths,
+) -> Result<PlatformRelease, Box<dyn std::error::Error>> {
+    let release = match platform_release_from_deployment_context(deployment_context, api_origin)? {
         Some(release) => {
             enclava_cli::platform_release::enforce_release_not_older_than_last_accepted(
                 &paths.api_release_baseline,
-                api.origin(),
+                api_origin,
                 &release,
             )?;
             release
@@ -63,7 +73,7 @@ pub(crate) async fn fetch_verified_platform_release(
             // measurements may not match what the cluster runs).
             if enclava_cli::platform_release::api_served_release_before(
                 &paths.api_release_baseline,
-                api.origin(),
+                api_origin,
             )? {
                 return Err(format!(
                     "platform API previously served a signed release but now omits it; refusing to fall back. \
@@ -72,10 +82,20 @@ pub(crate) async fn fetch_verified_platform_release(
                 )
                 .into());
             }
-            PlatformRelease::load_verified(api.origin())?
+            PlatformRelease::load_verified(api_origin)?
         }
     };
-    Ok((deployment_context, release))
+    // cap#196: refuse to sign against a platform whose cc_init_data byte
+    // contract this CLI does not pin. Absence (older platform, or the hosted
+    // fallback that omits the field) is compatible — failing closed would
+    // brick every new CLI until the API rolls out. The hosted proxy forwards
+    // this JSON raw (`cli_deployment_context` returns the CAP body unchanged),
+    // so a published skew reaches hosted signers without a PaaS schema change.
+    enclava_engine::manifest::cc_init_data::require_compatible_cc_init_data_contract(
+        deployment_context.cc_init_data_contract_version,
+    )
+    .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+    Ok(release)
 }
 
 pub(crate) fn platform_release_from_deployment_context_with_verifier<Verify, Err>(
@@ -297,6 +317,9 @@ fn render_trustee_policy(
 
 pub(crate) struct ConfidentialAppForCcHash<'a> {
     pub(crate) image: enclava_common::image::ImageRef,
+    /// The (post-discovery-merge) descriptor's declared pod supplemental
+    /// groups (contract v1, policy-templates#23).
+    pub(crate) pod_supplemental_groups: Option<Vec<i64>>,
     pub(crate) deployment_id: Uuid,
     pub(crate) release: &'a PlatformRelease,
     pub(crate) workload_artifact_binding: WorkloadArtifactBinding,
@@ -317,6 +340,7 @@ pub(crate) fn confidential_app_for_cc_hash(
 ) -> Result<ConfidentialApp, Box<dyn std::error::Error>> {
     let ConfidentialAppForCcHash {
         image,
+        pod_supplemental_groups,
         deployment_id,
         release,
         workload_artifact_binding,
@@ -329,6 +353,13 @@ pub(crate) fn confidential_app_for_cc_hash(
         workload_security_profile,
         log_encryption,
     } = params;
+    // cap#196: every producer of expected_cc_init_data_hash must refuse a
+    // published engine-contract skew before hashing. Sibling of the check in
+    // fetch_verified_platform_release, for callers that already hold a context.
+    enclava_engine::manifest::cc_init_data::require_compatible_cc_init_data_contract(
+        deployment_context.cc_init_data_contract_version,
+    )
+    .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
     // Trust-anchor parity (the seal-claim rule): the anchors are rendered
     // into cc_init_data from the platform's installed value, so install
     // the API's published value — absence included, the deployment context
@@ -414,6 +445,7 @@ pub(crate) fn confidential_app_for_cc_hash(
             verification_material: None,
         },
         egress_mode: enclava_engine::types::EgressMode::Restricted,
+        pod_supplemental_groups,
         public_internet_egress_excluded_cidrs: Vec::new(),
         allow_internal_egress: false,
         egress_allowlist: Vec::new(),
@@ -450,7 +482,8 @@ async fn fetch_generated_agent_policy(
     descriptor: &enclava_cli::descriptor::DeploymentDescriptor,
     log_encryption: Option<LogEncryptionConfig>,
     pin_log_encryption: bool,
-) -> Result<(GeneratedAgentPolicy, Option<LogEncryptionConfig>), Box<dyn std::error::Error>> {
+    supports_pod_supplemental_groups: bool,
+) -> Result<GeneratedAgentPolicyFetch, Box<dyn std::error::Error>> {
     let response = api
         .generate_agent_policy(
             &descriptor.app_name,
@@ -459,9 +492,18 @@ async fn fetch_generated_agent_policy(
                 // Pinning sends null for an explicit no-recipient. Omitting the
                 // field is the ordinary-deploy signal that a broker may select.
                 log_encryption: pin_log_encryption.then(|| log_encryption.clone()),
+                supports_pod_supplemental_groups,
             },
         )
         .await?;
+    verified_agent_policy(response, release)
+}
+
+/// Check one /agent-policy answer against the verified release.
+pub(crate) fn verified_agent_policy(
+    response: AgentPolicyResponse,
+    release: &PlatformRelease,
+) -> Result<GeneratedAgentPolicyFetch, Box<dyn std::error::Error>> {
     if response.genpolicy_version_pin != release.genpolicy_version {
         return Err(format!(
             "policy signing service genpolicy version {} does not match signed platform release {}",
@@ -478,14 +520,102 @@ async fn fetch_generated_agent_policy(
     if actual != policy_sha256 {
         return Err("policy signing service returned agent_policy_sha256 that does not match agent_policy_text".into());
     }
-    Ok((
-        GeneratedAgentPolicy {
+    Ok(GeneratedAgentPolicyFetch {
+        policy: GeneratedAgentPolicy {
             policy_text: response.agent_policy_text,
             policy_sha256,
             genpolicy_version_pin: response.genpolicy_version_pin,
         },
-        response.log_encryption,
-    ))
+        log_encryption: response.log_encryption,
+        pod_supplemental_groups: response.pod_supplemental_groups,
+    })
+}
+
+/// One /agent-policy call's verified outcome.
+pub(crate) struct GeneratedAgentPolicyFetch {
+    pub(crate) policy: GeneratedAgentPolicy,
+    pub(crate) log_encryption: Option<LogEncryptionConfig>,
+    /// Contract v1 (policy-templates#23): Some ONLY when the signing
+    /// service ran the guest-pull group discovery for this call.
+    pub(crate) pod_supplemental_groups: Option<Vec<i64>>,
+}
+
+/// Contract v1 (policy-templates#23): fetch the generated agent policy,
+/// and when the signing service reports discovered guest-pull groups,
+/// canonicalize + validate them, set them on the descriptor, and RE-CALL.
+/// Only the re-call's policy is returned (its agent_policy_sha256 is
+/// verified inside `fetch_generated_agent_policy`); the caller computes
+/// every hash AFTER this function so the signed artifacts bind the final
+/// descriptor. `supports_pod_supplemental_groups = false` keeps the legacy
+/// single-call flow and never sends the field. `log_encryption` /
+/// `pin_log_encryption` reach both calls unchanged (unlock disable pins the
+/// stored recipient; the echo is checked by the caller).
+pub(crate) async fn fetch_policy_with_group_discovery(
+    api: &ApiClient,
+    release: &PlatformRelease,
+    descriptor: &mut enclava_cli::descriptor::DeploymentDescriptor,
+    supports_pod_supplemental_groups: bool,
+    log_encryption: Option<LogEncryptionConfig>,
+    pin_log_encryption: bool,
+) -> Result<(GeneratedAgentPolicy, Option<LogEncryptionConfig>), Box<dyn std::error::Error>> {
+    let first = fetch_generated_agent_policy(
+        api,
+        release,
+        descriptor,
+        log_encryption.clone(),
+        pin_log_encryption,
+        supports_pod_supplemental_groups,
+    )
+    .await?;
+    // Legacy capability: a single call, and any stray groups field on the
+    // response is ignored — the descriptor bytes (and their core hash)
+    // stay exactly legacy.
+    let Some(discovered) = first
+        .pod_supplemental_groups
+        .filter(|_| supports_pod_supplemental_groups)
+    else {
+        return Ok((first.policy, first.log_encryption));
+    };
+    if descriptor.pod_supplemental_groups.is_some() {
+        return Err(
+            "signing service reported pod_supplemental_groups for a descriptor that already declares them"
+                .into(),
+        );
+    }
+    apply_discovered_pod_groups(descriptor, discovered)?;
+    // The re-call DECLARES the groups, so the service must generate without
+    // further discovery; anything else fails closed.
+    let second = fetch_generated_agent_policy(
+        api,
+        release,
+        descriptor,
+        log_encryption,
+        pin_log_encryption,
+        supports_pod_supplemental_groups,
+    )
+    .await?;
+    if second.pod_supplemental_groups.is_some() {
+        return Err(
+            "signing service still reports pod_supplemental_groups after the descriptor declares them"
+                .into(),
+        );
+    }
+    Ok((second.policy, second.log_encryption))
+}
+
+/// Canonicalize (sorted unique) + admission-validate the discovered list,
+/// then set it on the descriptor. Invalid lists fail closed.
+pub(crate) fn apply_discovered_pod_groups(
+    descriptor: &mut enclava_cli::descriptor::DeploymentDescriptor,
+    discovered: Vec<i64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut canonical = discovered;
+    canonical.sort_unstable();
+    canonical.dedup();
+    enclava_common::descriptor::validate_pod_supplemental_groups(Some(&canonical))
+        .map_err(|message| format!("discovered pod_supplemental_groups: {message}"))?;
+    descriptor.pod_supplemental_groups = Some(canonical);
+    Ok(())
 }
 
 fn bootstrap_identity_hash(
@@ -577,6 +707,9 @@ pub(crate) struct SignedDeployBlobs {
     pub org_keyring_blob: String,
     pub signed_policy_artifact: String,
     pub log_encryption: Option<LogEncryptionConfig>,
+    /// The org this deploy was signed under (the `/users/me` org at signing
+    /// time). Recorded locally at deploy time as the app's org binding.
+    pub org_id: Uuid,
     /// Locally trusted deployment identity captured from the signed
     /// descriptor BEFORE the blobs are moved into the deploy request: the
     /// deploy id, the final launch (cc init data) hash, and the existing
@@ -630,15 +763,98 @@ pub(crate) async fn build_signed_deploy_blobs(
         ))?
     };
     let deploy_unlock_mode = target_unlock_mode.unwrap_or(app.unlock_mode.as_str());
+    require_workload_command(app_config)?;
+
+    let (deployment_context, release) = fetch_verified_platform_release(api, paths).await?;
+
+    let anchors = release_anchors(&deployment_context, &release)?;
+
+    let (org_id, org_name, deployer_key) = ensure_manual_deploy_keyring(api, paths, true).await?;
+
+    let mut unsigned = unsigned_deploy(UnsignedDeployParams {
+        paths,
+        app,
+        app_config,
+        image_ref,
+        container_name,
+        deploy_unlock_mode,
+        workload_security_profile,
+        deployment_context,
+        release,
+        anchors,
+        org_id,
+        key_org: &org_name,
+        org_name: org_name.clone(),
+        deployer_key,
+        // Per-deployment identity, not per-retry. A template-deploy retry must
+        // replay the already-signed request (cap#292) rather than call this
+        // again: a fresh id and timestamp here change the idempotency key and
+        // start a second deployment beside the one still in flight.
+        deploy_id: Uuid::new_v4(),
+        created_at: Utc::now(),
+    })?;
+
+    // Contract v1 (policy-templates#23): fetch the generated policy BEFORE
+    // hashing the descriptor, merging any discovered guest-pull groups and
+    // re-calling, so the core hash, cc-init-data and signatures bind the
+    // FINAL descriptor (groups included). Only the re-call's policy is
+    // used. Capability false = legacy single call, byte-for-byte.
+    let context = &unsigned.deployment_context;
+    let pod_supplemental_groups_supported = context.pod_supplemental_groups_supported;
+    let (generated_agent_policy, echoed_log_encryption) = fetch_policy_with_group_discovery(
+        api,
+        &unsigned.release,
+        &mut unsigned.descriptor,
+        pod_supplemental_groups_supported,
+        log_encryption.clone(),
+        pin_log_encryption,
+    )
+    .await?;
+    // Unlock disable pins the locked generation's recipient, including an
+    // explicit none. Ordinary deploys do not: a broker may select a key, and
+    // failing `None == response` would retire that contract.
+    let log_encryption = if pin_log_encryption {
+        if echoed_log_encryption != log_encryption {
+            return Err(
+                "policy signing service did not echo the locked generation log_encryption; refusing \
+                 to sign a descriptor that would drop encrypted logging"
+                    .into(),
+            );
+        }
+        log_encryption
+    } else {
+        echoed_log_encryption
+    };
+    sign_deploy(unsigned, generated_agent_policy, log_encryption, Utc::now())
+}
+
+/// Same refusal for every signer: a deploy needs the workload argv.
+pub(crate) fn require_workload_command(
+    app_config: &AppConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
     if app_config.app.command.is_empty() {
         return Err(
             "app.command in enclava.toml must specify the workload argv, for example [\"/usr/local/bin/app\"]"
                 .into(),
         );
     }
+    Ok(())
+}
 
-    let (deployment_context, release) = fetch_verified_platform_release(api, paths).await?;
+/// What the signed artifacts take from the verified release and the
+/// deployment context. Checked before any organization state is read.
+pub(crate) struct ReleaseAnchors {
+    log_spool_state_bind_supported: bool,
+    policy_template_sha256: [u8; 32],
+    proxy_image: enclava_common::image::ImageRef,
+    caddy_image: enclava_common::image::ImageRef,
+    api_signing_pubkey: String,
+}
 
+pub(crate) fn release_anchors(
+    deployment_context: &DeploymentContextResponse,
+    release: &PlatformRelease,
+) -> Result<ReleaseAnchors, Box<dyn std::error::Error>> {
     // cap#290 review (version-skew): the log-spool bind gate is an API
     // DEPLOYMENT capability read from deployment-context, deliberately NOT
     // signed release metadata — a canonical signed field would break
@@ -659,9 +875,93 @@ pub(crate) async fn build_signed_deploy_blobs(
     if api_signing_pubkey.is_empty() {
         return Err("platform deployment context did not include api_signing_pubkey".into());
     }
+    Ok(ReleaseAnchors {
+        log_spool_state_bind_supported,
+        policy_template_sha256,
+        proxy_image,
+        caddy_image,
+        api_signing_pubkey,
+    })
+}
 
-    let (org_id, org_name, deployer_key) = ensure_manual_deploy_keyring(api, paths, true).await?;
+/// Everything a deploy signs once the platform and the organization's
+/// signing key have been read. `deploy` and `template deploy` fill it from
+/// the API; `partner sign-deploy` fills it from files.
+pub(crate) struct UnsignedDeployParams<'a> {
+    pub paths: &'a CliPaths,
+    pub app: &'a AppResponse,
+    pub app_config: &'a AppConfig,
+    /// Digest-pinned.
+    pub image_ref: enclava_common::image::ImageRef,
+    /// Primary container name rendered into the signed OCI runtime spec.
+    /// Local project files have none and keep `web`; unlock disable passes
+    /// the locked primary's stored name.
+    pub container_name: &'a str,
+    pub deploy_unlock_mode: &'a str,
+    pub workload_security_profile: WorkloadSecurityProfile,
+    pub deployment_context: DeploymentContextResponse,
+    pub release: PlatformRelease,
+    pub anchors: ReleaseAnchors,
+    pub org_id: Uuid,
+    pub org_name: String,
+    /// Directory under `keys/` that holds this organization's bootstrap keys.
+    pub key_org: &'a str,
+    pub deployer_key: keys::UserSigningKey,
+    pub deploy_id: Uuid,
+    pub created_at: chrono::DateTime<Utc>,
+}
 
+/// A deploy's descriptor before the agent policy is known, with what
+/// [`sign_deploy`] needs to finish it.
+pub(crate) struct UnsignedDeploy<'a> {
+    pub descriptor: enclava_cli::descriptor::DeploymentDescriptor,
+    pub release: PlatformRelease,
+    pub deployment_context: DeploymentContextResponse,
+    app: &'a AppResponse,
+    app_config: &'a AppConfig,
+    image_ref: enclava_common::image::ImageRef,
+    deploy_unlock_mode: &'a str,
+    workload_security_profile: WorkloadSecurityProfile,
+    log_spool_state_bind_supported: bool,
+    deployer_key: keys::UserSigningKey,
+    keyring_envelope: OrgKeyringEnvelope,
+    org_keyring_fingerprint: [u8; 32],
+    tenant_id: String,
+    identity_hash: [u8; 32],
+    pub bootstrap_pubkey_hash: String,
+    /// The org this deploy was signed under (the `/users/me` org at signing
+    /// time) — recorded with the local deploy binding at deploy time.
+    pub org_id: Uuid,
+}
+
+pub(crate) fn unsigned_deploy(
+    params: UnsignedDeployParams<'_>,
+) -> Result<UnsignedDeploy<'_>, Box<dyn std::error::Error>> {
+    let UnsignedDeployParams {
+        paths,
+        app,
+        app_config,
+        image_ref,
+        container_name,
+        deploy_unlock_mode,
+        workload_security_profile,
+        deployment_context,
+        release,
+        anchors,
+        org_id,
+        org_name,
+        key_org,
+        deployer_key,
+        deploy_id,
+        created_at,
+    } = params;
+    let ReleaseAnchors {
+        log_spool_state_bind_supported,
+        policy_template_sha256,
+        proxy_image,
+        caddy_image,
+        api_signing_pubkey,
+    } = anchors;
     let app_id = parse_app_id(&app.id)?;
     let trusted_owner = load_trusted_owner(&org_id)?
         .ok_or("org owner pubkey is not trusted; run `enclava org keyring trust` or `enclava org keyring init`")?;
@@ -686,7 +986,7 @@ pub(crate) async fn build_signed_deploy_blobs(
     } else if deploy_unlock_mode == "password" {
         match bootstrap_identity_hash(
             paths,
-            &org_name,
+            key_org,
             org_id,
             &app.name,
             &tenant_id,
@@ -709,7 +1009,7 @@ pub(crate) async fn build_signed_deploy_blobs(
     };
     let bootstrap_pubkey_hash = if let Some(value) = app.bootstrap_owner_pubkey_hash.clone() {
         value
-    } else if let Some(value) = bootstrap_public_key_hash(paths, &org_name, org_id, &app.name)? {
+    } else if let Some(value) = bootstrap_public_key_hash(paths, key_org, org_id, &app.name)? {
         value
     } else {
         std::env::var("ENCLAVA_BOOTSTRAP_OWNER_PUBKEY_HASH")
@@ -731,13 +1031,13 @@ pub(crate) async fn build_signed_deploy_blobs(
         }
     };
 
-    let mut descriptor = build_descriptor(DeploymentDescriptorBuildInput {
+    let descriptor = build_descriptor(DeploymentDescriptorBuildInput {
         org_id,
         org_slug: org_name.clone(),
         app_id,
         app_name: app.name.clone(),
-        deploy_id: Uuid::new_v4(),
-        created_at: Utc::now(),
+        deploy_id,
+        created_at,
         app_domain: app.domain.clone(),
         tee_domain: app.tee_domain.clone().unwrap_or_else(|| app.domain.clone()),
         custom_domains: app.custom_domain.clone().into_iter().collect(),
@@ -783,6 +1083,51 @@ pub(crate) async fn build_signed_deploy_blobs(
         expected_kbs_policy_hash: [0; 32],
     });
 
+    Ok(UnsignedDeploy {
+        descriptor,
+        release,
+        deployment_context,
+        app,
+        app_config,
+        image_ref,
+        deploy_unlock_mode,
+        workload_security_profile,
+        log_spool_state_bind_supported,
+        deployer_key,
+        keyring_envelope,
+        org_keyring_fingerprint,
+        tenant_id,
+        identity_hash,
+        bootstrap_pubkey_hash,
+        org_id,
+    })
+}
+
+/// Bind the agent policy into the descriptor and sign the three artifacts.
+pub(crate) fn sign_deploy(
+    unsigned: UnsignedDeploy<'_>,
+    generated_agent_policy: GeneratedAgentPolicy,
+    log_encryption: Option<LogEncryptionConfig>,
+    signed_at: chrono::DateTime<Utc>,
+) -> Result<SignedDeployBlobs, Box<dyn std::error::Error>> {
+    let UnsignedDeploy {
+        mut descriptor,
+        release,
+        deployment_context,
+        app,
+        app_config,
+        image_ref,
+        deploy_unlock_mode,
+        workload_security_profile,
+        log_spool_state_bind_supported,
+        deployer_key,
+        keyring_envelope,
+        org_keyring_fingerprint,
+        tenant_id,
+        identity_hash,
+        bootstrap_pubkey_hash,
+        org_id,
+    } = unsigned;
     let descriptor_core_hash = enclava_cli::descriptor::descriptor_core_hash(&descriptor);
     // cap#244 review (version-skew): when the VERIFIED release predates the
     // `luks2_header_seal` field (empty), the still-pre-change API this CLI
@@ -805,35 +1150,13 @@ pub(crate) async fn build_signed_deploy_blobs(
         omit_luks2_header_seal_claim: !release_carries_seal_claim,
         omit_log_spool_bind_claim: !log_spool_state_bind_supported,
     };
-    let (generated_agent_policy, echoed_log_encryption) = fetch_generated_agent_policy(
-        api,
-        &release,
-        &descriptor,
-        log_encryption.clone(),
-        pin_log_encryption,
-    )
-    .await?;
-    // Unlock disable pins the locked generation's recipient, including an
-    // explicit none. Ordinary deploys do not: a broker may select a key, and
-    // failing `None == response` would retire that contract.
-    let log_encryption = if pin_log_encryption {
-        if echoed_log_encryption != log_encryption {
-            return Err(
-                "policy signing service did not echo the locked generation log_encryption; refusing \
-                 to sign a descriptor that would drop encrypted logging"
-                    .into(),
-            );
-        }
-        log_encryption
-    } else {
-        echoed_log_encryption
-    };
     descriptor.expected_agent_policy_hash = generated_agent_policy.policy_sha256;
     let cc_app = confidential_app_for_cc_hash(
         app,
         app_config,
         ConfidentialAppForCcHash {
             image: image_ref.clone(),
+            pod_supplemental_groups: descriptor.pod_supplemental_groups.clone(),
             deployment_id: descriptor.deploy_id,
             release: &release,
             workload_artifact_binding,
@@ -883,7 +1206,7 @@ pub(crate) async fn build_signed_deploy_blobs(
         rendered_policy,
         &generated_agent_policy,
         Some(serde_json::to_value(&keyring_envelope)?),
-        Utc::now(),
+        signed_at,
     );
 
     // Capture the trusted deployment identity before `descriptor` is moved
@@ -900,6 +1223,11 @@ pub(crate) async fn build_signed_deploy_blobs(
         signed_policy_artifact: serde_json::to_string(&signed_policy_artifact)?,
         log_encryption,
         deployment,
+        // The org this deploy was signed under, for the deploy-binding
+        // record (`commands::deploy_binding`): the org the platform
+        // reported at deploy time, against which a later unlock's
+        // `/users/me` answer is checked (cap#465 gap 1).
+        org_id,
     })
 }
 
@@ -937,6 +1265,7 @@ mod bootstrap_tests {
             "signature": envelope["signature"].clone(),
             "signing_pubkey": hex::encode(owner.public.to_bytes()),
             "fingerprint": hex::encode(owner.public.to_bytes()),
+            "created_at": Utc::now(),
         })
     }
 

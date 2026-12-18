@@ -37,6 +37,7 @@ fn signing_service_timeout_rejects_invalid_values() {
 
 fn descriptor() -> DeploymentDescriptor {
     DeploymentDescriptor {
+        pod_supplemental_groups: None,
             schema_version: "v1".to_string(),
             org_id: Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
             org_slug: "abcd1234".to_string(),
@@ -129,6 +130,7 @@ fn agent_policy_broker_keeps_explicit_null_distinct_from_an_omit() {
     let forwarded = AgentPolicyRequest {
         descriptor: descriptor(),
         log_encryption: parsed.log_encryption,
+        supports_pod_supplemental_groups: false,
     };
     let wire = serde_json::to_value(&forwarded).unwrap();
     assert!(
@@ -270,6 +272,7 @@ fn signed_policy_artifact(
 
 fn agent_policy_response_for(artifact: &SignedPolicyArtifact) -> AgentPolicyResponse {
     AgentPolicyResponse {
+        pod_supplemental_groups: None,
         agent_policy_text: artifact.agent_policy_text.clone(),
         agent_policy_sha256: artifact.agent_policy_sha256.clone(),
         genpolicy_version_pin: artifact.metadata.genpolicy_version_pin.clone(),
@@ -1461,6 +1464,7 @@ fn rejects_customer_artifact_when_descriptor_policy_hash_is_stale() {
     let agent_policy_text =
         "package agent_policy\n\ndefault CreateContainerRequest := false\n".to_string();
     let generated = AgentPolicyResponse {
+        pod_supplemental_groups: None,
         agent_policy_sha256: hex::encode(Sha256::digest(agent_policy_text.as_bytes())),
         agent_policy_text,
         genpolicy_version_pin: artifact.metadata.genpolicy_version_pin.clone(),
@@ -1575,13 +1579,17 @@ fn rejects_rendered_cc_init_data_hash_mismatch() {
         .unwrap_err();
 
     assert!(
-        matches!(err, SigningServiceError::Mismatch(field) if field == "expected_cc_init_data_hash")
+        matches!(err, SigningServiceError::Mismatch(field) if field.contains("expected_cc_init_data_hash")
+            && field.contains(&"00".repeat(32))
+            && field.contains("platform rendered")
+            && field.contains("cc_init_data contract"))
     );
 }
 
 fn confidential_app_for_descriptor(descriptor: &DeploymentDescriptor) -> ConfidentialApp {
     let image = format!("ghcr.io/enclava-labs/demo@{}", descriptor.image_digest);
     ConfidentialApp {
+        pod_supplemental_groups: None,
         app_id: descriptor.app_id,
         deployment_id: descriptor.deploy_id,
         name: descriptor.app_name.clone(),
@@ -2009,7 +2017,7 @@ fn spool_gate_unsupported_rejects_claim_bearing_artifacts() {
     )
     .expect_err("claim-bearing artifact must be rejected while the gate is unsupported");
     assert!(
-        matches!(&err, SigningServiceError::Mismatch(msg) if msg.contains("log_spool_storage") && msg.contains("re-sign")),
+        matches!(&err, SigningServiceError::Mismatch(msg) if msg.contains("log_spool_storage") && msg.contains("re-sign") && msg.contains("platform rendered") && msg.contains("cc_init_data contract")),
         "expected a re-sign diagnostic naming log_spool_storage, got: {err:?}"
     );
     assert!(

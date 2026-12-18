@@ -12,6 +12,13 @@ rules:
 - apiGroups: [""]
   resources: ["services"]
   verbs: ["get"]
+# The small workload shape (memory limit below 512Mi) is admitted only where
+# the cluster lists its RuntimeClass (cap#545): one cluster-wide list per
+# such deploy. Without this grant the API refuses every small deploy with
+# runtime_class_unreadable, so apply it before rolling out the new API.
+- apiGroups: ["node.k8s.io"]
+  resources: ["runtimeclasses"]
+  verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -42,7 +49,12 @@ rules:
 - apiGroups: ["apps"]
   resources: ["daemonsets"]
   resourceNames: ["haproxy-tenant"]
-  verbs: ["get", "update"]
+  # `update` is kept for the rollback window: an image-only rollback to a
+  # pre-patch CAP leaves the old binary PUTting (update) the DaemonSet, and
+  # dropping the verb would break its route writes. It may be removed once
+  # operators no longer support rollback to a pre-patch image (see
+  # DEPLOYMENT.md's TENANT_HAPROXY_DAEMONSET note).
+  verbs: ["get", "update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

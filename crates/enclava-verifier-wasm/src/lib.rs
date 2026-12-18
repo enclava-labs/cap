@@ -36,6 +36,30 @@ pub fn verify_bundle_sha256(
     )))
 }
 
+/// Proof bundle v2 (cap#459): `bundle_v2` is the 13-field response
+/// bytes; `tls_leaf_der`, `amd_endorsements` and `static_material` are
+/// the three blobs the JS host fetched from the proxy's
+/// `/.well-known/confidential/proof-material/<sha256-hex>` route. The
+/// result's `bundle_sha256` is SHA-256 of the v2 response bytes.
+#[wasm_bindgen]
+pub fn verify_bundle_v2(
+    bundle_v2: &[u8],
+    tls_leaf_der: &[u8],
+    amd_endorsements: &[u8],
+    static_material: &[u8],
+    policy: &[u8],
+    context_json: &str,
+) -> Result<String, JsError> {
+    Ok(serde_json::to_string(&verify_input_v2(
+        bundle_v2,
+        tls_leaf_der,
+        amd_endorsements,
+        static_material,
+        policy,
+        context_json,
+    )?)?)
+}
+
 #[wasm_bindgen]
 pub fn verify_appraisal_response_pinned(
     response: &[u8],
@@ -75,12 +99,7 @@ fn verify_appraisal_input(
     serde_json::to_string(&verified).map_err(|error| error.to_string())
 }
 
-fn verify_input(
-    bundle: &[u8],
-    policy: &[u8],
-    context_json: &str,
-) -> Result<enclava_verifier::AppraisalResult, JsError> {
-    install_panic_hook();
+fn parse_context(context_json: &str) -> Result<enclava_verifier::VerificationContext, JsError> {
     let context: ContextInput = serde_json::from_str(context_json)?;
     let challenge_nonce = decode_32(&context.challenge_nonce, "challenge_nonce")
         .map_err(|error| JsError::new(&error))?;
@@ -90,30 +109,31 @@ fn verify_input(
         .map(|value| decode_32(value, "observed_channel_spki_sha256"))
         .transpose()
         .map_err(|error| JsError::new(&error))?;
-    // Panic isolation (cap#141): the wasm module runs inside the relying
-    // party's page. Panic behavior depends on the target: on unwind-capable
-    // targets (the native test build) catch_unwind converts the panic into
-    // the JsError below. On the browser target (wasm32-unknown-unknown,
-    // panic=abort — `-C panic=unwind` does not build against the distributed
-    // std for that target) the panic traps after the panic hook runs: JS
-    // observes a *catchable* WebAssembly.RuntimeError and the instance
-    // remains usable for later calls (verified by web/verifier/panic-test.html
-    // in CI, built with the debug-panic-probe feature). The panic hook
-    // installed in verify_input logs the payload to the JS console either
-    // way, so a hostile bundle that trips a latent panic stays diagnosable.
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        enclava_verifier::verify(
-            bundle,
-            policy,
-            enclava_verifier::VerificationContext {
-                challenge_nonce,
-                expected_target_origin: context.expected_target_origin.clone(),
-                now_unix_seconds: context.now_unix_seconds,
-                observed_channel_spki_sha256,
-            },
-        )
-    }))
-    .map_err(|panic| {
+    Ok(enclava_verifier::VerificationContext {
+        challenge_nonce,
+        expected_target_origin: context.expected_target_origin.clone(),
+        now_unix_seconds: context.now_unix_seconds,
+        observed_channel_spki_sha256,
+    })
+}
+
+// Panic isolation (cap#141): the wasm module runs inside the relying
+// party's page. Panic behavior depends on the target: on unwind-capable
+// targets (the native test build) catch_unwind converts the panic into
+// the JsError below. On the browser target (wasm32-unknown-unknown,
+// panic=abort — `-C panic=unwind` does not build against the distributed
+// std for that target) the panic traps after the panic hook runs: JS
+// observes a *catchable* WebAssembly.RuntimeError and the instance
+// remains usable for later calls (verified by web/verifier/panic-test.html
+// in CI, built with the debug-panic-probe feature). The panic hook
+// installed before verification logs the payload to the JS console
+// either way, so a hostile bundle that trips a latent panic stays
+// diagnosable.
+fn catch_verification_panics<F>(verify: F) -> Result<enclava_verifier::AppraisalResult, JsError>
+where
+    F: FnOnce() -> enclava_verifier::AppraisalResult,
+{
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(verify)).map_err(|panic| {
         // Downcast the panic payload when possible so a hostile bundle
         // that trips a latent panic is diagnosable from the JS console
         // instead of surfacing as an opaque generic error (cap#141 review).
@@ -128,6 +148,34 @@ fn verify_input(
             .unwrap_or_else(|| "verification panicked on the supplied bundle".to_string());
         JsError::new(&reason)
     })
+}
+
+fn verify_input(
+    bundle: &[u8],
+    policy: &[u8],
+    context_json: &str,
+) -> Result<enclava_verifier::AppraisalResult, JsError> {
+    install_panic_hook();
+    let context = parse_context(context_json)?;
+    catch_verification_panics(|| enclava_verifier::verify(bundle, policy, context))
+}
+
+fn verify_input_v2(
+    bundle_v2: &[u8],
+    tls_leaf_der: &[u8],
+    amd_endorsements: &[u8],
+    static_material: &[u8],
+    policy: &[u8],
+    context_json: &str,
+) -> Result<enclava_verifier::AppraisalResult, JsError> {
+    install_panic_hook();
+    let context = parse_context(context_json)?;
+    let material = enclava_verifier::ProofMaterial {
+        tls_leaf_der,
+        amd_endorsements,
+        static_material,
+    };
+    catch_verification_panics(|| enclava_verifier::verify_v2(bundle_v2, material, policy, context))
 }
 
 fn decode_32(value: &str, name: &str) -> Result<[u8; 32], String> {
@@ -169,10 +217,17 @@ fn install_panic_hook() {
             .map(|message| message.to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "unknown panic payload".to_string());
+        // The JS console import only exists on the wasm target; native
+        // test builds fall through to the previous (default) hook so a
+        // failing test reports normally instead of aborting the
+        // process from inside the hook (cap#459 piece 3).
+        #[cfg(target_arch = "wasm32")]
         error(format!(
             "enclava-verifier-wasm panicked: {reason} (at {})",
             info.location().map(|l| l.to_string()).unwrap_or_default()
         ));
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = &reason;
         previous(info);
     }));
 }
@@ -201,6 +256,198 @@ pub fn debug_ping_probe(value: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A minimal CE-v1 encoder for building the v2 fixture twin in
+    // tests (u16 label length, label, u32 value length, value,
+    // big-endian — the enclava_common::canonical format).
+    fn ce_v1_for_test(records: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (label, value) in records {
+            out.extend_from_slice(&(label.len() as u16).to_be_bytes());
+            out.extend_from_slice(label.as_bytes());
+            out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+            out.extend_from_slice(value);
+        }
+        out
+    }
+
+    /// The v2 twin of the live fixture: the fixture's own material, a
+    /// one-leaf nonce tree (root = the leaf hash of the fixture's
+    /// transcript hash; empty audit path), and the fixture's REAL
+    /// report whose report_data is the v1 binding (a quote cannot be
+    /// re-signed in a test, so binding.report_data is the one expected
+    /// failure; every other check keeps its v1 outcome).
+    fn v2_fixture_twin_for_test() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        use sha2::Digest as _;
+
+        let encoded: Vec<u8> = include_str!(
+            "../../../crates/enclava-verifier/tests/fixtures/prove-it-live.bundle.b64"
+        )
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+        let fixture_bytes = base64_decode_for_test(&encoded);
+        let fixture = enclava_verifier::parse_proof_bundle(&fixture_bytes).unwrap();
+        let leaf_spki = enclava_verifier::tls_leaf_spki_sha256(fixture.tls_leaf_der).unwrap();
+        let transcript = enclava_verifier::tee_tls_transcript_hash(
+            fixture.target_origin,
+            &fixture.challenge_nonce,
+            &leaf_spki,
+        )
+        .unwrap();
+        let leaf = enclava_verifier::nonce_merkle_leaf_hash(&transcript);
+        let static_material = ce_v1_for_test(&[
+            ("cc_init_data_toml", fixture.cc_init_data_toml),
+            ("workload_artifacts_json", fixture.workload_artifacts_json),
+            ("trustee_policy_json", fixture.trustee_policy_json),
+            ("sigstore_material", fixture.sigstore_material),
+            ("provenance_oci_material", fixture.provenance_oci_material),
+        ]);
+        let tls_leaf_der = fixture.tls_leaf_der.to_vec();
+        let amd_endorsements = fixture.amd_endorsements.to_vec();
+        let digest = |bytes: &[u8]| -> Vec<u8> {
+            let hash: [u8; 32] = sha2::Sha256::digest(bytes).into();
+            hash.to_vec()
+        };
+        let v2_bytes = ce_v1_for_test(&[
+            ("purpose", b"enclava-proof-bundle"),
+            ("schema_version", b"2"),
+            ("target_origin", fixture.target_origin.as_bytes()),
+            ("challenge_nonce", &fixture.challenge_nonce),
+            (
+                "created_at_unix_seconds",
+                fixture.created_at_unix_seconds.to_string().as_bytes(),
+            ),
+            ("snp_report", fixture.snp_report),
+            ("nonce_tree_size", b"1"),
+            ("nonce_leaf_index", b"0"),
+            ("nonce_inclusion_path", &[]),
+            ("proxy_receipt_public_key", fixture.proxy_receipt_public_key),
+            ("tls_leaf_sha256", &digest(&tls_leaf_der)),
+            ("amd_endorsements_sha256", &digest(&amd_endorsements)),
+            ("static_material_sha256", &digest(&static_material)),
+        ]);
+        let _ = leaf;
+        (v2_bytes, tls_leaf_der, amd_endorsements, static_material)
+    }
+
+    #[test]
+    fn verify_bundle_v2_appraises_the_fixture_twin() {
+        let (v2_bytes, tls_leaf_der, amd_endorsements, static_material) =
+            v2_fixture_twin_for_test();
+        let policy = include_bytes!(
+            "../../../crates/enclava-verifier/tests/fixtures/prove-it-live.policy.json"
+        );
+        let fixture_nonce = {
+            // The fixture's challenge nonce, as hex for the context.
+            let encoded: Vec<u8> = include_str!(
+                "../../../crates/enclava-verifier/tests/fixtures/prove-it-live.bundle.b64"
+            )
+            .bytes()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
+            let decoded = base64_decode_for_test(&encoded);
+            let fixture = enclava_verifier::parse_proof_bundle(&decoded).unwrap();
+            hex::encode(fixture.challenge_nonce)
+        };
+        let context = serde_json::json!({
+            "challenge_nonce": fixture_nonce,
+            "expected_target_origin":
+                "https://prove-it-independent-dev.e72a13df.dev.enclava.work",
+            "now_unix_seconds": 1_785_844_800_u64,
+        })
+        .to_string();
+        let output = verify_bundle_v2(
+            &v2_bytes,
+            &tls_leaf_der,
+            &amd_endorsements,
+            &static_material,
+            policy,
+            &context,
+        )
+        .expect("the v2 twin appraises");
+        let result: serde_json::Value = serde_json::from_str(&output).unwrap();
+        let checks = result["checks"].as_array().unwrap();
+        let outcome = |id: &str| {
+            checks.iter().find(|check| check["id"] == id).map(|check| {
+                (
+                    check["outcome"].as_str().unwrap(),
+                    check["reason_code"].as_str().unwrap(),
+                )
+            })
+        };
+        assert_eq!(outcome("bundle.structure"), Some(("PASS", "OK")));
+        assert_eq!(outcome("material.tls_leaf_sha256"), Some(("PASS", "OK")));
+        assert_eq!(
+            outcome("material.static_material_sha256"),
+            Some(("PASS", "OK"))
+        );
+        assert_eq!(outcome("binding.nonce_inclusion"), Some(("PASS", "OK")));
+        // The captured quote carries the v1 report_data, so the v2
+        // binding is the one expected failure.
+        assert_eq!(
+            outcome("binding.report_data"),
+            Some(("FAIL", "REPORT_DATA_MISMATCH"))
+        );
+        // The reassembled fields keep their v1 outcomes: the AMD chain
+        // and the report signature still verify through the wasm entry.
+        assert_eq!(outcome("amd.certificate_chain"), Some(("PASS", "OK")));
+        assert_eq!(outcome("amd.report_signature"), Some(("PASS", "OK")));
+        assert_eq!(result["verdict"].as_str().unwrap(), "FAIL");
+    }
+
+    #[test]
+    fn mutated_v2_inputs_never_panic_the_wasm_entry_point() {
+        // Panic isolation (cap#141) for the v2 entry: truncations and
+        // byte flips of the v2 response AND of the material blobs must
+        // produce a result or a JsError, never a poisoned context.
+        let (v2_bytes, tls_leaf_der, amd_endorsements, static_material) =
+            v2_fixture_twin_for_test();
+        let policy = include_bytes!(
+            "../../../crates/enclava-verifier/tests/fixtures/prove-it-live.policy.json"
+        );
+        let context = serde_json::json!({
+            "challenge_nonce": "01".repeat(32),
+            "expected_target_origin":
+                "https://prove-it-independent-dev.e72a13df.dev.enclava.work",
+            "now_unix_seconds": 1_785_844_800_u64,
+        })
+        .to_string();
+        let stride = v2_bytes.len() / 32 + 1;
+        let mut bundles: Vec<Vec<u8>> = Vec::new();
+        for len in (0..v2_bytes.len()).step_by(stride) {
+            bundles.push(v2_bytes[..len].to_vec());
+        }
+        for offset in (0..v2_bytes.len()).step_by(stride) {
+            let mut flipped = v2_bytes.clone();
+            flipped[offset] ^= 0xff;
+            bundles.push(flipped);
+        }
+        for bundle in bundles {
+            let _ = verify_bundle_v2(
+                &bundle,
+                &tls_leaf_der,
+                &amd_endorsements,
+                &static_material,
+                policy,
+                &context,
+            );
+            // Mutated material against the intact response: the digest
+            // checks must reject, never panic.
+            let mut tampered_static = static_material.clone();
+            if !tampered_static.is_empty() {
+                tampered_static[0] ^= 0xff;
+            }
+            let _ = verify_bundle_v2(
+                &v2_bytes,
+                &tls_leaf_der,
+                &amd_endorsements,
+                &tampered_static,
+                policy,
+                &context,
+            );
+        }
+    }
 
     #[test]
     fn rejects_malformed_context_before_verification() {

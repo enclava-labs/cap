@@ -1,6 +1,6 @@
 use super::*;
 use ed25519_dalek::{Signer, SigningKey};
-use rand::rngs::OsRng;
+use rand::rng;
 use tempfile::tempdir;
 
 const AGENT_POLICY: &str = "package agent_policy\n\ndefault CreateContainerRequest := true\n";
@@ -132,7 +132,7 @@ fn ce_v1_byte_parity_with_enclava_common() {
 
 #[test]
 fn policy_envelope_signature_round_trip() {
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = SigningKey::generate(&mut rng());
     let pk = sk.verifying_key();
     let env = mk_envelope(&sk, metadata_for("package x\n"), "package x\n");
     verify_policy_envelope_signature(&env, &pk.to_bytes(), None, None).unwrap();
@@ -140,7 +140,7 @@ fn policy_envelope_signature_round_trip() {
 
 #[test]
 fn policy_envelope_tampered_rego_rejected() {
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = SigningKey::generate(&mut rng());
     let pk = sk.verifying_key();
     let mut env = mk_envelope(&sk, metadata_for("package x\n"), "package x\n");
     env.rego_text = "package y\n".into();
@@ -296,7 +296,7 @@ fn build_inputs(
 
 #[test]
 fn artifact_fetcher_reads_file_urls() {
-    let deployer = SigningKey::generate(&mut OsRng);
+    let deployer = SigningKey::generate(&mut rng());
     let descriptor = descriptor_json();
     let keyring = keyring_json(&deployer, "deployer");
     let rego = "package enclava\ndefault allow := false\n";
@@ -331,7 +331,7 @@ fn artifact_fetcher_reads_file_urls() {
 
 #[test]
 fn artifact_fetcher_reads_policy_set_and_selects_matching_artifact() {
-    let deployer = SigningKey::generate(&mut OsRng);
+    let deployer = SigningKey::generate(&mut rng());
     let descriptor = descriptor_json();
     let keyring = keyring_json(&deployer, "deployer");
     let rego = "package enclava\ndefault allow := false\n";
@@ -372,7 +372,7 @@ fn artifact_fetcher_reads_policy_set_and_selects_matching_artifact() {
 
 #[test]
 fn artifact_fetcher_reads_compact_policy_set_and_selects_matching_artifact() {
-    let deployer = SigningKey::generate(&mut OsRng);
+    let deployer = SigningKey::generate(&mut rng());
     let descriptor = descriptor_json();
     let keyring = keyring_json(&deployer, "deployer");
     let rego = "package enclava\ndefault allow := false\n";
@@ -416,7 +416,7 @@ fn artifact_fetcher_reads_compact_policy_set_and_selects_matching_artifact() {
 
 #[test]
 fn end_to_end_chain_passes_for_customer_signed_artifact_without_fallback() {
-    let deployer = SigningKey::generate(&mut OsRng);
+    let deployer = SigningKey::generate(&mut rng());
     let descriptor = descriptor_json();
     let keyring = keyring_json(&deployer, "deployer");
     let rego = "package enclava\ndefault allow := false\n";
@@ -442,8 +442,8 @@ fn end_to_end_chain_accepts_platform_signed_artifact_with_legacy_equal_pin() {
     // so its signature verifies. cap#118 rejects this collapse at release
     // validation; the TEE keeps accepting equal pins only so pinned equal
     // legacy cc_init_data still verifies.
-    let signing = SigningKey::generate(&mut OsRng);
-    let deployer = SigningKey::generate(&mut OsRng);
+    let signing = SigningKey::generate(&mut rng());
+    let deployer = SigningKey::generate(&mut rng());
     let descriptor = descriptor_json();
     let keyring = keyring_json(&deployer, "deployer");
     let rego = "package enclava\ndefault allow := false\n";
@@ -464,8 +464,8 @@ fn end_to_end_chain_accepts_platform_signed_artifact_with_legacy_equal_pin() {
 
 #[test]
 fn end_to_end_chain_rejects_descriptor_signed_artifact_when_signing_service_key_is_configured() {
-    let signing = SigningKey::generate(&mut OsRng);
-    let deployer = SigningKey::generate(&mut OsRng);
+    let signing = SigningKey::generate(&mut rng());
+    let deployer = SigningKey::generate(&mut rng());
     let descriptor = descriptor_json();
     let keyring = keyring_json(&deployer, "deployer");
     let rego = "package enclava\ndefault allow := false\n";
@@ -490,8 +490,8 @@ fn end_to_end_chain_rejects_descriptor_signed_artifact_when_signing_service_key_
 
 #[test]
 fn end_to_end_chain_rejects_tampered_descriptor() {
-    let signing = SigningKey::generate(&mut OsRng);
-    let deployer = SigningKey::generate(&mut OsRng);
+    let signing = SigningKey::generate(&mut rng());
+    let deployer = SigningKey::generate(&mut rng());
     let descriptor = descriptor_json();
     let keyring = keyring_json(&deployer, "deployer");
     let rego = "package enclava\ndefault allow := false\n";
@@ -520,8 +520,8 @@ fn end_to_end_chain_rejects_tampered_descriptor() {
 
 #[test]
 fn end_to_end_chain_rejects_wrong_keyring_fingerprint() {
-    let signing = SigningKey::generate(&mut OsRng);
-    let deployer = SigningKey::generate(&mut OsRng);
+    let signing = SigningKey::generate(&mut rng());
+    let deployer = SigningKey::generate(&mut rng());
     let descriptor = descriptor_json();
     let keyring = keyring_json(&deployer, "deployer");
     let rego = "package enclava\n";
@@ -544,7 +544,7 @@ fn end_to_end_chain_rejects_wrong_keyring_fingerprint() {
 
 #[test]
 fn end_to_end_chain_rejects_rego_mismatch() {
-    let deployer = SigningKey::generate(&mut OsRng);
+    let deployer = SigningKey::generate(&mut rng());
     let descriptor = descriptor_json();
     let keyring = keyring_json(&deployer, "deployer");
     let rego = "package enclava\n";
@@ -574,8 +574,8 @@ fn end_to_end_chain_rejects_rego_mismatch() {
 
 #[test]
 fn end_to_end_chain_rejects_active_policy_not_in_artifact_bundle() {
-    let signing = SigningKey::generate(&mut OsRng);
-    let deployer = SigningKey::generate(&mut OsRng);
+    let signing = SigningKey::generate(&mut rng());
+    let deployer = SigningKey::generate(&mut rng());
     let descriptor = descriptor_json();
     let keyring = keyring_json(&deployer, "deployer");
     let rego = "package enclava\n";
@@ -602,9 +602,9 @@ fn end_to_end_chain_rejects_active_policy_not_in_artifact_bundle() {
 
 #[test]
 fn end_to_end_chain_rejects_policy_pubkey_mismatch() {
-    let signing = SigningKey::generate(&mut OsRng);
-    let other_signer = SigningKey::generate(&mut OsRng);
-    let deployer = SigningKey::generate(&mut OsRng);
+    let signing = SigningKey::generate(&mut rng());
+    let other_signer = SigningKey::generate(&mut rng());
+    let deployer = SigningKey::generate(&mut rng());
     let descriptor = descriptor_json();
     let keyring = keyring_json(&deployer, "deployer");
     let rego = "package enclava\n";
@@ -631,9 +631,9 @@ fn trustee_only_pin_uses_trustee_key_and_rejects_signing_service_signatures() {
     // signing-service key — the dedicated-authority rollout), the trustee
     // key authorizes and a signing-service-key signature does not verify
     // against it: the two are distinct trust domains.
-    let signing_service = SigningKey::generate(&mut OsRng);
-    let trustee = SigningKey::generate(&mut OsRng);
-    let deployer = SigningKey::generate(&mut OsRng);
+    let signing_service = SigningKey::generate(&mut rng());
+    let trustee = SigningKey::generate(&mut rng());
+    let deployer = SigningKey::generate(&mut rng());
     let descriptor = descriptor_json();
     let keyring = keyring_json(&deployer, "deployer");
     let rego = "package enclava\ndefault allow := false\n";
@@ -686,8 +686,8 @@ fn trustee_only_pin_uses_trustee_key_and_rejects_signing_service_signatures() {
 fn signing_service_key_alone_authorizes_policy_when_trustee_key_is_absent() {
     // Legacy fallback shape (trustee key absent): the signing-service key
     // alone authorizes the policy envelope.
-    let signing = SigningKey::generate(&mut OsRng);
-    let deployer = SigningKey::generate(&mut OsRng);
+    let signing = SigningKey::generate(&mut rng());
+    let deployer = SigningKey::generate(&mut rng());
     let descriptor = descriptor_json();
     let keyring = keyring_json(&deployer, "deployer");
     let rego = "package enclava\ndefault allow := false\n";
@@ -713,10 +713,10 @@ fn both_keys_pinned_signing_service_key_is_the_policy_authority() {
     // signed-release shape) the signing-service key is the policy
     // authority. Its output verifies even though a distinct trustee key is
     // pinned, and a policy signed by any third key fails.
-    let signing_service = SigningKey::generate(&mut OsRng);
-    let trustee = SigningKey::generate(&mut OsRng);
-    let other = SigningKey::generate(&mut OsRng);
-    let deployer = SigningKey::generate(&mut OsRng);
+    let signing_service = SigningKey::generate(&mut rng());
+    let trustee = SigningKey::generate(&mut rng());
+    let other = SigningKey::generate(&mut rng());
+    let deployer = SigningKey::generate(&mut rng());
     let descriptor = descriptor_json();
     let keyring = keyring_json(&deployer, "deployer");
     let rego = "package enclava\ndefault allow := false\n";

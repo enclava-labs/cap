@@ -73,9 +73,22 @@ pub struct CliPaths {
     pub api_release_baseline: PathBuf,
 }
 
+/// State root chosen on the command line (`enclava partner --keys-dir`).
+/// It wins over `ENCLAVA_STATE_DIR` and the home directory, so every state
+/// reader (keyring pins, keyring floor, keys) uses that one directory.
+static STATE_ROOT: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// Set or clear the command-line state root. See [`STATE_ROOT`].
+pub fn set_state_root(root: Option<PathBuf>) {
+    *STATE_ROOT.write().unwrap_or_else(|e| e.into_inner()) = root;
+}
+
 impl CliPaths {
     /// Resolve paths using the user's home directory.
     pub fn resolve() -> Result<Self, ConfigError> {
+        if let Some(root) = STATE_ROOT.read().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Self::from_root(root);
+        }
         if let Some(root) = std::env::var_os("ENCLAVA_STATE_DIR") {
             return Self::from_root(root.into());
         }
@@ -203,7 +216,7 @@ pub fn save_bootstrap_key(
 /// Atomic secret write: the temp file is created owner-only from birth
 /// (`create_new` + mode 0600), so the plaintext JWT/API key/key hex is never
 /// observable by other local users at any instant, then atomically renamed.
-fn write_secret_atomic(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
+pub(crate) fn write_secret_atomic(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
     let temp_path = path.with_extension("tmp");
     if temp_path.exists() {
         // Never follow a pre-planted file: remove and recreate below.

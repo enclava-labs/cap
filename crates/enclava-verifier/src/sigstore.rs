@@ -341,6 +341,76 @@ fn verify_transparency_and_fulcio(
     Err(certificate_error.unwrap_or(transparency_error))
 }
 
+/// RFC 6962 inclusion-proof root computation, shared by the Rekor log
+/// verification and the proof-bundle v2 nonce tree (cap#459).
+///
+/// `leaf_hash` is the already-computed RFC 6962 leaf hash — MTH hashes a
+/// leaf as `SHA-256(0x00 || leaf_data)`. The Rekor adapter hashes its
+/// entry body here; the v2 nonce caller hashes the client's v1 transcript
+/// hash (the proxy builds the nonce tree with that same MTH leaf rule, so
+/// each caller owns its leaf hashing and both sides agree on the 0x00
+/// prefix). Inner nodes are `SHA-256(0x01 || left || right)`.
+///
+/// The path splits at `inner` (the size of the perfect subtree containing
+/// the leaf) with `border` cofactor hashes; the formula is cross-checked
+/// against a reference tree builder in the tests
+/// (`merkle_inclusion_proof_matches_reference_implementation`, plus the
+/// nonce-tree shape) and fuzzed via
+/// `fuzz_targets/verify_inclusion_proof.rs` (cap#141), which exercises
+/// this core through the Rekor adapter.
+///
+/// Returns `None` when the proof shape is invalid: an out-of-range
+/// index, a sibling count that does not match the inner/border split,
+/// or an `index ^ (tree_size - 1)` with its most significant bit set —
+/// that makes `inner == 64` and `index >> inner` a shift overflow
+/// (tree_size is attacker-controlled, and no real transparency log
+/// approaches 2^63 entries, so no legitimate proof is lost). The guard
+/// is on the XOR's MSB, not on tree_size alone: a tree above 2^63
+/// entries still admits its high indices — their XOR with
+/// `tree_size - 1` stays below the MSB (the last leaf of a 2^63 + 1
+/// tree has `inner == 0` and a well-formed 1-hash border path) — and
+/// those cases can never shift by 64.
+pub fn rfc6962_inclusion_root(
+    leaf_hash: &[u8; 32],
+    index: u64,
+    tree_size: u64,
+    sibling_hashes: &[[u8; 32]],
+) -> Option<[u8; 32]> {
+    if tree_size == 0 || index >= tree_size {
+        return None;
+    }
+    let mut hash = *leaf_hash;
+    let inner = u64::BITS as usize - (index ^ (tree_size - 1)).leading_zeros() as usize;
+    if inner >= u64::BITS as usize {
+        return None;
+    }
+    let border = (index >> inner).count_ones() as usize;
+    if sibling_hashes.len() != inner + border {
+        return None;
+    }
+    for (level, sibling) in sibling_hashes.iter().enumerate() {
+        hash = if level >= inner || ((index >> level) & 1) == 1 {
+            Sha256::new()
+                .chain_update([1])
+                .chain_update(sibling)
+                .chain_update(hash)
+                .finalize()
+                .into()
+        } else {
+            Sha256::new()
+                .chain_update([1])
+                .chain_update(hash)
+                .chain_update(sibling)
+                .finalize()
+                .into()
+        };
+    }
+    Some(hash)
+}
+
+/// Rekor inclusion proof: parse the JSON entry, hash the body as the RFC
+/// 6962 leaf, and let the shared core walk the path. `expected` is the
+/// checkpoint root the proof must reproduce.
 fn verify_inclusion_proof(proof: &Value, body: &[u8]) -> bool {
     let Ok(index) = pointer_str(proof, "/logIndex")
         .and_then(|value| value.parse::<u64>().map_err(|_| SigstoreError::Malformed))
@@ -361,57 +431,26 @@ fn verify_inclusion_proof(proof: &Value, body: &[u8]) -> bool {
     let Some(hashes) = proof.get("hashes").and_then(Value::as_array) else {
         return false;
     };
-    let mut hash: [u8; 32] = Sha256::new()
+    let leaf_hash: [u8; 32] = Sha256::new()
         .chain_update([0])
         .chain_update(body)
         .finalize()
         .into();
-    // RFC 6962 inclusion proof: the path splits at `inner` (size of the
-    // perfect subtree containing the leaf) with `border` cofactor
-    // hashes; the formula below is cross-checked against a reference
-    // tree builder in the tests (merkle_inclusion_proof_matches_reference)
-    // and fuzzed via fuzz_targets/verify_inclusion_proof.rs (cap#141).
-    let inner = u64::BITS as usize - (index ^ (tree_size - 1)).leading_zeros() as usize;
-    // A tree_size > 2^63 sets the MSB of `index ^ (tree_size - 1)`,
-    // making inner == 64 — `index >> inner` is then a shift overflow
-    // (panic in debug builds, silently wrapped in release). treeSize is
-    // attacker-controlled inside the bundle's Rekor entry, and no real
-    // transparency log approaches 2^63 entries, so reject before shifting
-    // (cap#141 review).
-    if inner >= u64::BITS as usize {
-        return false;
-    }
-    let border = (index >> inner).count_ones() as usize;
-    if hashes.len() != inner + border {
-        return false;
-    }
-    for (level, sibling) in hashes.iter().enumerate() {
+    let mut sibling_hashes: Vec<[u8; 32]> = Vec::with_capacity(hashes.len());
+    for sibling in hashes {
         let Some(encoded) = sibling.as_str() else {
             return false;
         };
         let Ok(sibling) = decode_b64(encoded) else {
             return false;
         };
-        if sibling.len() != 32 {
+        let Ok(sibling) = <[u8; 32]>::try_from(sibling.as_slice()) else {
             return false;
-        }
-        hash = if level >= inner || ((index >> level) & 1) == 1 {
-            Sha256::new()
-                .chain_update([1])
-                .chain_update(&sibling)
-                .chain_update(hash)
-                .finalize()
-                .into()
-        } else {
-            Sha256::new()
-                .chain_update([1])
-                .chain_update(hash)
-                .chain_update(&sibling)
-                .finalize()
-                .into()
         };
+        sibling_hashes.push(sibling);
     }
-    expected.as_slice() == hash
+    rfc6962_inclusion_root(&leaf_hash, index, tree_size, &sibling_hashes)
+        .is_some_and(|hash| expected.as_slice() == hash)
 }
 
 /// Fuzzing hook (cap#141): exposes the hand-rolled RFC 6962 inclusion
@@ -479,6 +518,37 @@ fn verify_provenance(
     expected_image_digest: &str,
     policy: &SigstorePolicy,
 ) -> Result<(), SigstoreError> {
+    let (statements, referenced) = provenance_statements(material, expected_image_digest)?;
+    let expected = ProvenanceIdentities::of_policy(policy);
+    // cap#549: the three policy equalities live in ONE place,
+    // `ProvenanceIdentities`; a statement is accepted when its identities
+    // are exactly the policy's, and must be bound to every referenced digest.
+    let accepts =
+        |statement: &Value| ProvenanceIdentities::read(statement).as_ref() == Some(&expected);
+    if referenced.iter().all(|digest| {
+        statements
+            .iter()
+            .any(|statement| accepts(statement) && statement_has_subject(statement, digest))
+    }) {
+        Ok(())
+    } else {
+        Err(SigstoreError::InvalidProvenance)
+    }
+}
+
+/// The SLSA v1 provenance statements the policy can appraise, and the
+/// digests they must be bound to (cap#549: the shared selector). Decodes the
+/// provenance material, requires the index to bind the expected image and to
+/// carry attestation manifests (the same errors at the same sites as before
+/// the split), and returns every parsed SLSA v1 statement among the trusted
+/// attestation manifests, in bundle order. The three policy equalities are
+/// NOT applied here: `verify_provenance` and `provenance_identity_mismatch`
+/// both read this list and apply `ProvenanceIdentities` - one selector, one
+/// copy of the rule.
+fn provenance_statements(
+    material: &[u8],
+    expected_image_digest: &str,
+) -> Result<(Vec<Value>, Vec<String>), SigstoreError> {
     let records = ce_v1_decode(material).map_err(|_| SigstoreError::Malformed)?;
     let source_record = records
         .iter()
@@ -530,36 +600,119 @@ fn verify_provenance(
     if !image_bound || referenced.is_empty() || attestation_manifests.is_empty() {
         return Err(SigstoreError::InvalidProvenance);
     }
-    let provenances = provenance_candidates(&records, &attestation_manifests)
+    let statements = select_provenance_statements(&records, &attestation_manifests);
+    Ok((statements, referenced))
+}
+
+/// The selector proper: every statement among the trusted attestation
+/// manifests whose `_type` and `predicateType` are the SLSA v1 ones, in
+/// bundle order.
+fn select_provenance_statements<'a>(
+    records: &'a [enclava_common::canonical::CeV1Record<'a>],
+    trusted_manifests: &[String],
+) -> Vec<Value> {
+    provenance_candidates(records, trusted_manifests)
         .filter_map(|blob| serde_json::from_slice::<Value>(blob).ok())
-        .filter(|provenance| {
-            provenance.pointer("/_type").and_then(Value::as_str)
-                == Some("https://in-toto.io/Statement/v1")
-                && provenance.pointer("/predicateType").and_then(Value::as_str)
-                    == Some("https://slsa.dev/provenance/v1")
-                && provenance
-                    .pointer("/predicate/buildDefinition/internalParameters/github_repository")
-                    .and_then(Value::as_str)
-                    == Some(policy.source_repository.as_str())
-                && provenance
-                    .pointer("/predicate/buildDefinition/internalParameters/github_workflow_ref")
-                    .and_then(Value::as_str)
-                    == Some(policy.workflow_ref.as_str())
-                && provenance
-                    .pointer("/predicate/runDetails/builder/id")
-                    .and_then(Value::as_str)
-                    == Some(policy.provenance_builder_id.as_str())
-        })
-        .collect::<Vec<_>>();
-    if referenced.iter().all(|digest| {
-        provenances
-            .iter()
-            .any(|provenance| statement_has_subject(provenance, digest))
-    }) {
-        Ok(())
-    } else {
-        Err(SigstoreError::InvalidProvenance)
+        .filter(is_slsa_v1_statement)
+        .collect()
+}
+
+fn is_slsa_v1_statement(statement: &Value) -> bool {
+    statement.pointer("/_type").and_then(Value::as_str) == Some("https://in-toto.io/Statement/v1")
+        && statement.pointer("/predicateType").and_then(Value::as_str)
+            == Some("https://slsa.dev/provenance/v1")
+}
+
+/// The three identities of a SLSA v1 provenance statement that the trust
+/// policy pins (cap#549): `buildDefinition.internalParameters.github_repository`,
+/// `buildDefinition.internalParameters.github_workflow_ref` and
+/// `runDetails.builder.id`, compared with the policy by exact string equality.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvenanceIdentities {
+    pub source_repository: String,
+    pub workflow_ref: String,
+    pub builder_id: String,
+}
+
+impl ProvenanceIdentities {
+    fn of_policy(policy: &SigstorePolicy) -> Self {
+        Self {
+            source_repository: policy.source_repository.clone(),
+            workflow_ref: policy.workflow_ref.clone(),
+            builder_id: policy.provenance_builder_id.clone(),
+        }
     }
+
+    /// The statement's three values, or `None` when any is missing or not a
+    /// string (such a statement never equals the policy's).
+    fn read(statement: &Value) -> Option<Self> {
+        let field = |pointer: &str| {
+            statement
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        Some(Self {
+            source_repository: field(
+                "/predicate/buildDefinition/internalParameters/github_repository",
+            )?,
+            workflow_ref: field(
+                "/predicate/buildDefinition/internalParameters/github_workflow_ref",
+            )?,
+            builder_id: field("/predicate/runDetails/builder/id")?,
+        })
+    }
+
+    /// One readable format, the same on both sides of a mismatch.
+    pub fn readable(&self) -> String {
+        format!(
+            "source_repository={}; workflow_ref={}; provenance_builder_id={}",
+            self.source_repository, self.workflow_ref, self.builder_id
+        )
+    }
+}
+
+/// The mismatch class of cap#549: the first selected statement in bundle
+/// order whose subject is one of the referenced digests but whose three
+/// identities are not exactly the policy's. Returns that statement's
+/// identities (`observed`) and the policy's (`expected`); `None` for every
+/// other outcome - no such statement, or material that fails earlier.
+pub fn provenance_identity_mismatch(
+    material: &[u8],
+    expected_image_digest: &str,
+    policy: &SigstorePolicy,
+) -> Result<Option<(ProvenanceIdentities, ProvenanceIdentities)>, SigstoreError> {
+    let (statements, referenced) = provenance_statements(material, expected_image_digest)?;
+    let expected = ProvenanceIdentities::of_policy(policy);
+    Ok(statements
+        .iter()
+        .filter(|statement| {
+            referenced
+                .iter()
+                .any(|digest| statement_has_subject(statement, digest))
+        })
+        .find_map(|statement| {
+            ProvenanceIdentities::read(statement).filter(|observed| observed != &expected)
+        })
+        .map(|observed| (observed, expected)))
+}
+
+/// A policy-free reader over the SAME selector (cap#549 piece 3, for `enclava
+/// describe`): the three identities of every selected SLSA v1 statement, in
+/// bundle order, `None` for a statement that lacks any of the three - so the
+/// count never lies about what the material holds. No second copy of the
+/// rule: this is `provenance_statements`, the one selector `verify_provenance`
+/// and `provenance_identity_mismatch` read. The errors are the selector's own,
+/// `Malformed` and `InvalidProvenance` exactly as piece 2 raises them.
+pub fn provenance_identities(
+    material: &[u8],
+    expected_image_digest: &str,
+) -> Result<Vec<Option<ProvenanceIdentities>>, SigstoreError> {
+    Ok(provenance_statements(material, expected_image_digest)?
+        .0
+        .iter()
+        .map(ProvenanceIdentities::read)
+        .collect())
 }
 
 fn provenance_candidates<'a>(
@@ -647,6 +800,135 @@ mod tests {
         // Same for the largest power-of-two tree size with a small index.
         proof["treeSize"] = serde_json::json!((1u64 << 63).to_string());
         assert!(!verify_inclusion_proof(&proof, b"body"));
+    }
+
+    #[test]
+    fn rfc6962_core_reproduces_the_nonce_tree_reference_root() {
+        // cap#459, piece 1: the nonce-tree shape. The leaves are the v1
+        // transcript hashes (32 bytes each, the "t" values), leaf-hashed
+        // with the RFC 6962 MTH rule SHA-256(0x00 || t) exactly as the
+        // v2 proxy builds the batch tree; the shared core must reproduce
+        // the reference root from any leaf's reference audit path —
+        // including the out-of-order inner/border splits — and reject a
+        // mutated path or a mis-sized sibling set.
+        let leaf_hash = |t: &[u8; 32]| -> [u8; 32] {
+            Sha256::new()
+                .chain_update([0])
+                .chain_update(t)
+                .finalize()
+                .into()
+        };
+        let node_hash = |left: &[u8; 32], right: &[u8; 32]| -> [u8; 32] {
+            Sha256::new()
+                .chain_update([1])
+                .chain_update(left)
+                .chain_update(right)
+                .finalize()
+                .into()
+        };
+        fn split(n: usize) -> usize {
+            let mut k = 1;
+            while k * 2 < n {
+                k *= 2;
+            }
+            k
+        }
+        type NodeFn<'a> = &'a dyn Fn(&[u8; 32], &[u8; 32]) -> [u8; 32];
+        fn mth(leaves: &[[u8; 32]], start: usize, end: usize, node: NodeFn<'_>) -> [u8; 32] {
+            if end - start == 1 {
+                return leaves[start];
+            }
+            let k = split(end - start);
+            node(
+                &mth(leaves, start, start + k, node),
+                &mth(leaves, start + k, end, node),
+            )
+        }
+        fn reference_path(
+            leaves: &[[u8; 32]],
+            start: usize,
+            end: usize,
+            index: usize,
+            path: &mut Vec<[u8; 32]>,
+            node: NodeFn<'_>,
+        ) {
+            if end - start == 1 {
+                return;
+            }
+            let k = split(end - start);
+            if index < start + k {
+                reference_path(leaves, start, start + k, index, path, node);
+                path.push(mth(leaves, start + k, end, node));
+            } else {
+                reference_path(leaves, start + k, end, index, path, node);
+                path.push(mth(leaves, start, start + k, node));
+            }
+        }
+        for tree_size in [1usize, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 33] {
+            let transcripts: Vec<[u8; 32]> = (0..tree_size)
+                .map(|i| {
+                    Sha256::new()
+                        .chain_update(i.to_le_bytes())
+                        .finalize()
+                        .into()
+                })
+                .collect();
+            let leaves: Vec<[u8; 32]> = transcripts.iter().map(leaf_hash).collect();
+            let root = mth(&leaves, 0, tree_size, &node_hash);
+            for (index, transcript) in transcripts.iter().enumerate() {
+                let mut path = Vec::new();
+                reference_path(&leaves, 0, tree_size, index, &mut path, &node_hash);
+                let leaf = leaf_hash(transcript);
+                assert_eq!(
+                    rfc6962_inclusion_root(&leaf, index as u64, tree_size as u64, &path),
+                    Some(root),
+                    "tree {tree_size} leaf {index}: the core must reproduce the reference root"
+                );
+                if !path.is_empty() {
+                    let mut mutated = path.clone();
+                    mutated[0][0] ^= 0x01;
+                    assert_ne!(
+                        rfc6962_inclusion_root(&leaf, index as u64, tree_size as u64, &mutated),
+                        Some(root),
+                        "tree {tree_size} leaf {index}: a mutated path must not reproduce the root"
+                    );
+                    let mut truncated = path.clone();
+                    truncated.truncate(truncated.len() - 1);
+                    assert_eq!(
+                        rfc6962_inclusion_root(&leaf, index as u64, tree_size as u64, &truncated),
+                        None,
+                        "tree {tree_size} leaf {index}: a mis-sized sibling set is rejected"
+                    );
+                }
+            }
+        }
+        // The shift-overflow guard lives in the core: both callers
+        // inherit it. It fires when the MSB of index ^ (tree_size - 1)
+        // is set — e.g. tree 2^63 + 1 with an index below 2^63 (inner
+        // would be 64). A tree above 2^63 is NOT rejected wholesale: its
+        // high indices XOR below the MSB and stay shift-safe.
+        let leaf = [0x11u8; 32];
+        assert_eq!(
+            rfc6962_inclusion_root(&leaf, 0, (1u64 << 63) + 1, &[]),
+            None
+        );
+        assert_eq!(rfc6962_inclusion_root(&leaf, 1, 1, &[]), None);
+        assert_eq!(rfc6962_inclusion_root(&leaf, 0, 0, &[]), None);
+        // devin's boundary case (PR #478 review): the LAST leaf of a
+        // 2^63 + 1 tree — inner 0, border 1, a well-formed 1-hash proof
+        // that must NOT be guarded away.
+        let last_leaf = [0x22u8; 32];
+        let sib = [0x33u8; 32];
+        let root = Sha256::new()
+            .chain_update([1])
+            .chain_update(sib)
+            .chain_update(last_leaf)
+            .finalize()
+            .into();
+        assert_eq!(
+            rfc6962_inclusion_root(&last_leaf, 1u64 << 63, (1u64 << 63) + 1, &[sib]),
+            Some(root)
+        );
     }
 
     #[test]

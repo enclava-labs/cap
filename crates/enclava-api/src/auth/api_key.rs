@@ -9,7 +9,8 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, Mac};
-use rand::Rng;
+use rand::TryRng;
+use rand::rngs::SysRng;
 use sha2::Sha256;
 use sqlx::PgPool;
 use subtle::ConstantTimeEq;
@@ -46,6 +47,8 @@ pub enum ApiKeyError {
     InsufficientScope(String),
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
+    #[error("entropy source unavailable: {0}")]
+    Entropy(String),
     #[error("hashing error: {0}")]
     Hash(String),
     #[error("missing API_KEY_HMAC_PEPPER or API_KEY_HMAC_PEPPER_BASE64")]
@@ -65,17 +68,20 @@ pub struct CreatedApiKey {
 }
 
 /// Generate a random API key string.
-fn generate_raw_key() -> String {
-    let mut rng = rand::rngs::OsRng;
+fn generate_raw_key() -> Result<String, ApiKeyError> {
     let mut prefix = [0u8; 16];
     let mut secret = [0u8; 32];
-    rng.fill(&mut prefix);
-    rng.fill(&mut secret);
-    format!(
+    SysRng
+        .try_fill_bytes(&mut prefix)
+        .map_err(|err| ApiKeyError::Entropy(err.to_string()))?;
+    SysRng
+        .try_fill_bytes(&mut secret)
+        .map_err(|err| ApiKeyError::Entropy(err.to_string()))?;
+    Ok(format!(
         "{HMAC_KEY_PREFIX}{}_{}",
         BASE32_NOPAD.encode(&prefix),
         BASE32_NOPAD.encode(&secret)
-    )
+    ))
 }
 
 /// Create a new API key for an org.
@@ -97,7 +103,7 @@ pub async fn create_api_key(
         }
     }
 
-    let raw_key = generate_raw_key();
+    let raw_key = generate_raw_key()?;
     let parsed = parse_hmac_key(&raw_key)?;
     let pepper = load_current_pepper()?;
     let key_hash = hmac_sha256_hex(&parsed.secret, &pepper)?;
@@ -370,7 +376,7 @@ mod tests {
 
     #[test]
     fn generated_hmac_key_has_128_bit_prefix_and_256_bit_secret() {
-        let key = generate_raw_key();
+        let key = generate_raw_key().expect("api key entropy");
         assert!(key.starts_with(HMAC_KEY_PREFIX));
         let parts: Vec<&str> = key
             .strip_prefix(HMAC_KEY_PREFIX)
@@ -404,7 +410,7 @@ mod tests {
 
     #[test]
     fn hmac_lookup_uses_base32_prefix_only() {
-        let key = generate_raw_key();
+        let key = generate_raw_key().expect("api key entropy");
         let parsed = parse_hmac_key(&key).unwrap();
         let lookup = parse_lookup(&key).unwrap();
         assert_eq!(lookup.key_prefix, parsed.prefix_encoded);

@@ -46,6 +46,21 @@ fn internal_server_error() -> (StatusCode, Json<serde_json::Value>) {
 /// uncertain mutation failure.
 pub(crate) const SIGNER_ROTATION_PUBLICATION_PENDING_CODE: &str =
     "signer_rotation_publication_pending";
+/// cap#438 part 3: the destroy pre-flight's authority-changed 409. It fires
+/// before any resource teardown is applied, so it is a known-not-applied
+/// outcome for idempotency; receipts terminalized before that reclassification
+/// (the completion-stamped shape) are revivable by a same-key delete retry.
+pub(crate) const APP_DELETE_AUTHORITY_CHANGED_MESSAGE: &str =
+    "app resource authority changed; retry deletion";
+
+/// Whether a (possibly completion-stamped) cached receipt body carries the
+/// destroy authority-changed code. Message-only on purpose: the stamp adds
+/// `idempotency_disposition` / `retryable`, and future additive fields must
+/// not break the revive.
+pub(crate) fn is_app_delete_authority_changed_receipt(body: &serde_json::Value) -> bool {
+    body.get("error").and_then(serde_json::Value::as_str)
+        == Some(APP_DELETE_AUTHORITY_CHANGED_MESSAGE)
+}
 
 /// Terminal disposition for a committed rotation whose identity a later
 /// authority replaced before publication was confirmed: the app's live
@@ -173,6 +188,9 @@ enum AppDeleteFailure {
     KbsTlsBinding,
     KbsPolicy,
     KbsPolicyBudget,
+    TeardownLivePodUnavailable,
+    TeardownLivePodUnnamed,
+    TeardownLivePodUncovered,
 }
 
 impl AppDeleteFailure {
@@ -192,6 +210,9 @@ impl AppDeleteFailure {
             Self::KbsTlsBinding => "app_delete_kbs_tls_binding_failed",
             Self::KbsPolicy => "app_delete_kbs_policy_failed",
             Self::KbsPolicyBudget => "app_delete_kbs_policy_budget_exceeded",
+            Self::TeardownLivePodUnavailable => "app_delete_teardown_live_pod_unavailable",
+            Self::TeardownLivePodUnnamed => "app_delete_teardown_live_pod_unnamed",
+            Self::TeardownLivePodUncovered => "app_delete_teardown_live_pod_uncovered",
         }
     }
 
@@ -209,7 +230,10 @@ impl AppDeleteFailure {
             | Self::Namespace
             | Self::KbsOwnerBinding
             | Self::KbsTlsBinding
-            | Self::KbsPolicy => StatusCode::BAD_GATEWAY,
+            | Self::KbsPolicy
+            | Self::TeardownLivePodUnavailable
+            | Self::TeardownLivePodUnnamed
+            | Self::TeardownLivePodUncovered => StatusCode::BAD_GATEWAY,
         }
     }
 }
@@ -228,6 +252,37 @@ fn app_delete_failure<T>(
         "app deletion step failed"
     );
     (status, Json(serde_json::json!({"error": code})))
+}
+
+fn teardown_live_pod_failure(
+    app_id: Uuid,
+    error: crate::kbs::TeardownLivePodError,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let failure = match error {
+        crate::kbs::TeardownLivePodError::Db(_) | crate::kbs::TeardownLivePodError::Projection => {
+            return internal_server_error();
+        }
+        crate::kbs::TeardownLivePodError::KubernetesUnavailable { cause } => {
+            // The cause rides the log only: the 502 code and body stay
+            // byte-identical, and the stop-signal code set stays closed on
+            // its consumers (tom-h's D2).
+            tracing::warn!(
+                app_id = %app_id,
+                kube_cause = %cause,
+                "teardown live pod probe failed: the kube read's status class"
+            );
+            AppDeleteFailure::TeardownLivePodUnavailable
+        }
+        crate::kbs::TeardownLivePodError::Unnamed => AppDeleteFailure::TeardownLivePodUnnamed,
+        crate::kbs::TeardownLivePodError::Uncovered => AppDeleteFailure::TeardownLivePodUncovered,
+    };
+    tracing::warn!(
+        app_id = %app_id,
+        error = %error,
+        code = failure.code(),
+        "teardown live pod could not be named or its artifact is not in the published unit"
+    );
+    app_delete_failure(app_id, failure, error)
 }
 
 fn app_delete_dns_failure(
@@ -392,6 +447,77 @@ async fn teardown_required_pre_delete(
     .await
 }
 
+/// A teardown refusal on its way to the exit (paas#521, CAP half). The
+/// guest's observed ownership state travels BESIDE the failure, never inside
+/// its JSON: the failure is the wire answer and stays what it was, and the
+/// state is read only after the LOCKED refusal.
+#[derive(Clone, Debug)]
+pub(crate) struct TeardownRefusal {
+    pub(crate) failure: (StatusCode, Json<serde_json::Value>),
+    pub(crate) ownership_state: Option<String>,
+}
+
+impl From<(StatusCode, Json<serde_json::Value>)> for TeardownRefusal {
+    fn from(failure: (StatusCode, Json<serde_json::Value>)) -> Self {
+        Self {
+            failure,
+            ownership_state: None,
+        }
+    }
+}
+
+impl TeardownRefusal {
+    fn into_failure(self) -> (StatusCode, Json<serde_json::Value>) {
+        self.failure
+    }
+}
+
+/// The teardown-failure exit's answer. `reason` rides every deferral-worthy
+/// teardown failure, as before; `unclaimed: true` is added only under C1a'
+/// ([`teardown_refusal_is_unclaimed`]). The key is informational for the
+/// hosted caller: the status, the code and which requests pin are unchanged.
+fn teardown_failure_exit(
+    refusal: TeardownRefusal,
+    restored: bool,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let TeardownRefusal {
+        failure,
+        ownership_state,
+    } = refusal;
+    let unclaimed = teardown_refusal_is_unclaimed(&failure, ownership_state.as_deref());
+    let (status, mut body) = failure;
+    if let Some(object) = body.0.as_object_mut() {
+        object.insert(
+            "reason".to_string(),
+            serde_json::json!(if restored {
+                "app_restored"
+            } else {
+                "app_kept_deleting"
+            }),
+        );
+        if unclaimed {
+            object.insert("unclaimed".to_string(), serde_json::json!(true));
+        }
+    }
+    (status, body)
+}
+
+/// C1a': `true` only when (i) `failure` is the LOCKED teardown refusal
+/// (`app_delete_teardown_locked`) and (ii) the guest's own KBS-re-verified
+/// state, read on the teardown client after that refusal, is exactly
+/// `unclaimed`. Any other state, and a state that could not be read, is
+/// `false`: the key is never written on a guess. No CAP table is consulted:
+/// the claim is CLI-to-TEE and leaves no row here.
+fn teardown_refusal_is_unclaimed(
+    failure: &(StatusCode, Json<serde_json::Value>),
+    ownership_state: Option<&str>,
+) -> bool {
+    failure.0 == StatusCode::LOCKED
+        && failure.1.get("error").and_then(serde_json::Value::as_str)
+            == Some("app_delete_teardown_locked")
+        && ownership_state == Some("unclaimed")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WorkloadTeardownDecision {
     required: bool,
@@ -405,12 +531,26 @@ fn workload_teardown_url(domain: &str) -> String {
     )
 }
 
+/// C1a' (ii): the status read that follows a LOCKED refusal goes to the
+/// guest's `confidential/status` on the origin that answered the teardown
+/// POST. `None` when `teardown_url` is not that endpoint's URL.
+fn workload_status_url(teardown_url: &str) -> Option<String> {
+    teardown_url
+        .strip_suffix("/.well-known/confidential/teardown")
+        .map(|origin| format!("{origin}/.well-known/confidential/status"))
+}
+
+/// The per-request bound on the status read (paas#521, CAP half): it runs on
+/// the delete path, inside the delete lane, and must never hold either open
+/// without a limit.
+const UNCLAIMED_STATUS_REQUEST_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn request_workload_teardown(
     state: &AppState,
     auth: &AuthContext,
     app: &App,
     decision: WorkloadTeardownDecision,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+) -> Result<(), TeardownRefusal> {
     if !decision.required {
         tracing::info!(
             app_id = %app.id,
@@ -463,6 +603,10 @@ async fn request_workload_teardown(
                 .attestation
                 .as_ref()
                 .and_then(|config| config.amd_kds_base_url.as_deref()),
+            // cap#474: the decommission channel binds the possibly-serving
+            // generation's identity even after a rotation withdrew the
+            // artifact, so a rotated app stays destroyable.
+            crate::tee_attestation::TeeAdmission::Teardown,
         )
         .await
         {
@@ -475,11 +619,11 @@ async fn request_workload_teardown(
                     code = "app_delete_teardown_attestation",
                     "workload teardown endpoint failed attestation"
                 );
-                return Err(app_delete_failure(
+                return Err(TeardownRefusal::from(app_delete_failure(
                     app.id,
                     AppDeleteFailure::TeardownEndpoint,
                     error.category(),
-                ));
+                )));
             }
         }
     };
@@ -492,7 +636,13 @@ async fn request_workload_teardown(
         &workload_teardown_instance_id(app),
         vec!["teardown".to_string()],
     )
-    .map_err(|error| app_delete_failure(app.id, AppDeleteFailure::TeardownToken, error))?;
+    .map_err(|error| {
+        TeardownRefusal::from(app_delete_failure(
+            app.id,
+            AppDeleteFailure::TeardownToken,
+            error,
+        ))
+    })?;
 
     let mut teardown_state = state.clone();
     teardown_state.tee_http_client = tee_http_client;
@@ -504,7 +654,7 @@ pub(crate) async fn post_workload_teardown(
     app: &App,
     token: &str,
     url: &str,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+) -> Result<(), TeardownRefusal> {
     let response = match state
         .tee_http_client
         .post(url)
@@ -535,11 +685,9 @@ pub(crate) async fn post_workload_teardown(
                 code = "app_delete_teardown_unavailable",
                 "workload teardown endpoint transport failure"
             );
-            return Err(app_delete_failure(
-                app.id,
-                AppDeleteFailure::TeardownEndpoint,
-                category,
-            ));
+            return Err(
+                app_delete_failure(app.id, AppDeleteFailure::TeardownEndpoint, category).into(),
+            );
         }
     };
 
@@ -577,7 +725,28 @@ pub(crate) async fn post_workload_teardown(
         return Ok(());
     }
 
-    Err(workload_teardown_http_failure(app.id, response.status()))
+    // C1a' (ii): only the LOCKED refusal reads the guest's own state, on the
+    // client that just issued the teardown POST, under an explicit bound. A
+    // 2xx teardown above and any other refusal never issue the GET.
+    let ownership_state = if response.status() == StatusCode::LOCKED {
+        match workload_status_url(url) {
+            Some(status_url) => {
+                crate::routes::unlock::tee_ownership_state_at(
+                    &state.tee_http_client,
+                    &status_url,
+                    Some(UNCLAIMED_STATUS_REQUEST_BOUND),
+                )
+                .await
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    Err(TeardownRefusal {
+        failure: workload_teardown_http_failure(app.id, response.status()),
+        ownership_state,
+    })
 }
 
 pub(crate) fn workload_teardown_http_failure(
@@ -1839,6 +2008,61 @@ pub(crate) async fn delete_app_before(
         ))
         .ok_or_else(internal_server_error)?;
 
+    // Name the owned ordinal-0 pod before admission when an intermediate
+    // publication exists (#235). The read is not a provider mutation, and the
+    // pin is not written here: a deleting retry already contributes the stored
+    // pin to the selector. Replacing it before admission would change that
+    // selector with no generation bump, and the budget check would treat the
+    // replacement as already required. The decision is committed with the
+    // deleting phase below. A failure here releases the lease without flipping
+    // status or the pin. abandon_teardown must stay reachable when the cluster
+    // cannot be read, and a retry whose teardown already completed must not
+    // depend on it.
+    let pin_applies = if app.status == AppStatus::Deleting {
+        let (required, completed): (bool, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+            "SELECT workload_teardown_required, workload_teardown_completed_at
+               FROM apps WHERE id = $1",
+        )
+        .bind(app.id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|_| internal_server_error())?;
+        required && completed.is_none()
+    } else if requires_workload_teardown(app.status) {
+        true
+    } else {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM deployments WHERE app_id = $1)
+             OR EXISTS(SELECT 1 FROM kbs_owner_bindings WHERE app_id = $1)",
+        )
+        .bind(app.id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|_| internal_server_error())?
+    };
+    let pin_decision = if !abandon_teardown && pin_applies {
+        match crate::kbs::observe_teardown_live_deployment_pin(
+            &state.db,
+            &state.kube_client,
+            app.id,
+            &app.namespace,
+            &app.name,
+        )
+        .await
+        {
+            Ok(decision) => Some(decision),
+            Err(error) => {
+                delete_mutation
+                    .finish()
+                    .await
+                    .map_err(|_| internal_server_error())?;
+                return Err(teardown_live_pod_failure(app.id, error));
+            }
+        }
+    } else {
+        None
+    };
+
     // Persist the durable deleting phase and whether confidential teardown is
     // required before any external call. Retries must reuse that decision
     // instead of inferring it from status='deleting', which every in-flight
@@ -1905,20 +2129,100 @@ pub(crate) async fn delete_app_before(
             .map_err(|_| internal_server_error())?;
         return Err((
             StatusCode::CONFLICT,
-            Json(serde_json::json!({ "error": "app resource authority changed; retry deletion" })),
+            Json(serde_json::json!({ "error": APP_DELETE_AUTHORITY_CHANGED_MESSAGE })),
         ));
     }
     let pre_delete_teardown_required = teardown_required_pre_delete(&mut phase_tx, &phase_app)
         .await
         .map_err(|_| internal_server_error())?;
+    // Recover a generation whose StatefulSet write landed but whose
+    // publication stamp was lost to a crash, before the teardown unit is
+    // projected. `apply_committed_at` is not proof — the live object is.
+    // abandon_teardown is the operator escape when the cluster cannot be read.
+    //
+    // On an app that is already deleting the stamp IS the selector change
+    // (the deleting arm keys on `workload_spec_published_at`), so it must
+    // commit atomically with the signed-policy generation bump below: only
+    // plan it here. An autocommit would leave the recovered artifact pinned
+    // at an already-applied generation on any exit before that commit
+    // (supersede Busy, budget refusal, DB error, crash), and the deleting
+    // reconciler cannot heal an already-stamped row — its bump runs only when
+    // its own UPDATE stamps. A first delete autocommits safely: the selector
+    // does not change until this function's `phase_tx` commits the status
+    // flip and the enqueue together.
+    let recovery = if phase_app.status == AppStatus::Deleting {
+        crate::deploy::plan_unpublished_workload_spec(
+            &state.db,
+            &state.kube_client,
+            phase_app.id,
+            &phase_app.namespace,
+            &phase_app.name,
+            crate::deploy::PublicationRecoveryMode::BeforeTeardownSelection,
+        )
+        .await
+    } else {
+        crate::deploy::recover_unpublished_workload_spec(
+            &state.db,
+            &state.kube_client,
+            phase_app.id,
+            &phase_app.namespace,
+            &phase_app.name,
+            crate::deploy::PublicationRecoveryMode::BeforeTeardownSelection,
+        )
+        .await
+        .map(|()| None)
+    };
+    let pending_publication = match recovery {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::warn!(
+                app_id = %phase_app.id,
+                error = %error,
+                abandon_teardown,
+                "could not recover workload publication before teardown selection"
+            );
+            if !abandon_teardown {
+                phase_tx
+                    .rollback()
+                    .await
+                    .map_err(|_| internal_server_error())?;
+                delete_mutation
+                    .finish()
+                    .await
+                    .map_err(|_| internal_server_error())?;
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        // The sibling code is the machine-readable half of
+                        // this refusal: the PaaS sanitizer forwards
+                        // code-shaped tokens and collapses the free-text
+                        // sentence, so the CLI (and pieces ii/iii of the
+                        // silent-destroy fix) can key on the code. Valued
+                        // from the refusal's own DeployError variant, never
+                        // retyped.
+                        "error": "live workload publication could not be verified; retry deletion. abandon_teardown skips this check and selects teardown authority without a classified live spec",
+                        "code": crate::deploy::DeployError::PublicationUnclassified.public_code(),
+                    })),
+                ));
+            }
+            tracing::warn!(
+                app_id = %phase_app.id,
+                "abandon_teardown is selecting teardown authority without a classified live spec"
+            );
+            None
+        }
+    };
     // Admission control for the teardown policy pin (Codex security finding
     // 4a27950: teardown candidates can exhaust the global KBS policy budget).
     // A teardown-pending workload keeps required, retention-exempt signed
     // policy authority for as long as it can still be serving, and the byte
     // budget fail-closes the whole reconciliation when the required set
     // overflows — stacked deletions would then wedge every app's policy
-    // convergence. Refuse the delete here, under the global kbs_policy fence
-    // and before the pin exists, when this app's teardown unit no longer fits.
+    // convergence. Refuse the delete here, under the global kbs_policy fence, after the
+    // live pod has been observed and before the app is marked deleting, when
+    // this app's teardown unit no longer fits. The observed pin is projected
+    // against the stored one and is not written until the generation bump
+    // below; a refusal leaves the previous pin selected.
     // Nothing is dropped from the policy to make a delete fit. `abandon_teardown`
     // proceeds anyway: its deletion completes in this flow (the pin stays
     // transient), and the operator override must remain reachable to unwind a
@@ -1947,10 +2251,22 @@ pub(crate) async fn delete_app_before(
             pre_delete_teardown_required
         };
         if pin_will_apply {
-            let fits = crate::kbs::teardown_unit_fits_signed_policy_budget(
+            // Project the budget against the pending recovered stamp and the
+            // observed pin without committing either. `current` stays the
+            // committed truth, so a stamp or pin growth that crosses the
+            // budget is refused before either write exists.
+            let proposal = match pin_decision {
+                Some(decision) => {
+                    crate::kbs::TeardownPinProposal::Replace(decision.deployment_id())
+                }
+                None => crate::kbs::TeardownPinProposal::Stored,
+            };
+            let fits = crate::kbs::teardown_unit_fits_signed_policy_budget_proposing(
                 &state.db,
                 state.kbs_policy.as_ref(),
                 phase_app.id,
+                pending_publication,
+                proposal,
             )
             .await
             .map_err(|_| internal_server_error())?;
@@ -2032,7 +2348,28 @@ pub(crate) async fn delete_app_before(
     } else {
         pre_delete_teardown_required
     };
+    // Land the deferred recovered stamp and the generation bump in this one
+    // transaction. The stamp is the selector change for an already-deleting
+    // app; a rollback (supersede Busy, DB error, crash) leaves the row
+    // unstamped so `recover_deleting_workload_publications` can still stamp
+    // and bump together later.
+    if let Some(deployment_id) = pending_publication {
+        crate::deploy::record_workload_spec_published_in_tx(&mut phase_tx, deployment_id)
+            .await
+            .map_err(|_| internal_server_error())?;
+    }
     let publish_enqueued = if publication_needed {
+        // Same transaction as the generation bump. A refusal or rollback above
+        // never reaches this write, so the previous pin stays selected.
+        if let Some(decision) = pin_decision {
+            crate::kbs::commit_teardown_live_pin(
+                &mut phase_tx,
+                phase_app.id,
+                decision.deployment_id(),
+            )
+            .await
+            .map_err(|_| internal_server_error())?;
+        }
         crate::kbs::enqueue_signed_policy_revocation_if_active(&mut phase_tx)
             .await
             .map_err(|_| internal_server_error())?
@@ -2171,20 +2508,50 @@ pub(crate) async fn delete_app_before(
     } else {
         None
     };
+    let mut teardown_ownership_state: Option<String> = None;
+    let teardown = if teardown.is_none()
+        && teardown_required
+        && teardown_completed_at.is_none()
+        && !abandon_teardown
+    {
+        match crate::kbs::named_live_pod_is_authorized(
+            &state.db,
+            &state.kube_client,
+            deleting_app.id,
+            &deleting_app.namespace,
+            &deleting_app.name,
+        )
+        .await
+        {
+            Ok(()) => teardown,
+            Err(error) => Some(teardown_live_pod_failure(deleting_app.id, error)),
+        }
+    } else {
+        teardown
+    };
     let teardown = match teardown {
         Some(failure) => Err(failure),
-        None => delete_mutation
-            .guard_provider(request_workload_teardown(
-                &state,
-                &auth,
-                &deleting_app,
-                WorkloadTeardownDecision {
-                    required: teardown_required,
-                    completed: teardown_completed_at.is_some(),
-                },
-            ))
-            .await
-            .map_err(|_| internal_server_error())?,
+        None => {
+            let refusal = delete_mutation
+                .guard_provider(request_workload_teardown(
+                    &state,
+                    &auth,
+                    &deleting_app,
+                    WorkloadTeardownDecision {
+                        required: teardown_required,
+                        completed: teardown_completed_at.is_some(),
+                    },
+                ))
+                .await
+                .map_err(|_| internal_server_error())?;
+            // C1b: the guest's observed state rides beside the failure tuple
+            // to the exit; it never enters the failure's own body.
+            teardown_ownership_state = refusal
+                .as_ref()
+                .err()
+                .and_then(|refusal| refusal.ownership_state.clone());
+            refusal.map_err(TeardownRefusal::into_failure)
+        }
     };
     if let Err(failure) = teardown {
         if !abandon_teardown {
@@ -2237,22 +2604,18 @@ pub(crate) async fn delete_app_before(
                 .finish_in_tx(&mut delete_lane)
                 .await
                 .map_err(|_| internal_server_error())?;
+            let failure = teardown_failure_exit(
+                TeardownRefusal {
+                    failure,
+                    ownership_state: teardown_ownership_state,
+                },
+                restored,
+            );
             delete_lane
                 .commit()
                 .await
                 .map_err(|_| internal_server_error())?;
-            let (status, mut body) = failure;
-            if let Some(object) = body.0.as_object_mut() {
-                object.insert(
-                    "reason".to_string(),
-                    serde_json::json!(if restored {
-                        "app_restored"
-                    } else {
-                        "app_kept_deleting"
-                    }),
-                );
-            }
-            return Err((status, body));
+            return Err(failure);
         }
         // Operator override: the workload is confirmed unreachable (or its
         // teardown cannot complete for good), so proceed with the deletion and
@@ -2340,8 +2703,8 @@ pub(crate) async fn delete_app_before(
         .commit()
         .await
         .map_err(|_| internal_server_error())?;
-    if signed_policy_revocation {
-        delete_mutation
+    if signed_policy_revocation
+        && let Err(error) = delete_mutation
             .guard_provider(crate::kbs::reconcile_pending_signed_policy_artifacts(
                 &state.db,
                 state.kbs_policy.as_ref(),
@@ -2349,9 +2712,13 @@ pub(crate) async fn delete_app_before(
             ))
             .await
             .map_err(|_| internal_server_error())?
-            .map_err(|error| {
-                app_delete_failure(deleting_app.id, AppDeleteFailure::KbsPolicy, error)
-            })?;
+    {
+        release_kbs_fence_after_failed_publish(&state, &mut delete_mutation, &error).await;
+        return Err(app_delete_failure(
+            deleting_app.id,
+            AppDeleteFailure::KbsPolicy,
+            error,
+        ));
     }
 
     let org_slug: String = sqlx::query_scalar("SELECT cust_slug FROM organizations WHERE id = $1")
@@ -2442,12 +2809,20 @@ pub(crate) async fn delete_app_before(
         .await
         .map_err(|_| internal_server_error())?;
 
-    if state.dns.is_some() {
-        delete_mutation
-            .arm_resource_scope_until_reconciled("dns_hostname")
-            .await
-            .map_err(|_| internal_server_error())?;
-    }
+    let mut dns_arm_guard = if state.dns.is_some() {
+        // cap#438: this pre-arm commits `reclaim_after='infinity'` before the
+        // provider delete. The guard bounds it back to the ordinary reclaim
+        // quarantine if this request is dropped mid-call; explicit success and
+        // the deliberate retain branches disarm it below.
+        Some(
+            delete_mutation
+                .arm_dns_scope_cancel_safe("dns_hostname")
+                .await
+                .map_err(|_| internal_server_error())?,
+        )
+    } else {
+        None
+    };
     let tracked_dns_cleanup = delete_mutation
         .guard_provider(crate::dns::delete_all_dns_records_for_app(
             &state.db,
@@ -2466,6 +2841,9 @@ pub(crate) async fn delete_app_before(
             .commit()
             .await
             .map_err(|_| internal_server_error())?;
+        if let Some(guard) = dns_arm_guard.take() {
+            guard.disarm();
+        }
         return Err(app_delete_dns_failure(deleting_app.id, error));
     }
     let expected_dns_cleanup = delete_mutation
@@ -2491,6 +2869,9 @@ pub(crate) async fn delete_app_before(
             .commit()
             .await
             .map_err(|_| internal_server_error())?;
+        if let Some(guard) = dns_arm_guard.take() {
+            guard.disarm();
+        }
         return Err(app_delete_dns_failure(deleting_app.id, error));
     }
     // Keep the app lane held, but commit reconciled DNS fences independently
@@ -2510,6 +2891,11 @@ pub(crate) async fn delete_app_before(
         .commit()
         .await
         .map_err(|_| internal_server_error())?;
+    // The DNS scope is durably released (or deliberately retained above);
+    // the cancellation fallback must not fire on the normal path.
+    if let Some(guard) = dns_arm_guard.take() {
+        guard.disarm();
+    }
     let kubernetes_mutation_generation =
         enclava_engine::apply::generation::MutationGeneration::new(kubernetes_mutation_generation)
             .map_err(|_| internal_server_error())?;
@@ -2565,7 +2951,7 @@ pub(crate) async fn delete_app_before(
         .map_err(|error| {
             app_delete_failure(deleting_app.id, AppDeleteFailure::KbsTlsBinding, error)
         })?;
-    delete_mutation
+    if let Err(error) = delete_mutation
         .guard_provider(crate::kbs::reconcile_policy(
             &state.db,
             state.kbs_policy.as_ref(),
@@ -2573,7 +2959,14 @@ pub(crate) async fn delete_app_before(
         ))
         .await
         .map_err(|_| internal_server_error())?
-        .map_err(|error| app_delete_failure(deleting_app.id, AppDeleteFailure::KbsPolicy, error))?;
+    {
+        release_kbs_fence_after_failed_publish(&state, &mut delete_mutation, &error).await;
+        return Err(app_delete_failure(
+            deleting_app.id,
+            AppDeleteFailure::KbsPolicy,
+            error,
+        ));
+    }
     // The global KBS policy is durably reconciled; release the shared fence
     // before the final publication transaction so an unrelated app's policy
     // mutation never queues behind this app's remaining row cleanup.
@@ -2667,6 +3060,42 @@ pub(crate) async fn delete_app_before(
     }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// A failed delete drops its app mutation lease, which leaves every fence it
+/// claimed owned through the reclaim quarantine. That is right for the app's
+/// own lanes, but the global `kbs_policy` fence would then block every other
+/// deployment on the platform for up to 540 s. Release that one fence when
+/// the KBS failure provably left no write in flight; the app lanes keep
+/// their quarantine. Best effort: a failed release only restores the old
+/// (quarantined) behavior.
+async fn release_kbs_fence_after_failed_publish(
+    state: &AppState,
+    delete_mutation: &mut crate::mutation_leases::AppMutationLease,
+    error: &crate::kbs::KbsPolicyError,
+) {
+    if error.provider_write_may_be_in_flight() {
+        return;
+    }
+    let released: Result<(), crate::mutation_leases::MutationLeaseError> = async {
+        let mut fence_tx = state.db.begin().await?;
+        delete_mutation
+            .release_resource_in_tx(
+                &mut fence_tx,
+                &crate::mutation_leases::ResourceFence::kbs_policy(),
+            )
+            .await?;
+        fence_tx.commit().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(release_error) = released {
+        tracing::warn!(
+            error = %release_error,
+            error_code = "kbs_policy_lease_finish_failed",
+            "failed to release the KBS policy fence after a failed delete publication"
+        );
+    }
 }
 
 /// Release the KBS fence after a failed publish whose failure provably has

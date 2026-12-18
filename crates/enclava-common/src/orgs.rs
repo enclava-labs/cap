@@ -1,4 +1,4 @@
-use rand::RngCore;
+use rand::Rng;
 
 pub const ORG_SLUG_LEN: usize = 8;
 
@@ -11,7 +11,7 @@ pub const ORG_SLUG_LEN: usize = 8;
 /// scale.
 pub fn generate_org_slug() -> String {
     let mut bytes = [0u8; ORG_SLUG_LEN / 2];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 

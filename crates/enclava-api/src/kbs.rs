@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 
+use json_patch::{AddOperation, PatchOperation, TestOperation, jsonptr::PointerBuf};
 use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::ConfigMap;
-use kube::api::{Api, PostParams};
+use k8s_openapi::api::core::v1::{ConfigMap, Pod};
+use kube::api::{Api, ListParams, Patch, PatchParams, PostParams};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,6 +21,16 @@ const SIGNED_POLICY_SET_SCHEMA_VERSION: &str = "enclava-signed-policy-set-v2";
 const POLICY_GENERATION_ANNOTATION: &str = "enclava.dev/cap-policy-generation";
 const POLICY_SHA256_ANNOTATION: &str = "enclava.dev/cap-policy-sha256";
 const POLICY_PUBLICATION_TOKEN_ANNOTATION: &str = "enclava.dev/cap-policy-publication-token";
+/// The policy body the live-reload fence PROVED, as the policy ConfigMap
+/// remembers it: the sha256 of those bytes and the generation that proved
+/// them (cap#439 route O2, enclava-ops-manifests#509). Never the publication
+/// token — the token names the write, and the same body can be republished
+/// under a new one. Written only by the fence's Proven arm, and removed by
+/// every ConfigMap write that mints a new publication token. A hint, never a
+/// gate: where it short-circuits a publication, ONE read of the Trustee's
+/// served-policy-hash gauge confirms it first (cap#541 hardening).
+const POLICY_PROVEN_SHA256_ANNOTATION: &str = "enclava.dev/cap-policy-proven-sha256";
+const POLICY_PROVEN_GENERATION_ANNOTATION: &str = "enclava.dev/cap-policy-proven-generation";
 const KUBERNETES_CAS_ATTEMPTS: usize = 8;
 
 #[derive(Debug, Clone)]
@@ -31,6 +42,62 @@ pub struct KbsPolicyConfig {
     pub required: bool,
     pub signed_policy_retention: i64,
     pub signed_policy_max_bytes: usize,
+    /// Live-served-policy probe for publication convergence (cap#439 route
+    /// O2): the Trustee `/metrics` endpoint on the same listener as the
+    /// policy body route, where the fork's policy-reload task maintains its
+    /// reload counters. `None` (the policy body URL is absent or its base
+    /// not derivable) means the fence cannot run and every publication
+    /// converges through the pod-template roll exactly as before (D-B).
+    ///
+    /// The plan checkpoint's literal fence — `GET /kbs/v0/resource-policy/
+    /// resource-policy/body`, hash the served body — is not reachable from
+    /// this process: that route requires an attestation-token-gated session
+    /// (`kbs` `api_server.rs` verifies a TEE-pubkey JWT) and cap holds no
+    /// such credential (minting one would be new trust material, D-A). The
+    /// reload counters prove the same fact transitively: a reload event
+    /// after a ConfigMap CAS write means the Trustee re-read and accepted
+    /// the mounted file, whose content the write pinned to the desired
+    /// body; the publication's ConfigMap re-read then still confirms the
+    /// body is current. The counter cannot name WHICH body was reloaded, so
+    /// a late kubelet sync of the previous body can advance it — the fence
+    /// then records `applied_generation` up to one kubelet sync (~1 min)
+    /// before the new body is live. The follow-up that closes this exactly
+    /// is a fork-side applied-policy-hash gauge; it is out of scope here
+    /// (D-C: no fork change in this PR). Boxed so the config struct — and
+    /// every `AppState` that carries it, and every clone of either on the
+    /// route call paths — stays at its pre-fence size: the api-lib test
+    /// threads run close to their 2 MiB stack budget.
+    pub policy_probe: Option<Box<PolicyReloadProbe>>,
+    /// Stability window before writing a changed signed-policy body
+    /// (burst coalescing). One tenant operation can flip an app's
+    /// artifact in and out of the candidate set within a minute of the
+    /// operation completing, and every body change that the live-reload
+    /// fence cannot prove rolls the Trustee pod. Holding the body for
+    /// this long before the ConfigMap write lets a burst settle into one
+    /// publication — staging measured three publications (three rolls)
+    /// for a single deploy when the window was missing. The window is
+    /// opt-in: `Duration::ZERO` (the default) keeps today's inline
+    /// publication latency; environments that prefer fewer Trustee rolls
+    /// while the Trustee image lacks reload instrumentation set
+    /// `KBS_POLICY_PUBLISH_QUIESCENCE_SECS` (staging uses 60). The
+    /// reconciliation runs under the global `kbs_policy` lease, so this
+    /// window extends that lease's hold by at most
+    /// `POLICY_PUBLISH_QUIESCENCE_MAX_WINDOWS` windows per convergence.
+    pub publish_quiescence: Duration,
+}
+
+/// The Trustee listener probe backing the live policy-reload fence.
+#[derive(Debug, Clone)]
+pub struct PolicyReloadProbe {
+    /// Absolute `/metrics` URL on the Trustee listener.
+    pub metrics_url: String,
+    /// HTTPS client carrying the Trustee CA, in the shape of the main
+    /// Trustee client (`build_trustee_http_client`).
+    pub client: reqwest::Client,
+    /// Bounded wait for one reload proof; tests shorten this.
+    pub fence_timeout: Duration,
+    /// Poll cadence; tests shorten this.
+    pub fence_poll: Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -86,6 +153,8 @@ pub enum KbsPolicyError {
     RolloutTimedOut,
     #[error("legacy publication obligation sentinel row is missing; migration invariant broken")]
     MissingPublicationSentinel,
+    #[error("quarantined artifact's metadata does not identify its deployment: {0}")]
+    QuarantineTargetInvalid(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -251,6 +320,10 @@ struct SignedPolicyReconciliationRow {
     applied_generation: i64,
     withdrawal_bumps_owed: i64,
     selector_bumps_owed: i64,
+    /// The publication token under which `applied_generation` was proven
+    /// (roll completed or live reload observed) — migration 0095. `None`
+    /// for every record made before it, and for a bootstrap reset.
+    applied_publication_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -914,7 +987,8 @@ async fn load_signed_policy_reconciliation(
     Ok(sqlx::query_as(
         "SELECT desired_generation, configmap_generation, applied_generation,
                 withdrawal_bumps_owed,
-                selector_bumps_owed
+                selector_bumps_owed,
+                applied_publication_token
            FROM kbs_signed_policy_reconciliation
           WHERE singleton",
     )
@@ -1026,14 +1100,17 @@ fn hold_deferral_correlates(revoked_owners: &[String], hold_apps: &[String]) -> 
 /// completes. Setup acceptance is not publication. Apply failures are never
 /// reverted, and the delete flip itself supersedes leased work; a later
 /// publication supersedes older failed attempts, bounding the authority one
-/// deleting app can force into the shared policy. The prior healthy workload
-/// remains required until a replacement is healthy, including when replacement
-/// setup fails without stopping the running workload.
+/// deleting app can force into the shared policy. When teardown has named the
+/// owned ordinal-0 pod (`teardown_live_deployment_pins`), that pod's published
+/// generation is required too, even between those two (#235). Unpublished
+/// generations and publications the pod is not running stay out. The prior
+/// healthy workload remains required until a replacement is healthy, including
+/// when replacement setup fails without stopping the running workload.
 async fn load_signed_policy_candidates(
     db: &PgPool,
     retention: i64,
 ) -> Result<Vec<SignedPolicyArtifactCandidate>, KbsPolicyError> {
-    load_signed_policy_candidates_for(db, retention, None).await
+    load_signed_policy_candidates_for(db, retention, None, false).await
 }
 
 /// Artifacts of one app's still-required workload authority (the same
@@ -1043,7 +1120,30 @@ pub(crate) async fn load_required_app_artifacts(
     db: &PgPool,
     app_id: Uuid,
 ) -> Result<Vec<crate::signing_service::SignedPolicyArtifact>, KbsPolicyError> {
-    Ok(load_signed_policy_candidates_for(db, 0, Some(app_id))
+    Ok(
+        load_signed_policy_candidates_for(db, 0, Some(app_id), false)
+            .await?
+            .into_iter()
+            .filter(|candidate| candidate.required)
+            .map(|candidate| candidate.artifact)
+            .collect(),
+    )
+}
+
+/// cap#474: the same required-artifact set as
+/// [`load_required_app_artifacts`] with ONE clause difference — the
+/// deleting app's teardown arm admits its possibly-serving generation even
+/// when a signer rotation withdrew the artifact, so the decommission
+/// channel can still bind the running TEE's identity and a rotated app
+/// stays destroyable. Every other arm and every other consumer of the
+/// selector (the published policy, unlock transitions, config tokens,
+/// tenant-side verification) keeps the current rules: a withdrawn signer
+/// is never re-admitted anywhere else.
+pub(crate) async fn load_required_app_artifacts_for_teardown(
+    db: &PgPool,
+    app_id: Uuid,
+) -> Result<Vec<crate::signing_service::SignedPolicyArtifact>, KbsPolicyError> {
+    Ok(load_signed_policy_candidates_for(db, 0, Some(app_id), true)
         .await?
         .into_iter()
         .filter(|candidate| candidate.required)
@@ -1055,6 +1155,7 @@ async fn load_signed_policy_candidates_for(
     db: &PgPool,
     retention: i64,
     app_id: Option<Uuid>,
+    teardown_admission: bool,
 ) -> Result<Vec<SignedPolicyArtifactCandidate>, KbsPolicyError> {
     let rows: Vec<SignedPolicyArtifactRow> = sqlx::query_as(
         r#"
@@ -1139,7 +1240,7 @@ async fn load_signed_policy_candidates_for(
                         -- Policy-governed KBS deletes stay possible until
                         -- teardown completes.
                         --
-                        -- Failed generations stack. Two rows cover the
+                        -- Failed generations stack. Three arms cover the
                         -- workloads that can still be serving, and bound what
                         -- one app can force into the shared policy:
                         --   * the newest completed job is the last workload
@@ -1155,7 +1256,24 @@ async fn load_signed_policy_candidates_for(
                         --     that write — neither replaces the spec nor
                         --     suppresses it. The probe below uses the same
                         --     column.
-                        -- shortcut: intermediate publications between the last completed job and the newest publication are dropped, upgrade when teardown can name the pod that is still live
+                        --   * the deployment named in
+                        --     teardown_live_deployment_pins, when that
+                        --     generation published a StatefulSet. Delete
+                        --     observes the controller-owned ordinal-0 pod's
+                        --     enclava.dev/deployment-id before admission and
+                        --     commits that pin only after the budget check,
+                        --     in the same transaction as the generation bump.
+                        --     A refusal retains the stored pin.
+                        --     That label is the applying operation id
+                        --     (job.deployment_id), not artifact_deployment_id:
+                        --     rollback keeps the source artifact and mints a
+                        --     new operation id. The pin matches the operation
+                        --     and admits that job's artifact (#235). A
+                        --     publication the pod is not running stays out:
+                        --     publication is not proof the rollout replaced
+                        --     the previous pod, and admitting every
+                        --     intermediate would reopen the shared-budget
+                        --     exhaustion this bound closed.
                         app_status = 'deleting'
                         AND workload_teardown_required
                         AND workload_teardown_completed_at IS NULL
@@ -1195,6 +1313,18 @@ async fn load_signed_policy_candidates_for(
                                        0
                                    )
                             )
+                            OR (
+                                ranked_job_operations.workload_spec_published_at
+                                    IS NOT NULL
+                                AND EXISTS (
+                                    SELECT 1
+                                      FROM teardown_live_deployment_pins AS pin
+                                     WHERE pin.app_id
+                                         = ranked_job_operations.app_id
+                                       AND pin.deployment_id
+                                         = ranked_job_operations.deployment_id
+                                )
+                            )
                         )
                     )
                )
@@ -1212,6 +1342,12 @@ async fn load_signed_policy_candidates_for(
                             FROM withdrawn_signer_artifacts AS withdrawn
                            WHERE withdrawn.descriptor_core_hash
                               = current_artifact.descriptor_core_hash
+                          -- cap#474: teardown admission binds the serving
+                          -- generation's identity even after a rotation
+                          -- withdrew the artifact; every other consumer
+                          -- keeps the published-policy rules (a withdrawn
+                          -- signer is never re-admitted anywhere else).
+                          AND NOT $3::bool
                       )
                 )
             UNION ALL
@@ -1302,6 +1438,13 @@ async fn load_signed_policy_candidates_for(
                    FROM withdrawn_signer_artifacts AS withdrawn
                   WHERE withdrawn.descriptor_core_hash
                       = artifact.descriptor_core_hash
+                  -- cap#474: the same teardown admission as the deleting
+                  -- branch's own gate — scoped to the deleting app so a
+                  -- running app's withdrawn artifact stays refused even in
+                  -- teardown mode. The admitted row set for a deleting app
+                  -- is already bounded to its own current artifact by the
+                  -- join condition above.
+                  AND NOT ($3::bool AND current.app_status = 'deleting')
              )
             -- Membership is compared case-insensitively on purpose: the
             -- keyring payload is stored verbatim from the request and
@@ -1403,6 +1546,15 @@ async fn load_signed_policy_candidates_for(
                     FROM withdrawn_signer_artifacts AS withdrawn
                    WHERE withdrawn.descriptor_core_hash
                        = artifact.descriptor_core_hash
+                  -- cap#474: the same teardown admission as the deleting
+                  -- branch, scoped to the arm's own teardown-pending
+                  -- keying so a non-deleting app's withdrawn legacy
+                  -- artifact stays refused even in teardown mode.
+                  AND NOT (
+                      $3::bool
+                      AND legacy.workload_teardown_required
+                      AND legacy.workload_teardown_completed_at IS NULL
+                  )
               )
               -- Repeated or case-equivalent member keys must not duplicate an
               -- artifact and exhaust the serialized policy budget.
@@ -1439,6 +1591,7 @@ async fn load_signed_policy_candidates_for(
     )
     .bind(retention)
     .bind(app_id)
+    .bind(teardown_admission)
     .fetch_all(db)
     .await?;
 
@@ -1455,8 +1608,10 @@ async fn load_signed_policy_candidates_for(
 }
 
 /// The policy authority one app pins for confidential teardown: the newest
-/// completed workload plus the newest later generation that published a
-/// StatefulSet — the same two arms `load_signed_policy_candidates` admits for
+/// completed workload, the newest later generation that published a
+/// StatefulSet, and the published generation named by
+/// `teardown_live_deployment_pins` when delete has observed the owned
+/// ordinal-0 pod — the same arms `load_signed_policy_candidates` admits for
 /// a deleting app with teardown still pending — or the newest healthy
 /// deployment's artifacts for a legacy app whose authority no job-backed
 /// deployment has durably replaced (a failed job-backed replacement leaves the
@@ -1464,20 +1619,50 @@ async fn load_signed_policy_candidates_for(
 /// eligibility). The delete transition marks the app deleting and sets
 /// `workload_teardown_required` together, so this projection is exactly what
 /// the selector admits once that transition lands.
+///
+/// `pending_publication` names a deployment whose `workload_spec_published_at`
+/// stamp is decided but not yet committed (delete admission defers it into
+/// its authority transaction so it can land with the generation bump).
+/// Projection must treat it as stamped — otherwise admission would compare a
+/// post-stamp projection against it and admit a pin growth that crosses
+/// `signed_policy_max_bytes`.
 async fn load_teardown_policy_unit(
     db: &PgPool,
     app_id: Uuid,
+    pending_publication: Option<Uuid>,
 ) -> Result<Vec<crate::signing_service::SignedPolicyArtifact>, KbsPolicyError> {
+    load_teardown_policy_unit_proposing(
+        db,
+        app_id,
+        pending_publication,
+        TeardownPinProposal::Stored,
+    )
+    .await
+}
+
+async fn load_teardown_policy_unit_proposing(
+    db: &PgPool,
+    app_id: Uuid,
+    pending_publication: Option<Uuid>,
+    proposed_pin: TeardownPinProposal,
+) -> Result<Vec<crate::signing_service::SignedPolicyArtifact>, KbsPolicyError> {
+    let replace_pin = matches!(proposed_pin, TeardownPinProposal::Replace(_));
+    let replacement_pin = match proposed_pin {
+        TeardownPinProposal::Replace(deployment_id) => deployment_id,
+        TeardownPinProposal::Stored => None,
+    };
     let rows: Vec<serde_json::Value> = sqlx::query_scalar(
         r#"
         WITH ranked_job_operations AS (
             SELECT
+                job.deployment_id,
                 job.generation,
                 job.state AS job_state,
                 job.artifact_deployment_id,
                 job.artifact_descriptor_core_hash,
                 deployment.status::text AS deployment_status,
-                deployment.workload_spec_published_at
+                (deployment.workload_spec_published_at IS NOT NULL
+                    OR deployment.id = $2) AS spec_published
             FROM deployment_apply_jobs AS job
             JOIN deployments AS deployment
               ON deployment.id = job.deployment_id
@@ -1502,13 +1687,31 @@ async fn load_teardown_policy_unit(
             UNION
             SELECT artifact_deployment_id, artifact_descriptor_core_hash
               FROM ranked_job_operations
-             WHERE workload_spec_published_at IS NOT NULL
+             WHERE spec_published
                AND generation > COALESCE((SELECT generation FROM max_completed), 0)
                AND generation = (
                    SELECT MAX(generation)
                      FROM ranked_job_operations
-                    WHERE workload_spec_published_at IS NOT NULL
+                    WHERE spec_published
                )
+            UNION
+            SELECT artifact_deployment_id, artifact_descriptor_core_hash
+              FROM ranked_job_operations
+             WHERE spec_published
+               AND CASE
+                     -- $3 replaces the committed pin. NULL means clear: the
+                     -- comparison is unknown and this arm admits nothing.
+                     -- Otherwise the stored row is the pin, including when
+                     -- $4 is ignored. $2 is the not-yet-committed publication
+                     -- stamp, folded into spec_published above.
+                     WHEN $3::bool THEN ranked_job_operations.deployment_id = $4::uuid
+                     ELSE EXISTS (
+                         SELECT 1
+                           FROM teardown_live_deployment_pins AS pin
+                          WHERE pin.app_id = $1
+                            AND pin.deployment_id = ranked_job_operations.deployment_id
+                     )
+                   END
         ),
         job_unit AS (
             SELECT artifact.descriptor_core_hash, artifact.signed_policy_artifact
@@ -1584,11 +1787,431 @@ async fn load_teardown_policy_unit(
         "#,
     )
     .bind(app_id)
+    .bind(pending_publication)
+    .bind(replace_pin)
+    .bind(replacement_pin)
     .fetch_all(db)
     .await?;
     rows.into_iter()
         .map(|value| serde_json::from_value(value).map_err(KbsPolicyError::Serialize))
         .collect()
+}
+
+const TEARDOWN_POD_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const TEARDOWN_DEPLOYMENT_ID_LABEL: &str = "enclava.dev/deployment-id";
+
+/// Identity of the controller-owned ordinal-0 pod the Service can still hit.
+/// CAP renders `replicas: 1`, so that pod is the only legitimate teardown target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnedPodIdentity {
+    /// No owned pod is receiving traffic.
+    Absent,
+    /// Label `enclava.dev/deployment-id` on the owned ordinal-0 pod.
+    Named(Uuid),
+    /// A pod occupies the ordinal-0 name but its controller owner or deployment
+    /// label cannot be proved. Teardown must not guess.
+    Unnamed,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TeardownLivePodError {
+    #[error("database error")]
+    Db(#[from] sqlx::Error),
+    #[error("kubernetes unavailable")]
+    KubernetesUnavailable {
+        /// Why the kube read failed, for the refusal log only. NEVER
+        /// surfaced on the wire: the 502 code and body stay byte-identical
+        /// and the stop-signal code set stays closed on its consumers.
+        cause: KubeProbeCause,
+    },
+    #[error("owned ordinal pod has no provable deployment identity")]
+    Unnamed,
+    #[error("named live pod is not in the teardown unit")]
+    Uncovered,
+    #[error("teardown unit could not be projected")]
+    Projection,
+}
+
+/// Why the pod probe's kube read failed. Carried to the refusal WARN line
+/// only (tom-h's D2): the incident spent half an hour misdiagnosed as a
+/// network outage because a 403 collapsed into "kubernetes unavailable".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KubeProbeCause {
+    /// The apiserver answered a refusal (HTTP 403).
+    Forbidden,
+    /// TEARDOWN_POD_PROBE_TIMEOUT elapsed before an answer.
+    Timeout,
+    /// Anything else: transport failure, other API error, or an apiserver
+    /// answer that cannot be a point query's result.
+    Other,
+}
+
+impl KubeProbeCause {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Forbidden => "forbidden",
+            Self::Timeout => "timeout",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl std::fmt::Display for KubeProbeCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Classify a kube error for the refusal log. Only a 403 is "forbidden";
+/// the code never branches on it (fail closed stands), it only names the
+/// class at the refusal.
+const fn kube_probe_cause(error: &kube::Error) -> KubeProbeCause {
+    match error {
+        kube::Error::Api(api_error) if api_error.code == 403 => KubeProbeCause::Forbidden,
+        _ => KubeProbeCause::Other,
+    }
+}
+
+/// Published generation strictly between the newest completed job and the
+/// newest publication. Those are the rows the two-arm bound drops (#235).
+async fn app_has_intermediate_publications(db: &PgPool, app_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1
+              FROM deployment_apply_jobs AS job
+              JOIN deployments AS deployment
+                ON deployment.id = job.deployment_id
+               AND deployment.app_id = job.app_id
+               AND deployment.org_id = job.org_id
+             WHERE job.app_id = $1
+               AND NOT (
+                   job.customer_config_hold
+                   AND job.customer_config_released_at IS NULL
+               )
+               AND deployment.workload_spec_published_at IS NOT NULL
+               AND job.generation > COALESCE((
+                       SELECT MAX(completed.generation)
+                         FROM deployment_apply_jobs AS completed
+                        WHERE completed.app_id = $1
+                          AND completed.state = 'completed'
+                          AND NOT (
+                              completed.customer_config_hold
+                              AND completed.customer_config_released_at IS NULL
+                          )
+                   ), 0)
+               AND job.generation < (
+                       SELECT MAX(newest.generation)
+                         FROM deployment_apply_jobs AS newest
+                         JOIN deployments AS newest_deployment
+                           ON newest_deployment.id = newest.deployment_id
+                          AND newest_deployment.app_id = newest.app_id
+                        WHERE newest.app_id = $1
+                          AND NOT (
+                              newest.customer_config_hold
+                              AND newest.customer_config_released_at IS NULL
+                          )
+                          AND newest_deployment.workload_spec_published_at IS NOT NULL
+                   )
+        )
+        "#,
+    )
+    .bind(app_id)
+    .fetch_one(db)
+    .await
+}
+
+/// Observed pin for this delete. Not durable until admission commits it with
+/// the generation bump. `Clear` is "no pin", not "leave the stored row".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TeardownPinDecision {
+    Clear,
+    Pin(Uuid),
+}
+
+impl TeardownPinDecision {
+    pub(crate) fn deployment_id(self) -> Option<Uuid> {
+        match self {
+            Self::Clear => None,
+            Self::Pin(id) => Some(id),
+        }
+    }
+}
+
+/// Which pin a teardown-unit projection should admit.
+///
+/// `Stored` is the committed row. `Replace` is the pin this delete will commit
+/// if admission succeeds, and must be projected separately: writing it first
+/// makes the deleting selector treat the replacement as already required.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TeardownPinProposal {
+    Stored,
+    Replace(Option<Uuid>),
+}
+
+#[cfg(test)]
+async fn replace_teardown_live_pin(
+    db: &PgPool,
+    app_id: Uuid,
+    deployment_id: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    commit_teardown_live_pin(&mut tx, app_id, deployment_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Replace the pin inside the caller's transaction. Delete commits this with
+/// the generation bump so a rejected or crashed retry cannot change the
+/// deleting selector without a publication.
+pub(crate) async fn commit_teardown_live_pin(
+    tx: &mut Transaction<'_, Postgres>,
+    app_id: Uuid,
+    deployment_id: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM teardown_live_deployment_pins WHERE app_id = $1")
+        .bind(app_id)
+        .execute(&mut **tx)
+        .await?;
+    if let Some(deployment_id) = deployment_id {
+        sqlx::query(
+            "INSERT INTO teardown_live_deployment_pins (app_id, deployment_id)
+             VALUES ($1, $2)",
+        )
+        .bind(app_id)
+        .bind(deployment_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+fn pod_condition_ready(pod: &Pod) -> bool {
+    pod.status.as_ref().is_some_and(|status| {
+        status.conditions.as_ref().is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+        })
+    })
+}
+
+/// Name the pod teardown's Service request can hit. The label is the applying
+/// operation id. `statefulset_uid` is the live StatefulSet's metadata.uid:
+/// ownerReference is client-settable, so a matching controller UID is required
+/// before the label is trusted. Workload pods do not mount a service-account
+/// token; this still fails closed when the set is gone or the UID does not
+/// match, which is the case a same-name pod can occupy while ordinal-0 is absent.
+pub(crate) fn owned_ordinal_pod_deployment_id(
+    pod: &Pod,
+    app_name: &str,
+    statefulset_uid: &str,
+) -> OwnedPodIdentity {
+    let expected_name = enclava_engine::manifest::volumes::provisioned_pod_name(app_name);
+    if pod.metadata.name.as_deref() != Some(expected_name.as_str()) {
+        return OwnedPodIdentity::Unnamed;
+    }
+    let owned = pod
+        .metadata
+        .owner_references
+        .as_ref()
+        .is_some_and(|owners| {
+            owners.iter().any(|owner| {
+                owner.controller == Some(true)
+                    && owner.kind == "StatefulSet"
+                    && owner.name == app_name
+                    && owner.uid == statefulset_uid
+            })
+        });
+    if !owned {
+        return OwnedPodIdentity::Unnamed;
+    }
+    // EndpointSlice removal lags deletionTimestamp. A not-Ready terminating
+    // pod can still receive the Service POST, so do not treat it as absent
+    // and do not clear its pin.
+    if pod.metadata.deletion_timestamp.is_some() && !pod_condition_ready(pod) {
+        return OwnedPodIdentity::Unnamed;
+    }
+    let label = pod
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(TEARDOWN_DEPLOYMENT_ID_LABEL));
+    match label.map(|value| Uuid::parse_str(value)) {
+        Some(Ok(deployment_id)) => OwnedPodIdentity::Named(deployment_id),
+        Some(Err(_)) | None => OwnedPodIdentity::Unnamed,
+    }
+}
+
+pub(crate) async fn observe_owned_ordinal_pod(
+    client: &kube::Client,
+    namespace: &str,
+    app_name: &str,
+) -> Result<OwnedPodIdentity, TeardownLivePodError> {
+    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let sets: Api<k8s_openapi::api::apps::v1::StatefulSet> =
+        Api::namespaced(client.clone(), namespace);
+    let pod_name = enclava_engine::manifest::volumes::provisioned_pod_name(app_name);
+    // A namespaced LIST with a metadata.name field selector is a
+    // server-side point query the role already authorizes with `list`. The
+    // role deliberately grants no `get` on pods: in this cluster that also
+    // authorizes `get pods/log` (tenant pod logs). Same observable
+    // semantics as the named GET it replaces: an empty list is the 404->None
+    // equivalence, and any error fails closed.
+    let list_params = ListParams::default().fields(&format!("metadata.name={pod_name}"));
+    let observed = tokio::time::timeout(TEARDOWN_POD_PROBE_TIMEOUT, async {
+        tokio::try_join!(pods.list(&list_params), sets.get_opt(app_name))
+    })
+    .await;
+    match observed {
+        Ok(Ok((pod_list, statefulset))) => {
+            let mut pods = pod_list.items.into_iter();
+            match (pods.next(), pods.next(), statefulset) {
+                (None, _, _) => Ok(OwnedPodIdentity::Absent),
+                // A metadata.name-selected list cannot contain two items;
+                // if the apiserver ever answers otherwise, never guess.
+                (Some(_), Some(_), _) => Err(TeardownLivePodError::KubernetesUnavailable {
+                    cause: KubeProbeCause::Other,
+                }),
+                (Some(_), None, None) => Ok(OwnedPodIdentity::Unnamed),
+                (Some(pod), None, Some(statefulset)) => {
+                    let Some(uid) = statefulset.metadata.uid.as_deref() else {
+                        return Ok(OwnedPodIdentity::Unnamed);
+                    };
+                    Ok(owned_ordinal_pod_deployment_id(&pod, app_name, uid))
+                }
+            }
+        }
+        Ok(Err(error)) => match &error {
+            // A vanished tenant namespace answers the namespaced LIST with
+            // 404 ("namespaces <ns> not found") — the named GET cap#435
+            // replaced mapped that 404 to None -> Absent, so a destroy
+            // retry after the namespace is already gone was admitted.
+            // get_opt already swallows a set-level 404 as None, and a
+            // field-selected list never 404s on an existing namespace, so
+            // an Api 404 reaching this arm is exactly the namespace-gone
+            // case. Every other error (403 included) still fails closed.
+            kube::Error::Api(api_error) if api_error.code == 404 => Ok(OwnedPodIdentity::Absent),
+            _ => Err(TeardownLivePodError::KubernetesUnavailable {
+                cause: kube_probe_cause(&error),
+            }),
+        },
+        Err(_) => Err(TeardownLivePodError::KubernetesUnavailable {
+            cause: KubeProbeCause::Timeout,
+        }),
+    }
+}
+
+/// Observe the pin delete should commit, without writing it.
+///
+/// No intermediates means the two-arm set already covers every pod the
+/// StatefulSet can still be serving, so the decision is `Clear` and a kube
+/// read is unnecessary. When intermediates exist, an unnameable pod refuses
+/// the delete instead of publishing a policy that might miss the pod the
+/// Service will hit. The stored pin is left untouched: a deleting retry
+/// already contributes that row to the selector, and replacing it before
+/// admission changes required authority with no generation bump. Callers
+/// commit the decision in the same transaction as the generation bump.
+pub(crate) async fn observe_teardown_live_deployment_pin(
+    db: &PgPool,
+    client: &kube::Client,
+    app_id: Uuid,
+    namespace: &str,
+    app_name: &str,
+) -> Result<TeardownPinDecision, TeardownLivePodError> {
+    if !app_has_intermediate_publications(db, app_id).await? {
+        return Ok(TeardownPinDecision::Clear);
+    }
+    match observe_owned_ordinal_pod(client, namespace, app_name).await? {
+        OwnedPodIdentity::Named(deployment_id) => Ok(TeardownPinDecision::Pin(deployment_id)),
+        OwnedPodIdentity::Absent => Ok(TeardownPinDecision::Clear),
+        OwnedPodIdentity::Unnamed => Err(TeardownLivePodError::Unnamed),
+    }
+}
+
+/// The pod label is the applying operation id. Resolve it through
+/// `deployment_apply_jobs.deployment_id` to that job's artifact, then test the
+/// artifact hash against the projected unit. Comparing the label to
+/// `metadata.deploy_id` misses a rollback, whose operation id and source
+/// artifact id are different on purpose.
+async fn teardown_unit_covers_operation(
+    db: &PgPool,
+    app_id: Uuid,
+    operation_id: Uuid,
+) -> Result<bool, KbsPolicyError> {
+    let row: Option<(Option<Uuid>, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT artifact_deployment_id, artifact_descriptor_core_hash
+           FROM deployment_apply_jobs
+          WHERE app_id = $1
+            AND deployment_id = $2",
+    )
+    .bind(app_id)
+    .bind(operation_id)
+    .fetch_optional(db)
+    .await?;
+    // No such operation: the label is not a job we can authorize. Fail closed.
+    // Both artifact columns null is a valid unsigned apply (customer-signed
+    // deploys are optional). There is no signed-policy artifact to admit, so
+    // coverage does not apply — reporting Uncovered would 502 the delete
+    // forever once an intermediate publication exists. A half-set row violates
+    // the insert invariant (MATCH FULL) and fails closed.
+    let Some((artifact_deployment_id, artifact_hash)) = row else {
+        return Ok(false);
+    };
+    let Some(artifact_hash) = artifact_hash else {
+        return Ok(artifact_deployment_id.is_none());
+    };
+    if artifact_deployment_id.is_none() {
+        return Ok(false);
+    }
+    let expected = hex::encode(artifact_hash);
+    let unit = load_teardown_policy_unit(db, app_id, None).await?;
+    Ok(unit.iter().any(|artifact| {
+        artifact
+            .metadata
+            .descriptor_core_hash
+            .eq_ignore_ascii_case(&expected)
+    }))
+}
+
+/// Re-name the pod immediately before the teardown POST. Publication proves
+/// the StatefulSet write, not that the rollout has settled, so the pod can
+/// change between admission and the POST. A named operation whose artifact is
+/// not in the unit just published must not receive the POST; the retry records
+/// the new pin before the next publication.
+pub(crate) async fn named_live_pod_is_authorized(
+    db: &PgPool,
+    client: &kube::Client,
+    app_id: Uuid,
+    namespace: &str,
+    app_name: &str,
+) -> Result<(), TeardownLivePodError> {
+    if !app_has_intermediate_publications(db, app_id).await? {
+        return Ok(());
+    }
+    match observe_owned_ordinal_pod(client, namespace, app_name).await? {
+        OwnedPodIdentity::Absent => Ok(()),
+        OwnedPodIdentity::Unnamed => Err(TeardownLivePodError::Unnamed),
+        OwnedPodIdentity::Named(operation_id) => {
+            let covered = teardown_unit_covers_operation(db, app_id, operation_id)
+                .await
+                .map_err(|error| match error {
+                    KbsPolicyError::Db(source) => TeardownLivePodError::Db(source),
+                    other => {
+                        tracing::warn!(
+                            error = %other,
+                            "teardown unit coverage check failed"
+                        );
+                        TeardownLivePodError::Projection
+                    }
+                })?;
+            if covered {
+                Ok(())
+            } else {
+                Err(TeardownLivePodError::Uncovered)
+            }
+        }
+    }
 }
 
 fn dedup_signed_policy_artifacts_by_hash(
@@ -1623,10 +2246,42 @@ fn dedup_signed_policy_artifacts_by_hash(
 ///
 /// A delete that does not grow the required set is always admitted: an
 /// already-overflowed deployment must still be able to shrink its way back.
+///
+/// `pending_publication` is the not-yet-committed recovered stamp delete
+/// admission decided on an already-deleting app (see
+/// `load_teardown_policy_unit`): the projection must count it, while
+/// `current` stays the committed truth, so a pin growth that crosses the
+/// budget is refused before the stamp exists.
 pub async fn teardown_unit_fits_signed_policy_budget(
     db: &PgPool,
     config: Option<&KbsPolicyConfig>,
     app_id: Uuid,
+    pending_publication: Option<Uuid>,
+) -> Result<bool, KbsPolicyError> {
+    teardown_unit_fits_signed_policy_budget_proposing(
+        db,
+        config,
+        app_id,
+        pending_publication,
+        TeardownPinProposal::Stored,
+    )
+    .await
+}
+
+/// Like [`teardown_unit_fits_signed_policy_budget`], projecting `proposed_pin`
+/// instead of the committed row.
+///
+/// Delete observes the live pod before admission and must not write that pin
+/// until the generation bump commits. Passing the observation here keeps the
+/// committed pin in `current` (what reconciliation already requires) and the
+/// observation in `projected`. Writing first folds the replacement into
+/// `current`, so a larger pin looks non-growing and a 409 leaves it selected.
+pub(crate) async fn teardown_unit_fits_signed_policy_budget_proposing(
+    db: &PgPool,
+    config: Option<&KbsPolicyConfig>,
+    app_id: Uuid,
+    pending_publication: Option<Uuid>,
+    proposed_pin: TeardownPinProposal,
 ) -> Result<bool, KbsPolicyError> {
     let Some(config) = config else {
         return Ok(true);
@@ -1656,7 +2311,9 @@ pub async fn teardown_unit_fits_signed_policy_budget(
         }
         current.push(candidate.artifact);
     }
-    projected.extend(load_teardown_policy_unit(db, app_id).await?);
+    projected.extend(
+        load_teardown_policy_unit_proposing(db, app_id, pending_publication, proposed_pin).await?,
+    );
     let projected = dedup_signed_policy_artifacts_by_hash(projected);
     let projected_len = signed_policy_artifact_policy_body(&projected)?.len();
     if projected_len <= config.signed_policy_max_bytes {
@@ -1715,7 +2372,10 @@ pub async fn teardown_unit_already_published(
     client: kube::Client,
     app_id: Uuid,
 ) -> Result<bool, KbsPolicyError> {
-    let unit = dedup_signed_policy_artifacts_by_hash(load_teardown_policy_unit(db, app_id).await?);
+    // Called after the delete's phase transaction committed, so the
+    // recovered stamp (if any) is already visible: no pending projection.
+    let unit =
+        dedup_signed_policy_artifacts_by_hash(load_teardown_policy_unit(db, app_id, None).await?);
     let applied: Option<(i64, Vec<u8>)> = sqlx::query_as(
         "SELECT applied_generation, applied_policy_sha256
            FROM kbs_signed_policy_reconciliation
@@ -1774,10 +2434,15 @@ async fn teardown_unit_already_published_with_applied(
         .as_ref()
         .and_then(|spec| spec.template.metadata.as_ref())
         .and_then(|metadata| metadata.annotations.as_ref());
-    Ok(
-        annotated_policy_generation(template)? == Some((generation, hash.as_str()))
-            && template.and_then(|a| a.get(POLICY_PUBLICATION_TOKEN_ANNOTATION)) == Some(token),
-    )
+    // The template keeps the generation it was last rolled at: a later
+    // generation with a byte-identical body advances only the ConfigMap (see
+    // `template_serves_publication`), so an older template generation with
+    // this exact hash and publication token is the same serving policy.
+    Ok(matches!(
+        annotated_policy_generation(template)?,
+        Some((template_generation, template_hash))
+            if template_generation <= generation && template_hash == hash
+    ) && template.and_then(|a| a.get(POLICY_PUBLICATION_TOKEN_ANNOTATION)) == Some(token))
 }
 
 pub async fn reconcile_signed_policy_artifacts(
@@ -1823,15 +2488,52 @@ pub async fn reconcile_signed_policy_once(
         vec![crate::mutation_leases::ResourceFence::kbs_policy()],
     )
     .await?;
-    lease
+    reconcile_pending_under_resource_lease(state, lease).await
+}
+
+/// Converge the pending signed policy under an already claimed global
+/// `kbs_policy` lease and release the lease on every outcome that provably
+/// leaves no Kubernetes write of this holder in flight.
+///
+/// The lease+quarantine horizon (540 s) exists for a holder that can no
+/// longer vouch for its own writes: a crashed process, a lost heartbeat
+/// (`guard_provider` cancels the future mid-request), or a mutating request
+/// whose outcome is unknown (`provider_write_may_be_in_flight`). Those keep
+/// the row owned by dropping the lease untouched. Every other failure — a
+/// Trustee rollout that did not become Ready in time, a read error, a
+/// deferred publication — returned only after each write was awaited to a
+/// known outcome, and the next holder re-converges from the ConfigMap
+/// annotations under resourceVersion CAS. Holding the fence there protects
+/// nothing and blocks every deployment on the platform for the quarantine.
+pub(crate) async fn reconcile_pending_under_resource_lease(
+    state: &crate::state::AppState,
+    lease: crate::mutation_leases::ResourceMutationLease,
+) -> Result<(), KbsPolicyReconciliationError> {
+    let outcome = lease
         .guard_provider(reconcile_pending_signed_policy_artifacts(
             &state.db,
             state.kbs_policy.as_ref(),
             &state.kube_client,
         ))
-        .await??;
-    lease.finish().await?;
-    Ok(())
+        .await?;
+    match outcome {
+        Ok(()) => {
+            lease.finish().await?;
+            Ok(())
+        }
+        Err(error) if error.provider_write_may_be_in_flight() => Err(error.into()),
+        Err(error) => {
+            if let Err(release_error) = lease.finish().await {
+                tracing::warn!(
+                    error = %release_error,
+                    error_code = "kbs_policy_lease_finish_failed",
+                    "failed to release the KBS policy fence after a failed reconciliation; \
+                     it stays owned through the reclaim quarantine"
+                );
+            }
+            Err(error.into())
+        }
+    }
 }
 
 /// Call after releasing the org transaction: publication claims the global KBS
@@ -1950,6 +2652,92 @@ async fn reconcile_pending_signed_policy_artifacts_inner(
 tokio::task_local! {
     pub(crate) static TEST_KUBE_CLIENT: kube::Client;
 }
+/// Capture the baseline the live-reload fence compares against, at the top
+/// of a CAS iteration (before any ConfigMap write of this iteration).
+async fn capture_policy_reload_baseline(config: &KbsPolicyConfig) -> PolicyReloadBaseline {
+    match config.policy_probe.as_ref() {
+        None => PolicyReloadBaseline::NotProbing,
+        Some(probe) => match probe_policy_reload_count(probe).await {
+            PolicyReloadProbeRead::Count(count) => PolicyReloadBaseline::Counts(count),
+            PolicyReloadProbeRead::EndpointUnreachable => {
+                PolicyReloadBaseline::Unreadable("reload probe endpoint unreachable")
+            }
+            PolicyReloadProbeRead::CounterAbsent => PolicyReloadBaseline::Unreadable(
+                "reload counter absent from Trustee metrics (Trustee image lacks the \
+                 reload instrumentation; upgrade the Trustee image for in-place reloads)",
+            ),
+        },
+    }
+}
+
+/// True when the live ConfigMap policy body differs from the body this
+/// iteration is about to publish, i.e. the convergence is about to write
+/// (and possibly roll). A missing ConfigMap counts as pending — it will be
+/// created by the write.
+async fn publication_body_pending(
+    cm_api: &Api<ConfigMap>,
+    config: &KbsPolicyConfig,
+    desired_policy: &str,
+) -> Result<bool, KbsPolicyError> {
+    let configmap = match cm_api.get(&config.configmap_name).await {
+        Ok(configmap) => configmap,
+        Err(error) if is_kubernetes_not_found(&error) => return Ok(true),
+        Err(error) => return Err(KbsPolicyError::Kube(error)),
+    };
+    let current = configmap
+        .data
+        .as_ref()
+        .and_then(|data| data.get(&config.policy_key))
+        .map(String::as_str)
+        .unwrap_or_default();
+    Ok(current != desired_policy)
+}
+
+/// Burst coalescing stability window: recompute the desired policy body
+/// from fresh candidates every poll until it has stayed byte-identical to
+/// the body this iteration is about to publish for the whole window.
+/// Returns `true` when the body changed mid-window — the caller must
+/// re-converge from fresh state (the newest body supersedes the one held).
+/// A zero window returns immediately without a DB read.
+async fn wait_for_policy_body_quiescence(
+    db: &PgPool,
+    config: &KbsPolicyConfig,
+    pending_policy_sha256_hex: &str,
+) -> Result<bool, KbsPolicyError> {
+    if config.publish_quiescence.is_zero() {
+        return Ok(false);
+    }
+    let poll = (config.publish_quiescence / 4).max(Duration::from_millis(50));
+    let deadline = Instant::now() + config.publish_quiescence;
+    loop {
+        tokio::time::sleep(poll).await;
+        let candidates = quarantine_unpublishable_candidates(
+            db,
+            load_signed_policy_candidates(db, config.signed_policy_retention).await?,
+        )
+        .await?;
+        let artifacts = select_signed_policy_artifacts_for_policy_body(
+            candidates,
+            config.signed_policy_max_bytes,
+        )?;
+        let body = signed_policy_artifact_policy_body(&artifacts)?;
+        let sha = hex::encode(Sha256::digest(body.as_bytes()));
+        if sha != pending_policy_sha256_hex {
+            tracing::info!(
+                "signed KBS policy body changed inside the publication stability window; \
+                 re-converging on the newest body"
+            );
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+    }
+}
+
+fn is_kubernetes_not_found(error: &kube::Error) -> bool {
+    matches!(error, kube::Error::Api(status) if status.code == 404)
+}
 
 fn reconcile_kube_client(shared_client: &kube::Client) -> kube::Client {
     #[cfg(test)]
@@ -1968,7 +2756,14 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
     // Do not let stray debt opt an unsigned installation into signed mode.
     clear_stray_policy_debts(db).await?;
     let cm_api: Api<ConfigMap> = Api::namespaced(client.clone(), &config.namespace);
-    for _ in 0..KUBERNETES_CAS_ATTEMPTS {
+    let mut publication_recovered = false;
+    // The burst-coalescing window budget sits above the CAS loop: sustained
+    // churn — a body that changes inside every window — restarts CAS
+    // iterations but cannot reopen the window per iteration, so the
+    // `kbs_policy` lease hold stays bounded by
+    // POLICY_PUBLISH_QUIESCENCE_MAX_WINDOWS windows in total.
+    let mut windows_opened = 0usize;
+    'publication_cas: for _ in 0..KUBERNETES_CAS_ATTEMPTS {
         let state = load_signed_policy_reconciliation(db).await?;
         if state.desired_generation == 0 {
             // A pre-0041 installation may have deleted every artifact while a
@@ -2009,7 +2804,58 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
             state.desired_generation + state.selector_bumps_owed + state.withdrawal_bumps_owed;
         let reset_bootstrap = state.configmap_generation == 0 && state.applied_generation == 0;
         let previously_applied = state.applied_generation >= generation;
-        let candidates = load_signed_policy_candidates(db, config.signed_policy_retention).await?;
+        // cap#439 route O2: arm the live-reload fence only for steady-state
+        // additive publications, and capture its baseline (via one read-only
+        // metrics GET) only when it is armed. A bootstrap reset must take the
+        // classic pod-template roll: it is the one path that stamps the
+        // template's generation lineage, and a later publication must never
+        // read a template stamped above the durable line. An
+        // authority-reducing generation (a withdrawal or selector bump —
+        // notably signer rotation) must not accept a delayed reload of the
+        // previous body as its proof of effect: it rolls, deterministically,
+        // exactly as before this change.
+        let fence_eligible =
+            !reset_bootstrap && state.selector_bumps_owed == 0 && state.withdrawal_bumps_owed == 0;
+        // The baseline must predate this publication's ConfigMap write: the
+        // reload task can observe the new body as soon as the kubelet syncs
+        // the volume.
+        let policy_reload_baseline = if fence_eligible {
+            Box::pin(capture_policy_reload_baseline(config)).await
+        } else {
+            PolicyReloadBaseline::NotProbing
+        };
+        // A crash between StatefulSet apply and the publication stamp leaves
+        // a deleting app's serving generation unpublished. Recover it from
+        // the live object before the selector reads the column. Once per
+        // pass: one unread namespace must not fail every app's reconciliation.
+        if !publication_recovered {
+            publication_recovered = true;
+            match crate::deploy::recover_deleting_workload_publications(db, &client).await {
+                Ok(true) => {
+                    // The stamp changed the deleting selector. Do not publish
+                    // that body at the generation loaded above — it may
+                    // already be applied, and a same-generation body change
+                    // is rejected. The bump committed with the stamp; reload
+                    // it.
+                    tracing::info!(
+                        "recovered workload publication advanced the signed policy generation"
+                    );
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "workload publication recovery failed before signed policy selection"
+                    );
+                }
+            }
+        }
+        let candidates = quarantine_unpublishable_candidates(
+            db,
+            load_signed_policy_candidates(db, config.signed_policy_retention).await?,
+        )
+        .await?;
         // Every signed authority is withheld behind an unreleased
         // customer-config hold: publishing the empty body would flip a
         // legacy Rego install into fail-closed signed mode and revoke the
@@ -2071,26 +2917,82 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
             "converging bounded signed KBS policy artifacts"
         );
 
-        let cm_result = converge_signed_policy_configmap(
-            &cm_api,
-            config,
-            generation,
-            &next_policy,
-            &policy_sha256_hex,
-            reset_bootstrap,
-        )
-        .await?;
-        let (configmap_replaced, resource_version, publication_token) = match cm_result {
+        let cm_result = {
+            // Burst coalescing: hold the changed body for a stability
+            // window so an add-then-withdraw burst (one tenant op flips
+            // its artifact in and out of the eligible set within a
+            // minute) lands as ONE publication instead of two or three
+            // Trustee rolls. A body that changes inside the window
+            // restarts this CAS iteration on the newest candidates,
+            // drawing from the shared window budget above.
+            let mut changed_mid_window = false;
+            while !changed_mid_window
+                && !reset_bootstrap
+                && !config.publish_quiescence.is_zero()
+                && windows_opened < POLICY_PUBLISH_QUIESCENCE_MAX_WINDOWS
+                && publication_body_pending(&cm_api, config, &next_policy).await?
+            {
+                windows_opened += 1;
+                tracing::info!(
+                    policy_generation = generation,
+                    window = windows_opened,
+                    "holding a changed signed KBS policy body for the publication stability window"
+                );
+                if wait_for_policy_body_quiescence(db, config, &policy_sha256_hex).await? {
+                    // The body changed mid-window: re-converge from fresh
+                    // state so the newest body supersedes the held one.
+                    changed_mid_window = true;
+                }
+            }
+            if changed_mid_window {
+                continue 'publication_cas;
+            }
+            converge_signed_policy_configmap(
+                &cm_api,
+                config,
+                generation,
+                &next_policy,
+                &policy_sha256_hex,
+                reset_bootstrap,
+            )
+            .await?
+        };
+        let (
+            configmap_replaced,
+            resource_version,
+            publication_token,
+            proven_sha256,
+            proven_generation,
+        ) = match cm_result {
             ConfigMapConvergence::Current {
                 resource_version,
                 publication_token,
-            } => (false, resource_version, publication_token),
+                proven_sha256,
+                proven_generation,
+            } => (
+                false,
+                resource_version,
+                publication_token,
+                proven_sha256,
+                proven_generation,
+            ),
             ConfigMapConvergence::Replaced {
                 resource_version,
                 publication_token,
-            } => (true, resource_version, publication_token),
+                proven_sha256,
+                proven_generation,
+            } => (
+                true,
+                resource_version,
+                publication_token,
+                proven_sha256,
+                proven_generation,
+            ),
             ConfigMapConvergence::Superseded => continue,
         };
+        // The remembered proof vouches for THIS publication only when the
+        // body it proved is byte-identical to the one being published.
+        let served_body_proof = proven_sha256.as_deref() == Some(policy_sha256_hex.as_str());
         // Commit both debts after publication. A concurrent revocation changes
         // the observed triple, so retry with fresh candidates instead of sealing
         // a stale policy generation.
@@ -2113,14 +3015,42 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
             continue;
         }
 
-        match converge_trustee_policy_generation(
+        // cap#439 route O2 (D4): a generation already recorded as applied
+        // was proven on the live body (fence) or rolled — and the ConfigMap
+        // re-convergence above just confirmed it still carries the same
+        // body AND the same publication token as when the proof was
+        // recorded (migration 0095). The template annotations are not the
+        // source of truth for what the running Trustee serves, so an idle
+        // pass needs no further convergence: skipping the call avoids
+        // re-arming the reload fence for a body whose reload counter will
+        // not advance again (a fence left to time out here would hold the
+        // publication lease for the fence period on every idle pass, then
+        // roll for nothing). A same-generation repair mints a fresh token,
+        // so an interrupted repair never takes this shortcut: the pass
+        // below converges Trustee, exactly as it did before this change.
+        if previously_applied
+            && !reset_bootstrap
+            && !configmap_replaced
+            && state.applied_publication_token.as_deref() == Some(publication_token.as_str())
+        {
+            return Ok(());
+        }
+
+        match Box::pin(converge_trustee_policy_generation(
             client.clone(),
             config,
             generation,
             &policy_sha256_hex,
             &publication_token,
             reset_bootstrap,
-        )
+            policy_reload_baseline,
+            served_body_proof,
+            if served_body_proof {
+                proven_generation
+            } else {
+                None
+            },
+        ))
         .await?
         {
             GenerationDecision::Superseded => continue,
@@ -2156,7 +3086,8 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
         {
             continue;
         }
-        let applied = record_applied_generation(db, generation, &policy_sha256).await?;
+        let applied =
+            record_applied_generation(db, generation, &policy_sha256, &publication_token).await?;
         if applied {
             if !previously_applied {
                 tracing::info!(
@@ -2181,10 +3112,14 @@ enum ConfigMapConvergence {
     Current {
         resource_version: String,
         publication_token: String,
+        proven_sha256: Option<String>,
+        proven_generation: Option<i64>,
     },
     Replaced {
         resource_version: String,
         publication_token: String,
+        proven_sha256: Option<String>,
+        proven_generation: Option<i64>,
     },
     Superseded,
 }
@@ -2209,6 +3144,26 @@ fn annotated_policy_generation(
         }
         _ => Err(KbsPolicyError::InvalidPolicyGeneration),
     }
+}
+
+/// The reload-fence proof a policy ConfigMap remembers (D1, D2): the sha256
+/// of the body whose live reload the fence proved, and the generation that
+/// proved it. Only a well-formed pair is a proof; anything else reads as
+/// none, which is today's behaviour for the next same-body generation.
+fn annotated_proven_policy_reload(
+    annotations: Option<&BTreeMap<String, String>>,
+) -> Option<(String, i64)> {
+    let annotations = annotations?;
+    let sha256 = annotations.get(POLICY_PROVEN_SHA256_ANNOTATION)?;
+    if sha256.len() != 64 || hex::decode(sha256).is_err() {
+        return None;
+    }
+    let generation = annotations
+        .get(POLICY_PROVEN_GENERATION_ANNOTATION)?
+        .parse::<i64>()
+        .ok()
+        .filter(|generation| *generation >= 0)?;
+    Some((sha256.clone(), generation))
 }
 
 fn generation_decision(
@@ -2251,6 +3206,76 @@ fn generation_decision(
     Ok(GenerationDecision::Current)
 }
 
+/// True for the one decision the remembered proof short-circuits (D4): the
+/// ConfigMap remembers a fence-proved body equal to the one being published,
+/// and this publication is exactly the kind that would arm the fence — a
+/// steady-state generation whose reload baseline was readable. Where the
+/// fence is not armed today (a bootstrap reset, a selector or withdrawal
+/// bump, a probe that could not be read) the deterministic roll stays, as
+/// does the second CAS iteration after the fence (#536's `continue`).
+fn served_body_short_circuit_applies(
+    decision: GenerationDecision,
+    served_body_proof: bool,
+    allow_generation_reset: bool,
+    policy_reload_baseline: PolicyReloadBaseline,
+) -> bool {
+    decision == GenerationDecision::Replace
+        && served_body_proof
+        && !allow_generation_reset
+        && matches!(policy_reload_baseline, PolicyReloadBaseline::Counts(_))
+}
+
+/// The remembered proof is re-validated where it is used (cap#541
+/// hardening, D1a): ONE read of the Trustee's served-policy-hash gauge
+/// before the short-circuit answers. `NotEqual` — the Trustee serves
+/// another body right now — vetoes the short-circuit, and the publication
+/// takes the reload fence and, if need be, its fallback roll exactly as an
+/// unproven body does. A gauge the image does not export (`Absent`), an
+/// `Equal` one, or an endpoint that cannot be read at this moment keep the
+/// remembered proof's answer: the record never was a fail-closed gate, and
+/// an unreadable Trustee is no evidence of anything. What the read catches
+/// is a pair that went stale behind the record — a pre-#541 binary carries
+/// the two proven keys across its own body changes, since it does not know
+/// them — which otherwise short-circuits a same-body publication without
+/// fence and without roll while the Trustee keeps serving the other body.
+async fn served_hash_vetoes_the_short_circuit(
+    config: &KbsPolicyConfig,
+    generation: i64,
+    policy_sha256_hex: &str,
+    proven_generation: Option<i64>,
+) -> bool {
+    let Some(probe) = config.policy_probe.as_deref() else {
+        return false;
+    };
+    let Some(metrics_text) = fetch_policy_metrics_text(probe).await else {
+        tracing::info!(
+            policy_generation = generation,
+            proven_generation,
+            "served-policy-hash gauge unreadable while confirming a remembered proof; the short-circuit rests on the record alone"
+        );
+        return false;
+    };
+    match parse_served_policy_sha256(&metrics_text, policy_sha256_hex) {
+        ServedPolicyHash::NotEqual => {
+            tracing::info!(
+                policy_generation = generation,
+                proven_generation,
+                "remembered proof vetoed: the Trustee serves a different policy body; taking the reload fence"
+            );
+            true
+        }
+        ServedPolicyHash::Absent => {
+            tracing::info!(
+                policy_generation = generation,
+                proven_generation,
+                "Trustee image exports no served-policy-hash gauge; the short-circuit rests on the remembered proof alone"
+            );
+            false
+        }
+        ServedPolicyHash::Equal => false,
+    }
+}
+
 fn is_kubernetes_conflict(error: &kube::Error) -> bool {
     matches!(error, kube::Error::Api(status) if status.code == 409)
 }
@@ -2265,6 +3290,10 @@ async fn converge_signed_policy_configmap(
 ) -> Result<ConfigMapConvergence, KbsPolicyError> {
     for _ in 0..KUBERNETES_CAS_ATTEMPTS {
         let mut configmap = cm_api.get(&config.configmap_name).await?;
+        // Read the remembered proof off the object as fetched, before this
+        // iteration mutates anything (D4): a same-body newer generation is a
+        // Replace, so the proof must travel on that variant too.
+        let proven_reload = annotated_proven_policy_reload(configmap.metadata.annotations.as_ref());
         let prior_resource_version = configmap
             .metadata
             .resource_version
@@ -2284,6 +3313,24 @@ async fn converge_signed_policy_configmap(
             .and_then(|annotations| annotations.get(POLICY_PUBLICATION_TOKEN_ANNOTATION))
             .filter(|token| !token.is_empty())
             .cloned();
+        // A newer generation whose body is byte-identical to the published
+        // one advances only the fence: the generation annotation still moves
+        // forward under the same resourceVersion CAS (so older writers stay
+        // superseded), but the publication token is kept. The token names
+        // the ConfigMap write that last changed what Trustee must serve; a
+        // pod template carrying it already runs this exact body, so
+        // re-minting it would only restart Trustee for nothing.
+        let retained_publication_token = match (existing, existing_publication_token.as_ref()) {
+            (Some((existing_generation, annotated_hash)), Some(token))
+                if !allow_generation_reset
+                    && existing_generation < generation
+                    && annotated_hash == policy_sha256_hex
+                    && current_content_hash == policy_sha256_hex =>
+            {
+                Some(token.clone())
+            }
+            _ => None,
+        };
         match generation_decision(
             existing,
             Some(&current_content_hash),
@@ -2293,9 +3340,14 @@ async fn converge_signed_policy_configmap(
         )? {
             GenerationDecision::Current => {
                 if let Some(publication_token) = existing_publication_token {
+                    let proven_sha256 = proven_reload.as_ref().map(|(sha256, _)| sha256.clone());
+                    let proven_generation =
+                        proven_reload.map(|(_, proven_generation)| proven_generation);
                     return Ok(ConfigMapConvergence::Current {
                         resource_version: prior_resource_version,
                         publication_token,
+                        proven_sha256,
+                        proven_generation,
                     });
                 }
             }
@@ -2311,6 +3363,19 @@ async fn converge_signed_policy_configmap(
             .metadata
             .annotations
             .get_or_insert_with(BTreeMap::new);
+        // A write that mints a new publication token changed the body, rewrote
+        // it at the same generation, or reset the lineage: the remembered proof
+        // then describes bytes this object no longer vouches for. Remove the
+        // pair explicitly — the replace below writes this fetched map back, so
+        // leaving the keys out would drop nothing. A token-retained write
+        // leaves the bytes identical and keeps the pair (D3b).
+        let proven_reload = if retained_publication_token.is_none() {
+            annotations.remove(POLICY_PROVEN_SHA256_ANNOTATION);
+            annotations.remove(POLICY_PROVEN_GENERATION_ANNOTATION);
+            None
+        } else {
+            proven_reload
+        };
         annotations.insert(
             POLICY_GENERATION_ANNOTATION.to_string(),
             generation.to_string(),
@@ -2321,9 +3386,11 @@ async fn converge_signed_policy_configmap(
         );
         // Kubernetes assigns the next resourceVersion only after a successful
         // CAS. Binding the publication to the version it replaces yields a
-        // stable token that changes on every CAP policy publication, including
-        // a same-generation repair after a stale legacy overwrite.
-        let publication_token = prior_resource_version;
+        // stable token that changes on every CAP policy publication that
+        // changes (or repairs) the body, including a same-generation repair
+        // after a stale legacy overwrite. resourceVersions only grow, so a
+        // retained token can never collide with a later minted one.
+        let publication_token = retained_publication_token.unwrap_or(prior_resource_version);
         annotations.insert(
             POLICY_PUBLICATION_TOKEN_ANNOTATION.to_string(),
             publication_token.clone(),
@@ -2340,9 +3407,14 @@ async fn converge_signed_policy_configmap(
                     .metadata
                     .resource_version
                     .ok_or(KbsPolicyError::InvalidPolicyGeneration)?;
+                let proven_sha256 = proven_reload.as_ref().map(|(sha256, _)| sha256.clone());
+                let proven_generation =
+                    proven_reload.map(|(_, proven_generation)| proven_generation);
                 return Ok(ConfigMapConvergence::Replaced {
                     resource_version,
                     publication_token,
+                    proven_sha256,
+                    proven_generation,
                 });
             }
             Err(KbsPolicyError::ProviderWriteFailed(error)) if is_kubernetes_conflict(&error) => {
@@ -2382,11 +3454,13 @@ async fn record_applied_generation(
     db: &PgPool,
     generation: i64,
     policy_sha256: &[u8],
+    publication_token: &str,
 ) -> Result<bool, KbsPolicyError> {
     let result = sqlx::query(
         "UPDATE kbs_signed_policy_reconciliation
             SET applied_generation = $1,
                 applied_policy_sha256 = $2,
+                applied_publication_token = $3,
                 updated_at = clock_timestamp()
           WHERE singleton
             AND desired_generation = $1
@@ -2395,11 +3469,18 @@ async fn record_applied_generation(
     )
     .bind(generation)
     .bind(policy_sha256)
+    .bind(publication_token)
     .execute(db)
     .await?;
     Ok(result.rows_affected() == 1)
 }
 
+/// Converge the Trustee deployment onto one published policy generation.
+///
+/// `served_body_proof` says the policy ConfigMap remembers a reload-fence
+/// proof of exactly this body (D4); `proven_generation` is the generation
+/// that proved it, logged when that proof short-circuits the roll.
+#[allow(clippy::too_many_arguments)]
 async fn converge_trustee_policy_generation(
     client: kube::Client,
     config: &KbsPolicyConfig,
@@ -2407,8 +3488,18 @@ async fn converge_trustee_policy_generation(
     policy_sha256_hex: &str,
     publication_token: &str,
     allow_generation_reset: bool,
+    policy_reload_baseline: PolicyReloadBaseline,
+    served_body_proof: bool,
+    proven_generation: Option<i64>,
 ) -> Result<GenerationDecision, KbsPolicyError> {
+    let cm_api: Api<ConfigMap> = Api::namespaced(client.clone(), &config.namespace);
     let deploy_api: Api<Deployment> = Api::namespaced(client, &config.namespace);
+    // One fence attempt per converge call: an internal CAS retry after a
+    // conflicting Deployment write must not re-arm the bounded reload wait
+    // (the body did not change, so the counter will not advance a second
+    // time — retrying would only hold the publication lock for another
+    // fence period before the same fallback roll).
+    let mut reload_fence_attempted = false;
     for _ in 0..KUBERNETES_CAS_ATTEMPTS {
         let mut deployment = deploy_api.get(&config.deployment_name).await?;
         let template_annotations = deployment
@@ -2417,6 +3508,21 @@ async fn converge_trustee_policy_generation(
             .and_then(|spec| spec.template.metadata.as_ref())
             .and_then(|metadata| metadata.annotations.as_ref());
         let existing = annotated_policy_generation(template_annotations)?;
+        // The running Trustee pods already serve exactly the published body:
+        // the pod template carries the body's sha256, stamped only after
+        // that body's ConfigMap write succeeded, so the pods started with
+        // these bytes mounted. A same-body republication — a newer
+        // generation minted for an unchanged candidate set, or a
+        // stale-overwrite repair that rewrote identical bytes — changes
+        // nothing the pods read, whatever its publication token. Rolling
+        // would restart Trustee onto the policy it is already serving.
+        // Staging measured publication bursts where the add and the
+        // matching withdraw of one tenant operation each forced such a
+        // pointless roll (cap#439 route O2, kbs_policy_reload_fallback_rolls_total).
+        // Only a bootstrap reset must roll, to restamp the template's
+        // generation lineage after a retired database.
+        let same_body_already_served =
+            !allow_generation_reset && template_matches_body_hash(existing, policy_sha256_hex);
         let mut decision = generation_decision(
             existing,
             existing.map(|(_, policy_hash)| policy_hash),
@@ -2424,13 +3530,51 @@ async fn converge_trustee_policy_generation(
             policy_sha256_hex,
             allow_generation_reset,
         )?;
+        if decision == GenerationDecision::Replace && same_body_already_served {
+            decision = GenerationDecision::Current;
+        }
         let existing_publication_token = template_annotations
             .and_then(|annotations| annotations.get(POLICY_PUBLICATION_TOKEN_ANNOTATION))
             .map(String::as_str);
         if decision == GenerationDecision::Current
             && existing_publication_token != Some(publication_token)
+            && !same_body_already_served
         {
             decision = GenerationDecision::Replace;
+        }
+        if template_serves_publication(
+            existing,
+            existing_publication_token,
+            generation,
+            policy_sha256_hex,
+            publication_token,
+        ) {
+            // Leave the template alone: only confirm the rollout is Ready.
+            decision = GenerationDecision::Current;
+        }
+        // Where the remembered proof would answer, confirm it first: one
+        // read of the served-policy-hash gauge (cap#541 hardening). A veto
+        // sends the publication on to the fence below, as for an unproven body.
+        // Consulted once per converge call, before the first fence attempt: a
+        // veto — or a fence that timed out after it — must not be reopened by
+        // the Deployment reread of the next CAS iteration (cap#561 review).
+        let mut short_circuit = !reload_fence_attempted
+            && served_body_short_circuit_applies(
+                decision,
+                served_body_proof,
+                allow_generation_reset,
+                policy_reload_baseline,
+            );
+        if short_circuit
+            && served_hash_vetoes_the_short_circuit(
+                config,
+                generation,
+                policy_sha256_hex,
+                proven_generation,
+            )
+            .await
+        {
+            short_circuit = false;
         }
         match decision {
             GenerationDecision::Superseded => return Ok(GenerationDecision::Superseded),
@@ -2445,7 +3589,94 @@ async fn converge_trustee_policy_generation(
                 )
                 .await;
             }
+            // The pods were never rolled onto this body — the template still
+            // names the previous one — but a previous publication's fence
+            // proved these very bytes in place, every body-changing write of
+            // THIS binary resets the proof, and the gauge read above just
+            // confirmed that the Trustee still serves them. The fence could
+            // only wait out its window for a reload that will not come;
+            // answer directly, never through the rollout-readiness wait,
+            // which would read the unstamped template as a conflict.
+            GenerationDecision::Replace if short_circuit => {
+                tracing::info!(
+                    policy_generation = generation,
+                    proven_generation,
+                    "signed KBS policy body is already served: a previous publication's reload fence proved these bytes; no fence, no roll"
+                );
+                return Ok(GenerationDecision::Current);
+            }
             GenerationDecision::Replace => {}
+        }
+
+        // cap#439 route O2: the happy path no longer patches the pod
+        // template per publication. When the live-reload fence can prove the
+        // running Trustee re-read and accepted the newly published body
+        // (the counter advanced past the pre-write baseline AND the
+        // served-policy-hash gauge, when the image exports it, reads the
+        // published body's hash — cap#469 D-C), the reload IS the
+        // convergence and the patch below is skipped. Every other
+        // outcome — probe absent, baseline unreadable, or the bounded wait
+        // elapsing without a reload — falls through to the deterministic
+        // pod-template roll, so a Trustee without the reload task (or with
+        // it disabled) converges exactly as before (D-B). The fallback is
+        // recorded whenever a configured probe could not prove the reload.
+        // The caller arms the fence only for steady-state publications: a
+        // bootstrap reset must roll to stamp the template's generation
+        // lineage, and an authority-reducing generation (a withdrawal or
+        // selector bump — notably signer rotation) must not accept a
+        // delayed reload of the previous body as its proof of effect.
+        if !reload_fence_attempted {
+            reload_fence_attempted = true;
+            let fence_outcome = if let PolicyReloadBaseline::Counts(baseline) =
+                policy_reload_baseline
+                && let Some(probe) = config.policy_probe.as_deref()
+            {
+                Some(
+                    Box::pin(wait_for_trustee_policy_reload(
+                        probe,
+                        baseline,
+                        policy_sha256_hex,
+                    ))
+                    .await,
+                )
+            } else {
+                None
+            };
+            if matches!(fence_outcome, Some(PolicyReloadFenceOutcome::Proven)) {
+                // Remember the proved body before this publication returns,
+                // so the next same-body generation needs neither fence nor
+                // roll (D3a).
+                record_proven_policy_reload(
+                    &cm_api,
+                    config,
+                    generation,
+                    policy_sha256_hex,
+                    publication_token,
+                )
+                .await;
+                return Ok(GenerationDecision::Current);
+            }
+            match policy_reload_baseline {
+                PolicyReloadBaseline::NotProbing => {}
+                PolicyReloadBaseline::Unreadable(reason) => {
+                    record_policy_reload_fallback(reason, generation);
+                }
+                PolicyReloadBaseline::Counts(_) => {
+                    record_policy_reload_fallback(
+                        reload_fence_timeout_reason(fence_outcome),
+                        generation,
+                    );
+                }
+            }
+            // The fence waited up to its full window on the copy read at the
+            // top of this iteration. Re-read and re-decide before the
+            // template replace below, so the full-object write cannot clobber
+            // a concurrent template writer with that stale copy (observed
+            // live: it reverted an external policy-body mirror patch
+            // mid-fence). The fresh copy's resourceVersion still
+            // conflict-serializes the replace; a further iteration re-arms
+            // nothing (the fence is attempted once per converge call).
+            continue;
         }
 
         let template = &mut deployment
@@ -2501,6 +3732,109 @@ async fn converge_trustee_policy_generation(
     Err(KbsPolicyError::PolicyCasExhausted)
 }
 
+/// Remember on the policy ConfigMap the body the live-reload fence has just
+/// proved (D1-D3a): ONE JSON patch whose two `test` operations — the object
+/// still carries this publication's token and body sha — gate its two `add`
+/// operations. A publication superseded while its fence ran fails its test
+/// and records nothing. The record never fails the publication: a failed
+/// test is expected bookkeeping, any other patch error is a warning, and
+/// both leave today's behaviour for the next same-body generation (the
+/// fence, then its fallback roll).
+async fn record_proven_policy_reload(
+    cm_api: &Api<ConfigMap>,
+    config: &KbsPolicyConfig,
+    generation: i64,
+    policy_sha256_hex: &str,
+    publication_token: &str,
+) {
+    // JSON Pointer to one annotation; the builder encodes each token.
+    let annotation = |key: &str| PointerBuf::from_tokens(["metadata", "annotations", key]);
+    let patch = json_patch::Patch(vec![
+        PatchOperation::Test(TestOperation {
+            path: annotation(POLICY_PUBLICATION_TOKEN_ANNOTATION),
+            value: publication_token.into(),
+        }),
+        PatchOperation::Test(TestOperation {
+            path: annotation(POLICY_SHA256_ANNOTATION),
+            value: policy_sha256_hex.into(),
+        }),
+        PatchOperation::Add(AddOperation {
+            path: annotation(POLICY_PROVEN_SHA256_ANNOTATION),
+            value: policy_sha256_hex.into(),
+        }),
+        PatchOperation::Add(AddOperation {
+            path: annotation(POLICY_PROVEN_GENERATION_ANNOTATION),
+            // Annotations are strings.
+            value: generation.to_string().into(),
+        }),
+    ]);
+    match bounded_kube_write(cm_api.patch(
+        &config.configmap_name,
+        &PatchParams::default(),
+        &Patch::<()>::Json(patch),
+    ))
+    .await
+    {
+        Ok(_) => {}
+        // The API server answers a JSON patch whose `test` fails with 422.
+        Err(KbsPolicyError::ProviderWriteFailed(kube::Error::Api(status)))
+            if status.code == 422 =>
+        {
+            tracing::info!(
+                policy_generation = generation,
+                "proven publication was superseded before its record; nothing recorded"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                policy_generation = generation,
+                "recording the proven KBS policy reload on the policy ConfigMap failed; the next same-body generation takes the reload fence again"
+            );
+        }
+    }
+}
+
+/// True when the Trustee pod template was rolled for exactly the publication
+/// the ConfigMap now carries, under an older generation number.
+///
+/// The publication token is minted from the ConfigMap resourceVersion that
+/// the body-changing write replaced and is kept only while the body stays
+/// byte-identical, so `(sha256, token)` identifies one ConfigMap body. A
+/// template is stamped with a token only after that ConfigMap write
+/// succeeded, so its pods started with that body mounted. The template's
+/// lower generation annotation is then merely stale bookkeeping; a
+/// different hash or token (changed body, stale-overwrite repair, crash
+/// before the template patch) never matches and still forces a roll.
+fn template_serves_publication(
+    template: Option<(i64, &str)>,
+    template_publication_token: Option<&str>,
+    desired_generation: i64,
+    desired_hash: &str,
+    desired_publication_token: &str,
+) -> bool {
+    matches!(
+        template,
+        Some((generation, policy_hash))
+            if generation < desired_generation && policy_hash == desired_hash
+    ) && template_publication_token == Some(desired_publication_token)
+}
+
+/// True when the Trustee pod template carries the published body's sha256.
+///
+/// The template annotation is stamped only after the ConfigMap write of
+/// exactly those bytes succeeded, so pods created from the template started
+/// with the published body mounted. Unlike `template_serves_publication`
+/// this deliberately ignores the publication token and the generation: the
+/// token names the write that stamped the template, not the bytes the pods
+/// read, so a same-body republication under a fresh token (a newer
+/// generation minted for an unchanged candidate set, or a stale-overwrite
+/// repair that wrote identical bytes back) is already served and must not
+/// roll the pod template again.
+fn template_matches_body_hash(template: Option<(i64, &str)>, desired_hash: &str) -> bool {
+    matches!(template, Some((_, policy_hash)) if policy_hash == desired_hash)
+}
+
 fn deployment_rollout_is_ready(deployment: &Deployment) -> bool {
     let desired = deployment
         .spec
@@ -2542,21 +3876,40 @@ async fn wait_for_deployment_policy_generation(
             .and_then(|spec| spec.template.metadata.as_ref())
             .and_then(|metadata| metadata.annotations.as_ref());
         let annotated = annotated_policy_generation(template_annotations)?;
-        let decision = generation_decision(
-            annotated,
-            annotated.map(|(_, policy_hash)| policy_hash),
-            desired_generation,
-            desired_hash,
-            allow_generation_reset,
-        )?;
-        if decision == GenerationDecision::Superseded {
-            return Ok(decision);
-        }
         let publication_token = template_annotations
             .and_then(|annotations| annotations.get(POLICY_PUBLICATION_TOKEN_ANNOTATION))
             .map(String::as_str);
+        // Same-body convergence (see `template_matches_body_hash` in the
+        // converge step): pods started with exactly these bytes mounted, so
+        // a template at an older generation or naming a different
+        // publication still serves the desired body and must not be
+        // restarted nor treated as superseded.
+        let same_body_already_served =
+            !allow_generation_reset && template_matches_body_hash(annotated, desired_hash);
+        let decision = if template_serves_publication(
+            annotated,
+            publication_token,
+            desired_generation,
+            desired_hash,
+            desired_publication_token,
+        ) || same_body_already_served
+        {
+            GenerationDecision::Current
+        } else {
+            generation_decision(
+                annotated,
+                annotated.map(|(_, policy_hash)| policy_hash),
+                desired_generation,
+                desired_hash,
+                allow_generation_reset,
+            )?
+        };
+        if decision == GenerationDecision::Superseded {
+            return Ok(decision);
+        }
         if decision == GenerationDecision::Current
             && publication_token != Some(desired_publication_token)
+            && !same_body_already_served
         {
             return Ok(GenerationDecision::Superseded);
         }
@@ -2635,6 +3988,85 @@ fn is_signed_policy_artifact_body(policy: &str) -> bool {
         .get("artifacts")
         .is_some_and(serde_json::Value::is_array);
     is_single || is_set
+}
+
+/// Structural gate on an artifact's Rego before it may enter a published
+/// body: published `rego_text` must BE Rego — never an embedded artifact/set
+/// JSON (the corruption class that poisons the shared policy body for every
+/// tenant) — and must carry a `package` declaration so the KBS engine can
+/// evaluate it. Full syntax checking stays the KBS's own reload gate.
+pub(crate) fn artifact_rego_is_publishable(rego_text: &str) -> bool {
+    if is_signed_policy_artifact_body(rego_text) {
+        return false;
+    }
+    rego_text.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("package ") || line.starts_with("package\t")
+    })
+}
+
+/// Quarantine candidates whose Rego fails [`artifact_rego_is_publishable`]
+/// before body composition: a corrupt artifact must fail that ONE app's
+/// authority, never poison the shared policy for every tenant. Quarantine
+/// records a signer-withdrawal row (the selector then refuses the hash on
+/// every path) plus the owning deploy's `error_message`, and drops the
+/// artifact from this pass's body.
+async fn quarantine_unpublishable_candidates(
+    db: &PgPool,
+    candidates: Vec<SignedPolicyArtifactCandidate>,
+) -> Result<Vec<SignedPolicyArtifactCandidate>, KbsPolicyError> {
+    let mut publishable = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if artifact_rego_is_publishable(&candidate.artifact.rego_text) {
+            publishable.push(candidate);
+            continue;
+        }
+        let artifact = &candidate.artifact;
+        let reason = format!(
+            "signed policy artifact rejected: rego_text is not Rego ({} bytes); \
+             artifact quarantined and excluded from the published policy body",
+            artifact.rego_text.len(),
+        );
+        let app_id: Uuid = artifact.metadata.app_id.parse().map_err(|_| {
+            KbsPolicyError::QuarantineTargetInvalid(artifact.metadata.app_id.clone())
+        })?;
+        let deploy_id: Uuid = artifact.metadata.deploy_id.parse().map_err(|_| {
+            KbsPolicyError::QuarantineTargetInvalid(artifact.metadata.deploy_id.clone())
+        })?;
+        let descriptor_core_hash =
+            hex::decode(&artifact.metadata.descriptor_core_hash).map_err(|_| {
+                KbsPolicyError::QuarantineTargetInvalid(
+                    artifact.metadata.descriptor_core_hash.clone(),
+                )
+            })?;
+        let mut tx = db.begin().await?;
+        sqlx::query(
+            "INSERT INTO withdrawn_signer_artifacts (descriptor_core_hash, app_id)
+             VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(descriptor_core_hash)
+        .bind(app_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE deployments SET error_message = $2
+              WHERE id = $1 AND (error_message IS NULL OR error_message <> $2)",
+        )
+        .bind(deploy_id)
+        .bind(&reason)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        tracing::warn!(
+            app_id = %artifact.metadata.app_id,
+            deploy_id = %artifact.metadata.deploy_id,
+            descriptor_core_hash = %artifact.metadata.descriptor_core_hash,
+            bytes = artifact.rego_text.len(),
+            "quarantined unpublishable signed policy artifact; excluded from the published body"
+        );
+    }
+    Ok(publishable)
 }
 
 // Legacy tokens must not populate the signed generation/hash annotations.
@@ -3150,7 +4582,7 @@ fn optional_string_array(value: Option<&str>) -> String {
         .unwrap_or_else(|| "[]".to_string())
 }
 
-pub fn config_from_env() -> Option<KbsPolicyConfig> {
+pub fn config_from_env() -> anyhow::Result<Option<KbsPolicyConfig>> {
     let required = std::env::var("KBS_POLICY_MANAGEMENT_REQUIRED")
         .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
         .unwrap_or(false);
@@ -3160,10 +4592,16 @@ pub fn config_from_env() -> Option<KbsPolicyConfig> {
             .unwrap_or(false);
 
     if !enabled {
-        return None;
+        return Ok(None);
     }
 
-    Some(KbsPolicyConfig {
+    let quiescence_secs = match std::env::var("KBS_POLICY_PUBLISH_QUIESCENCE_SECS") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => anyhow::bail!("KBS_POLICY_PUBLISH_QUIESCENCE_SECS must be valid UTF-8"),
+    };
+
+    Ok(Some(KbsPolicyConfig {
         namespace: std::env::var("KBS_POLICY_NAMESPACE")
             .unwrap_or_else(|_| "trustee-operator-system".to_string()),
         configmap_name: std::env::var("KBS_POLICY_CONFIGMAP")
@@ -3182,11 +4620,360 @@ pub fn config_from_env() -> Option<KbsPolicyConfig> {
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|value| *value > 0)
             .unwrap_or(DEFAULT_SIGNED_POLICY_MAX_BYTES),
-    })
+        policy_probe: policy_reload_probe_from_env(),
+        publish_quiescence: parse_publish_quiescence_secs(quiescence_secs.as_deref())?,
+    }))
+}
+
+/// `KBS_POLICY_PUBLISH_QUIESCENCE_SECS`: unset or `0` disables the
+/// stability window (today's inline publication latency); a positive
+/// integer arms it. Invalid values fail startup like the other duration
+/// envs (e.g. `ACME_DNS_LOOKUP_TIMEOUT_SECONDS`).
+fn parse_publish_quiescence_secs(value: Option<&str>) -> anyhow::Result<Duration> {
+    let Some(value) = value else {
+        return Ok(Duration::ZERO);
+    };
+    let secs = value.parse::<u64>().map_err(|_| {
+        anyhow::anyhow!(
+            "KBS_POLICY_PUBLISH_QUIESCENCE_SECS must be a non-negative integer number of seconds"
+        )
+    })?;
+    Ok(Duration::from_secs(secs))
+}
+
+/// The Trustee policy body route suffix that identifies the KBS listener
+/// base for the live-reload probe (cap#439 route O2).
+const TRUSTEE_POLICY_BODY_URL_PATH: &str = "/kbs/v0/resource-policy/resource-policy/body";
+
+/// Bounded wait for the live policy-reload fence: ten reload periods (the
+/// fork's default 30 s reload interval). One kubelet ConfigMap volume sync
+/// (~1 min typical) plus one reload interval fits with margin; a Trustee
+/// without the reload task never advances the counter, so the fence
+/// degrades to this bound and the publication falls back to the
+/// pod-template roll.
+const POLICY_RELOAD_FENCE_TIMEOUT: Duration = Duration::from_secs(10 * 30);
+
+/// Poll cadence of the live policy-reload fence, matching
+/// `wait_for_deployment_policy_generation`.
+const POLICY_RELOAD_FENCE_POLL: Duration = Duration::from_secs(2);
+
+/// Maximum stability windows per convergence pass, bounding the added
+/// latency (and the `kbs_policy` lease hold) to at most four windows,
+/// shared across the CAS attempts of one convergence. Staging armed the
+/// window at 60 s (`KBS_POLICY_PUBLISH_QUIESCENCE_SECS=60`): generations
+/// 13745, 13747 and 13748 were published within 33 s around one delete —
+/// two rolls for body changes that cancelled each other.
+const POLICY_PUBLISH_QUIESCENCE_MAX_WINDOWS: usize = 4;
+
+/// Process-local count of publications that fell back to the Trustee
+/// pod-template roll after the live policy-reload fence could not prove the
+/// running Trustee re-read the published body (cap#439 route O2 fallback).
+/// The crate has no metrics endpoint, so the observable alarm is the
+/// `error_code = "kbs_policy_reload_fallback_roll"` log line; the counter
+/// exists so a future exporter can lift it without touching call sites.
+static KBS_POLICY_RELOAD_FALLBACK_ROLLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Baseline of the live reload counter, captured before a ConfigMap CAS
+/// write: the reload task can observe the new body as soon as the kubelet
+/// syncs the volume, so the baseline must predate the write.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PolicyReloadBaseline {
+    /// No probe configured: publication converges via the pod-template roll
+    /// exactly as before (D-B). Not a fallback event.
+    NotProbing,
+    /// The probe is configured but its counter could not be read: the fence
+    /// cannot prove anything, so the publication takes the fallback. The
+    /// reason names which of the two operator-actionable shapes it was
+    /// (endpoint unreachable vs. Trustee image without the series).
+    Unreadable(&'static str),
+    /// Counter value observed before this iteration's ConfigMap write.
+    Counts(u64),
+}
+
+/// Derive the live-reload probe from `TRUSTEE_POLICY_URL` (the policy body
+/// URL every overlay already sets) plus the Trustee CA the main Trustee
+/// client uses. A missing or non-matching URL means no fence — the
+/// fail-closed legacy convergence, never a new required env var.
+fn policy_reload_probe_from_env() -> Option<Box<PolicyReloadProbe>> {
+    let body_url = std::env::var("TRUSTEE_POLICY_URL").ok()?;
+    let body_url = body_url.trim();
+    if body_url.is_empty() {
+        return None;
+    }
+    let base = body_url.strip_suffix(TRUSTEE_POLICY_BODY_URL_PATH)?;
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        // The probe is a read-only metrics GET on the Trustee listener; hold
+        // it to the same transport discipline as the Trustee client.
+        .https_only(true);
+    if let Some(cert_pem) = std::env::var("TRUSTEE_KBS_CA_CERT_PEM")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        let cert_pem = cert_pem.replace("\\n", "\n");
+        let cert = reqwest::Certificate::from_pem(cert_pem.as_bytes()).ok()?;
+        builder = builder.add_root_certificate(cert);
+    }
+    if let Some(cert_path) = std::env::var("TRUSTEE_KBS_CA_CERT_PATH")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        let cert_pem = std::fs::read(&cert_path).ok()?;
+        let cert = reqwest::Certificate::from_pem(&cert_pem).ok()?;
+        builder = builder.add_root_certificate(cert);
+    }
+    let client = builder.build().ok()?;
+    Some(Box::new(PolicyReloadProbe {
+        metrics_url: format!("{base}/metrics"),
+        client,
+        fence_timeout: POLICY_RELOAD_FENCE_TIMEOUT,
+        fence_poll: POLICY_RELOAD_FENCE_POLL,
+    }))
+}
+
+/// The read of the Trustee's served-policy-hash gauge (cap#469 D-C,
+/// decision D4). The gauge line is
+/// `kbs_served_policy_sha256{sha256="<64 lowercase hex>"} 1`, exported by
+/// the Trustee reload task with exactly one child for the policy body its
+/// storage currently serves.
+///
+/// `Absent` is a missing series — an old Trustee image without the gauge —
+/// and means byte-for-byte today's counter-only fence: never fail closed,
+/// never roll merely because the gauge is missing (D5). `Equal`/`NotEqual`
+/// compare the single value-1 child's label against the published hash:
+/// a present-but-different hash keeps waiting, then takes the existing
+/// fallback roll with `applied` unrecorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServedPolicyHash {
+    /// No `kbs_served_policy_sha256` child reads value 1 (an old Trustee
+    /// image without the gauge).
+    Absent,
+    /// Exactly one child reads value 1 and its label equals the published
+    /// policy hash.
+    Equal,
+    /// One child reads value 1 with a different label, more than one child
+    /// reads value 1, or a matching line is malformed: the conservative
+    /// reading (wait, then the existing fallback roll — never record
+    /// `applied` on an ambiguous read).
+    NotEqual,
+}
+
+/// Opening token of the served-policy-hash gauge line; a metric that
+/// merely shares the name prefix (no `{`) or carries another label set is
+/// not this series and is ignored (or malformed, per D4, when it does
+/// open the brace).
+const SERVED_POLICY_HASH_LINE_PREFIX: &str = "kbs_served_policy_sha256{";
+
+/// Parse `kbs_served_policy_sha256{sha256="<64 lowercase hex>"}` from a
+/// matching line's first whitespace token, returning the label hash.
+/// `None` marks the line malformed (a non-`sha256` label set, a hash that
+/// is not 64 lowercase hex, or trailing junk before the closing brace).
+fn served_policy_hash_label(token: &str) -> Option<&str> {
+    let rest = token.strip_prefix(SERVED_POLICY_HASH_LINE_PREFIX)?;
+    let rest = rest.strip_suffix('}')?;
+    let rest = rest.strip_prefix("sha256=\"")?;
+    let label = rest.strip_suffix('"')?;
+    (label.len() == 64
+        && label
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(label)
+}
+
+/// Read the served-policy-hash gauge from a `/metrics` body (decision
+/// D4): consider only the lines whose FIRST whitespace token starts with
+/// `kbs_served_policy_sha256{`. When exactly one matching line reads
+/// value 1, compare its label to the published hash; when no matching
+/// line does, `Absent`; more than one value-1 line or any malformed
+/// matching line reads `NotEqual` — the conservative reading. Lines of
+/// other metrics (including a name that merely shares the prefix) are
+/// ignored by both this reader and the counter reader.
+fn parse_served_policy_sha256(
+    metrics_text: &str,
+    published_policy_sha256_hex: &str,
+) -> ServedPolicyHash {
+    let mut served: Option<&str> = None;
+    let mut ambiguous = false;
+    for line in metrics_text.lines() {
+        let mut tokens = line.split_whitespace();
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        if !first.starts_with(SERVED_POLICY_HASH_LINE_PREFIX) {
+            continue;
+        }
+        let Some(value_token) = tokens.next() else {
+            ambiguous = true;
+            continue;
+        };
+        let (Some(label), Ok(value)) =
+            (served_policy_hash_label(first), value_token.parse::<u64>())
+        else {
+            ambiguous = true;
+            continue;
+        };
+        if value == 1 && served.replace(label).is_some() {
+            // Two value-1 children: an ambiguous gauge, never a proof.
+            ambiguous = true;
+        }
+    }
+    if ambiguous {
+        return ServedPolicyHash::NotEqual;
+    }
+    match served {
+        None => ServedPolicyHash::Absent,
+        Some(label) if label == published_policy_sha256_hex => ServedPolicyHash::Equal,
+        Some(_) => ServedPolicyHash::NotEqual,
+    }
+}
+
+/// Read the Trustee's `kbs_policy_reloads_total` counter from a `/metrics`
+/// body. `None` means the counter is not observable right now (metric line
+/// absent on an image without the reload task, or unparseable) — the fence
+/// treats that as "no reload proven yet".
+fn parse_policy_reload_count(metrics_text: &str) -> Option<u64> {
+    let line = metrics_text
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some("kbs_policy_reloads_total"))?;
+    line.split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u64>().ok())
+}
+
+/// Fetch the Trustee's `/metrics` body once. `None` means the endpoint is
+/// unreachable or not serving success right now — the fence treats that
+/// as "no proof yet" and keeps polling within its bound.
+async fn fetch_policy_metrics_text(probe: &PolicyReloadProbe) -> Option<String> {
+    let response = probe.client.get(&probe.metrics_url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.text().await.ok()
+}
+
+/// Why the pre-write reload-counter baseline could not be read. The two
+/// shapes call for different operator actions, so the fallback WARN names
+/// them: an unreachable endpoint may be a network/TLS problem, while a
+/// reachable endpoint without the series means the deployed Trustee image
+/// predates the reload instrumentation and must be upgraded before the
+/// fence can ever prove an in-place publication on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyReloadProbeRead {
+    /// `/metrics` served the `kbs_policy_reloads_total` counter.
+    Count(u64),
+    /// `/metrics` did not answer with success.
+    EndpointUnreachable,
+    /// `/metrics` answered, but carries no `kbs_policy_reloads_total`
+    /// series: the Trustee image exports only the upstream attestation and
+    /// auth counters (verified on staging 2026-12-10 via port-forward:
+    /// HTTP 200 with `kbs_attestation_*`/`kbs_auth_*` only).
+    CounterAbsent,
+}
+
+/// One-shot read of the reload counter for the pre-write baseline
+/// capture: one GET, the counter parsed from its body.
+async fn probe_policy_reload_count(probe: &PolicyReloadProbe) -> PolicyReloadProbeRead {
+    let Some(metrics_text) = fetch_policy_metrics_text(probe).await else {
+        return PolicyReloadProbeRead::EndpointUnreachable;
+    };
+    match parse_policy_reload_count(&metrics_text) {
+        Some(count) => PolicyReloadProbeRead::Count(count),
+        None => PolicyReloadProbeRead::CounterAbsent,
+    }
+}
+
+/// Outcome of the bounded live policy-reload fence wait (cap#469 D-C).
+/// `Proven` = the reload counter advanced past the pre-write baseline AND
+/// the served-policy-hash gauge, when present, reads equal to the
+/// published hash. The two timeout shapes distinguish the fallback's
+/// reason (D6): the counter never advanced, versus it advanced but the
+/// served hash never equalled the published body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyReloadFenceOutcome {
+    Proven,
+    /// The reload counter never advanced past the baseline.
+    TimedOutCounterSilent,
+    /// The counter advanced but the served-policy-hash gauge never read
+    /// equal to the published body (a late kubelet sync reloading the
+    /// PREVIOUS body, or a stalled swap).
+    TimedOutServedHashMismatch,
+}
+
+/// The fallback reason for a fence timeout (D6): one log shape, two
+/// causes, so the operator can tell WHICH proof failed.
+fn reload_fence_timeout_reason(outcome: Option<PolicyReloadFenceOutcome>) -> &'static str {
+    match outcome {
+        Some(PolicyReloadFenceOutcome::TimedOutServedHashMismatch) => {
+            "reload fence timed out (served policy hash mismatch)"
+        }
+        _ => "reload fence timed out",
+    }
+}
+
+/// Wait, bounded, for the live policy-reload fence (cap#469 D-C, D5):
+/// the reload counter must advance past the pre-write baseline AND the
+/// served-policy-hash gauge — when the Trustee exports it — must read
+/// equal to the published hash. The counter requirement STAYS (a
+/// hash-only proof would trust a startup-set gauge while the reload task
+/// is dead); a missing gauge line (`Absent`, an old Trustee image) keeps
+/// byte-for-byte today's counter-only proof. A present-but-different hash
+/// keeps waiting until the fence timeout, then the existing fallback
+/// roll, `applied` not recorded — that is the ambiguity this closes: a
+/// counter advance belonging to a late kubelet sync of the PREVIOUS body
+/// no longer stamps this generation applied while the old body serves.
+/// One GET per poll (D4): both readers take the same body.
+async fn wait_for_trustee_policy_reload(
+    probe: &PolicyReloadProbe,
+    baseline: u64,
+    published_policy_sha256_hex: &str,
+) -> PolicyReloadFenceOutcome {
+    let start = Instant::now();
+    let mut counter_advanced = false;
+    loop {
+        if let Some(metrics_text) = fetch_policy_metrics_text(probe).await {
+            let current = parse_policy_reload_count(&metrics_text);
+            let served = parse_served_policy_sha256(&metrics_text, published_policy_sha256_hex);
+            if let Some(current) = current
+                && current > baseline
+            {
+                counter_advanced = true;
+                // The hash veto (D5): an old Trustee without the gauge
+                // (Absent) keeps today's proof; a present line must read
+                // the published body's hash.
+                if matches!(served, ServedPolicyHash::Absent | ServedPolicyHash::Equal) {
+                    return PolicyReloadFenceOutcome::Proven;
+                }
+            }
+        }
+        if start.elapsed() >= probe.fence_timeout {
+            return if counter_advanced {
+                PolicyReloadFenceOutcome::TimedOutServedHashMismatch
+            } else {
+                PolicyReloadFenceOutcome::TimedOutCounterSilent
+            };
+        }
+        tokio::time::sleep(probe.fence_poll).await;
+    }
+}
+
+/// Record one fallback to the pod-template roll: the crate's alarm shape
+/// (a stable `error_code` log line) plus the process-local counter.
+fn record_policy_reload_fallback(reason: &str, generation: i64) {
+    KBS_POLICY_RELOAD_FALLBACK_ROLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tracing::warn!(
+        error_code = "kbs_policy_reload_fallback_roll",
+        reason,
+        policy_generation = generation,
+        "live policy-reload fence did not prove the publication; falling back to the Trustee pod-template roll (cap#439 route O2, kbs_policy_reload_fallback_rolls_total +1)"
+    );
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::test_support::KbsPolicyProvider;
     use chrono::Utc;
@@ -3719,6 +5506,133 @@ resource_bindings := {
     }
 
     #[test]
+    fn artifact_rego_gate_rejects_envelopes_and_packageless_text() {
+        let artifact = test_signed_policy_artifact("aa", 16);
+        let set_body = signed_policy_artifact_policy_body(std::slice::from_ref(&artifact)).unwrap();
+        let artifact_body = serde_json::to_string(&artifact).unwrap();
+
+        assert!(!artifact_rego_is_publishable(&set_body));
+        assert!(!artifact_rego_is_publishable(&artifact_body));
+        assert!(!artifact_rego_is_publishable(""));
+        assert!(!artifact_rego_is_publishable(
+            "# only a comment, no package\n"
+        ));
+        assert!(artifact_rego_is_publishable(&artifact.rego_text));
+        assert!(artifact_rego_is_publishable(
+            "# leading comment\n\npackage other\n\ndefault deny := true\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn quarantine_withdraws_unpublishable_artifact_and_marks_its_deploy() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap_quarantine_rego").await;
+        let (_org_id, app_id) = insert_test_app(&pool, "running").await;
+        let deploy_id = Uuid::new_v4();
+        let created_at = Utc::now();
+        sqlx::query(
+            "INSERT INTO deployments (id, org_id, app_id, status, spec_snapshot, created_at)
+             VALUES ($1, (SELECT org_id FROM apps WHERE id = $2), $2, 'healthy'::deploy_status_enum, '{}'::jsonb, $3)",
+        )
+        .bind(deploy_id)
+        .bind(app_id)
+        .bind(created_at)
+        .execute(&pool)
+        .await
+        .expect("insert quarantine test deployment");
+
+        // The corruption class: rego_text holding the published body itself.
+        let mut healthy = test_signed_policy_artifact("aa", 16);
+        healthy.metadata.app_id = app_id.to_string();
+        healthy.metadata.deploy_id = deploy_id.to_string();
+        let corrupt_deploy_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO deployments (id, org_id, app_id, status, spec_snapshot, created_at)
+             VALUES ($1, (SELECT org_id FROM apps WHERE id = $2), $2, 'healthy'::deploy_status_enum, '{}'::jsonb, $3)",
+        )
+        .bind(corrupt_deploy_id)
+        .bind(app_id)
+        .bind(created_at)
+        .execute(&pool)
+        .await
+        .expect("insert corrupt artifact test deployment");
+        let mut corrupt = test_signed_policy_artifact("bb", 16);
+        corrupt.metadata.app_id = app_id.to_string();
+        corrupt.metadata.deploy_id = corrupt_deploy_id.to_string();
+        let corrupt_body = signed_policy_artifact_policy_body(std::slice::from_ref(&healthy))
+            .expect("compose corrupt rego_text");
+        corrupt.rego_text = corrupt_body;
+        for artifact in [&healthy, &corrupt] {
+            sqlx::query(
+                "INSERT INTO workload_artifacts (
+                     descriptor_core_hash, app_id, deploy_id, descriptor_payload,
+                     descriptor_signature, descriptor_signing_key_id,
+                     org_keyring_payload, org_keyring_signature, signed_policy_artifact
+                 ) VALUES ($1, $2, $3, '{}'::jsonb, $4, 'test-key', '{}'::jsonb, $5, $6)",
+            )
+            .bind(hex::decode(&artifact.metadata.descriptor_core_hash).unwrap())
+            .bind(
+                artifact
+                    .metadata
+                    .app_id
+                    .parse::<Uuid>()
+                    .expect("fixture app id"),
+            )
+            .bind(
+                artifact
+                    .metadata
+                    .deploy_id
+                    .parse::<Uuid>()
+                    .expect("fixture deploy id"),
+            )
+            .bind(vec![1u8; 64])
+            .bind(vec![2u8; 64])
+            .bind(serde_json::to_value(artifact).unwrap())
+            .execute(&pool)
+            .await
+            .expect("insert quarantine test artifact");
+        }
+
+        let candidates = vec![
+            signed_policy_candidate(healthy.clone(), true),
+            signed_policy_candidate(corrupt.clone(), true),
+        ];
+        let publishable = quarantine_unpublishable_candidates(&pool, candidates)
+            .await
+            .expect("quarantine candidates");
+        assert_eq!(publishable.len(), 1);
+        assert_eq!(
+            publishable[0].artifact.metadata.descriptor_core_hash,
+            healthy.metadata.descriptor_core_hash
+        );
+
+        // The corrupt hash is refused on every later selection path.
+        let hash = hex::decode(&corrupt.metadata.descriptor_core_hash).unwrap();
+        let withdrawn: (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM withdrawn_signer_artifacts WHERE descriptor_core_hash = $1",
+        )
+        .bind(&hash)
+        .fetch_one(&pool)
+        .await
+        .expect("query withdrawal row");
+        assert_eq!(withdrawn.0, 1);
+
+        // The owning deploy carries the clear error.
+        let (error_message,): (String,) =
+            sqlx::query_as("SELECT error_message FROM deployments WHERE id = $1")
+                .bind(corrupt_deploy_id)
+                .fetch_one(&pool)
+                .await
+                .expect("query deploy error message");
+        assert!(
+            error_message.contains("rego_text is not Rego"),
+            "{error_message}"
+        );
+
+        crate::test_support::drop_isolated_database("cap_quarantine_rego", pool).await;
+    }
+
+    #[test]
     fn signed_policy_body_preserves_persisted_org_keyring_order() {
         let mut artifact = test_signed_policy_artifact("aa", 16);
         artifact.org_keyring = Some(
@@ -4029,6 +5943,26 @@ resource_bindings := {
         configmap: Option<ConfigMap>,
         deployment: Option<Deployment>,
         next_resource_version: u64,
+        configmap_writes: usize,
+        /// Every Deployment write is a pod-template change, i.e. a Trustee roll.
+        deployment_writes: usize,
+        /// Answer every PUT with a 500, as an API server that may or may not
+        /// have persisted the write.
+        fail_writes: bool,
+        /// Answer only Deployment PUTs with a 500, so a test can let the
+        /// ConfigMap publication land while the fallback pod-template roll
+        /// cannot.
+        fail_deployment_writes: bool,
+        /// Deployment PUTs rejected by `fail_deployment_writes`.
+        deployment_write_failures: usize,
+        /// JSON patches sent to the ConfigMap — the Proven arm's record —
+        /// whether the fake applied or refused them. Kept apart from
+        /// `configmap_writes`, which counts PUTs only.
+        configmap_proven_patches: usize,
+        /// Answer every ConfigMap PATCH — the Proven arm's record — with this
+        /// status code instead of applying it, as an API server answers 403
+        /// where the Role lacks `patch`. The patch is still counted.
+        refuse_proven_patches_with: Option<u16>,
     }
 
     #[derive(Clone)]
@@ -4095,6 +6029,7 @@ resource_bindings := {
                         }),
                     }),
                     next_resource_version: 2,
+                    ..Default::default()
                 },
             )))
         }
@@ -4129,9 +6064,113 @@ resource_bindings := {
                             } else {
                                 unreachable!("unexpected GET {path}")
                             }
+                        } else if method == axum::http::Method::PATCH {
+                            // A JSON patch, as the API server applies it: either
+                            // the whole patch lands on a copy of the live object
+                            // or none of it does — a failed `test` answers 422
+                            // and leaves the stored object untouched.
+                            assert!(is_configmap, "unexpected PATCH {path}");
+                            let patch: json_patch::Patch =
+                                serde_json::from_slice(&body).map_err(std::io::Error::other)?;
+                            state.configmap_proven_patches += 1;
+                            if let Some(code) = state.refuse_proven_patches_with {
+                                return Ok::<_, std::io::Error>(
+                                    axum::http::Response::builder()
+                                        .status(code)
+                                        .body(kube::client::Body::from(
+                                            serde_json::to_vec(&serde_json::json!({
+                                                "kind": "Status",
+                                                "apiVersion": "v1",
+                                                "status": "Failure",
+                                                "message": "fake patch refusal",
+                                                "reason": "Forbidden",
+                                                "code": code,
+                                            }))
+                                            .unwrap(),
+                                        ))
+                                        .unwrap(),
+                                );
+                            }
+                            let mut document =
+                                serde_json::to_value(state.configmap.clone().unwrap_or_default())
+                                    .map_err(std::io::Error::other)?;
+                            if let Err(error) = json_patch::patch(&mut document, &patch) {
+                                return Ok::<_, std::io::Error>(
+                                    axum::http::Response::builder()
+                                        .status(422)
+                                        .body(kube::client::Body::from(
+                                            serde_json::to_vec(&serde_json::json!({
+                                                "kind": "Status",
+                                                "apiVersion": "v1",
+                                                "status": "Failure",
+                                                "message": error.to_string(),
+                                                "reason": "Invalid",
+                                                "code": 422,
+                                            }))
+                                            .unwrap(),
+                                        ))
+                                        .unwrap(),
+                                );
+                            }
+                            document["metadata"]["resourceVersion"] =
+                                serde_json::json!(resource_version);
+                            state.next_resource_version += 1;
+                            let updated: ConfigMap = serde_json::from_value(document.clone())
+                                .map_err(std::io::Error::other)?;
+                            state.configmap = Some(updated);
+                            document
                         } else if method == axum::http::Method::PUT {
                             let mut value: serde_json::Value =
                                 serde_json::from_slice(&body).map_err(std::io::Error::other)?;
+                            // Optimistic concurrency like a real API server: a
+                            // write carrying a stale resourceVersion conflicts.
+                            let live_version = if is_configmap {
+                                state
+                                    .configmap
+                                    .as_ref()
+                                    .and_then(|object| object.metadata.resource_version.clone())
+                            } else {
+                                state
+                                    .deployment
+                                    .as_ref()
+                                    .and_then(|object| object.metadata.resource_version.clone())
+                            };
+                            let stale = value["metadata"]["resourceVersion"].as_str()
+                                != live_version.as_deref();
+                            if state.fail_writes
+                                || (state.fail_deployment_writes && is_deployment)
+                                || stale
+                            {
+                                let code = if state.fail_writes {
+                                    500
+                                } else if state.fail_deployment_writes && is_deployment {
+                                    state.deployment_write_failures += 1;
+                                    500
+                                } else {
+                                    409
+                                };
+                                return Ok::<_, std::io::Error>(
+                                    axum::http::Response::builder()
+                                        .status(code)
+                                        .body(kube::client::Body::from(
+                                            serde_json::to_vec(&serde_json::json!({
+                                                "kind": "Status",
+                                                "apiVersion": "v1",
+                                                "status": "Failure",
+                                                "message": "fake write rejection",
+                                                "reason": if code == 409 { "Conflict" } else { "InternalError" },
+                                                "code": code,
+                                            }))
+                                            .unwrap(),
+                                        ))
+                                        .unwrap(),
+                                );
+                            }
+                            if is_configmap {
+                                state.configmap_writes += 1;
+                            } else if is_deployment {
+                                state.deployment_writes += 1;
+                            }
                             value["metadata"]["resourceVersion"] =
                                 serde_json::json!(resource_version);
                             state.next_resource_version += 1;
@@ -4177,6 +6216,144 @@ resource_bindings := {
             )
         }
 
+        /// (generation, sha256, publication token) annotated on the ConfigMap.
+        async fn configmap_publication(&self) -> (String, String, String) {
+            let state = self.0.lock().await;
+            publication_annotations(
+                state
+                    .configmap
+                    .as_ref()
+                    .and_then(|configmap| configmap.metadata.annotations.as_ref()),
+            )
+        }
+
+        /// (generation, sha256, publication token) on the Trustee pod template.
+        async fn template_publication(&self) -> (String, String, String) {
+            let state = self.0.lock().await;
+            publication_annotations(
+                state
+                    .deployment
+                    .as_ref()
+                    .and_then(|deployment| deployment.spec.as_ref())
+                    .and_then(|spec| spec.template.metadata.as_ref())
+                    .and_then(|metadata| metadata.annotations.as_ref()),
+            )
+        }
+
+        async fn trustee_rolls(&self) -> usize {
+            self.0.lock().await.deployment_writes
+        }
+
+        async fn configmap_writes(&self) -> usize {
+            self.0.lock().await.configmap_writes
+        }
+
+        /// JSON patches the reconciler sent to the ConfigMap.
+        async fn configmap_proven_patches(&self) -> usize {
+            self.0.lock().await.configmap_proven_patches
+        }
+
+        /// The remembered proof on the ConfigMap, as annotated:
+        /// (proven sha256, proven generation).
+        async fn configmap_proven_reload(&self) -> Option<(String, String)> {
+            let state = self.0.lock().await;
+            let annotations = state
+                .configmap
+                .as_ref()
+                .and_then(|configmap| configmap.metadata.annotations.as_ref())?;
+            Some((
+                annotations.get(POLICY_PROVEN_SHA256_ANNOTATION)?.clone(),
+                annotations
+                    .get(POLICY_PROVEN_GENERATION_ANNOTATION)?
+                    .clone(),
+            ))
+        }
+
+        /// Leave the remembered proof by hand, as a previous publication's
+        /// Proven arm would have.
+        async fn annotate_proven_reload(&self, sha256: &str, generation: i64) {
+            let mut state = self.0.lock().await;
+            let annotations = state
+                .configmap
+                .as_mut()
+                .expect("a stored ConfigMap")
+                .metadata
+                .annotations
+                .get_or_insert_with(BTreeMap::new);
+            annotations.insert(
+                POLICY_PROVEN_SHA256_ANNOTATION.to_string(),
+                sha256.to_string(),
+            );
+            annotations.insert(
+                POLICY_PROVEN_GENERATION_ANNOTATION.to_string(),
+                generation.to_string(),
+            );
+        }
+
+        /// A superseding writer rewrites the ConfigMap's publication token —
+        /// and, like the API server, its resourceVersion — while a fence
+        /// waits.
+        async fn rewrite_configmap_publication_token(&self, token: &str) {
+            let mut state = self.0.lock().await;
+            let resource_version = state.next_resource_version.to_string();
+            state.next_resource_version += 1;
+            let configmap = state.configmap.as_mut().expect("a stored ConfigMap");
+            configmap
+                .metadata
+                .annotations
+                .get_or_insert_with(BTreeMap::new)
+                .insert(
+                    POLICY_PUBLICATION_TOKEN_ANNOTATION.to_string(),
+                    token.to_string(),
+                );
+            configmap.metadata.resource_version = Some(resource_version);
+        }
+
+        /// A stale legacy writer changes only the policy data and leaves
+        /// every annotation as it was.
+        async fn overwrite_configmap_policy_body(&self, policy: &str) {
+            let mut state = self.0.lock().await;
+            let resource_version = state.next_resource_version.to_string();
+            state.next_resource_version += 1;
+            let configmap = state.configmap.as_mut().expect("a stored ConfigMap");
+            configmap
+                .data
+                .get_or_insert_with(BTreeMap::new)
+                .insert("resource-policy".to_string(), policy.to_string());
+            configmap.metadata.resource_version = Some(resource_version);
+        }
+
+        /// A pre-#541 binary's publication (cap#541 hardening): a full-object
+        /// PUT of the fetched ConfigMap — the new body, its generation, its
+        /// sha256 and a token minted for it — with every annotation that
+        /// binary does not write itself carried back unchanged: the two
+        /// proven keys included, stale or not.
+        async fn legacy_publish_configmap(&self, generation: i64, policy: &str) {
+            let mut state = self.0.lock().await;
+            let resource_version = state.next_resource_version.to_string();
+            state.next_resource_version += 1;
+            let configmap = state.configmap.as_mut().expect("a stored ConfigMap");
+            configmap
+                .data
+                .get_or_insert_with(BTreeMap::new)
+                .insert("resource-policy".to_string(), policy.to_string());
+            let annotations = configmap
+                .metadata
+                .annotations
+                .get_or_insert_with(BTreeMap::new);
+            annotations.insert(
+                POLICY_GENERATION_ANNOTATION.to_string(),
+                generation.to_string(),
+            );
+            annotations.insert(POLICY_SHA256_ANNOTATION.to_string(), policy_sha(policy));
+            annotations.insert(
+                POLICY_PUBLICATION_TOKEN_ANNOTATION.to_string(),
+                format!("legacy-{generation}"),
+            );
+            configmap.metadata.resource_version = Some(resource_version);
+            state.configmap_writes += 1;
+        }
+
         async fn configmap_policy(&self) -> Option<String> {
             self.0
                 .lock()
@@ -4187,6 +6364,805 @@ resource_bindings := {
                 .and_then(|data| data.get("resource-policy"))
                 .cloned()
         }
+    }
+
+    fn publication_annotations(
+        annotations: Option<&BTreeMap<String, String>>,
+    ) -> (String, String, String) {
+        let value = |key: &str| {
+            annotations
+                .and_then(|annotations| annotations.get(key))
+                .cloned()
+                .unwrap_or_default()
+        };
+        (
+            value(POLICY_GENERATION_ANNOTATION),
+            value(POLICY_SHA256_ANNOTATION),
+            value(POLICY_PUBLICATION_TOKEN_ANNOTATION),
+        )
+    }
+
+    fn fake_kbs_config() -> KbsPolicyConfig {
+        KbsPolicyConfig {
+            namespace: "trustee".to_string(),
+            configmap_name: "resource-policy".to_string(),
+            policy_key: "resource-policy".to_string(),
+            deployment_name: "trustee".to_string(),
+            required: true,
+            signed_policy_retention: 1,
+            signed_policy_max_bytes: 900 * 1024,
+            policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
+        }
+    }
+
+    fn policy_sha(policy: &str) -> String {
+        hex::encode(Sha256::digest(policy.as_bytes()))
+    }
+
+    /// The ConfigMap half of one publication, as the reconciler runs it.
+    async fn publish_configmap(
+        fake: &FakeKubeState,
+        generation: i64,
+        policy: &str,
+    ) -> ConfigMapConvergence {
+        let config = fake_kbs_config();
+        let cm_api: Api<ConfigMap> = Api::namespaced(fake.client(), &config.namespace);
+        converge_signed_policy_configmap(
+            &cm_api,
+            &config,
+            generation,
+            policy,
+            &policy_sha(policy),
+            false,
+        )
+        .await
+        .expect("converge ConfigMap")
+    }
+
+    /// One full publication: ConfigMap, then the Trustee pod template.
+    async fn publish(fake: &FakeKubeState, generation: i64, policy: &str) -> GenerationDecision {
+        let token = match publish_configmap(fake, generation, policy).await {
+            ConfigMapConvergence::Current {
+                publication_token, ..
+            }
+            | ConfigMapConvergence::Replaced {
+                publication_token, ..
+            } => publication_token,
+            ConfigMapConvergence::Superseded => return GenerationDecision::Superseded,
+        };
+        converge_trustee_policy_generation(
+            fake.client(),
+            &fake_kbs_config(),
+            generation,
+            &policy_sha(policy),
+            &token,
+            false,
+            PolicyReloadBaseline::NotProbing,
+            false,
+            None,
+        )
+        .await
+        .expect("converge Trustee")
+    }
+
+    #[tokio::test]
+    async fn first_publication_stamps_configmap_and_rolls_trustee_once() {
+        // A fresh ConfigMap carries no CAP annotations at all.
+        let fake = FakeKubeState::new();
+        assert_eq!(
+            publish(&fake, 1, "policy-a").await,
+            GenerationDecision::Replace
+        );
+        let sha = policy_sha("policy-a");
+        // The token is the resourceVersion the publication replaced.
+        assert_eq!(
+            fake.configmap_publication().await,
+            ("1".to_string(), sha.clone(), "1".to_string())
+        );
+        assert_eq!(
+            fake.template_publication().await,
+            ("1".to_string(), sha, "1".to_string())
+        );
+        assert_eq!(fake.trustee_rolls().await, 1);
+        assert_eq!(fake.configmap_policy().await.as_deref(), Some("policy-a"));
+    }
+
+    #[tokio::test]
+    async fn identical_policy_at_a_newer_generation_advances_the_fence_without_a_roll() {
+        let fake = FakeKubeState::new();
+        publish(&fake, 1, "policy-a").await;
+        let (_, sha, token) = fake.configmap_publication().await;
+
+        // Production: 11 of 23 publications were byte-identical re-rolls.
+        for generation in 2..=4 {
+            assert_eq!(
+                publish(&fake, generation, "policy-a").await,
+                GenerationDecision::Current,
+                "generation {generation} must only confirm readiness"
+            );
+            // The fence still moves forward on the ConfigMap, under CAS.
+            assert_eq!(
+                fake.configmap_publication().await,
+                (generation.to_string(), sha.clone(), token.clone())
+            );
+            // The reconciler's post-rollout re-read agrees with what it wrote.
+            assert!(matches!(
+                publish_configmap(&fake, generation, "policy-a").await,
+                ConfigMapConvergence::Current { publication_token, .. }
+                    if publication_token == token
+            ));
+        }
+        assert_eq!(fake.trustee_rolls().await, 1, "Trustee must not restart");
+        assert_eq!(
+            fake.template_publication().await,
+            ("1".to_string(), sha, token),
+            "the pod template is left untouched"
+        );
+
+        // The advanced generation fences out a stale writer exactly as a
+        // body-changing publication would have.
+        assert!(matches!(
+            publish_configmap(&fake, 3, "policy-stale").await,
+            ConfigMapConvergence::Superseded
+        ));
+        assert_eq!(fake.configmap_policy().await.as_deref(), Some("policy-a"));
+        assert_eq!(fake.configmap_publication().await.0, "4");
+    }
+
+    #[tokio::test]
+    async fn changed_policy_mints_a_new_token_and_rolls_trustee() {
+        let fake = FakeKubeState::new();
+        publish(&fake, 1, "policy-a").await;
+        let (_, _, first_token) = fake.configmap_publication().await;
+        publish(&fake, 2, "policy-a").await;
+
+        assert_eq!(
+            publish(&fake, 3, "policy-b").await,
+            GenerationDecision::Replace
+        );
+        let (generation, sha, token) = fake.configmap_publication().await;
+        assert_eq!((generation.as_str(), sha), ("3", policy_sha("policy-b")));
+        assert_ne!(token, first_token);
+        assert_eq!(
+            fake.template_publication().await,
+            fake.configmap_publication().await
+        );
+        assert_eq!(fake.trustee_rolls().await, 2);
+    }
+
+    #[tokio::test]
+    async fn stale_writer_with_a_lower_generation_is_rejected() {
+        let fake = FakeKubeState::new();
+        publish(&fake, 5, "policy-current").await;
+        let before = fake.configmap_publication().await;
+
+        assert_eq!(
+            publish(&fake, 4, "policy-stale").await,
+            GenerationDecision::Superseded
+        );
+        // Not even an identical body may move the generation backwards.
+        assert_eq!(
+            publish(&fake, 4, "policy-current").await,
+            GenerationDecision::Superseded
+        );
+        assert_eq!(fake.configmap_publication().await, before);
+        assert_eq!(
+            fake.configmap_policy().await.as_deref(),
+            Some("policy-current")
+        );
+        assert_eq!(fake.trustee_rolls().await, 1);
+
+        // A stale writer cannot bypass the fence at the Trustee step either.
+        let rejected = converge_trustee_policy_generation(
+            fake.client(),
+            &fake_kbs_config(),
+            4,
+            &policy_sha("policy-stale"),
+            "forged-token",
+            false,
+            PolicyReloadBaseline::NotProbing,
+            false,
+            None,
+        )
+        .await
+        .expect("stale Trustee convergence");
+        assert_eq!(rejected, GenerationDecision::Superseded);
+        assert_eq!(fake.trustee_rolls().await, 1);
+    }
+
+    #[tokio::test]
+    async fn crash_between_configmap_write_and_trustee_patch_converges_on_the_next_pass() {
+        let fake = FakeKubeState::new();
+        publish(&fake, 1, "policy-a").await;
+
+        // The holder dies after the ConfigMap CAS, before patching Trustee:
+        // the ConfigMap claims policy-b while the pods still run policy-a.
+        assert!(matches!(
+            publish_configmap(&fake, 2, "policy-b").await,
+            ConfigMapConvergence::Replaced { .. }
+        ));
+        assert_eq!(fake.trustee_rolls().await, 1);
+        assert_ne!(
+            fake.template_publication().await,
+            fake.configmap_publication().await
+        );
+
+        // Recovery arrives at a NEWER generation with the same body (every
+        // enqueue bumps it). The generation-only fast path must not mistake
+        // the unrolled template for current.
+        assert_eq!(
+            publish(&fake, 3, "policy-b").await,
+            GenerationDecision::Replace
+        );
+        assert_eq!(fake.trustee_rolls().await, 2);
+        assert_eq!(
+            fake.template_publication().await,
+            fake.configmap_publication().await
+        );
+        assert_eq!(fake.configmap_publication().await.1, policy_sha("policy-b"));
+
+        // Same crash, recovered at the SAME generation.
+        assert!(matches!(
+            publish_configmap(&fake, 4, "policy-c").await,
+            ConfigMapConvergence::Replaced { .. }
+        ));
+        assert_eq!(
+            publish(&fake, 4, "policy-c").await,
+            GenerationDecision::Replace
+        );
+        assert_eq!(fake.trustee_rolls().await, 3);
+        assert_eq!(
+            fake.template_publication().await,
+            fake.configmap_publication().await
+        );
+    }
+
+    #[tokio::test]
+    async fn revert_to_the_template_body_under_a_fresh_token_skips_the_roll() {
+        let fake = FakeKubeState::new();
+        publish(&fake, 1, "policy-a").await;
+        let (_, _, first_token) = fake.configmap_publication().await;
+
+        // policy-b reaches only the ConfigMap, then the desired body reverts
+        // to policy-a. The template's hash matches the reverted body, and the
+        // pods started with exactly these bytes mounted, so the publication
+        // is already served whatever the ConfigMap said in between.
+        // Deliberate tradeoff (this used to roll): a kubelet sync that
+        // delivered policy-b in between is not detectable without a readable
+        // reload fence; the publication stability window upstream keeps such
+        // intermediate bodies from being written at all, and the reconciler's
+        // next convergence repairs any residual drift.
+        publish_configmap(&fake, 2, "policy-b").await;
+        assert_eq!(
+            publish(&fake, 3, "policy-a").await,
+            GenerationDecision::Current
+        );
+        let (generation, sha, token) = fake.configmap_publication().await;
+        let expected_sha = policy_sha("policy-a");
+        assert_eq!(
+            (generation.as_str(), sha.as_str()),
+            ("3", expected_sha.as_str())
+        );
+        assert_ne!(token, first_token);
+        assert_eq!(
+            fake.trustee_rolls().await,
+            1,
+            "the same-body revert must not roll the Trustee"
+        );
+        assert_eq!(
+            fake.template_publication().await,
+            ("1".to_string(), sha, "1".to_string()),
+            "the pod template is left untouched"
+        );
+
+        // A same-generation repair of a body overwritten behind CAP's
+        // annotations is equally a same-body republication: no roll, the
+        // template stays untouched.
+        {
+            let mut state = fake.0.lock().await;
+            let configmap = state.configmap.as_mut().unwrap();
+            configmap
+                .data
+                .as_mut()
+                .unwrap()
+                .insert("resource-policy".to_string(), "overwritten".to_string());
+        }
+        assert_eq!(
+            publish(&fake, 4, "policy-a").await,
+            GenerationDecision::Current
+        );
+        assert_eq!(fake.configmap_policy().await.as_deref(), Some("policy-a"));
+        assert_eq!(fake.trustee_rolls().await, 1);
+    }
+
+    #[test]
+    fn template_matches_body_hash_ignores_generation_and_token() {
+        let hash = "aa".repeat(32);
+        let other = "bb".repeat(32);
+        assert!(template_matches_body_hash(Some((1, &hash)), &hash));
+        assert!(template_matches_body_hash(Some((9, &hash)), &hash));
+        assert!(!template_matches_body_hash(Some((9, &other)), &hash));
+        assert!(!template_matches_body_hash(None, &hash));
+    }
+
+    #[test]
+    fn quiescence_window_is_opt_in_and_defaults_to_zero() {
+        // Unset (and explicit 0) keep today's inline publication latency;
+        // only environments that arm the window pay it.
+        assert_eq!(
+            parse_publish_quiescence_secs(None).expect("unset"),
+            Duration::ZERO
+        );
+        assert_eq!(
+            parse_publish_quiescence_secs(Some("0")).expect("zero"),
+            Duration::ZERO
+        );
+        assert_eq!(
+            parse_publish_quiescence_secs(Some("60")).expect("staging value"),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn quiescence_window_rejects_invalid_values() {
+        for invalid in ["", "60s", "1.5", "-1", "abc"] {
+            assert!(
+                parse_publish_quiescence_secs(Some(invalid)).is_err(),
+                "{invalid} must fail startup"
+            );
+        }
+    }
+
+    /// One eligible app with a keyring, deployment and signed artifact:
+    /// the unit a publication burst is built from.
+    async fn insert_burst_app(
+        pool: &PgPool,
+        signer: &str,
+        hash_byte: &str,
+    ) -> crate::signing_service::SignedPolicyArtifact {
+        let (org_id, app_id) = insert_test_app(pool, "creating").await;
+        insert_test_keyring_version(pool, org_id, 1, &[signer]).await;
+        let deployment_id = Uuid::new_v4();
+        insert_test_deployment(pool, org_id, app_id, deployment_id, "healthy", Utc::now()).await;
+        set_test_setup_state(pool, deployment_id, "accepted").await;
+        let stored = insert_test_artifact(pool, app_id, deployment_id, hash_byte).await;
+        insert_test_job(
+            pool,
+            org_id,
+            app_id,
+            deployment_id,
+            deployment_id,
+            Some((deployment_id, &stored)),
+        )
+        .await;
+        stored
+    }
+
+    async fn enqueue_burst_reconciliation(pool: &PgPool) {
+        let mut tx = pool.begin().await.expect("begin enqueue transaction");
+        enqueue_signed_policy_reconciliation(&mut tx)
+            .await
+            .expect("enqueue reconciliation");
+        tx.commit().await.expect("commit enqueue");
+    }
+
+    async fn published_artifact_hashes(fake: &FakeKubeState) -> Vec<String> {
+        let body = fake.configmap_policy().await.expect("published body");
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("signed artifact set");
+        parsed["artifacts"]
+            .as_array()
+            .expect("artifact set")
+            .iter()
+            .map(|a| {
+                a["metadata"]["descriptor_core_hash"]
+                    .as_str()
+                    .expect("hash")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn burst_committed_before_convergence_lands_as_one_publication() {
+        // One tenant op's artifact flips in and out of the eligible set
+        // within a minute of the op settling (staging 2026-12-09: three
+        // publications inside 33 s, two Trustee rolls for body changes
+        // that cancelled each other). With the stability window armed,
+        // a burst — several candidate-set changes committing between two
+        // convergences — must settle into ONE publication carrying the
+        // final body. Every burst member commits before the reconcile
+        // starts, so the outcome is deterministic; changes committing
+        // while a convergence is already running are covered by
+        // `sustained_mid_window_churn_is_bounded_by_the_shared_window_budget`.
+        let (_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("kbs_publish_quiescence").await;
+        let signer = "bb".repeat(32);
+        let stored_first = insert_burst_app(&pool, &signer, "9c").await;
+        sqlx::query(
+            "UPDATE kbs_signed_policy_reconciliation
+                SET desired_generation = 0, configmap_generation = 0,
+                    applied_generation = 0, configmap_policy_sha256 = NULL,
+                    applied_policy_sha256 = NULL, configmap_resource_version = NULL
+              WHERE singleton",
+        )
+        .execute(&pool)
+        .await
+        .expect("reset reconciliation singleton");
+        enqueue_burst_reconciliation(&pool).await;
+        let mut config = fake_kbs_config();
+        config.publish_quiescence = Duration::from_millis(600);
+        let fake = FakeKubeState::new();
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("bootstrap publication");
+        assert_eq!(reconciliation_state(&pool).await, (1, 1));
+        let writes_after_bootstrap = fake.configmap_writes().await;
+
+        // The burst: two more apps join the candidate set before the
+        // convergence starts (what staging saw as publications 13747 and
+        // 13748 landing 33 s after 13745).
+        let stored_second = insert_burst_app(&pool, &signer, "9d").await;
+        let stored_third = insert_burst_app(&pool, &signer, "9e").await;
+        enqueue_burst_reconciliation(&pool).await;
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("burst converge");
+        let (desired, applied) = reconciliation_state(&pool).await;
+        assert_eq!(desired, applied, "the burst settles in one convergence");
+        assert!(
+            desired >= 3,
+            "all burst enqueues advanced the durable generation: {desired}"
+        );
+        assert_eq!(
+            fake.configmap_writes().await,
+            writes_after_bootstrap + 1,
+            "the burst must land as exactly one ConfigMap write"
+        );
+        let hashes = published_artifact_hashes(&fake).await;
+        for (label, stored) in [
+            ("first", &stored_first),
+            ("second", &stored_second),
+            ("third", &stored_third),
+        ] {
+            assert!(
+                hashes.contains(&stored.metadata.descriptor_core_hash),
+                "the published body must carry the {label} app's artifact: {hashes:?}"
+            );
+        }
+        assert_eq!(
+            hashes.len(),
+            3,
+            "the published body must carry the final three-app set: {hashes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sustained_mid_window_churn_is_bounded_by_the_shared_window_budget() {
+        // windows_opened sits above the CAS loop: a body that changes
+        // inside every window restarts CAS iterations but cannot reopen
+        // the window per iteration. Under continuous churn the convergence
+        // must finish within the four-window budget (~4 x 600 ms here);
+        // per-iteration windows would multiply it by the 8 CAS attempts.
+        let (_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("kbs_quiescence_budget").await;
+        let (org_id, app_id) = insert_test_app(&pool, "creating").await;
+        let signer = "bb".repeat(32);
+        insert_test_keyring_version(&pool, org_id, 1, &[&signer]).await;
+        let deployment_id = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, deployment_id, "healthy", Utc::now()).await;
+        set_test_setup_state(&pool, deployment_id, "accepted").await;
+        let stored = insert_test_artifact(&pool, app_id, deployment_id, "9c").await;
+        insert_test_job(
+            &pool,
+            org_id,
+            app_id,
+            deployment_id,
+            deployment_id,
+            Some((deployment_id, &stored)),
+        )
+        .await;
+        let mut config = fake_kbs_config();
+        // 600 ms window, 150 ms poll; the app's eligibility flips every
+        // 150 ms, so every poll of every window sees a changed body and
+        // every window restarts the CAS iteration.
+        config.publish_quiescence = Duration::from_millis(600);
+        let fake = FakeKubeState::new();
+        sqlx::query(
+            "UPDATE kbs_signed_policy_reconciliation
+                SET desired_generation = 0, configmap_generation = 0,
+                    applied_generation = 0, configmap_policy_sha256 = NULL,
+                    applied_policy_sha256 = NULL, configmap_resource_version = NULL
+              WHERE singleton",
+        )
+        .execute(&pool)
+        .await
+        .expect("reset reconciliation singleton");
+        let mut tx = pool.begin().await.expect("begin bootstrap transaction");
+        enqueue_signed_policy_reconciliation(&mut tx)
+            .await
+            .expect("enqueue bootstrap reconciliation");
+        tx.commit().await.expect("commit bootstrap");
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("bootstrap publication");
+
+        // Enqueue the owed generation the churn runs against (a flip alone
+        // does not advance the durable desired generation), and make the
+        // first flip precede the convergence so the recomputed body starts
+        // out different from the ConfigMap (a pending publication).
+        sqlx::query("UPDATE deployments SET status = 'failed' WHERE id = $1")
+            .bind(deployment_id)
+            .execute(&pool)
+            .await
+            .expect("pre-flip eligibility");
+        {
+            let mut tx = pool.begin().await.expect("begin churn transaction");
+            enqueue_signed_policy_reconciliation(&mut tx)
+                .await
+                .expect("enqueue churn reconciliation");
+            tx.commit().await.expect("commit churn");
+        }
+
+        // Flip the app's eligibility forever (until aborted): the
+        // recomputed body changes inside every window, exercising the
+        // mid-window restart for longer than the budget could ever cover.
+        let churn_pool = pool.clone();
+        let churn = tokio::spawn(async move {
+            // The app is 'failed' right now; the first toggle restores
+            // eligibility, then eligibility flips every 150 ms — faster
+            // than the poll cadence, so every window sees a change.
+            let mut eligible = false;
+            loop {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                eligible = !eligible;
+                sqlx::query("UPDATE deployments SET status = $1::deploy_status_enum WHERE id = $2")
+                    .bind(if eligible { "healthy" } else { "failed" })
+                    .bind(deployment_id)
+                    .execute(&churn_pool)
+                    .await
+                    .expect("flip eligibility");
+            }
+        });
+        let started = Instant::now();
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("bounded churn converge");
+        let elapsed = started.elapsed();
+        churn.abort();
+        let _ = churn.await;
+        // Hang guard only: the convergence must terminate under sustained
+        // churn because the window budget (windows_opened, hoisted above
+        // the CAS loop) is shared across iterations. Per-iteration windows
+        // would multiply the four-window budget by the eight CAS attempts.
+        // The bound is generous: CI runners stretch every DB round-trip.
+        assert!(
+            elapsed < Duration::from_secs(60),
+            "the convergence must terminate within the shared window budget, took {elapsed:?}"
+        );
+
+        // Nothing is lost: with churn stopped, the next convergence
+        // publishes the eligible body.
+        sqlx::query("UPDATE deployments SET status = 'healthy' WHERE id = $1")
+            .bind(deployment_id)
+            .execute(&pool)
+            .await
+            .expect("restore eligibility");
+        {
+            let mut tx = pool.begin().await.expect("begin final transaction");
+            enqueue_signed_policy_reconciliation(&mut tx)
+                .await
+                .expect("enqueue final reconciliation");
+            tx.commit().await.expect("commit final");
+        }
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("post-churn converge");
+        let (desired, applied) = reconciliation_state(&pool).await;
+        assert_eq!(desired, applied, "post-churn convergence settles");
+        let body = fake.configmap_policy().await.expect("published body");
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let hashes: Vec<&str> = parsed["artifacts"]
+            .as_array()
+            .expect("artifact set")
+            .iter()
+            .map(|a| {
+                a["metadata"]["descriptor_core_hash"]
+                    .as_str()
+                    .expect("hash")
+            })
+            .collect();
+        assert_eq!(
+            hashes,
+            vec![stored.metadata.descriptor_core_hash.as_str()],
+            "the final body must carry the eligible artifact: {hashes:?}"
+        );
+    }
+
+    #[test]
+    fn served_body_short_circuit_applies_only_where_the_fence_would_arm() {
+        use PolicyReloadBaseline::{Counts, NotProbing, Unreadable};
+        let applies = |decision, served_body_proof, allow_generation_reset, baseline| {
+            served_body_short_circuit_applies(
+                decision,
+                served_body_proof,
+                allow_generation_reset,
+                baseline,
+            )
+        };
+
+        // The one case the remembered proof exists for.
+        assert!(applies(GenerationDecision::Replace, true, false, Counts(5)));
+        // Nothing left to short-circuit: #533's template rule or a superseded
+        // writer already decided.
+        assert!(!applies(
+            GenerationDecision::Current,
+            true,
+            false,
+            Counts(5)
+        ));
+        assert!(!applies(
+            GenerationDecision::Superseded,
+            true,
+            false,
+            Counts(5)
+        ));
+        // No proof of THIS body.
+        assert!(!applies(
+            GenerationDecision::Replace,
+            false,
+            false,
+            Counts(5)
+        ));
+        // Where the fence is not armed today, the deterministic roll stays.
+        assert!(!applies(GenerationDecision::Replace, true, true, Counts(5)));
+        assert!(!applies(
+            GenerationDecision::Replace,
+            true,
+            false,
+            NotProbing
+        ));
+        assert!(!applies(
+            GenerationDecision::Replace,
+            true,
+            false,
+            Unreadable("reload probe endpoint unreachable")
+        ));
+    }
+
+    #[test]
+    fn annotated_proven_policy_reload_reads_only_a_well_formed_pair() {
+        let sha256 = "ab".repeat(32);
+        let pair = |sha256: &str, generation: &str| {
+            BTreeMap::from([
+                (
+                    POLICY_PROVEN_SHA256_ANNOTATION.to_string(),
+                    sha256.to_string(),
+                ),
+                (
+                    POLICY_PROVEN_GENERATION_ANNOTATION.to_string(),
+                    generation.to_string(),
+                ),
+            ])
+        };
+        assert_eq!(
+            annotated_proven_policy_reload(Some(&pair(&sha256, "13967"))),
+            Some((sha256.clone(), 13967))
+        );
+        assert_eq!(annotated_proven_policy_reload(None), None);
+        let only_sha256 =
+            BTreeMap::from([(POLICY_PROVEN_SHA256_ANNOTATION.to_string(), sha256.clone())]);
+        assert_eq!(
+            annotated_proven_policy_reload(Some(&only_sha256)),
+            None,
+            "a sha256 without its generation is no proof"
+        );
+        assert_eq!(
+            annotated_proven_policy_reload(Some(&pair(&"zz".repeat(32), "13967"))),
+            None,
+            "a non-hex sha256 is no proof"
+        );
+        assert_eq!(
+            annotated_proven_policy_reload(Some(&pair(&sha256, "soon"))),
+            None,
+            "a non-numeric generation is no proof"
+        );
+        assert_eq!(
+            annotated_proven_policy_reload(Some(&pair(&sha256, "-1"))),
+            None,
+            "a negative generation is no proof"
+        );
+    }
+
+    #[test]
+    fn template_serves_publication_requires_matching_hash_and_token() {
+        let hash = "aa".repeat(32);
+        let other = "bb".repeat(32);
+        let serves = |template: Option<(i64, &str)>, token: Option<&str>| {
+            template_serves_publication(template, token, 5, &hash, "41")
+        };
+        assert!(serves(Some((3, &hash)), Some("41")));
+        assert!(!serves(Some((3, &other)), Some("41")), "changed body");
+        assert!(!serves(Some((3, &hash)), Some("40")), "other publication");
+        assert!(!serves(Some((3, &hash)), None), "pre-token template");
+        assert!(!serves(None, Some("41")), "never published");
+        // Equal and newer generations keep going through generation_decision
+        // (Current / Superseded), never through this shortcut.
+        assert!(!serves(Some((5, &hash)), Some("41")));
+        assert!(!serves(Some((6, &hash)), Some("41")));
+    }
+
+    async fn kbs_fence_claimable(state: &crate::state::AppState) -> bool {
+        match crate::mutation_leases::claim_resources(
+            state,
+            "test_probe",
+            Uuid::new_v4(),
+            vec![crate::mutation_leases::ResourceFence::kbs_policy()],
+        )
+        .await
+        {
+            Ok(lease) => {
+                lease.finish().await.expect("release probe lease");
+                true
+            }
+            Err(crate::mutation_leases::MutationLeaseError::Busy) => false,
+            Err(error) => panic!("unexpected claim error: {error}"),
+        }
+    }
+
+    /// Production 2026-11-10 09:47:34Z: a reconcile failed with `Trustee
+    /// deployment rollout timed out` and the next deployment sat for exactly
+    /// 540 s behind the abandoned `kbs_policy` lease. A failure that leaves
+    /// no write in flight must release the fence; an uncertain write must
+    /// keep the quarantine.
+    #[tokio::test]
+    async fn failed_reconcile_releases_the_fence_unless_a_write_may_be_in_flight() {
+        let (_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("kbs_fence_release").await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.kbs_policy = Some(fake_kbs_config());
+        sqlx::query(
+            "UPDATE kbs_signed_policy_reconciliation
+                SET desired_generation = 1, configmap_generation = 0,
+                    applied_generation = 0
+              WHERE singleton",
+        )
+        .execute(&pool)
+        .await
+        .expect("enter signed mode");
+
+        // Read-side failure: the reconciler returns before any write.
+        let fake = FakeKubeState::new();
+        fake.0.lock().await.configmap.as_mut().unwrap().data = None;
+        let error = TEST_KUBE_CLIENT
+            .scope(fake.client(), reconcile_signed_policy_once(&state))
+            .await
+            .expect_err("a ConfigMap without the policy key fails");
+        assert!(matches!(
+            error,
+            KbsPolicyReconciliationError::Policy(KbsPolicyError::MissingPolicyKey(_))
+        ));
+        assert!(
+            kbs_fence_claimable(&state).await,
+            "a failure with no write in flight must not hold the global fence"
+        );
+
+        // A write whose outcome is unknown keeps the reclaim quarantine.
+        let fake = FakeKubeState::new();
+        fake.0.lock().await.fail_writes = true;
+        let error = TEST_KUBE_CLIENT
+            .scope(fake.client(), reconcile_signed_policy_once(&state))
+            .await
+            .expect_err("a rejected write fails");
+        assert!(matches!(
+            &error,
+            KbsPolicyReconciliationError::Policy(policy) if policy.provider_write_may_be_in_flight()
+        ));
+        assert!(
+            !kbs_fence_claimable(&state).await,
+            "an uncertain write must keep the fence owned through quarantine"
+        );
     }
 
     /// #232: a pending generation must cause the reconciler to publish an
@@ -4254,6 +7230,8 @@ resource_bindings := {
             required: true,
             signed_policy_retention: 1,
             signed_policy_max_bytes: 900 * 1024,
+            policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
         };
 
         // The fixture has an eligible artifact but no pending generation. The
@@ -4322,7 +7300,1826 @@ resource_bindings := {
         );
     }
 
-    async fn insert_test_app(pool: &PgPool, status: &str) -> (Uuid, Uuid) {
+    /// One-shot HTTP server standing in for the Trustee `/metrics` endpoint:
+    /// serves `kbs_policy_reloads_total <counts[n]>` for the n-th GET,
+    /// repeating the last entry, so a test scripts the baseline capture
+    /// (request 0, before the ConfigMap write) and any later advance. The
+    /// served-policy-hash gauge line (cap#469 D-C) is scripted separately:
+    /// `serve_served_policy_hashes` sets, per GET index, either a gauge
+    /// child `kbs_served_policy_sha256{sha256="<hash>"} 1` or no gauge line
+    /// at all (an old Trustee image); the script is settable AFTER spawn so
+    /// a test can first run its fixture and compute the exact published
+    /// hash the real Trustee would serve. An unset script serves no gauge
+    /// line for every GET.
+    struct ReloadMetricsServer {
+        url: String,
+        requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        served_hashes: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    }
+
+    impl ReloadMetricsServer {
+        async fn spawn(counts: Vec<u64>) -> Self {
+            assert!(!counts.is_empty(), "script at least the baseline");
+            let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let served_hashes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind metrics server");
+            let port = listener.local_addr().expect("metrics port").port();
+            let served_requests = requests.clone();
+            let served_hash_script = served_hashes.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let counts = counts.clone();
+                    let requests = served_requests.clone();
+                    let served_hashes = served_hash_script.clone();
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut buffer = [0u8; 2048];
+                        let mut seen = Vec::new();
+                        // Read until the end of the request headers; a GET has
+                        // no body.
+                        loop {
+                            let n = socket.read(&mut buffer).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            seen.extend_from_slice(&buffer[..n]);
+                            if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let index = requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let count = counts[index.min(counts.len() - 1)];
+                        let served_hash = {
+                            let script = served_hashes.lock().expect("served-hash script");
+                            script
+                                .get(index)
+                                .or_else(|| script.last())
+                                .cloned()
+                                .flatten()
+                        };
+                        let mut body = format!(
+                            "# HELP kbs_policy_reloads_total Total accepted policy reloads.\n\
+                             # TYPE kbs_policy_reloads_total counter\n\
+                             kbs_policy_reloads_total {count}\n\
+                             # HELP kbs_policy_reload_failures_total Total rejected policy reload candidates.\n\
+                             # TYPE kbs_policy_reload_failures_total counter\n\
+                             kbs_policy_reload_failures_total 0\n"
+                        );
+                        if let Some(hash) = served_hash {
+                            body.push_str(&format!(
+                                "# HELP kbs_served_policy_sha256 The SHA-256 of the policy body the policy storage currently serves.\n\
+                                 # TYPE kbs_served_policy_sha256 gauge\n\
+                                 kbs_served_policy_sha256{{sha256=\"{hash}\"}} 1\n"
+                            ));
+                        }
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/plain; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                url: format!("http://127.0.0.1:{port}/metrics"),
+                requests,
+                served_hashes,
+            }
+        }
+
+        /// Script the served-policy-hash gauge line per GET index (D4/D11),
+        /// repeating the last entry exactly as the counter script does:
+        /// `Some(hash)` serves `kbs_served_policy_sha256{sha256="<hash>"} 1`
+        /// for that GET; `None` serves no gauge line — an old Trustee image
+        /// without the gauge (an empty script serves no line for every
+        /// GET). Must be called before the reconcile that consults the
+        /// probe.
+        fn serve_served_policy_hashes(&self, script: Vec<Option<String>>) {
+            *self.served_hashes.lock().expect("served-hash script") = script;
+        }
+
+        fn probe_config(&self) -> PolicyReloadProbe {
+            PolicyReloadProbe {
+                metrics_url: self.url.clone(),
+                client: reqwest::Client::new(),
+                fence_timeout: Duration::from_millis(600),
+                fence_poll: Duration::from_millis(50),
+            }
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    /// The steady-state publication fixture of the reload fence (cap#439
+    /// route O2). Phase A publishes generation 1 through the classic
+    /// pod-template roll with a probe-less config — the bootstrap reset is
+    /// gated to the roll, so it stamps the template's generation lineage —
+    /// landing the durable line at (desired 1, applied 1). Phase B then arms
+    /// the probe, commits a second artifact under a second deployment and
+    /// enqueues generation 2, so the reconciler's next pass is exactly a
+    /// steady-state additive publication with a body that changed.
+    async fn reload_fence_publication_fixture(
+        database_name: &str,
+        probe: PolicyReloadProbe,
+    ) -> (
+        FakeKubeState,
+        KbsPolicyConfig,
+        sqlx::PgPool,
+        crate::test_support::IsolatedDatabaseCleanup,
+    ) {
+        let (cleanup, pool) = crate::test_support::isolated_database_test_pool(database_name).await;
+        let (org_id, app_id) = insert_test_app(&pool, "creating").await;
+        let signer = "bb".repeat(32);
+        insert_test_keyring_version(&pool, org_id, 1, &[&signer]).await;
+        let deployment_id = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, deployment_id, "healthy", Utc::now()).await;
+        set_test_setup_state(&pool, deployment_id, "accepted").await;
+        let stored = insert_test_artifact(&pool, app_id, deployment_id, "9c").await;
+        insert_test_job(
+            &pool,
+            org_id,
+            app_id,
+            deployment_id,
+            deployment_id,
+            Some((deployment_id, &stored)),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE kbs_signed_policy_reconciliation
+                SET desired_generation = 0, configmap_generation = 0,
+                    applied_generation = 0, configmap_policy_sha256 = NULL,
+                    applied_policy_sha256 = NULL, configmap_resource_version = NULL
+              WHERE singleton",
+        )
+        .execute(&pool)
+        .await
+        .expect("reset reconciliation singleton");
+        let mut tx = pool.begin().await.expect("begin acceptance transaction");
+        enqueue_signed_policy_reconciliation(&mut tx)
+            .await
+            .expect("enqueue signed-policy reconciliation");
+        tx.commit().await.expect("commit acceptance");
+        let bootstrap_config = KbsPolicyConfig {
+            namespace: "trustee".to_string(),
+            configmap_name: "resource-policy".to_string(),
+            policy_key: "resource-policy".to_string(),
+            deployment_name: "trustee".to_string(),
+            required: true,
+            signed_policy_retention: 1,
+            signed_policy_max_bytes: 900 * 1024,
+            policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
+        };
+        let fake = FakeKubeState::new();
+        reconcile_pending_signed_policy_artifacts_with_client(
+            &pool,
+            &bootstrap_config,
+            None,
+            fake.client(),
+        )
+        .await
+        .expect("bootstrap publication through the classic roll");
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (1, 1),
+            "phase A must land the durable line through the classic roll"
+        );
+        // Phase B: a second artifact under a second deployment grows the
+        // published set, and a fresh enqueue makes it generation 2.
+        let second_deployment_id = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            org_id,
+            app_id,
+            second_deployment_id,
+            "healthy",
+            Utc::now(),
+        )
+        .await;
+        set_test_setup_state(&pool, second_deployment_id, "accepted").await;
+        let second = insert_test_artifact(&pool, app_id, second_deployment_id, "9d").await;
+        insert_test_job(
+            &pool,
+            org_id,
+            app_id,
+            second_deployment_id,
+            second_deployment_id,
+            Some((second_deployment_id, &second)),
+        )
+        .await;
+        let mut tx = pool
+            .begin()
+            .await
+            .expect("begin second acceptance transaction");
+        enqueue_signed_policy_reconciliation(&mut tx)
+            .await
+            .expect("enqueue second signed-policy reconciliation");
+        tx.commit().await.expect("commit second acceptance");
+        let config = KbsPolicyConfig {
+            policy_probe: Some(Box::new(probe)),
+            publish_quiescence: std::time::Duration::ZERO,
+            ..bootstrap_config
+        };
+        (fake, config, pool, cleanup)
+    }
+
+    async fn reconciliation_state(pool: &sqlx::PgPool) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT desired_generation, applied_generation
+               FROM kbs_signed_policy_reconciliation WHERE singleton",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("load reconciliation state")
+    }
+
+    /// A fresh enqueue: the next generation over an unchanged candidate set,
+    /// so the published body stays byte-identical.
+    async fn enqueue_next_signed_policy_generation(pool: &sqlx::PgPool) -> i64 {
+        let mut tx = pool.begin().await.expect("begin enqueue transaction");
+        let generation = enqueue_signed_policy_reconciliation(&mut tx)
+            .await
+            .expect("enqueue signed-policy reconciliation");
+        tx.commit().await.expect("commit enqueue");
+        generation
+    }
+
+    /// One more artifact under one more deployment, then a fresh enqueue: the
+    /// published body changes.
+    async fn publish_one_more_artifact(pool: &sqlx::PgPool, glyph: &str) -> i64 {
+        let (org_id, app_id): (Uuid, Uuid) =
+            sqlx::query_as("SELECT org_id, app_id FROM deployments LIMIT 1")
+                .fetch_one(pool)
+                .await
+                .expect("the fixture's app");
+        let deployment_id = Uuid::new_v4();
+        insert_test_deployment(pool, org_id, app_id, deployment_id, "healthy", Utc::now()).await;
+        set_test_setup_state(pool, deployment_id, "accepted").await;
+        let stored = insert_test_artifact(pool, app_id, deployment_id, glyph).await;
+        insert_test_job(
+            pool,
+            org_id,
+            app_id,
+            deployment_id,
+            deployment_id,
+            Some((deployment_id, &stored)),
+        )
+        .await;
+        enqueue_next_signed_policy_generation(pool).await
+    }
+
+    /// Drive the pending generation through the production entry point and
+    /// assert it was already served: one ConfigMap write, the pre-write
+    /// baseline capture plus ONE confirming read of the served-policy-hash
+    /// gauge and nothing else from the probe, no roll, the pair
+    /// untouched, the generation recorded as applied.
+    async fn assert_same_body_generation_is_already_served(
+        metrics: &ReloadMetricsServer,
+        fake: &FakeKubeState,
+        config: &KbsPolicyConfig,
+        pool: &sqlx::PgPool,
+        proven: &(String, String),
+        rolls_before: usize,
+        generation: i64,
+    ) {
+        assert_eq!(
+            enqueue_next_signed_policy_generation(pool).await,
+            generation
+        );
+        let requests_before = metrics.requests();
+        let writes_before = fake.configmap_writes().await;
+        reconcile_pending_signed_policy_artifacts_with_client(pool, config, None, fake.client())
+            .await
+            .expect("the same body is already served");
+
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before,
+            "generation {generation}: no roll"
+        );
+        assert_eq!(
+            fake.configmap_writes().await,
+            writes_before + 1,
+            "generation {generation}: the generation annotation still advances"
+        );
+        assert_eq!(
+            metrics.requests(),
+            requests_before + 2,
+            "generation {generation}: the pre-write baseline capture and the one confirming read of the served-policy-hash gauge consult the probe; the fence itself is never polled"
+        );
+        assert_eq!(
+            fake.configmap_publication().await.0,
+            generation.to_string(),
+            "generation {generation}: published"
+        );
+        assert_eq!(
+            fake.configmap_proven_reload().await.as_ref(),
+            Some(proven),
+            "generation {generation}: the pair still present afterwards"
+        );
+        assert_eq!(
+            reconciliation_state(pool).await,
+            (generation, generation),
+            "generation {generation}: recorded as applied"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_body_generation_after_a_proven_reload_is_current_without_arming_the_fence() {
+        // Index 0 is publication A's baseline, index 1 its proof.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_proven_same_body", metrics.probe_config()).await;
+
+        // Publication A proves in place and is remembered.
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("publication A proves through the live-reload fence");
+        let proven = fake
+            .configmap_proven_reload()
+            .await
+            .expect("the fake's ConfigMap carries the proven pair");
+        let (_, published_sha256, _) = fake.configmap_publication().await;
+        assert_eq!(proven.0, published_sha256, "it names the proved body");
+        assert_eq!(proven.1, "2", "and the generation that proved it");
+        assert_eq!(fake.configmap_proven_patches().await, 1);
+        let rolls_after_proof = fake.trustee_rolls().await;
+
+        // The same body at generation 3: a fresh enqueue, no new artifact.
+        assert_same_body_generation_is_already_served(
+            &metrics,
+            &fake,
+            &config,
+            &pool,
+            &proven,
+            rolls_after_proof,
+            3,
+        )
+        .await;
+        assert_eq!(
+            fake.configmap_proven_patches().await,
+            1,
+            "nothing new was proved, so nothing new was recorded"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_body_generations_stay_current_until_the_body_changes() {
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_proven_same_body_streak", metrics.probe_config())
+                .await;
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("publication A proves through the live-reload fence");
+        let proven = fake
+            .configmap_proven_reload()
+            .await
+            .expect("the fake's ConfigMap carries the proven pair");
+        let rolls_after_proof = fake.trustee_rolls().await;
+
+        // Generation 3, then generation 4: each token-retained write keeps the
+        // pair. This is the test that fails if the reset rule of D3(b) were
+        // "absent after every write": generation 4 would then arm the fence
+        // for a body the KBS already serves, wait out its window and roll.
+        for generation in [3, 4] {
+            assert_same_body_generation_is_already_served(
+                &metrics,
+                &fake,
+                &config,
+                &pool,
+                &proven,
+                rolls_after_proof,
+                generation,
+            )
+            .await;
+        }
+        assert_eq!(fake.configmap_proven_patches().await, 1);
+    }
+
+    #[tokio::test]
+    async fn changed_body_after_a_proven_reload_still_fences_and_proves() {
+        // Request index 0 is publication A's baseline and index 1 its proof;
+        // the same-body generations 3 and 4 each take two reads, a baseline
+        // and the confirming gauge read (indices 2 to 5); body B's baseline is
+        // index 6, its fence polls from index 7 on, and the counter advances
+        // on the sixth poll.
+        let mut counts = vec![6; 13];
+        counts[0] = 5;
+        counts[12] = 7;
+        let metrics = ReloadMetricsServer::spawn(counts).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_proven_changed_body", metrics.probe_config())
+                .await;
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("publication A proves through the live-reload fence");
+        let proven = fake
+            .configmap_proven_reload()
+            .await
+            .expect("the fake's ConfigMap carries the proven pair");
+        let rolls_after_proof = fake.trustee_rolls().await;
+        for generation in [3, 4] {
+            assert_same_body_generation_is_already_served(
+                &metrics,
+                &fake,
+                &config,
+                &pool,
+                &proven,
+                rolls_after_proof,
+                generation,
+            )
+            .await;
+        }
+
+        // Body B, under generation 5.
+        assert_eq!(publish_one_more_artifact(&pool, "9e").await, 5);
+        let requests_before = metrics.requests();
+        let writes_before = fake.configmap_writes().await;
+        let patches_before = fake.configmap_proven_patches().await;
+        let reconcile = reconcile_pending_signed_policy_artifacts_with_client(
+            &pool,
+            &config,
+            None,
+            fake.client(),
+        );
+        let after_the_write = async {
+            while fake.configmap_writes().await == writes_before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                fake.configmap_proven_reload().await,
+                None,
+                "both proven keys are absent on the ConfigMap right after the body-changing write, before the fence answers"
+            );
+        };
+        let (result, ()) = tokio::join!(reconcile, after_the_write);
+        result.expect("body B proves through the fence");
+
+        assert_eq!(fake.configmap_writes().await, writes_before + 1);
+        assert!(
+            metrics.requests() >= requests_before + 5,
+            "the fence polled for the new body"
+        );
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_after_proof,
+            "proved in place: no roll"
+        );
+        assert_eq!(
+            fake.configmap_proven_patches().await,
+            patches_before + 1,
+            "recorded once for body B"
+        );
+        let proven_b = fake
+            .configmap_proven_reload()
+            .await
+            .expect("body B's proof is recorded");
+        let (_, published_sha256, _) = fake.configmap_publication().await;
+        assert_eq!(proven_b.0, published_sha256, "proven-sha256 = sha(B)");
+        assert_eq!(proven_b.1, "5", "proven-generation = that generation");
+        assert_ne!(proven_b, proven);
+        assert_eq!(reconciliation_state(&pool).await, (5, 5));
+    }
+
+    #[tokio::test]
+    async fn stale_proven_pair_does_not_short_circuit_a_different_body() {
+        // Index 0 is publication A's baseline and index 1 its proof; from
+        // index 2 on the counter never advances again.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_proven_stale_pair", metrics.probe_config()).await;
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("publication A proves through the live-reload fence");
+        assert!(
+            fake.configmap_proven_reload().await.is_some(),
+            "the ConfigMap carries proven-sha256 = sha(A)"
+        );
+        let rolls_before = fake.trustee_rolls().await;
+        let fallbacks_before =
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed);
+
+        // Body B while the pair still names body A: the production caller
+        // compares the remembered sha with the body it is publishing, finds
+        // them different, and the fence is armed exactly as before.
+        publish_one_more_artifact(&pool, "9e").await;
+        let requests_before = metrics.requests();
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("the fallback roll converges body B");
+
+        assert!(
+            metrics.requests() >= requests_before + 2,
+            "the fence was requested"
+        );
+        assert_eq!(
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed),
+            fallbacks_before + 1,
+            "the fallback is recorded"
+        );
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before + 1,
+            "exactly one roll"
+        );
+        assert_eq!(
+            fake.configmap_proven_reload().await,
+            None,
+            "no proof is recorded for a body the fence did not prove"
+        );
+        assert_eq!(reconciliation_state(&pool).await, (3, 3));
+    }
+
+    #[tokio::test]
+    async fn proven_record_is_refused_for_a_superseded_publication() {
+        // Index 0 is the baseline; the counter stays put for the next four
+        // polls and advances on the fifth, which leaves the test time to
+        // rewrite the publication token while the fence waits.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 5, 5, 5, 5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_proven_superseded", metrics.probe_config()).await;
+        // As in the unproven-body test, the fallback roll cannot land: what is
+        // observed is which path the reconciler took.
+        fake.0.lock().await.fail_deployment_writes = true;
+
+        let reconcile = reconcile_pending_signed_policy_artifacts_with_client(
+            &pool,
+            &config,
+            None,
+            fake.client(),
+        );
+        let supersede = async {
+            while metrics.requests() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            fake.rewrite_configmap_publication_token("superseding-writer")
+                .await;
+        };
+        let (result, ()) = tokio::join!(reconcile, supersede);
+        assert!(
+            result.is_err(),
+            "the fallback roll fails, as for an unproven body"
+        );
+
+        assert_eq!(
+            fake.configmap_proven_patches().await,
+            1,
+            "the Proven arm attempted its record exactly once"
+        );
+        assert_eq!(
+            fake.configmap_proven_reload().await,
+            None,
+            "the patch's test refused it: no proven key afterwards"
+        );
+        assert_eq!(
+            fake.0.lock().await.deployment_write_failures,
+            1,
+            "the publication went on to today's fallback roll exactly once: the refused record did not fail it"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (2, 1),
+            "applied stays unrecorded, as for an unproven body"
+        );
+    }
+
+    #[tokio::test]
+    async fn bump_and_reset_generations_ignore_the_proven_record() {
+        // The post-proof shape: the ConfigMap carries generation 2 of a body
+        // the pods were never rolled onto (the template still serves
+        // generation 1), and it remembers a proof of that body.
+        let staged = || async {
+            let fake = FakeKubeState::new();
+            publish(&fake, 1, "policy-a").await;
+            publish_configmap(&fake, 2, "policy-b").await;
+            fake.annotate_proven_reload(&policy_sha("policy-b"), 2)
+                .await;
+            let token = fake.configmap_publication().await.2;
+            (fake, token)
+        };
+        let sha256 = policy_sha("policy-b");
+
+        // A bump generation: no readable baseline, so today's immediate roll.
+        let (fake, token) = staged().await;
+        let decision = converge_trustee_policy_generation(
+            fake.client(),
+            &fake_kbs_config(),
+            2,
+            &sha256,
+            &token,
+            false,
+            PolicyReloadBaseline::NotProbing,
+            true,
+            Some(1),
+        )
+        .await
+        .expect("a bump generation converges");
+        assert_eq!(decision, GenerationDecision::Replace);
+        assert_eq!(fake.trustee_rolls().await, 2, "exactly one roll");
+
+        // A bootstrap reset: the deterministic roll.
+        let (fake, token) = staged().await;
+        let decision = converge_trustee_policy_generation(
+            fake.client(),
+            &fake_kbs_config(),
+            2,
+            &sha256,
+            &token,
+            true,
+            PolicyReloadBaseline::Counts(5),
+            true,
+            Some(1),
+        )
+        .await
+        .expect("a reset generation converges");
+        assert_eq!(decision, GenerationDecision::Replace);
+        assert_eq!(fake.trustee_rolls().await, 2, "exactly one roll");
+    }
+
+    #[tokio::test]
+    async fn proven_pair_is_kept_by_a_token_retained_replace_and_removed_by_a_reminted_write() {
+        let fake = FakeKubeState::new();
+        let token = match publish_configmap(&fake, 2, "policy-a").await {
+            ConfigMapConvergence::Replaced {
+                publication_token,
+                proven_sha256,
+                proven_generation,
+                ..
+            } => {
+                assert_eq!((proven_sha256, proven_generation), (None, None));
+                publication_token
+            }
+            _ => panic!("a first publication replaces the ConfigMap"),
+        };
+        let sha256 = policy_sha("policy-a");
+        fake.annotate_proven_reload(&sha256, 2).await;
+
+        // Same body, higher generation: the token is retained and the pair
+        // travels on the Replaced variant.
+        match publish_configmap(&fake, 3, "policy-a").await {
+            ConfigMapConvergence::Replaced {
+                publication_token,
+                proven_sha256,
+                proven_generation,
+                ..
+            } => {
+                assert_eq!(publication_token, token, "the token is retained");
+                assert_eq!(proven_sha256.as_deref(), Some(sha256.as_str()));
+                assert_eq!(proven_generation, Some(2));
+            }
+            _ => panic!("a newer generation replaces the ConfigMap"),
+        }
+        assert_eq!(
+            fake.configmap_proven_reload().await,
+            Some((sha256.clone(), "2".to_string())),
+            "the written object still carries the pair"
+        );
+
+        // An unchanged pass reads the pair back on the Current variant.
+        match publish_configmap(&fake, 3, "policy-a").await {
+            ConfigMapConvergence::Current {
+                proven_sha256,
+                proven_generation,
+                ..
+            } => {
+                assert_eq!(proven_sha256.as_deref(), Some(sha256.as_str()));
+                assert_eq!(proven_generation, Some(2));
+            }
+            _ => panic!("the same generation and body is Current"),
+        }
+
+        // A changed body mints a new token and removes the pair in the same
+        // write.
+        match publish_configmap(&fake, 4, "policy-b").await {
+            ConfigMapConvergence::Replaced {
+                publication_token,
+                proven_sha256,
+                proven_generation,
+                ..
+            } => {
+                assert_ne!(publication_token, token, "the token is re-minted");
+                assert_eq!((proven_sha256, proven_generation), (None, None));
+            }
+            _ => panic!("a changed body replaces the ConfigMap"),
+        }
+        assert_eq!(
+            fake.configmap_proven_reload().await,
+            None,
+            "the written object carries neither key"
+        );
+    }
+
+    #[tokio::test]
+    async fn repair_rewrite_and_bootstrap_reset_remove_the_proven_pair() {
+        // A same-generation repair: a stale legacy writer changed only the
+        // data, so the converger rewrites the right bytes and mints a fresh
+        // token.
+        let fake = FakeKubeState::new();
+        publish_configmap(&fake, 4, "policy-a").await;
+        let token = fake.configmap_publication().await.2;
+        fake.annotate_proven_reload(&policy_sha("policy-a"), 4)
+            .await;
+        fake.overwrite_configmap_policy_body("policy-legacy").await;
+        match publish_configmap(&fake, 4, "policy-a").await {
+            ConfigMapConvergence::Replaced {
+                publication_token,
+                proven_sha256,
+                proven_generation,
+                ..
+            } => {
+                assert_ne!(publication_token, token, "a repair re-mints the token");
+                assert_eq!((proven_sha256, proven_generation), (None, None));
+            }
+            _ => panic!("a repair rewrite replaces the ConfigMap"),
+        }
+        assert_eq!(
+            fake.configmap_proven_reload().await,
+            None,
+            "the repair leaves neither key"
+        );
+
+        // A bootstrap reset writes under allow_generation_reset.
+        let fake = FakeKubeState::new();
+        publish_configmap(&fake, 4, "policy-a").await;
+        fake.annotate_proven_reload(&policy_sha("policy-a"), 4)
+            .await;
+        let config = fake_kbs_config();
+        let cm_api: Api<ConfigMap> = Api::namespaced(fake.client(), &config.namespace);
+        match converge_signed_policy_configmap(
+            &cm_api,
+            &config,
+            1,
+            "policy-a",
+            &policy_sha("policy-a"),
+            true,
+        )
+        .await
+        .expect("a bootstrap reset replaces the ConfigMap")
+        {
+            ConfigMapConvergence::Replaced {
+                proven_sha256,
+                proven_generation,
+                ..
+            } => assert_eq!((proven_sha256, proven_generation), (None, None)),
+            _ => panic!("a reset replaces the ConfigMap"),
+        }
+        assert_eq!(fake.configmap_publication().await.0, "1");
+        assert_eq!(
+            fake.configmap_proven_reload().await,
+            None,
+            "the reset leaves neither key"
+        );
+    }
+
+    #[tokio::test]
+    async fn steady_state_publication_converges_without_a_pod_template_roll_when_the_reload_fence_proves_the_live_body()
+     {
+        // Baseline 5 at the pre-write capture, 6 on the first post-write poll:
+        // the reload task observed the newly published body.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_reload_fence_happy", metrics.probe_config())
+                .await;
+        let rolls_before = fake.trustee_rolls().await;
+        let writes_before = fake.configmap_writes().await;
+
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("reconcile through the live-reload fence");
+
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before,
+            "the happy path must not patch the Trustee pod template (cap#439 route O2)"
+        );
+        assert_eq!(
+            fake.configmap_writes().await,
+            writes_before + 1,
+            "the signed ConfigMap write is kept: exactly one publication"
+        );
+        assert!(
+            metrics.requests() >= 2,
+            "the fence must have captured the baseline and observed the advance"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (2, 2),
+            "applied_generation is recorded once the live body is proven"
+        );
+
+        // The idle pass afterwards must not re-arm the fence for a body whose
+        // counter will not advance again: no timeout wait, no extra write.
+        let requests_before = metrics.requests();
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("idle pass stays converged");
+        assert_eq!(fake.trustee_rolls().await, rolls_before);
+        assert_eq!(fake.configmap_writes().await, writes_before + 1);
+        assert!(metrics.requests() <= requests_before + 1);
+    }
+
+    #[tokio::test]
+    async fn reload_fence_wait_proves_on_counter_advance_with_equal_or_absent_served_hash() {
+        // (a) The gauge-present happy path: the counter advances AND the
+        // served hash equals the published body -> Proven, exactly two
+        // GETs (one per poll, D4).
+        let published = "aa".repeat(32);
+        let previous = "11".repeat(32);
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        metrics.serve_served_policy_hashes(vec![Some(previous), Some(published.clone())]);
+        let outcome = wait_for_trustee_policy_reload(&metrics.probe_config(), 5, &published).await;
+        assert_eq!(
+            outcome,
+            PolicyReloadFenceOutcome::Proven,
+            "counter advance + equal served hash must prove the reload"
+        );
+        assert_eq!(
+            metrics.requests(),
+            2,
+            "one GET per poll: the first poll reads the pre-advance body, the second proves"
+        );
+
+        // (c) The gauge-ABSENT old-Trustee regression pin: the line missing,
+        // the counter advances -> Proven exactly as today (the fence never
+        // fails closed on a missing series, D5).
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        metrics.serve_served_policy_hashes(vec![None, None]);
+        let outcome = wait_for_trustee_policy_reload(&metrics.probe_config(), 5, &published).await;
+        assert_eq!(
+            outcome,
+            PolicyReloadFenceOutcome::Proven,
+            "an old Trustee without the gauge keeps today's counter-only proof"
+        );
+    }
+
+    /// A `tracing` writer that keeps what it is given, to assert the WARN a
+    /// refused record must log (the crate's own idiom, as in the status
+    /// route's probe tests).
+    struct CapturedKbsLogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedKbsLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("captured log mutex").extend(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn captured_warn_logs() -> (
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer({
+                let logs = std::sync::Arc::clone(&logs);
+                move || CapturedKbsLogWriter(std::sync::Arc::clone(&logs))
+            })
+            .finish();
+        (
+            std::sync::Arc::clone(&logs),
+            tracing::subscriber::set_default(subscriber),
+        )
+    }
+
+    /// Body B for the rollback shape: what the pre-#541 binary publishes
+    /// between its two publications of body A.
+    const LEGACY_BODY_B: &str = "package policy\nresource_bindings := {}\nowner_resource_bindings := {}\ndefault allow := false\n";
+
+    /// The rollback shape's staging (cap#541 hardening): publication A proves
+    /// and is remembered at generation 2. A pre-#541 binary does not know the
+    /// two proven keys, so its writer — a full-object PUT of the fetched
+    /// ConfigMap — carries them across its own body changes: it puts body B
+    /// on the ConfigMap, then body A again, while the Trustee keeps serving
+    /// B. The durable line moves to generation 4 by two enqueues over the
+    /// unchanged candidate set, so this binary's next pass publishes body A
+    /// at generation 4 to a ConfigMap that is already Current for it: no
+    /// write of ours clears the pair first. `gauge` scripts the served hash
+    /// per GET index; index 0 is publication A's baseline, index 1 its proof
+    /// (the gauge absent there: the counter alone proves A), index 2 the next
+    /// pass's baseline and index 3 the short-circuit's confirming read.
+    #[allow(clippy::type_complexity)]
+    async fn stage_rollback_shaped_stale_pair(
+        fixture: &str,
+        gauge: Vec<Option<String>>,
+    ) -> (
+        ReloadMetricsServer,
+        FakeKubeState,
+        KbsPolicyConfig,
+        sqlx::PgPool,
+        (String, String),
+        String,
+        usize,
+        u64,
+        crate::test_support::IsolatedDatabaseCleanup,
+    ) {
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        metrics.serve_served_policy_hashes(gauge);
+        let (fake, config, pool, cleanup) =
+            reload_fence_publication_fixture(fixture, metrics.probe_config()).await;
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("publication A proves through the live-reload fence");
+        let proven = fake
+            .configmap_proven_reload()
+            .await
+            .expect("the ConfigMap carries the proven pair");
+        let body_a = fake.configmap_policy().await.expect("the published body");
+        assert_ne!(body_a, LEGACY_BODY_B);
+        assert_eq!(proven.0, policy_sha(&body_a), "the pair names body A");
+        let rolls_after_proof = fake.trustee_rolls().await;
+        let fallbacks_before =
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed);
+
+        assert_eq!(enqueue_next_signed_policy_generation(&pool).await, 3);
+        assert_eq!(enqueue_next_signed_policy_generation(&pool).await, 4);
+        fake.legacy_publish_configmap(3, LEGACY_BODY_B).await;
+        fake.legacy_publish_configmap(4, &body_a).await;
+        assert_eq!(
+            fake.configmap_proven_reload().await,
+            Some(proven.clone()),
+            "the pre-#541 writer carried the pair across both body changes"
+        );
+        (
+            metrics,
+            fake,
+            config,
+            pool,
+            proven,
+            body_a,
+            rolls_after_proof,
+            fallbacks_before,
+            cleanup,
+        )
+    }
+
+    /// Drive the staged publication and assert it did NOT short-circuit: the
+    /// fence was armed and timed out, the fallback roll put the Trustee on
+    /// body A — exactly one roll — and the generation was recorded applied.
+    #[allow(clippy::too_many_arguments)]
+    async fn assert_stale_pair_takes_the_fallback_roll(
+        metrics: &ReloadMetricsServer,
+        fake: &FakeKubeState,
+        config: &KbsPolicyConfig,
+        pool: &sqlx::PgPool,
+        proven: &(String, String),
+        served_a: &str,
+        rolls_after_proof: usize,
+        fallbacks_before: u64,
+    ) {
+        let requests_before = metrics.requests();
+        let writes_before = fake.configmap_writes().await;
+        reconcile_pending_signed_policy_artifacts_with_client(pool, config, None, fake.client())
+            .await
+            .expect("the vetoed publication converges through the fence's fallback");
+
+        assert_eq!(
+            fake.configmap_writes().await,
+            writes_before,
+            "the ConfigMap was Current for this body: nothing of ours cleared the pair"
+        );
+        assert_eq!(
+            fake.configmap_proven_reload().await,
+            Some(proven.clone()),
+            "the record is confirmed at use, not cleared: the stale pair is still annotated"
+        );
+        assert!(
+            metrics.requests() >= requests_before + 3,
+            "the baseline capture, the vetoing gauge read and the fence's polls consulted the probe"
+        );
+        assert_eq!(
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed),
+            fallbacks_before + 1,
+            "the fence was armed and timed out: the fallback is recorded"
+        );
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_after_proof + 1,
+            "must NOT short-circuit: exactly one roll put the Trustee on body A"
+        );
+        assert_eq!(
+            fake.template_publication().await.1,
+            served_a,
+            "the pod template names body A"
+        );
+        assert_eq!(reconciliation_state(pool).await, (4, 4));
+    }
+
+    /// cap#541 hardening, the rollback shape. A pre-#541 binary does not know
+    /// the two proven keys, so its writer — a full-object PUT of the fetched
+    /// ConfigMap — carries them across its own body changes. It publishes body
+    /// B, then body A again, while the Trustee keeps serving B; the ConfigMap
+    /// that comes back reads Current for body A with a pair that vouches for
+    /// A. Before this change that pair short-circuited the publication: no
+    /// fence, no roll, the Trustee left on B. The confirming gauge read must
+    /// veto it, and the publication must take the fence and its fallback roll.
+    #[tokio::test]
+    async fn rollback_shaped_stale_pair_is_vetoed_by_the_served_hash_gauge() {
+        // From index 3 on — the confirming read and every fence poll — the
+        // Trustee serves body B. The counter never advances again.
+        let served_b = policy_sha(LEGACY_BODY_B);
+        let (
+            metrics,
+            fake,
+            config,
+            pool,
+            proven,
+            body_a,
+            rolls_after_proof,
+            fallbacks_before,
+            _cleanup,
+        ) = stage_rollback_shaped_stale_pair(
+            "kbs_proven_rollback_pair",
+            vec![None, None, None, Some(served_b)],
+        )
+        .await;
+        assert_stale_pair_takes_the_fallback_roll(
+            &metrics,
+            &fake,
+            &config,
+            &pool,
+            &proven,
+            &policy_sha(&body_a),
+            rolls_after_proof,
+            fallbacks_before,
+        )
+        .await;
+
+        // The Trustee is on body A and its template says so: the next
+        // same-body generation converges on #533's template rule with no
+        // further roll.
+        let requests_settled = metrics.requests();
+        assert_eq!(enqueue_next_signed_policy_generation(&pool).await, 5);
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("the next same-body generation converges");
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_after_proof + 1,
+            "no second roll"
+        );
+        assert_eq!(
+            metrics.requests(),
+            requests_settled + 1,
+            "only the pre-write baseline capture: the template already names this body"
+        );
+        assert_eq!(reconciliation_state(&pool).await, (5, 5));
+    }
+
+    /// cap#561 review: a veto stays in force for the rest of the converge
+    /// call. After the mismatch the fence times out, and the Deployment
+    /// reread of the next CAS iteration must not consult the record again: a
+    /// gauge gone absent at that moment — or an endpoint that cannot be read
+    /// — would otherwise let the same stale pair short-circuit and stamp the
+    /// generation applied without the roll. The proof is evaluated once per
+    /// call, before the first fence attempt.
+    #[tokio::test]
+    async fn a_veto_is_not_reopened_by_the_reread_after_the_fence_times_out() {
+        // As in the rollback-shaped test, but the gauge is absent from the
+        // fence's polls on (index 4 onwards): only the confirming read at
+        // index 3 ever sees body B.
+        let served_b = policy_sha(LEGACY_BODY_B);
+        let (
+            metrics,
+            fake,
+            config,
+            pool,
+            proven,
+            body_a,
+            rolls_after_proof,
+            fallbacks_before,
+            _cleanup,
+        ) = stage_rollback_shaped_stale_pair(
+            "kbs_proven_veto_sticks",
+            vec![None, None, None, Some(served_b), None],
+        )
+        .await;
+        assert_stale_pair_takes_the_fallback_roll(
+            &metrics,
+            &fake,
+            &config,
+            &pool,
+            &proven,
+            &policy_sha(&body_a),
+            rolls_after_proof,
+            fallbacks_before,
+        )
+        .await;
+    }
+
+    /// cap#541 hardening: a record the API server refuses with something
+    /// other than the 422 of a failed `test` — here 403, the answer where the
+    /// Role lacks `patch` on the policy ConfigMap. It WARNs, and the
+    /// publication stays converged: the record never fails a publication.
+    /// (The crate's error Display is redacted by design, so the WARN names the
+    /// failure class; the API server's code is not in the line.)
+    #[tokio::test]
+    async fn proven_record_refused_with_403_warns_and_the_publication_still_converges() {
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_proven_record_403", metrics.probe_config()).await;
+        fake.0.lock().await.refuse_proven_patches_with = Some(403);
+        let (logs, _guard) = captured_warn_logs();
+        let rolls_before = fake.trustee_rolls().await;
+
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("a refused record never fails the publication");
+
+        assert_eq!(
+            fake.configmap_proven_patches().await,
+            1,
+            "the record was attempted exactly once"
+        );
+        assert_eq!(
+            fake.configmap_proven_reload().await,
+            None,
+            "nothing was recorded"
+        );
+        let text = String::from_utf8(logs.lock().expect("captured log mutex").clone())
+            .expect("captured logs are UTF-8");
+        assert!(
+            text.contains("recording the proven KBS policy reload on the policy ConfigMap failed"),
+            "the WARN names the failed record: {text}"
+        );
+        assert!(
+            text.contains("error=Kubernetes mutating request failed"),
+            "the WARN carries the failure, in the crate's redacted form: {text}"
+        );
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before,
+            "proved in place: no roll"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (2, 2),
+            "the publication converged and was recorded as applied"
+        );
+    }
+
+    /// cap#541 hardening, end to end: a ConfigMap that is Current — no write
+    /// — for the pending generation and carries the pair short-circuits
+    /// through `reconcile_signed_policy_once`, the lease-wrapped entry point,
+    /// and releases the global fence.
+    #[tokio::test]
+    async fn current_configmap_with_a_pair_short_circuits_through_reconcile_signed_policy_once() {
+        // Index 0 is publication A's baseline, index 1 its proof (gauge
+        // absent), index 2 the same-body generation 3's baseline and index 3
+        // its confirming read; index 4 and 5 are the entry point's baseline
+        // and confirming read for the same pass. From index 3 on the gauge
+        // reads body A.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_proven_entry_point", metrics.probe_config())
+                .await;
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("publication A proves through the live-reload fence");
+        let proven = fake
+            .configmap_proven_reload()
+            .await
+            .expect("the ConfigMap carries the proven pair");
+        let served_a = policy_sha(&fake.configmap_policy().await.expect("the published body"));
+        assert_eq!(proven.0, served_a);
+        metrics.serve_served_policy_hashes(vec![None, None, None, Some(served_a.clone())]);
+        let rolls_after_proof = fake.trustee_rolls().await;
+        assert_same_body_generation_is_already_served(
+            &metrics,
+            &fake,
+            &config,
+            &pool,
+            &proven,
+            rolls_after_proof,
+            3,
+        )
+        .await;
+
+        // The crash window between a ConfigMap write and the convergence's
+        // return: the ConfigMap is Current for generation 3 and carries the
+        // pair, while the durable applied line is still at 2.
+        sqlx::query(
+            "UPDATE kbs_signed_policy_reconciliation
+                SET applied_generation = 2,
+                    applied_policy_sha256 = NULL,
+                    applied_publication_token = NULL
+              WHERE singleton",
+        )
+        .execute(&pool)
+        .await
+        .expect("rewind the applied line into the crash window");
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.kbs_policy = Some(config);
+        let requests_before = metrics.requests();
+        let writes_before = fake.configmap_writes().await;
+
+        TEST_KUBE_CLIENT
+            .scope(fake.client(), reconcile_signed_policy_once(&state))
+            .await
+            .expect("the entry point converges the pending generation");
+
+        assert_eq!(
+            fake.configmap_writes().await,
+            writes_before,
+            "no write: the ConfigMap was Current"
+        );
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_after_proof,
+            "no roll: the pair was confirmed"
+        );
+        assert_eq!(
+            metrics.requests(),
+            requests_before + 2,
+            "the baseline capture and the one confirming gauge read"
+        );
+        assert_eq!(reconciliation_state(&pool).await, (3, 3));
+        assert!(
+            kbs_fence_claimable(&state).await,
+            "the lease wrapper released the global fence"
+        );
+    }
+
+    /// cap#541 hardening: supersession found after the ConfigMap read wins
+    /// over the remembered proof. The ConfigMap hands the pair down for the
+    /// body being published, and the Deployment read that follows finds a
+    /// newer generation already rolled: the publication is Superseded before
+    /// the short-circuit is reached — no Current, no roll, no gauge read.
+    #[tokio::test]
+    async fn superseded_template_read_after_the_configmap_read_never_short_circuits() {
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        let fake = FakeKubeState::new();
+        publish(&fake, 1, "policy-a").await;
+        publish_configmap(&fake, 2, "policy-a").await;
+        let sha256 = policy_sha("policy-a");
+        fake.annotate_proven_reload(&sha256, 2).await;
+        // This publication's ConfigMap read, before anything else wrote: it
+        // hands down the pair and the token for generation 5 of body A.
+        let token = fake.configmap_publication().await.2;
+        // A superseding writer then publishes generation 6 of body B and
+        // rolls the Trustee onto it.
+        publish(&fake, 6, "policy-b").await;
+        let config = KbsPolicyConfig {
+            policy_probe: Some(Box::new(metrics.probe_config())),
+            ..fake_kbs_config()
+        };
+
+        let decision = converge_trustee_policy_generation(
+            fake.client(),
+            &config,
+            5,
+            &sha256,
+            &token,
+            false,
+            PolicyReloadBaseline::Counts(5),
+            true,
+            Some(2),
+        )
+        .await
+        .expect("the superseded publication answers");
+
+        assert_eq!(decision, GenerationDecision::Superseded);
+        assert_eq!(
+            metrics.requests(),
+            0,
+            "the short-circuit path was never reached: no gauge read"
+        );
+        assert_eq!(fake.trustee_rolls().await, 2, "no roll of ours");
+    }
+
+    #[tokio::test]
+    async fn reload_fence_wait_with_a_present_mismatched_hash_keeps_waiting_and_names_the_mismatch()
+    {
+        // (b) Present mismatch: the counter advances but the served hash
+        // differs (a late kubelet sync of the PREVIOUS body — the ambiguity
+        // this closes) -> keeps waiting to the fence timeout, then the
+        // existing fallback roll: TimedOutServedHashMismatch.
+        let published = "aa".repeat(32);
+        let served = "bb".repeat(32);
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        metrics.serve_served_policy_hashes(vec![Some(served)]);
+        let probe = metrics.probe_config();
+        let outcome = wait_for_trustee_policy_reload(&probe, 5, &published).await;
+        assert_eq!(
+            outcome,
+            PolicyReloadFenceOutcome::TimedOutServedHashMismatch,
+            "a counter advance for the previous body must not prove this publication"
+        );
+        // D4: ONE GET per poll — both readers take the same body. The 600 ms
+        // bound with a 50 ms poll is at most ~13 polls; a double-fetching
+        // loop (one GET per reader) would need twice that.
+        assert!(
+            metrics.requests() < 20,
+            "one GET per poll expected, got {} requests",
+            metrics.requests()
+        );
+        // The counter requirement stays (D5): without an advance the hash
+        // alone proves nothing — (d) the conjunction.
+        let metrics = ReloadMetricsServer::spawn(vec![5]).await;
+        metrics.serve_served_policy_hashes(vec![Some(published.clone())]);
+        let outcome = wait_for_trustee_policy_reload(&metrics.probe_config(), 5, &published).await;
+        assert_eq!(
+            outcome,
+            PolicyReloadFenceOutcome::TimedOutCounterSilent,
+            "a startup-set gauge reading the published hash must not prove a reload (a hash-only proof would trust a dead reload task)"
+        );
+    }
+
+    #[test]
+    fn reload_fence_timeout_reason_distinguishes_the_two_shapes() {
+        // D6: one log shape, two causes.
+        assert_eq!(
+            reload_fence_timeout_reason(Some(PolicyReloadFenceOutcome::TimedOutCounterSilent)),
+            "reload fence timed out"
+        );
+        assert_eq!(
+            reload_fence_timeout_reason(Some(PolicyReloadFenceOutcome::TimedOutServedHashMismatch)),
+            "reload fence timed out (served policy hash mismatch)"
+        );
+        // A probe-less or vanished-probe timeout keeps the plain reason.
+        assert_eq!(reload_fence_timeout_reason(None), "reload fence timed out");
+        assert_eq!(
+            reload_fence_timeout_reason(Some(PolicyReloadFenceOutcome::Proven)),
+            "reload fence timed out"
+        );
+    }
+
+    #[test]
+    fn served_policy_hash_reader_parses_the_exact_series_text() {
+        // (e) Reader units, against the exact series text the Trustee
+        // exports (D11): one value-1 child parses.
+        let published = "aa".repeat(32);
+        let other = "bb".repeat(32);
+        let body = format!(
+            "# HELP kbs_served_policy_sha256 The SHA-256 of the policy body the policy storage currently serves.\n\
+             # TYPE kbs_served_policy_sha256 gauge\n\
+             kbs_served_policy_sha256{{sha256=\"{published}\"}} 1\n"
+        );
+        assert_eq!(
+            parse_served_policy_sha256(&body, &published),
+            ServedPolicyHash::Equal
+        );
+        assert_eq!(
+            parse_served_policy_sha256(&body, &other),
+            ServedPolicyHash::NotEqual
+        );
+
+        // Two value-1 lines -> NotEqual (an ambiguous gauge, never a proof).
+        let churned = format!(
+            "kbs_served_policy_sha256{{sha256=\"{published}\"}} 1\n\
+             kbs_served_policy_sha256{{sha256=\"{other}\"}} 1\n"
+        );
+        assert_eq!(
+            parse_served_policy_sha256(&churned, &published),
+            ServedPolicyHash::NotEqual
+        );
+
+        // A malformed label set (a label that is not `sha256`) -> NotEqual.
+        let malformed = format!("kbs_served_policy_sha256{{digest=\"{published}\"}} 1\n");
+        assert_eq!(
+            parse_served_policy_sha256(&malformed, &published),
+            ServedPolicyHash::NotEqual
+        );
+
+        // Uppercase hex -> NotEqual (the contract is 64 LOWERCASE hex).
+        let uppercase = format!(
+            "kbs_served_policy_sha256{{sha256=\"{}\"}} 1\n",
+            published.to_uppercase()
+        );
+        assert_eq!(
+            parse_served_policy_sha256(&uppercase, &published),
+            ServedPolicyHash::NotEqual
+        );
+
+        // A missing value token -> NotEqual (malformed).
+        let valueless = format!("kbs_served_policy_sha256{{sha256=\"{published}\"}}\n");
+        assert_eq!(
+            parse_served_policy_sha256(&valueless, &published),
+            ServedPolicyHash::NotEqual
+        );
+
+        // No gauge line at all -> Absent (an old Trustee image).
+        let gaugeless = "kbs_policy_reloads_total 7\n";
+        assert_eq!(
+            parse_served_policy_sha256(gaugeless, &published),
+            ServedPolicyHash::Absent
+        );
+
+        // A differently named series sharing the prefix is ignored: not
+        // this gauge (no brace), not the counter.
+        let prefix_sharing = format!(
+            "kbs_served_policy_sha256_seconds 9\n\
+             kbs_policy_reloads_total_ever 5\n\
+             kbs_served_policy_sha256{{sha256=\"{published}\"}} 1\n\
+             kbs_policy_reloads_total 7\n"
+        );
+        assert_eq!(
+            parse_served_policy_sha256(&prefix_sharing, &published),
+            ServedPolicyHash::Equal
+        );
+        assert_eq!(parse_policy_reload_count(&prefix_sharing), Some(7));
+
+        // (f) The existing counter reader is unaffected by a labeled line
+        // placed before and after it (the exact-name find, byte-for-byte).
+        let labeled_around = format!(
+            "kbs_served_policy_sha256{{sha256=\"{published}\"}} 1\n\
+             kbs_policy_reloads_total 7\n\
+             kbs_served_policy_sha256{{sha256=\"{other}\"}} 1\n"
+        );
+        assert_eq!(parse_policy_reload_count(&labeled_around), Some(7));
+    }
+
+    #[tokio::test]
+    async fn gauge_present_and_equal_proves_the_publication_without_a_roll() {
+        // (a-int) The gauge-present happy path through the full reconciler:
+        // counter advances AND the served hash equals the published body
+        // -> Current, applied recorded, no pod-template roll, no fallback.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_gauge_happy", metrics.probe_config()).await;
+        let published = expected_published_policy_sha256_hex(&pool, &config).await;
+        metrics.serve_served_policy_hashes(vec![Some("11".repeat(32)), Some(published)]);
+        let rolls_before = fake.trustee_rolls().await;
+        let writes_before = fake.configmap_writes().await;
+        let fallbacks_before =
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed);
+
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("reconcile through the reload fence with the served hash equal");
+
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before,
+            "the hash-equal proof must not patch the Trustee pod template"
+        );
+        assert_eq!(
+            fake.configmap_writes().await,
+            writes_before + 1,
+            "the signed ConfigMap write is kept: exactly one publication"
+        );
+        assert_eq!(
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed),
+            fallbacks_before,
+            "a proven publication records no fallback"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (2, 2),
+            "applied_generation is recorded once the served body is proven equal"
+        );
+    }
+
+    #[tokio::test]
+    async fn gauge_mismatch_with_the_counter_advanced_keeps_applied_unrecorded_until_the_roll() {
+        // (b-int) The ambiguity this closes: the counter advances (a late
+        // kubelet sync reloading the PREVIOUS body) but the served hash
+        // differs -> the fence keeps waiting, times out, falls back to the
+        // pod-template roll; applied_generation is recorded only after the
+        // roll converges, never on the counter alone.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_gauge_mismatch", metrics.probe_config()).await;
+        metrics.serve_served_policy_hashes(vec![Some("22".repeat(32))]);
+        let rolls_before = fake.trustee_rolls().await;
+        let writes_before = fake.configmap_writes().await;
+        let fallbacks_before =
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed);
+
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("the fallback roll converges the publication despite the veto");
+
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before + 1,
+            "the veto must fall back to the existing pod-template roll"
+        );
+        assert_eq!(
+            fake.configmap_writes().await,
+            writes_before + 1,
+            "the signed ConfigMap write is kept: one publication, then the fallback"
+        );
+        assert!(
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed)
+                > fallbacks_before,
+            "the mismatch timeout records the fallback (exact +1 is pinned by the counter-silent test; cap#399 lands the suite-wide serialization of this process-global counter)"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (2, 2),
+            "applied_generation is recorded only after the fallback roll converged"
+        );
+    }
+
+    /// The policy body the fixture's next reconcile will publish, hashed
+    /// exactly as the reconciler will hash it (`policy_sha256_hex`,
+    /// decision D3's cross-repo equality): the same candidate selection and
+    /// the same body render over the same committed rows.
+    async fn expected_published_policy_sha256_hex(
+        pool: &sqlx::PgPool,
+        config: &KbsPolicyConfig,
+    ) -> String {
+        let candidates = load_signed_policy_candidates(pool, config.signed_policy_retention)
+            .await
+            .expect("load signed policy candidates");
+        let selected = select_signed_policy_artifacts_for_policy_body(
+            candidates,
+            config.signed_policy_max_bytes,
+        )
+        .expect("select signed policy artifacts");
+        let body =
+            signed_policy_artifact_policy_body(&selected).expect("render signed policy body");
+        hex::encode(Sha256::digest(body.as_bytes()))
+    }
+
+    #[tokio::test]
+    async fn gauge_present_and_equal_does_not_prove_a_silent_counter() {
+        // (d-int) The conjunction through the full reconciler: the served
+        // hash equals the published body but the counter never advances
+        // (a startup-set gauge while the reload task is dead) -> timeout,
+        // fallback roll, applied recorded only after the roll.
+        let metrics = ReloadMetricsServer::spawn(vec![5]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_gauge_counter_silent", metrics.probe_config())
+                .await;
+        let published = expected_published_policy_sha256_hex(&pool, &config).await;
+        metrics.serve_served_policy_hashes(vec![Some(published)]);
+        let rolls_before = fake.trustee_rolls().await;
+
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("the counter-silent timeout falls back to the roll");
+
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before + 1,
+            "a hash-only proof must not skip the roll (the counter requirement stays)"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (2, 2),
+            "applied_generation is recorded after the fallback roll converged"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_fence_timeout_falls_back_to_exactly_one_pod_template_roll_and_records_it() {
+        // The counter never advances: the fence cannot prove the reload (an
+        // image without the reload task, or reload disabled).
+        let metrics = ReloadMetricsServer::spawn(vec![5]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_reload_fence_fallback", metrics.probe_config())
+                .await;
+        let rolls_before = fake.trustee_rolls().await;
+        let writes_before = fake.configmap_writes().await;
+        let fallbacks_before =
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed);
+
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("the fallback roll still converges the publication");
+
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before + 1,
+            "the fallback must fire the existing pod-template roll exactly once (D-B)"
+        );
+        assert_eq!(
+            fake.configmap_writes().await,
+            writes_before + 1,
+            "the signed ConfigMap write is kept: one publication, then the fallback"
+        );
+        assert_eq!(
+            KBS_POLICY_RELOAD_FALLBACK_ROLLS.load(std::sync::atomic::Ordering::Relaxed),
+            fallbacks_before + 1,
+            "the fallback is recorded (kbs_policy_reload_fallback_rolls_total +1)"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (2, 2),
+            "applied_generation is recorded only after the fallback roll converged"
+        );
+    }
+
+    #[tokio::test]
+    async fn applied_generation_is_not_recorded_while_the_live_body_is_unproven_and_the_roll_fails()
+    {
+        // The counter never advances AND the fallback pod-template roll
+        // cannot land: nothing proved the served body, so applied_generation
+        // must stay at its phase-A value while the generation-2 ConfigMap
+        // publication itself did land.
+        let metrics = ReloadMetricsServer::spawn(vec![5]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_reload_fence_unproven", metrics.probe_config())
+                .await;
+        fake.0.lock().await.fail_deployment_writes = true;
+        let writes_before = fake.configmap_writes().await;
+
+        let result = reconcile_pending_signed_policy_artifacts_with_client(
+            &pool,
+            &config,
+            None,
+            fake.client(),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "a publication whose live body is unproven and whose fallback roll fails must not report success"
+        );
+
+        assert_eq!(
+            fake.configmap_writes().await,
+            writes_before + 1,
+            "the signed ConfigMap write landed before the fence"
+        );
+        assert_eq!(
+            fake.0.lock().await.deployment_write_failures,
+            1,
+            "the fallback roll was attempted exactly once and failed"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (2, 1),
+            "applied_generation is recorded only once the live body is proven or rolled"
+        );
+    }
+
+    #[tokio::test]
+    async fn withdrawal_bump_generations_take_the_deterministic_roll_not_the_fence() {
+        // A generation carrying a withdrawal bump (signer rotation's
+        // revocation) must not accept a delayed reload as its proof of
+        // effect: even with a probe whose counter WOULD advance, the
+        // publication rolls deterministically and the probe is never
+        // consulted — not even for the baseline.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_reload_fence_withdrawal", metrics.probe_config())
+                .await;
+        sqlx::query(
+            "UPDATE kbs_signed_policy_reconciliation
+                SET withdrawal_bumps_owed = 1 WHERE singleton",
+        )
+        .execute(&pool)
+        .await
+        .expect("owe one withdrawal bump");
+        let requests_before = metrics.requests();
+        let rolls_before = fake.trustee_rolls().await;
+
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("the withdrawal publication converges through the roll");
+
+        assert_eq!(metrics.requests(), requests_before);
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before + 1,
+            "an authority-reducing generation rolls deterministically"
+        );
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (3, 3),
+            "the withdrawal generation (desired 2 + one bump) is applied through the roll"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_same_generation_repair_reconverges_trustee_not_the_idle_shortcut() {
+        // Phase B first CONVERGES through the fence: generation 2 is applied
+        // with its publication token recorded (migration 0095), so the idle
+        // shortcut is live. Then the ConfigMap is overwritten externally and
+        // CAP's repair lands but is interrupted before Trustee convergence —
+        // the repaired body carries a FRESH token, so the next pass must not
+        // treat the pre-repair applied record as proof: it re-converges
+        // (here: the fence times out on a flat counter, the fallback roll
+        // fires) and records the new token. Removing the token check from
+        // the shortcut would let this pass report success over the
+        // corruption, so this test fails without it.
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        let (fake, config, pool, _cleanup) =
+            reload_fence_publication_fixture("kbs_reload_fence_repair", metrics.probe_config())
+                .await;
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("phase B converges through the fence before the corruption");
+        let token_before: Option<String> = sqlx::query_scalar(
+            "SELECT applied_publication_token
+               FROM kbs_signed_policy_reconciliation WHERE singleton",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the applied token before the corruption");
+        assert!(token_before.is_some(), "the fence proof records its token");
+        let rolls_before = fake.trustee_rolls().await;
+        let writes_before = fake.configmap_writes().await;
+
+        // The desired body as the last converged publication left it (B2).
+        let desired_body = {
+            let state = fake.0.lock().await;
+            state
+                .configmap
+                .as_ref()
+                .and_then(|configmap| configmap.data.as_ref())
+                .and_then(|data| data.get(&config.policy_key))
+                .cloned()
+                .expect("converged body present")
+        };
+        // The external overwrite: an unknown writer replaces the body behind
+        // CAP's back at the same resourceVersion.
+        {
+            let mut state = fake.0.lock().await;
+            let configmap = state.configmap.as_mut().expect("live ConfigMap");
+            configmap.data.get_or_insert_with(Default::default).insert(
+                "resource-policy".to_string(),
+                "package policy\nresource_bindings := {}\nowner_resource_bindings := {}\n"
+                    .to_string(),
+            );
+        }
+        // CAP's repair of that overwrite, performed OUTSIDE a full reconcile
+        // pass: the ConfigMap write lands (minting a fresh publication
+        // token) and the process stops before Trustee convergence — the
+        // interrupted repair the durable applied record must not vouch for.
+        let cm_api: Api<ConfigMap> = Api::namespaced(fake.client(), &config.namespace);
+        converge_signed_policy_configmap(
+            &cm_api,
+            &config,
+            2,
+            &desired_body,
+            &policy_sha(&desired_body),
+            false,
+        )
+        .await
+        .expect("repair the overwritten ConfigMap outside a reconcile pass");
+        // The interrupted state, made observable: the live ConfigMap carries
+        // a fresh token the durable applied record does not know, and no
+        // reconcile pass has touched it. If the simulated interruption were
+        // removed (the repair folded into the next pass instead), this
+        // assertion still holds but the pass below would repair in-pass and
+        // the fence would never be consulted — pinned by the request count.
+        let live_token = fake.configmap_publication().await.2;
+        assert_ne!(
+            token_before.as_deref(),
+            Some(live_token.as_str()),
+            "the interrupted repair minted a fresh token"
+        );
+        let requests_before_reconcile = metrics.requests();
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("the interrupted repair is reconverged by the next pass");
+        assert!(
+            metrics.requests() > requests_before_reconcile,
+            "the pass consulted the fence: the shortcut was not taken over the interrupted repair"
+        );
+
+        assert!(
+            fake.configmap_writes().await > writes_before,
+            "the corrupted ConfigMap is repaired"
+        );
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before + 1,
+            "the repair pass must not take the idle shortcut: Trustee converges (fence flat -> fallback roll)"
+        );
+        let token_after: Option<String> = sqlx::query_scalar(
+            "SELECT applied_publication_token
+               FROM kbs_signed_policy_reconciliation WHERE singleton",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the applied token after the repair");
+        assert_ne!(token_before, token_after);
+        assert_eq!(
+            reconciliation_state(&pool).await,
+            (2, 2),
+            "the repaired generation is applied with its fresh token"
+        );
+
+        // With the fresh token durably recorded and the counter flat, the
+        // next idle pass takes the shortcut again: no fence wait, no write.
+        let requests_after_repair = metrics.requests();
+        reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
+            .await
+            .expect("the repaired state stays converged");
+        assert_eq!(fake.trustee_rolls().await, rolls_before + 1);
+        assert!(metrics.requests() <= requests_after_repair + 1);
+    }
+
+    pub(crate) async fn insert_test_app(pool: &PgPool, status: &str) -> (Uuid, Uuid) {
         let org_id = Uuid::new_v4();
         let app_id = Uuid::new_v4();
         let suffix = app_id.simple().to_string();
@@ -4363,7 +9160,7 @@ resource_bindings := {
         (org_id, app_id)
     }
 
-    async fn insert_test_deployment(
+    pub(crate) async fn insert_test_deployment(
         pool: &PgPool,
         org_id: Uuid,
         app_id: Uuid,
@@ -4410,7 +9207,7 @@ resource_bindings := {
     /// Stamp spec_snapshot.setup_state. Supersession never rewrites it.
     /// Setup acceptance indicates the apply phase was entered, but teardown
     /// authority does not treat 'accepted' as a published workload spec.
-    async fn set_test_setup_state(pool: &PgPool, deployment_id: Uuid, state: &str) {
+    pub(crate) async fn set_test_setup_state(pool: &PgPool, deployment_id: Uuid, state: &str) {
         sqlx::query(
             "UPDATE deployments
                 SET spec_snapshot = jsonb_set(
@@ -4428,7 +9225,7 @@ resource_bindings := {
         .expect("stamp KBS test setup state");
     }
 
-    async fn mark_test_workload_published(pool: &PgPool, deployment_id: Uuid) {
+    pub(crate) async fn mark_test_workload_published(pool: &PgPool, deployment_id: Uuid) {
         sqlx::query(
             "UPDATE deployments
                 SET workload_spec_published_at = clock_timestamp()
@@ -4456,13 +9253,48 @@ resource_bindings := {
         ))
     }
 
-    async fn insert_test_artifact(
+    pub(crate) async fn insert_test_artifact(
         pool: &PgPool,
         app_id: Uuid,
         deployment_id: Uuid,
         hash_byte: &str,
     ) -> crate::signing_service::SignedPolicyArtifact {
-        insert_test_artifact_signed_by(pool, app_id, deployment_id, hash_byte, "bb").await
+        insert_sized_test_artifact(pool, app_id, deployment_id, hash_byte, 16).await
+    }
+
+    async fn insert_sized_test_artifact(
+        pool: &PgPool,
+        app_id: Uuid,
+        deployment_id: Uuid,
+        hash_byte: &str,
+        payload_bytes: usize,
+    ) -> crate::signing_service::SignedPolicyArtifact {
+        let mut artifact = test_signed_policy_artifact(hash_byte, payload_bytes);
+        artifact.metadata.descriptor_core_hash =
+            unique_test_descriptor_hash(hash_byte, deployment_id);
+        artifact.metadata.app_id = app_id.to_string();
+        artifact.metadata.deploy_id = deployment_id.to_string();
+        artifact.metadata.descriptor_signing_pubkey = "bb".repeat(32);
+        let descriptor_hash = hex::decode(&artifact.metadata.descriptor_core_hash).unwrap();
+        sqlx::query(
+            "INSERT INTO workload_artifacts (
+                 descriptor_core_hash, app_id, deploy_id, descriptor_payload,
+                 descriptor_signature, descriptor_signing_key_id,
+                 org_keyring_payload, org_keyring_signature,
+                 signed_policy_artifact
+             ) VALUES ($1, $2, $3, '{}'::jsonb, $4, 'test-key',
+                       '{}'::jsonb, $5, $6)",
+        )
+        .bind(&descriptor_hash)
+        .bind(app_id)
+        .bind(deployment_id)
+        .bind(vec![1u8; 64])
+        .bind(vec![2u8; 64])
+        .bind(serde_json::to_value(&artifact).unwrap())
+        .execute(pool)
+        .await
+        .expect("insert sized KBS test artifact");
+        artifact
     }
 
     /// Like insert_test_artifact, but lets each fixture pick its descriptor
@@ -4503,7 +9335,7 @@ resource_bindings := {
         artifact
     }
 
-    async fn insert_test_job(
+    pub(crate) async fn insert_test_job(
         pool: &PgPool,
         org_id: Uuid,
         app_id: Uuid,
@@ -4544,7 +9376,7 @@ resource_bindings := {
     /// owner; the raw signature bytes are irrelevant to candidate selection.
     /// Returns the ids of the user and signing key rows it created so callers
     /// can clean them up without touching other tests' fixtures.
-    async fn insert_test_keyring_version(
+    pub(crate) async fn insert_test_keyring_version(
         pool: &PgPool,
         org_id: Uuid,
         version: i64,
@@ -6092,6 +10924,8 @@ resource_bindings := {
             required: true,
             signed_policy_retention: 6,
             signed_policy_max_bytes: 900 * 1024,
+            policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
         }
     }
 
@@ -7359,6 +12193,8 @@ resource_bindings := {
             required: false,
             signed_policy_retention: 6,
             signed_policy_max_bytes: max_policy_bytes,
+            policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
         }
     }
 
@@ -7421,6 +12257,7 @@ resource_bindings := {
             &pool,
             Some(&teardown_budget_config(unit_len)),
             app_id,
+            None,
         )
         .await
         .expect("admit a teardown unit that fits the shared budget");
@@ -7433,6 +12270,7 @@ resource_bindings := {
             &pool,
             Some(&teardown_budget_config(unit_len - 1)),
             app_id,
+            None,
         )
         .await
         .expect("refuse a teardown unit that exceeds the shared budget");
@@ -7442,6 +12280,114 @@ resource_bindings := {
         );
 
         crate::test_support::drop_isolated_database("cap_teardown_over_budget", pool).await;
+    }
+
+    /// The recovered publication stamp that delete admission defers into its
+    /// authority transaction must be projected into the budget check. On an
+    /// already-deleting app the stamp grows the required pin set, so
+    /// admission has to see that growth — and refuse it — before the stamp
+    /// is committed.
+    #[tokio::test]
+    async fn teardown_admission_projects_a_pending_recovered_publication() {
+        // Exact byte math on the shared candidate set: run on a per-process
+        // database.
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap_teardown_pending_stamp").await;
+        let now = Utc::now();
+
+        // The crash window: the last completed workload is stamped, the
+        // newer generation wrote its StatefulSet but lost only the stamp.
+        let (org_id, app_id) = insert_test_app(&pool, "deleting").await;
+        insert_test_keyring_version(&pool, org_id, 1, &["bb".repeat(32).as_str()]).await;
+        sqlx::query("UPDATE apps SET workload_teardown_required = true WHERE id = $1")
+            .bind(app_id)
+            .execute(&pool)
+            .await
+            .expect("mark workload teardown pending");
+        let completed = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, completed, "healthy", now).await;
+        let completed_artifact = insert_test_artifact(&pool, app_id, completed, "aa").await;
+        insert_test_job(
+            &pool,
+            org_id,
+            app_id,
+            completed,
+            completed,
+            Some((completed, &completed_artifact)),
+        )
+        .await;
+        mark_test_workload_published(&pool, completed).await;
+        let pending = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            org_id,
+            app_id,
+            pending,
+            "failed",
+            now + chrono::Duration::seconds(1),
+        )
+        .await;
+        let pending_artifact = insert_test_artifact(&pool, app_id, pending, "de").await;
+        insert_failed_apply_job(&pool, org_id, app_id, pending, &pending_artifact, 7).await;
+
+        let without_len =
+            signed_policy_artifact_policy_body(&dedup_signed_policy_artifacts_by_hash(vec![
+                completed_artifact.clone(),
+            ]))
+            .expect("serialize the unit without the pending stamp")
+            .len();
+        let with_len =
+            signed_policy_artifact_policy_body(&dedup_signed_policy_artifacts_by_hash(vec![
+                completed_artifact.clone(),
+                pending_artifact.clone(),
+            ]))
+            .expect("serialize the unit with the pending stamp")
+            .len();
+
+        // The pending stamp grows the unit past the budget: refuse it while
+        // `current` still lacks the artifact.
+        let fits = teardown_unit_fits_signed_policy_budget(
+            &pool,
+            Some(&teardown_budget_config(without_len)),
+            app_id,
+            Some(pending),
+        )
+        .await
+        .expect("project the pending recovered stamp");
+        assert!(
+            !fits,
+            "a pending stamp that grows the pin past the byte budget must be refused"
+        );
+
+        // The committed truth alone does not grow: the same budget admits.
+        let fits = teardown_unit_fits_signed_policy_budget(
+            &pool,
+            Some(&teardown_budget_config(without_len)),
+            app_id,
+            None,
+        )
+        .await
+        .expect("project the committed truth");
+        assert!(
+            fits,
+            "without the pending stamp the delete does not grow the required set"
+        );
+
+        // A pending stamp that fits is admitted like any other unit.
+        let fits = teardown_unit_fits_signed_policy_budget(
+            &pool,
+            Some(&teardown_budget_config(with_len)),
+            app_id,
+            Some(pending),
+        )
+        .await
+        .expect("project a pending stamp that fits the budget");
+        assert!(
+            fits,
+            "a pending stamp within the shared byte budget must be admitted"
+        );
+
+        crate::test_support::drop_isolated_database("cap_teardown_pending_stamp", pool).await;
     }
 
     /// Other apps' pending teardown pins already occupy the budget: admitting
@@ -7523,6 +12469,7 @@ resource_bindings := {
             &pool,
             Some(&teardown_budget_config(unit_len)),
             app_id,
+            None,
         )
         .await
         .expect("weigh other apps' pending teardown pins");
@@ -7535,6 +12482,7 @@ resource_bindings := {
             &pool,
             Some(&teardown_budget_config(pin_len + unit_len)),
             app_id,
+            None,
         )
         .await
         .expect("admit a teardown unit alongside existing pins");
@@ -7580,6 +12528,7 @@ resource_bindings := {
             &pool,
             Some(&teardown_budget_config(1)),
             app_id,
+            None,
         )
         .await
         .expect("admit a delete that does not grow the required set");
@@ -7659,6 +12608,7 @@ resource_bindings := {
             &pool,
             Some(&teardown_budget_config(unit_len / 2)),
             app_id,
+            None,
         )
         .await
         .expect("admission check on a completed teardown");
@@ -7724,6 +12674,7 @@ resource_bindings := {
             &pool,
             Some(&teardown_budget_config(unit_len)),
             app_id,
+            None,
         )
         .await
         .expect("admit the full mixed legacy/job unit");
@@ -7736,6 +12687,7 @@ resource_bindings := {
             &pool,
             Some(&teardown_budget_config(unit_len - 1)),
             app_id,
+            None,
         )
         .await
         .expect("refuse a mixed unit that exceeds the shared budget");
@@ -7756,7 +12708,7 @@ resource_bindings := {
     /// predicate undercounts (teardown denied live authority) or inflates
     /// (phantom 409) the projected unit.
     async fn teardown_projection(pool: &PgPool, app_id: Uuid) -> HashSet<String> {
-        load_teardown_policy_unit(pool, app_id)
+        load_teardown_policy_unit(pool, app_id, None)
             .await
             .expect("project teardown unit")
             .into_iter()
@@ -7931,6 +12883,279 @@ resource_bindings := {
             ],
         )
         .await;
+    }
+
+    /// cap#474: a signer rotation without a redeploy withdraws a deleting
+    /// app's only artifact. The current loader (the published policy's own
+    /// rules, shared with unlock transitions, config tokens and tenant
+    /// verification) then returns NOTHING — the live 502
+    /// `app_delete_teardown_attestation` — while the teardown-only variant
+    /// admits exactly the possibly-serving generation, and the publication
+    /// candidate set still excludes the withdrawn artifact (D3.1) and the
+    /// current loader still returns nothing (D3.6).
+    #[tokio::test]
+    async fn teardown_admission_readmits_a_rotated_deleting_apps_serving_generation() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap474_teardown_admission").await;
+        let signer = "bb";
+        let (org_id, app_id) = insert_teardown_pending_app(&pool).await;
+        insert_test_keyring_version(&pool, org_id, 1, &[signer.repeat(32).as_str()]).await;
+        let artifact = insert_job_teardown_authority(&pool, org_id, app_id, signer).await;
+        withdraw_fixture_artifact(&pool, &artifact, app_id).await;
+
+        // RED (the live 502, in-process): the current admission set is empty.
+        let current = load_required_app_artifacts(&pool, app_id)
+            .await
+            .expect("current admission set");
+        assert!(
+            current.is_empty(),
+            "the current rules must keep the withdrawn artifact refused: {current:?}"
+        );
+
+        // GREEN: the teardown variant admits exactly the serving generation.
+        let teardown = load_required_app_artifacts_for_teardown(&pool, app_id)
+            .await
+            .expect("teardown admission set");
+        assert_eq!(teardown.len(), 1, "{teardown:?}");
+        assert_eq!(
+            teardown[0].metadata.descriptor_core_hash,
+            artifact.metadata.descriptor_core_hash
+        );
+
+        // D3.1: the publication candidate set still excludes it.
+        let publication = load_signed_policy_candidates(&pool, 1)
+            .await
+            .expect("publication candidates");
+        assert!(
+            publication
+                .iter()
+                .all(|candidate| candidate.artifact.metadata.descriptor_core_hash
+                    != artifact.metadata.descriptor_core_hash),
+            "a withdrawn signer is never re-admitted into the published policy"
+        );
+    }
+
+    /// cap#474 negative arm: without the deleting + teardown stamps the
+    /// variant is unreachable — a running app's withdrawn artifact stays
+    /// refused for BOTH loaders.
+    #[tokio::test]
+    async fn teardown_admission_refuses_a_withdrawn_artifact_without_the_teardown_stamp() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap474_teardown_admission_no_stamp")
+                .await;
+        let signer = "bb";
+        let (org_id, app_id) = insert_test_app(&pool, "running").await;
+        insert_test_keyring_version(&pool, org_id, 1, &[signer.repeat(32).as_str()]).await;
+        let artifact = insert_job_teardown_authority(&pool, org_id, app_id, signer).await;
+        withdraw_fixture_artifact(&pool, &artifact, app_id).await;
+
+        let current = load_required_app_artifacts(&pool, app_id)
+            .await
+            .expect("current admission set");
+        assert!(current.is_empty(), "{current:?}");
+        let teardown = load_required_app_artifacts_for_teardown(&pool, app_id)
+            .await
+            .expect("teardown admission set");
+        assert!(
+            teardown.is_empty(),
+            "the teardown arm requires the deleting + teardown stamps: {teardown:?}"
+        );
+    }
+
+    /// cap#474: every sub-condition of the deleting arm (newest-completed
+    /// above, plus newest-published and the live pin here) admits a
+    /// withdrawn artifact for teardown only.
+    #[tokio::test]
+    async fn teardown_admission_covers_the_published_and_pinned_sub_conditions() {
+        let (_db_cleanup, pool) = crate::test_support::isolated_database_test_pool(
+            "cap474_teardown_admission_subconditions",
+        )
+        .await;
+        let signer = "bb";
+        let now = Utc::now();
+
+        // Newest-published: a published-but-unconfirmed generation with no
+        // completed job at all.
+        let (published_org, published_app) = insert_teardown_pending_app(&pool).await;
+        insert_test_keyring_version(&pool, published_org, 1, &[signer.repeat(32).as_str()]).await;
+        let published_deploy = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            published_org,
+            published_app,
+            published_deploy,
+            "failed",
+            now,
+        )
+        .await;
+        set_test_setup_state(&pool, published_deploy, "accepted").await;
+        mark_test_workload_published(&pool, published_deploy).await;
+        let published_artifact =
+            insert_test_artifact_signed_by(&pool, published_app, published_deploy, "cc", signer)
+                .await;
+        insert_failed_apply_job(
+            &pool,
+            published_org,
+            published_app,
+            published_deploy,
+            &published_artifact,
+            3,
+        )
+        .await;
+        withdraw_fixture_artifact(&pool, &published_artifact, published_app).await;
+
+        // Pin: the pinned generation is NOT the app's newest publication,
+        // so only the live pin — not the newest-published sub-condition —
+        // can admit it (the pin predicate is what the run proves).
+        let (pinned_org, pinned_app) = insert_teardown_pending_app(&pool).await;
+        insert_test_keyring_version(&pool, pinned_org, 1, &[signer.repeat(32).as_str()]).await;
+        let pinned_deploy = Uuid::new_v4();
+        insert_test_deployment(&pool, pinned_org, pinned_app, pinned_deploy, "failed", now).await;
+        set_test_setup_state(&pool, pinned_deploy, "accepted").await;
+        mark_test_workload_published(&pool, pinned_deploy).await;
+        let pinned_artifact =
+            insert_test_artifact_signed_by(&pool, pinned_app, pinned_deploy, "dd", signer).await;
+        insert_failed_apply_job(
+            &pool,
+            pinned_org,
+            pinned_app,
+            pinned_deploy,
+            &pinned_artifact,
+            4,
+        )
+        .await;
+        let unpinned_deploy = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            pinned_org,
+            pinned_app,
+            unpinned_deploy,
+            "failed",
+            now + chrono::Duration::seconds(1),
+        )
+        .await;
+        set_test_setup_state(&pool, unpinned_deploy, "accepted").await;
+        mark_test_workload_published(&pool, unpinned_deploy).await;
+        let unpinned_artifact =
+            insert_test_artifact_signed_by(&pool, pinned_app, unpinned_deploy, "ee", signer).await;
+        insert_failed_apply_job(
+            &pool,
+            pinned_org,
+            pinned_app,
+            unpinned_deploy,
+            &unpinned_artifact,
+            5,
+        )
+        .await;
+        withdraw_fixture_artifact(&pool, &pinned_artifact, pinned_app).await;
+        withdraw_fixture_artifact(&pool, &unpinned_artifact, pinned_app).await;
+        // With the pin cleared, only the newest-published sub-condition
+        // admits — the pinned (older) generation stays out; committing the
+        // pin adds exactly that generation, proving the pin predicate.
+        replace_teardown_live_pin(&pool, pinned_app, None)
+            .await
+            .expect("clear the teardown live pin");
+        let unpinned_set = load_required_app_artifacts_for_teardown(&pool, pinned_app)
+            .await
+            .expect("teardown admission set without the pin");
+        let unpinned_hashes: Vec<_> = unpinned_set
+            .iter()
+            .map(|a| a.metadata.descriptor_core_hash.clone())
+            .collect();
+        assert_eq!(
+            unpinned_hashes,
+            vec![unpinned_artifact.metadata.descriptor_core_hash.clone()],
+            "only the newest publication may admit without the pin"
+        );
+        replace_teardown_live_pin(&pool, pinned_app, Some(pinned_deploy))
+            .await
+            .expect("commit the teardown live pin");
+
+        let current = load_required_app_artifacts(&pool, published_app)
+            .await
+            .expect("current admission set");
+        assert!(current.is_empty(), "current rules refuse: {current:?}");
+        let teardown = load_required_app_artifacts_for_teardown(&pool, published_app)
+            .await
+            .expect("teardown admission set");
+        assert_eq!(teardown.len(), 1, "{teardown:?}");
+        assert_eq!(
+            teardown[0].metadata.descriptor_core_hash,
+            published_artifact.metadata.descriptor_core_hash
+        );
+
+        let current = load_required_app_artifacts(&pool, pinned_app)
+            .await
+            .expect("current admission set");
+        assert!(current.is_empty(), "current rules refuse: {current:?}");
+        let teardown = load_required_app_artifacts_for_teardown(&pool, pinned_app)
+            .await
+            .expect("teardown admission set");
+        let mut teardown_hashes: Vec<_> = teardown
+            .iter()
+            .map(|a| a.metadata.descriptor_core_hash.clone())
+            .collect();
+        teardown_hashes.sort();
+        let mut expected_hashes = vec![
+            pinned_artifact.metadata.descriptor_core_hash.clone(),
+            unpinned_artifact.metadata.descriptor_core_hash,
+        ];
+        expected_hashes.sort();
+        assert_eq!(
+            teardown_hashes, expected_hashes,
+            "the pin admits the pinned generation on top of the newest publication"
+        );
+    }
+
+    /// cap#474 (review round): the legacy arm — a healthy pre-job workload
+    /// of a teardown-pending deleting app — admits its withdrawn artifact
+    /// for teardown only; a running app's withdrawn legacy artifact stays
+    /// refused for BOTH loaders.
+    #[tokio::test]
+    async fn teardown_admission_covers_the_legacy_authority_arm() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap474_teardown_admission_legacy")
+                .await;
+        let signer = "bb";
+
+        // Teardown-pending deleting app with legacy (pre-job) authority.
+        let (org_id, app_id) = insert_teardown_pending_app(&pool).await;
+        insert_test_keyring_version(&pool, org_id, 1, &[signer.repeat(32).as_str()]).await;
+        let artifact = insert_legacy_teardown_authority(&pool, org_id, app_id, signer).await;
+        withdraw_fixture_artifact(&pool, &artifact, app_id).await;
+
+        let current = load_required_app_artifacts(&pool, app_id)
+            .await
+            .expect("current admission set");
+        assert!(current.is_empty(), "current rules refuse: {current:?}");
+        let teardown = load_required_app_artifacts_for_teardown(&pool, app_id)
+            .await
+            .expect("teardown admission set");
+        assert_eq!(teardown.len(), 1, "{teardown:?}");
+        assert_eq!(
+            teardown[0].metadata.descriptor_core_hash,
+            artifact.metadata.descriptor_core_hash
+        );
+
+        // A running app's withdrawn legacy artifact stays refused for both.
+        let (running_org, running_app) = insert_test_app(&pool, "running").await;
+        insert_test_keyring_version(&pool, running_org, 1, &[signer.repeat(32).as_str()]).await;
+        let running_artifact =
+            insert_legacy_teardown_authority(&pool, running_org, running_app, signer).await;
+        withdraw_fixture_artifact(&pool, &running_artifact, running_app).await;
+        assert!(
+            load_required_app_artifacts(&pool, running_app)
+                .await
+                .expect("current admission set")
+                .is_empty()
+        );
+        assert!(
+            load_required_app_artifacts_for_teardown(&pool, running_app)
+                .await
+                .expect("teardown admission set")
+                .is_empty(),
+            "the legacy arm's teardown admission is scoped to the teardown-pending keying"
+        );
     }
 
     /// Legacy (pre-job) teardown authority: same selector/projection parity
@@ -8161,47 +13386,51 @@ resource_bindings := {
             ]))
             .expect("serialize the partial policy body");
 
+        let client_at =
+            |policy: String, deployment_token: &'static str, template_generation: &'static str| {
+                kube::Client::new(
+                    tower::service_fn(move |request: axum::http::Request<kube::client::Body>| {
+                        let hash = hex::encode(Sha256::digest(policy.as_bytes()));
+                        let annotations = serde_json::json!({
+                            (POLICY_GENERATION_ANNOTATION): "7",
+                            (POLICY_SHA256_ANNOTATION): hash,
+                            (POLICY_PUBLICATION_TOKEN_ANNOTATION): "published",
+                        });
+                        let object = if request.uri().path().contains("deployments") {
+                            serde_json::json!({
+                                "apiVersion": "apps/v1", "kind": "Deployment",
+                                "metadata": {"name": "trustee", "namespace": "cap-test"},
+                                "spec": {"template": {"metadata": {"annotations": {
+                                    (POLICY_GENERATION_ANNOTATION): template_generation,
+                                    (POLICY_SHA256_ANNOTATION): hash,
+                                    (POLICY_PUBLICATION_TOKEN_ANNOTATION): deployment_token,
+                                }}}}
+                            })
+                        } else {
+                            serde_json::json!({
+                                "apiVersion": "v1", "kind": "ConfigMap",
+                                "metadata": {"name": "resource-policy", "namespace": "cap-test",
+                                             "resourceVersion": "3", "annotations": annotations},
+                                "data": {"resource-policy.rego": policy}
+                            })
+                        };
+                        async move {
+                            Ok::<_, std::io::Error>(axum::http::Response::new(
+                                kube::client::Body::from(serde_json::to_vec(&object).unwrap()),
+                            ))
+                        }
+                    }),
+                    "default",
+                )
+            };
         let client_for = |policy: String, deployment_token: &'static str| {
-            kube::Client::new(
-                tower::service_fn(move |request: axum::http::Request<kube::client::Body>| {
-                    let hash = hex::encode(Sha256::digest(policy.as_bytes()));
-                    let annotations = serde_json::json!({
-                        (POLICY_GENERATION_ANNOTATION): "7",
-                        (POLICY_SHA256_ANNOTATION): hash,
-                        (POLICY_PUBLICATION_TOKEN_ANNOTATION): "published",
-                    });
-                    let object = if request.uri().path().contains("deployments") {
-                        serde_json::json!({
-                            "apiVersion": "apps/v1", "kind": "Deployment",
-                            "metadata": {"name": "trustee", "namespace": "cap-test"},
-                            "spec": {"template": {"metadata": {"annotations": {
-                                (POLICY_GENERATION_ANNOTATION): "7",
-                                (POLICY_SHA256_ANNOTATION): hash,
-                                (POLICY_PUBLICATION_TOKEN_ANNOTATION): deployment_token,
-                            }}}}
-                        })
-                    } else {
-                        serde_json::json!({
-                            "apiVersion": "v1", "kind": "ConfigMap",
-                            "metadata": {"name": "resource-policy", "namespace": "cap-test",
-                                         "resourceVersion": "3", "annotations": annotations},
-                            "data": {"resource-policy.rego": policy}
-                        })
-                    };
-                    async move {
-                        Ok::<_, std::io::Error>(axum::http::Response::new(
-                            kube::client::Body::from(serde_json::to_vec(&object).unwrap()),
-                        ))
-                    }
-                }),
-                "default",
-            )
+            client_at(policy, deployment_token, "7")
         };
 
         // Exercise the production unit loader too: the publication predicate
         // must not silently pass because the app's teardown set is empty.
         let loaded_unit = dedup_signed_policy_artifacts_by_hash(
-            load_teardown_policy_unit(&pool, app_id)
+            load_teardown_policy_unit(&pool, app_id, None)
                 .await
                 .expect("load teardown unit"),
         );
@@ -8264,6 +13493,25 @@ resource_bindings := {
         .await
         .expect("check deployment publication token");
         assert!(!covers, "a different Trustee publication must fail closed");
+
+        // A byte-identical policy at a newer generation advances only the
+        // ConfigMap; the template keeps the generation it was rolled at and
+        // is still this publication. A template claiming a NEWER generation
+        // than the applied one is not.
+        for (template_generation, expected) in [("5", true), ("8", false)] {
+            let covers = teardown_unit_already_published_with_applied(
+                &config,
+                client_at(full_body.clone(), "published", template_generation),
+                &unit,
+                applied.clone(),
+            )
+            .await
+            .expect("check template generation");
+            assert_eq!(
+                covers, expected,
+                "template generation {template_generation}"
+            );
+        }
 
         let covers = teardown_unit_already_published_with_applied(
             &config,
@@ -8486,6 +13734,7 @@ resource_bindings := {
             };
             let dummy_digest = format!("sha256:{}", "a".repeat(64));
             let engine_app = ConfidentialApp {
+                pod_supplemental_groups: None,
                 app_id: Uuid::new_v4(),
                 deployment_id: Uuid::new_v4(),
                 name: "mirror".into(),
@@ -9030,7 +14279,649 @@ resource_bindings := {
         crate::test_support::drop_isolated_database("cap_teardown_bounded", pool).await;
     }
 
-    async fn insert_failed_apply_job(
+    fn teardown_ordinal_pod(
+        app_name: &str,
+        deployment_id: Option<&str>,
+        ready: bool,
+        terminating: bool,
+    ) -> k8s_openapi::api::core::v1::Pod {
+        use k8s_openapi::api::core::v1::{PodCondition, PodStatus};
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference, Time};
+        use std::collections::BTreeMap;
+
+        let mut labels = BTreeMap::new();
+        labels.insert("app".to_string(), app_name.to_string());
+        if let Some(deployment_id) = deployment_id {
+            labels.insert(
+                "enclava.dev/deployment-id".to_string(),
+                deployment_id.to_string(),
+            );
+        }
+        k8s_openapi::api::core::v1::Pod {
+            metadata: ObjectMeta {
+                name: Some(format!("{app_name}-0")),
+                labels: Some(labels),
+                owner_references: Some(vec![OwnerReference {
+                    api_version: "apps/v1".to_string(),
+                    kind: "StatefulSet".to_string(),
+                    name: app_name.to_string(),
+                    uid: "sts-uid".to_string(),
+                    controller: Some(true),
+                    block_owner_deletion: Some(true),
+                }]),
+                deletion_timestamp: terminating
+                    .then_some(Time(k8s_openapi::jiff::Timestamp::UNIX_EPOCH)),
+                ..ObjectMeta::default()
+            },
+            status: Some(PodStatus {
+                conditions: Some(vec![PodCondition {
+                    type_: "Ready".to_string(),
+                    status: if ready { "True" } else { "False" }.to_string(),
+                    last_probe_time: None,
+                    last_transition_time: None,
+                    message: None,
+                    observed_generation: None,
+                    reason: None,
+                }]),
+                ..PodStatus::default()
+            }),
+            ..k8s_openapi::api::core::v1::Pod::default()
+        }
+    }
+
+    /// What the probe fake answers for the pods LIST. A Hang never resolves,
+    /// so only the probe's own 5 s bound can end it.
+    #[derive(Clone)]
+    enum ProbePods {
+        Items(Vec<k8s_openapi::api::core::v1::Pod>),
+        Forbidden,
+        NotFound,
+        Hang,
+    }
+
+    /// A minimal in-memory apiserver for `observe_owned_ordinal_pod`: serves
+    /// the namespaced pods LIST (the field-selected point query this change
+    /// sends instead of the named GET the role deliberately does not grant)
+    /// and the named statefulsets GET, recording every request's method,
+    /// path, and query so the tests can pin the wire shape.
+    struct ProbeFake {
+        pods: ProbePods,
+        statefulset: Option<k8s_openapi::api::apps::v1::StatefulSet>,
+        queries: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+    }
+
+    impl ProbeFake {
+        fn client(&self) -> kube::Client {
+            let pods = self.pods.clone();
+            let statefulset = self.statefulset.clone();
+            let queries = self.queries.clone();
+            kube::Client::new(
+                tower::service_fn(move |request: axum::http::Request<kube::client::Body>| {
+                    let pods = pods.clone();
+                    let statefulset = statefulset.clone();
+                    let queries = queries.clone();
+                    async move {
+                        let (method, path, query) = (
+                            request.method().clone(),
+                            request.uri().path().to_string(),
+                            request.uri().query().unwrap_or_default().to_string(),
+                        );
+                        queries
+                            .lock()
+                            .await
+                            .push(format!("{method} {path}?{query}"));
+                        let status_json = |code: u16, reason: &str| {
+                            serde_json::to_vec(&serde_json::json!({
+                                "kind": "Status",
+                                "apiVersion": "v1",
+                                "status": "Failure",
+                                "message": "fake probe rejection",
+                                "reason": reason,
+                                "code": code,
+                            }))
+                            .unwrap()
+                        };
+                        let response = |code: u16, body: Vec<u8>| {
+                            Ok::<_, std::io::Error>(
+                                axum::http::Response::builder()
+                                    .status(code)
+                                    .body(kube::client::Body::from(body))
+                                    .unwrap(),
+                            )
+                        };
+                        if path.ends_with("/pods") {
+                            match pods {
+                                ProbePods::Items(items) => {
+                                    let list = kube::core::ObjectList {
+                                        items,
+                                        types: kube::core::TypeMeta {
+                                            kind: "PodList".to_string(),
+                                            api_version: "v1".to_string(),
+                                        },
+                                        metadata: Default::default(),
+                                    };
+                                    response(
+                                        200,
+                                        serde_json::to_vec(&list).map_err(std::io::Error::other)?,
+                                    )
+                                }
+                                ProbePods::Forbidden => {
+                                    response(403, status_json(403, "Forbidden"))
+                                }
+                                ProbePods::NotFound => response(404, status_json(404, "NotFound")),
+                                ProbePods::Hang => std::future::pending().await,
+                            }
+                        } else if path.contains("/statefulsets/") {
+                            match statefulset {
+                                Some(set) => response(
+                                    200,
+                                    serde_json::to_vec(&set).map_err(std::io::Error::other)?,
+                                ),
+                                None => response(404, status_json(404, "NotFound")),
+                            }
+                        } else {
+                            unreachable!("unexpected probe request {path}")
+                        }
+                    }
+                }),
+                "default",
+            )
+        }
+    }
+
+    fn probe_statefulset(app_name: &str) -> k8s_openapi::api::apps::v1::StatefulSet {
+        k8s_openapi::api::apps::v1::StatefulSet {
+            metadata: kube::core::ObjectMeta {
+                name: Some(app_name.to_string()),
+                uid: Some("sts-uid".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    async fn probe_decision(fake: &ProbeFake) -> Result<OwnedPodIdentity, TeardownLivePodError> {
+        observe_owned_ordinal_pod(&fake.client(), "tenant-ns", "app-live").await
+    }
+
+    #[tokio::test]
+    async fn probe_reads_the_named_pod_through_the_field_selected_list() {
+        // The transport now rides `list` + fieldSelector metadata.name=<pod>
+        // because the role grants pods list/watch/delete but deliberately no
+        // `get` (in this cluster get pods also authorizes get pods/log).
+        let deployment_id = Uuid::new_v4();
+        let pod = teardown_ordinal_pod("app-live", Some(&deployment_id.to_string()), true, false);
+        let fake = ProbeFake {
+            pods: ProbePods::Items(vec![pod]),
+            statefulset: Some(probe_statefulset("app-live")),
+            queries: Default::default(),
+        };
+        assert!(matches!(
+            probe_decision(&fake).await,
+            Ok(OwnedPodIdentity::Named(named)) if named == deployment_id
+        ));
+        let requests = fake.queries.lock().await;
+        assert!(
+            requests.iter().any(|request| request
+                .starts_with("GET /api/v1/namespaces/tenant-ns/pods?")
+                && request.ends_with("fieldSelector=metadata.name%3Dapp-live-0")),
+            "the probe must pin the field-selected LIST: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_empty_list_is_the_absent_equivalence() {
+        // The get_opt-404 -> None case: an empty list means the pod is gone.
+        let fake = ProbeFake {
+            pods: ProbePods::Items(Vec::new()),
+            statefulset: Some(probe_statefulset("app-live")),
+            queries: Default::default(),
+        };
+        assert!(matches!(
+            probe_decision(&fake).await,
+            Ok(OwnedPodIdentity::Absent)
+        ));
+    }
+
+    #[tokio::test]
+    async fn probe_missing_statefulset_is_unnamed() {
+        // A pod without its StatefulSet cannot be proven an owned ordinal.
+        let deployment_id = Uuid::new_v4();
+        let pod = teardown_ordinal_pod("app-live", Some(&deployment_id.to_string()), true, false);
+        let fake = ProbeFake {
+            pods: ProbePods::Items(vec![pod]),
+            statefulset: None,
+            queries: Default::default(),
+        };
+        assert!(matches!(
+            probe_decision(&fake).await,
+            Ok(OwnedPodIdentity::Unnamed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn probe_forbidden_list_fails_closed_and_names_its_cause() {
+        // The 403 that broke dev: the delete is refused (fail closed), and
+        // the cause class reaches the refusal log — the code set and the
+        // 502 body stay exactly as they were.
+        let fake = ProbeFake {
+            pods: ProbePods::Forbidden,
+            statefulset: Some(probe_statefulset("app-live")),
+            queries: Default::default(),
+        };
+        assert!(
+            matches!(
+                probe_decision(&fake).await,
+                Err(TeardownLivePodError::KubernetesUnavailable {
+                    cause: KubeProbeCause::Forbidden
+                })
+            ),
+            "the 403 fails closed with the forbidden cause class"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_timeout_fails_closed_with_the_timeout_cause() {
+        // A hanging apiserver is ended only by TEARDOWN_POD_PROBE_TIMEOUT;
+        // paused tokio time fires it without a real 5 s sleep.
+        let fake = ProbeFake {
+            pods: ProbePods::Hang,
+            statefulset: Some(probe_statefulset("app-live")),
+            queries: Default::default(),
+        };
+        assert!(
+            matches!(
+                probe_decision(&fake).await,
+                Err(TeardownLivePodError::KubernetesUnavailable {
+                    cause: KubeProbeCause::Timeout
+                })
+            ),
+            "the 5 s bound ends a hanging apiserver with the timeout cause"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_namespaced_list_404_is_the_absent_equivalence() {
+        // cap#435 follow-up, defect A: a vanished tenant namespace answers
+        // the namespaced pods LIST with 404. The pre-#435 named GET mapped
+        // that to None -> Absent and the destroy retry was admitted; the
+        // LIST's error arm must not regress it into the 502
+        // app_delete_teardown_live_pod_unavailable (which would strand the
+        // delete on abandon_teardown). Regression pin: Absent, NOT
+        // KubernetesUnavailable.
+        let fake = ProbeFake {
+            pods: ProbePods::NotFound,
+            statefulset: Some(probe_statefulset("app-live")),
+            queries: Default::default(),
+        };
+        assert!(
+            matches!(probe_decision(&fake).await, Ok(OwnedPodIdentity::Absent)),
+            "a 404 from the namespaced LIST is the namespace-gone Absent case"
+        );
+    }
+
+    #[tokio::test]
+    async fn teardown_live_pin_survives_a_vanished_namespace_retry() {
+        // cap#435 follow-up, defect A (the #235 selector-stability pin at
+        // the decision level): a deleting retry that already stores a pin
+        // re-enters with the namespace gone. The LIST's 404 must resolve
+        // Clear — admitting the delete — while the stored pin row is left
+        // exactly as stored: not deleted, not rewritten (Clear never
+        // writes), because a deleting retry already contributes that row
+        // to the admission selector and replacing it would change required
+        // authority with no generation bump. The fixture carries a
+        // completed live generation, a pinned intermediate publication and
+        // a newest publication, so the pin decision takes the kube-read
+        // path (app_has_intermediate_publications is true) and the probe
+        // actually runs — asserted on the recorded request.
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap435_vanished_ns_retry").await;
+        let signer = "bb";
+        let (org_id, app_id) = insert_teardown_pending_app(&pool).await;
+        insert_test_keyring_version(&pool, org_id, 1, &[signer.repeat(32).as_str()]).await;
+        let now = Utc::now();
+
+        // The completed live generation.
+        let live = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, live, "healthy", now).await;
+        let live_artifact = insert_test_artifact_signed_by(&pool, app_id, live, "11", signer).await;
+        insert_test_job(
+            &pool,
+            org_id,
+            app_id,
+            live,
+            live,
+            Some((live, &live_artifact)),
+        )
+        .await;
+
+        // The pinned intermediate publication: the generation the retry's
+        // stored pin names.
+        let pinned_deploy = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, pinned_deploy, "failed", now).await;
+        set_test_setup_state(&pool, pinned_deploy, "accepted").await;
+        mark_test_workload_published(&pool, pinned_deploy).await;
+        let pinned_artifact =
+            insert_test_artifact_signed_by(&pool, app_id, pinned_deploy, "ff", signer).await;
+        insert_failed_apply_job(&pool, org_id, app_id, pinned_deploy, &pinned_artifact, 6).await;
+
+        // The newest publication, so the pinned one is a true intermediate.
+        let newest_deploy = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            org_id,
+            app_id,
+            newest_deploy,
+            "failed",
+            now + chrono::Duration::seconds(1),
+        )
+        .await;
+        set_test_setup_state(&pool, newest_deploy, "accepted").await;
+        mark_test_workload_published(&pool, newest_deploy).await;
+        let newest_artifact =
+            insert_test_artifact_signed_by(&pool, app_id, newest_deploy, "33", signer).await;
+        insert_failed_apply_job(&pool, org_id, app_id, newest_deploy, &newest_artifact, 7).await;
+
+        assert!(
+            app_has_intermediate_publications(&pool, app_id)
+                .await
+                .expect("probe the intermediate-publication flag"),
+            "the fixture must take the kube-read path so the probe runs"
+        );
+        replace_teardown_live_pin(&pool, app_id, Some(pinned_deploy))
+            .await
+            .expect("store the retry's pin");
+
+        let fake = ProbeFake {
+            pods: ProbePods::NotFound,
+            statefulset: None,
+            queries: Default::default(),
+        };
+        let decision = observe_teardown_live_deployment_pin(
+            &pool,
+            &fake.client(),
+            app_id,
+            "tenant-ns",
+            "app-live",
+        )
+        .await
+        .expect("the vanished-namespace retry resolves, not refuses");
+        assert_eq!(
+            decision,
+            TeardownPinDecision::Clear,
+            "the 404->Absent decision admits the retry"
+        );
+        {
+            let requests = fake.queries.lock().await;
+            assert!(
+                requests
+                    .iter()
+                    .any(|request| request.starts_with("GET /api/v1/namespaces/tenant-ns/pods?")),
+                "the probe actually read Kubernetes: {requests:?}"
+            );
+        }
+
+        let stored: (Uuid, Option<Uuid>) = sqlx::query_as(
+            "SELECT app_id, deployment_id FROM teardown_live_deployment_pins WHERE app_id = $1",
+        )
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the stored pin row still exists");
+        assert_eq!(
+            stored,
+            (app_id, Some(pinned_deploy)),
+            "Clear never deletes or rewrites the stored pin: {stored:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_duplicate_named_items_never_guess() {
+        // A metadata.name-selected list cannot hold two items; if an
+        // apiserver ever answers otherwise, fail closed rather than pick.
+        let deployment_id = Uuid::new_v4();
+        let pod = teardown_ordinal_pod("app-live", Some(&deployment_id.to_string()), true, false);
+        let fake = ProbeFake {
+            pods: ProbePods::Items(vec![pod.clone(), pod]),
+            statefulset: Some(probe_statefulset("app-live")),
+            queries: Default::default(),
+        };
+        assert!(
+            matches!(
+                probe_decision(&fake).await,
+                Err(TeardownLivePodError::KubernetesUnavailable {
+                    cause: KubeProbeCause::Other
+                })
+            ),
+            "two items for one name is not a point query; never guess"
+        );
+    }
+
+    #[test]
+    fn owned_ordinal_pod_names_only_the_controller_pod() {
+        let app = "app-live";
+        let deployment_id = Uuid::new_v4();
+        let named = teardown_ordinal_pod(app, Some(&deployment_id.to_string()), true, false);
+        assert_eq!(
+            owned_ordinal_pod_deployment_id(&named, app, "sts-uid"),
+            OwnedPodIdentity::Named(deployment_id)
+        );
+
+        let unlabeled = teardown_ordinal_pod(app, None, true, false);
+        assert_eq!(
+            owned_ordinal_pod_deployment_id(&unlabeled, app, "sts-uid"),
+            OwnedPodIdentity::Unnamed
+        );
+
+        let mut malformed = teardown_ordinal_pod(app, Some("not-a-uuid"), true, false);
+        assert_eq!(
+            owned_ordinal_pod_deployment_id(&malformed, app, "sts-uid"),
+            OwnedPodIdentity::Unnamed
+        );
+
+        let mut foreign = named.clone();
+        foreign.metadata.owner_references.as_mut().unwrap()[0].name = "other".to_string();
+        assert_eq!(
+            owned_ordinal_pod_deployment_id(&foreign, app, "sts-uid"),
+            OwnedPodIdentity::Unnamed
+        );
+
+        let mut not_controller = named.clone();
+        not_controller.metadata.owner_references.as_mut().unwrap()[0].controller = Some(false);
+        assert_eq!(
+            owned_ordinal_pod_deployment_id(&not_controller, app, "sts-uid"),
+            OwnedPodIdentity::Unnamed
+        );
+
+        malformed.metadata.name = Some("app-live-1".to_string());
+        assert_eq!(
+            owned_ordinal_pod_deployment_id(&malformed, app, "sts-uid"),
+            OwnedPodIdentity::Unnamed
+        );
+
+        let terminating_ready =
+            teardown_ordinal_pod(app, Some(&deployment_id.to_string()), true, true);
+        assert_eq!(
+            owned_ordinal_pod_deployment_id(&terminating_ready, app, "sts-uid"),
+            OwnedPodIdentity::Named(deployment_id),
+            "a still-Ready terminating pod can receive the Service teardown POST"
+        );
+        let terminating_not_ready =
+            teardown_ordinal_pod(app, Some(&deployment_id.to_string()), false, true);
+        assert_eq!(
+            owned_ordinal_pod_deployment_id(&terminating_not_ready, app, "sts-uid"),
+            OwnedPodIdentity::Unnamed,
+            "a not-Ready terminating pod may still be an endpoint; do not treat it as absent"
+        );
+        assert_eq!(
+            owned_ordinal_pod_deployment_id(&named, app, "other-uid"),
+            OwnedPodIdentity::Unnamed,
+            "a claimed ownerReference uid that is not the live StatefulSet uid is not provenance"
+        );
+    }
+
+    async fn candidate_hashes(pool: &PgPool) -> HashSet<String> {
+        load_signed_policy_candidates(pool, 1)
+            .await
+            .expect("select teardown authority")
+            .into_iter()
+            .map(|candidate| candidate.artifact.metadata.descriptor_core_hash)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn pinned_intermediate_publication_is_required_teardown_authority() {
+        // The Service can still hit a published generation between the last
+        // completed job and the newest publication. That artifact is required
+        // only when teardown has named the owned pod; every other intermediate
+        // stays out so one app cannot refill the shared byte budget.
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap_teardown_live_pin").await;
+        let now = Utc::now();
+        let (org_id, app_id) = insert_test_app(&pool, "deleting").await;
+        insert_test_keyring_version(&pool, org_id, 1, &["bb".repeat(32).as_str()]).await;
+        sqlx::query("UPDATE apps SET workload_teardown_required = true WHERE id = $1")
+            .bind(app_id)
+            .execute(&pool)
+            .await
+            .expect("mark workload teardown pending");
+
+        let live = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, live, "healthy", now).await;
+        let live_artifact = insert_test_artifact(&pool, app_id, live, "11").await;
+        insert_test_job(
+            &pool,
+            org_id,
+            app_id,
+            live,
+            live,
+            Some((live, &live_artifact)),
+        )
+        .await;
+
+        let intermediate = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, intermediate, "failed", now).await;
+        set_test_setup_state(&pool, intermediate, "accepted").await;
+        mark_test_workload_published(&pool, intermediate).await;
+        let intermediate_artifact = insert_test_artifact(&pool, app_id, intermediate, "22").await;
+        insert_failed_apply_job(
+            &pool,
+            org_id,
+            app_id,
+            intermediate,
+            &intermediate_artifact,
+            6,
+        )
+        .await;
+
+        let newest = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            org_id,
+            app_id,
+            newest,
+            "failed",
+            now + chrono::Duration::seconds(1),
+        )
+        .await;
+        set_test_setup_state(&pool, newest, "accepted").await;
+        mark_test_workload_published(&pool, newest).await;
+        let newest_artifact = insert_test_artifact(&pool, app_id, newest, "33").await;
+        insert_failed_apply_job(&pool, org_id, app_id, newest, &newest_artifact, 7).await;
+
+        let unpublished = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            org_id,
+            app_id,
+            unpublished,
+            "failed",
+            now + chrono::Duration::seconds(2),
+        )
+        .await;
+        set_test_setup_state(&pool, unpublished, "accepted").await;
+        let unpublished_artifact = insert_test_artifact(&pool, app_id, unpublished, "44").await;
+        insert_failed_apply_job(&pool, org_id, app_id, unpublished, &unpublished_artifact, 8).await;
+
+        assert!(
+            app_has_intermediate_publications(&pool, app_id)
+                .await
+                .expect("probe intermediate publications")
+        );
+        let unpinned = candidate_hashes(&pool).await;
+        assert!(unpinned.contains(&live_artifact.metadata.descriptor_core_hash));
+        assert!(unpinned.contains(&newest_artifact.metadata.descriptor_core_hash));
+        assert!(
+            !unpinned.contains(&intermediate_artifact.metadata.descriptor_core_hash),
+            "an unnamed intermediate publication must stay out of the shared budget"
+        );
+
+        replace_teardown_live_pin(&pool, app_id, Some(unpublished))
+            .await
+            .expect("pin unpublished deployment");
+        let unpublished_pin = candidate_hashes(&pool).await;
+        assert!(
+            !unpublished_pin.contains(&unpublished_artifact.metadata.descriptor_core_hash),
+            "a pin is not publication; a generation that never wrote a StatefulSet stays out"
+        );
+        assert!(!unpublished_pin.contains(&intermediate_artifact.metadata.descriptor_core_hash));
+
+        let (_other_org, other_app) = insert_test_app(&pool, "deleting").await;
+        replace_teardown_live_pin(&pool, other_app, Some(intermediate))
+            .await
+            .expect("pin another app");
+        assert!(
+            !candidate_hashes(&pool)
+                .await
+                .contains(&intermediate_artifact.metadata.descriptor_core_hash),
+            "another app's pin must not admit this app's intermediate"
+        );
+
+        replace_teardown_live_pin(&pool, app_id, Some(intermediate))
+            .await
+            .expect("pin the live intermediate");
+        let pinned = candidate_hashes(&pool).await;
+        assert!(
+            pinned.contains(&intermediate_artifact.metadata.descriptor_core_hash),
+            "the named live pod's published generation must be required"
+        );
+        assert!(pinned.contains(&live_artifact.metadata.descriptor_core_hash));
+        assert!(pinned.contains(&newest_artifact.metadata.descriptor_core_hash));
+        assert!(!pinned.contains(&unpublished_artifact.metadata.descriptor_core_hash));
+        assert_eq!(
+            pinned.len(),
+            3,
+            "completed + named intermediate + newest publication, nothing else: {pinned:?}"
+        );
+        assert_projection_matches_selector(&pool, app_id, "named intermediate publication").await;
+
+        let retained = load_signed_policy_candidates(&pool, 1)
+            .await
+            .expect("retention 1 with a named intermediate");
+        let retained_hashes: HashSet<_> = retained
+            .iter()
+            .map(|candidate| candidate.artifact.metadata.descriptor_core_hash.as_str())
+            .collect();
+        assert!(
+            retained_hashes.contains(intermediate_artifact.metadata.descriptor_core_hash.as_str()),
+            "retention 1 must not drop the named live pod: {retained_hashes:?}"
+        );
+        assert_eq!(retained_hashes.len(), 3);
+
+        replace_teardown_live_pin(&pool, app_id, None)
+            .await
+            .expect("clear pin");
+        assert!(
+            !candidate_hashes(&pool)
+                .await
+                .contains(&intermediate_artifact.metadata.descriptor_core_hash),
+            "clearing the pin drops the intermediate again"
+        );
+
+        crate::test_support::drop_isolated_database("cap_teardown_live_pin", pool).await;
+    }
+
+    pub(crate) async fn insert_failed_apply_job(
         pool: &PgPool,
         org_id: Uuid,
         app_id: Uuid,
@@ -9058,6 +14949,408 @@ resource_bindings := {
         .execute(pool)
         .await
         .expect("insert failed apply job");
+    }
+
+    async fn insert_rollback_apply_job(
+        pool: &PgPool,
+        org_id: Uuid,
+        app_id: Uuid,
+        operation_id: Uuid,
+        artifact: &crate::signing_service::SignedPolicyArtifact,
+        payload_byte: u8,
+    ) {
+        let artifact_deployment_id = Uuid::parse_str(&artifact.metadata.deploy_id).unwrap();
+        sqlx::query(
+            "INSERT INTO deployment_apply_jobs (
+                 deployment_id, app_id, org_id, source_deployment_id,
+                 payload_version, payload, payload_sha256,
+                 cleanup_app_on_setup_failure, signed_required,
+                 artifact_deployment_id, artifact_descriptor_core_hash,
+                 log_encryption, state, last_error_code
+             ) VALUES ($1, $2, $3, $4, 1,
+                       '{\"version\":1,\"log_encryption\":null}'::jsonb,
+                       $5, false, true, $4, $6, NULL, 'failed',
+                       'deployment_apply_failed')",
+        )
+        .bind(operation_id)
+        .bind(app_id)
+        .bind(org_id)
+        .bind(artifact_deployment_id)
+        .bind(vec![payload_byte; 32])
+        .bind(hex::decode(&artifact.metadata.descriptor_core_hash).unwrap())
+        .execute(pool)
+        .await
+        .expect("insert rollback apply job");
+    }
+
+    #[tokio::test]
+    async fn pinned_rollback_operation_admits_its_source_artifact() {
+        // Rollback mints a new operation id and keeps the target artifact.
+        // The pod label is the operation id; the selector must admit the
+        // source artifact, and the coverage check must resolve the same way.
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap_teardown_rollback_pin").await;
+        let now = Utc::now();
+        let (org_id, app_id) = insert_test_app(&pool, "deleting").await;
+        insert_test_keyring_version(&pool, org_id, 1, &["bb".repeat(32).as_str()]).await;
+        sqlx::query("UPDATE apps SET workload_teardown_required = true WHERE id = $1")
+            .bind(app_id)
+            .execute(&pool)
+            .await
+            .expect("mark workload teardown pending");
+
+        let live = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, live, "healthy", now).await;
+        let live_artifact = insert_test_artifact(&pool, app_id, live, "11").await;
+        insert_test_job(
+            &pool,
+            org_id,
+            app_id,
+            live,
+            live,
+            Some((live, &live_artifact)),
+        )
+        .await;
+
+        let source = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, source, "failed", now).await;
+        let source_artifact = insert_test_artifact(&pool, app_id, source, "55").await;
+        let rollback = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            org_id,
+            app_id,
+            rollback,
+            "failed",
+            now + chrono::Duration::seconds(1),
+        )
+        .await;
+        set_test_setup_state(&pool, rollback, "accepted").await;
+        mark_test_workload_published(&pool, rollback).await;
+        insert_rollback_apply_job(&pool, org_id, app_id, rollback, &source_artifact, 6).await;
+
+        let newest = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            org_id,
+            app_id,
+            newest,
+            "failed",
+            now + chrono::Duration::seconds(2),
+        )
+        .await;
+        set_test_setup_state(&pool, newest, "accepted").await;
+        mark_test_workload_published(&pool, newest).await;
+        let newest_artifact = insert_test_artifact(&pool, app_id, newest, "33").await;
+        insert_failed_apply_job(&pool, org_id, app_id, newest, &newest_artifact, 7).await;
+
+        let back_to_live = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            org_id,
+            app_id,
+            back_to_live,
+            "failed",
+            now + chrono::Duration::seconds(3),
+        )
+        .await;
+        insert_rollback_apply_job(&pool, org_id, app_id, back_to_live, &live_artifact, 8).await;
+
+        replace_teardown_live_pin(&pool, app_id, Some(rollback))
+            .await
+            .expect("pin rollback operation");
+        let pinned = candidate_hashes(&pool).await;
+        assert!(
+            pinned.contains(&source_artifact.metadata.descriptor_core_hash),
+            "pinning the rollback operation must admit its source artifact: {pinned:?}"
+        );
+        assert!(pinned.contains(&live_artifact.metadata.descriptor_core_hash));
+        assert!(pinned.contains(&newest_artifact.metadata.descriptor_core_hash));
+        assert_projection_matches_selector(&pool, app_id, "rollback operation pin").await;
+        assert!(
+            teardown_unit_covers_operation(&pool, app_id, rollback)
+                .await
+                .expect("coverage for rollback operation")
+        );
+        assert!(
+            teardown_unit_covers_operation(&pool, app_id, back_to_live)
+                .await
+                .expect("coverage for rollback onto the completed artifact"),
+            "a rollback whose source is already in the two-arm unit is authorized"
+        );
+        assert!(
+            !teardown_unit_covers_operation(&pool, app_id, Uuid::new_v4())
+                .await
+                .expect("unknown operation is not covered")
+        );
+
+        crate::test_support::drop_isolated_database("cap_teardown_rollback_pin", pool).await;
+    }
+
+    /// A deleting retry must measure a replacement pin against the stored pin.
+    /// Writing the replacement first makes the selector treat it as already
+    /// required, so a larger pin looks non-growing and a 409 would leave the
+    /// over-budget set selected.
+    #[tokio::test]
+    async fn pin_replacement_growth_is_measured_against_the_stored_pin() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap_teardown_pin_growth").await;
+        let now = Utc::now();
+        let (org_id, app_id) = insert_teardown_pending_app(&pool).await;
+        insert_test_keyring_version(&pool, org_id, 1, &["bb".repeat(32).as_str()]).await;
+
+        let completed = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, completed, "healthy", now).await;
+        let completed_artifact = insert_test_artifact(&pool, app_id, completed, "11").await;
+        insert_test_job(
+            &pool,
+            org_id,
+            app_id,
+            completed,
+            completed,
+            Some((completed, &completed_artifact)),
+        )
+        .await;
+
+        let stored_pin = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, stored_pin, "failed", now).await;
+        set_test_setup_state(&pool, stored_pin, "accepted").await;
+        mark_test_workload_published(&pool, stored_pin).await;
+        let stored_artifact = insert_test_artifact(&pool, app_id, stored_pin, "22").await;
+        insert_failed_apply_job(&pool, org_id, app_id, stored_pin, &stored_artifact, 6).await;
+
+        let replacement = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, replacement, "failed", now).await;
+        set_test_setup_state(&pool, replacement, "accepted").await;
+        mark_test_workload_published(&pool, replacement).await;
+        let replacement_artifact =
+            insert_sized_test_artifact(&pool, app_id, replacement, "66", 2048).await;
+        insert_failed_apply_job(&pool, org_id, app_id, replacement, &replacement_artifact, 7).await;
+
+        let newest = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            org_id,
+            app_id,
+            newest,
+            "failed",
+            now + chrono::Duration::seconds(1),
+        )
+        .await;
+        set_test_setup_state(&pool, newest, "accepted").await;
+        mark_test_workload_published(&pool, newest).await;
+        let newest_artifact = insert_test_artifact(&pool, app_id, newest, "33").await;
+        insert_failed_apply_job(&pool, org_id, app_id, newest, &newest_artifact, 8).await;
+
+        replace_teardown_live_pin(&pool, app_id, Some(stored_pin))
+            .await
+            .expect("commit the stored pin");
+        let stored_hashes = candidate_hashes(&pool).await;
+        assert!(stored_hashes.contains(&stored_artifact.metadata.descriptor_core_hash));
+        assert!(
+            !stored_hashes.contains(&replacement_artifact.metadata.descriptor_core_hash),
+            "the replacement must not be required until it is the committed pin"
+        );
+        let stored_len =
+            signed_policy_artifact_policy_body(&dedup_signed_policy_artifacts_by_hash(
+                load_teardown_policy_unit(&pool, app_id, None)
+                    .await
+                    .expect("load stored unit"),
+            ))
+            .expect("serialize stored unit")
+            .len();
+        let proposed_len =
+            signed_policy_artifact_policy_body(&dedup_signed_policy_artifacts_by_hash(
+                load_teardown_policy_unit_proposing(
+                    &pool,
+                    app_id,
+                    None,
+                    TeardownPinProposal::Replace(Some(replacement)),
+                )
+                .await
+                .expect("load proposed unit"),
+            ))
+            .expect("serialize proposed unit")
+            .len();
+        assert!(
+            proposed_len > stored_len,
+            "fixture must grow the unit: stored {stored_len}, proposed {proposed_len}"
+        );
+
+        let fits = teardown_unit_fits_signed_policy_budget_proposing(
+            &pool,
+            Some(&teardown_budget_config(stored_len)),
+            app_id,
+            None,
+            TeardownPinProposal::Replace(Some(replacement)),
+        )
+        .await
+        .expect("admit against the stored pin");
+        assert!(
+            !fits,
+            "a larger replacement pin must be refused while the stored pin is still selected"
+        );
+        let unchanged: Uuid = sqlx::query_scalar(
+            "SELECT deployment_id FROM teardown_live_deployment_pins WHERE app_id = $1",
+        )
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("stored pin row");
+        assert_eq!(
+            unchanged, stored_pin,
+            "admission must not commit the replacement pin"
+        );
+
+        // The same bytes admit once the replacement is already the committed
+        // pin: both sides of the comparison include it, so it looks non-growing.
+        replace_teardown_live_pin(&pool, app_id, Some(replacement))
+            .await
+            .expect("commit the replacement, as the old handler did before admission");
+        let fits = teardown_unit_fits_signed_policy_budget(
+            &pool,
+            Some(&teardown_budget_config(stored_len)),
+            app_id,
+            None,
+        )
+        .await
+        .expect("admission after the replacement was committed");
+        assert!(
+            fits,
+            "committing the replacement before admission hides the growth; the handler must not"
+        );
+
+        crate::test_support::drop_isolated_database("cap_teardown_pin_growth", pool).await;
+    }
+
+    /// An unsigned apply has no signed artifact to authorize. Once intermediate
+    /// publications exist, treating a null hash as Uncovered 502s deletion forever.
+    #[tokio::test]
+    async fn unsigned_operation_does_not_need_signed_policy_coverage() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap_teardown_unsigned_cover").await;
+        let now = Utc::now();
+        let (org_id, app_id) = insert_teardown_pending_app(&pool).await;
+
+        let completed = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, completed, "healthy", now).await;
+        insert_test_job(&pool, org_id, app_id, completed, completed, None).await;
+        mark_test_workload_published(&pool, completed).await;
+
+        let intermediate = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, intermediate, "failed", now).await;
+        mark_test_workload_published(&pool, intermediate).await;
+        insert_unsigned_failed_job(&pool, org_id, app_id, intermediate, 6).await;
+
+        let newest = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            org_id,
+            app_id,
+            newest,
+            "failed",
+            now + chrono::Duration::seconds(1),
+        )
+        .await;
+        mark_test_workload_published(&pool, newest).await;
+        insert_unsigned_failed_job(&pool, org_id, app_id, newest, 7).await;
+
+        assert!(
+            app_has_intermediate_publications(&pool, app_id)
+                .await
+                .expect("probe unsigned intermediates"),
+            "the fixture must be the case the coverage probe actually reaches"
+        );
+        assert!(
+            teardown_unit_covers_operation(&pool, app_id, intermediate)
+                .await
+                .expect("coverage for unsigned intermediate"),
+            "an unsigned operation has no signed artifact to authorize"
+        );
+        assert!(
+            teardown_unit_covers_operation(&pool, app_id, newest)
+                .await
+                .expect("coverage for unsigned newest publication")
+        );
+        assert!(
+            !teardown_unit_covers_operation(&pool, app_id, Uuid::new_v4())
+                .await
+                .expect("unknown operation stays uncovered")
+        );
+
+        let signed = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            org_id,
+            app_id,
+            signed,
+            "failed",
+            now + chrono::Duration::seconds(2),
+        )
+        .await;
+        let signed_artifact = insert_test_artifact(&pool, app_id, signed, "77").await;
+        insert_failed_apply_job(&pool, org_id, app_id, signed, &signed_artifact, 8).await;
+        assert!(
+            !teardown_unit_covers_operation(&pool, app_id, signed)
+                .await
+                .expect("coverage for a signed operation outside the unit"),
+            "a signed operation whose artifact is not in the unit must still fail closed"
+        );
+
+        crate::test_support::drop_isolated_database("cap_teardown_unsigned_cover", pool).await;
+    }
+
+    async fn insert_unsigned_failed_job(
+        pool: &PgPool,
+        org_id: Uuid,
+        app_id: Uuid,
+        deployment_id: Uuid,
+        payload_byte: u8,
+    ) {
+        sqlx::query(
+            "INSERT INTO deployment_apply_jobs (
+                 deployment_id, app_id, org_id, source_deployment_id,
+                 payload_version, payload, payload_sha256,
+                 cleanup_app_on_setup_failure, signed_required,
+                 artifact_deployment_id, artifact_descriptor_core_hash,
+                 log_encryption, state, last_error_code
+             ) VALUES ($1, $2, $3, $1, 1,
+                       '{\"version\":1,\"log_encryption\":null}'::jsonb,
+                       $4, false, false, NULL, NULL, NULL, 'failed',
+                       'deployment_apply_failed')",
+        )
+        .bind(deployment_id)
+        .bind(app_id)
+        .bind(org_id)
+        .bind(vec![payload_byte; 32])
+        .execute(pool)
+        .await
+        .expect("insert unsigned failed apply job");
+    }
+
+    #[tokio::test]
+    async fn teardown_pin_commit_rolls_back_with_its_transaction() {
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap_teardown_pin_rollback").await;
+        let (_org_id, app_id) = insert_test_app(&pool, "deleting").await;
+        let stored = Uuid::new_v4();
+        replace_teardown_live_pin(&pool, app_id, Some(stored))
+            .await
+            .expect("commit stored pin");
+        let mut tx = pool.begin().await.expect("begin pin transaction");
+        commit_teardown_live_pin(&mut tx, app_id, Some(Uuid::new_v4()))
+            .await
+            .expect("stage replacement pin");
+        tx.rollback().await.expect("roll back replacement pin");
+        let kept: Uuid = sqlx::query_scalar(
+            "SELECT deployment_id FROM teardown_live_deployment_pins WHERE app_id = $1",
+        )
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("stored pin survives rollback");
+        assert_eq!(kept, stored);
+        crate::test_support::drop_isolated_database("cap_teardown_pin_rollback", pool).await;
     }
 
     #[tokio::test]
@@ -9193,6 +15486,146 @@ resource_bindings := {
         }
 
         crate::test_support::drop_isolated_database("cap_teardown_queued", pool).await;
+    }
+
+    #[tokio::test]
+    async fn crash_before_publication_stamp_is_recovered_from_the_live_statefulset() {
+        // Generation 6 applied its StatefulSet and died before the stamp.
+        // Generation 7 was superseded in preflight and never wrote one.
+        // Deleting must authorize 6, and must not treat 7's apply entry as a
+        // write just because apply_committed_at is set.
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap_teardown_crash_stamp").await;
+        let now = Utc::now();
+        let (org_id, app_id) = insert_test_app(&pool, "deleting").await;
+        insert_test_keyring_version(&pool, org_id, 1, &["bb".repeat(32).as_str()]).await;
+        sqlx::query("UPDATE apps SET workload_teardown_required = true WHERE id = $1")
+            .bind(app_id)
+            .execute(&pool)
+            .await
+            .expect("mark workload teardown pending");
+
+        let completed = Uuid::new_v4();
+        insert_test_deployment(&pool, org_id, app_id, completed, "healthy", now).await;
+        mark_test_workload_published(&pool, completed).await;
+        let completed_artifact = insert_test_artifact(&pool, app_id, completed, "11").await;
+        insert_test_job(
+            &pool,
+            org_id,
+            app_id,
+            completed,
+            completed,
+            Some((completed, &completed_artifact)),
+        )
+        .await;
+
+        let crashed = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            org_id,
+            app_id,
+            crashed,
+            "failed",
+            now + chrono::Duration::seconds(1),
+        )
+        .await;
+        set_test_setup_state(&pool, crashed, "accepted").await;
+        sqlx::query(
+            "UPDATE deployments
+                SET apply_committed_at = clock_timestamp(),
+                    manifest_hash = 'crashed-spec',
+                    namespace_fence_generations = ARRAY[6]::bigint[]
+              WHERE id = $1",
+        )
+        .bind(crashed)
+        .execute(&pool)
+        .await
+        .expect("record the crash window without a publication stamp");
+        let crashed_artifact = insert_test_artifact(&pool, app_id, crashed, "22").await;
+        insert_failed_apply_job(&pool, org_id, app_id, crashed, &crashed_artifact, 6).await;
+
+        let never_wrote = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            org_id,
+            app_id,
+            never_wrote,
+            "failed",
+            now + chrono::Duration::seconds(2),
+        )
+        .await;
+        set_test_setup_state(&pool, never_wrote, "accepted").await;
+        sqlx::query(
+            "UPDATE deployments
+                SET apply_committed_at = clock_timestamp(),
+                    manifest_hash = 'never-wrote'
+              WHERE id = $1",
+        )
+        .bind(never_wrote)
+        .execute(&pool)
+        .await
+        .expect("mark a later apply that entered the StatefulSet step and did not write it");
+        let never_wrote_artifact = insert_test_artifact(&pool, app_id, never_wrote, "33").await;
+        insert_failed_apply_job(&pool, org_id, app_id, never_wrote, &never_wrote_artifact, 7).await;
+
+        let before = load_signed_policy_candidates(&pool, 1)
+            .await
+            .expect("select authority before recovery");
+        let before_hashes: HashSet<_> = before
+            .iter()
+            .map(|candidate| candidate.artifact.metadata.descriptor_core_hash.as_str())
+            .collect();
+        assert!(
+            !before_hashes.contains(crashed_artifact.metadata.descriptor_core_hash.as_str()),
+            "the lost stamp must be the bug this recovery closes"
+        );
+
+        crate::deploy::apply_live_publication_recovery(
+            &pool,
+            app_id,
+            &crate::deploy::LiveWorkloadPublication {
+                deployment_id: Some(crashed),
+                mutation_generation: Some(6),
+                manifest_hash: Some("crashed-spec".to_string()),
+            },
+            crate::deploy::PublicationRecoveryMode::BeforeTeardownSelection,
+        )
+        .await
+        .expect("recover publication from the live StatefulSet");
+
+        let candidates = load_signed_policy_candidates(&pool, 1)
+            .await
+            .expect("select authority after recovery");
+        let hashes: HashSet<_> = candidates
+            .iter()
+            .map(|candidate| candidate.artifact.metadata.descriptor_core_hash.as_str())
+            .collect();
+        assert!(
+            hashes.contains(completed_artifact.metadata.descriptor_core_hash.as_str()),
+            "the last completed workload stays authorized"
+        );
+        assert!(
+            hashes.contains(crashed_artifact.metadata.descriptor_core_hash.as_str()),
+            "the generation still named by the live StatefulSet must be authorized"
+        );
+        assert!(
+            !hashes.contains(never_wrote_artifact.metadata.descriptor_core_hash.as_str()),
+            "entering the StatefulSet step is not a write"
+        );
+        let unit = load_teardown_policy_unit(&pool, app_id, None)
+            .await
+            .expect("project the teardown unit");
+        let unit_hashes: HashSet<_> = unit
+            .iter()
+            .map(|artifact| artifact.metadata.descriptor_core_hash.as_str())
+            .collect();
+        assert!(
+            unit_hashes.contains(crashed_artifact.metadata.descriptor_core_hash.as_str()),
+            "delete admission must include the recovered artifact"
+        );
+        assert!(!unit_hashes.contains(never_wrote_artifact.metadata.descriptor_core_hash.as_str()));
+
+        crate::test_support::drop_isolated_database("cap_teardown_crash_stamp", pool).await;
     }
 
     #[tokio::test]
@@ -9464,6 +15897,419 @@ resource_bindings := {
         crate::test_support::drop_isolated_database("cap_signed_hold_deferral", pool).await;
     }
 
+    /// paas#459 fixture: a RUNNING app whose prior generation is deployed and
+    /// serving (a healthy signed deployment with its completed apply job),
+    /// plus a pending changed-key redeploy job for a NEWER generation
+    /// (state `setup_pending`, hold NOT armed yet — the caller arms and
+    /// backdates it with the sweeper's own trigger UPDATE). Composes
+    /// `insert_test_app` / `insert_test_keyring_version` /
+    /// `insert_test_deployment` / `insert_test_artifact` / `insert_test_job`
+    /// (the running-app and prior-generation shape the hold-deferral tests
+    /// use) with the held-job INSERT from the expiry fixture below.
+    async fn insert_running_app_hold_expiry_fixture(
+        pool: &PgPool,
+        prior_hash_byte: &str,
+        held_hash_byte: &str,
+    ) -> HoldExpiryFixture {
+        let (org_id, app_id) = insert_test_app(pool, "running").await;
+        // The candidates query filters artifacts by current keyring
+        // membership (issue #130): authorize the fixture signer.
+        insert_test_keyring_version(pool, org_id, 1, &["bb".repeat(32).as_str()]).await;
+
+        // The serving prior generation: healthy, completed, signed.
+        let prior = Uuid::new_v4();
+        insert_test_deployment(
+            pool,
+            org_id,
+            app_id,
+            prior,
+            "healthy",
+            Utc::now() - chrono::Duration::hours(1),
+        )
+        .await;
+        let prior_artifact = insert_test_artifact(pool, app_id, prior, prior_hash_byte).await;
+        insert_test_job(
+            pool,
+            org_id,
+            app_id,
+            prior,
+            prior,
+            Some((prior, &prior_artifact)),
+        )
+        .await;
+
+        // The changed-key redeploy: a pending deployment whose apply job is
+        // the newer generation, setup_pending, hold not armed (the 0060
+        // CHECK allows hold=false only with both hold columns NULL; the
+        // trigger UPDATE below arms it).
+        let held = Uuid::new_v4();
+        let mut held_artifact = test_signed_policy_artifact(held_hash_byte, 16);
+        held_artifact.metadata.descriptor_core_hash =
+            unique_test_descriptor_hash(held_hash_byte, held);
+        held_artifact.metadata.app_id = app_id.to_string();
+        held_artifact.metadata.deploy_id = held.to_string();
+        let held_hash =
+            hex::decode(&held_artifact.metadata.descriptor_core_hash).expect("decode held hash");
+        let mut tx = pool.begin().await.expect("begin held redeploy fixture");
+        sqlx::query(
+            "INSERT INTO deployment_apply_jobs (
+                 deployment_id, app_id, org_id, source_deployment_id,
+                 payload_version, payload, payload_sha256,
+                 cleanup_app_on_setup_failure, signed_required,
+                 artifact_deployment_id, artifact_descriptor_core_hash,
+                 log_encryption, state
+             ) VALUES (
+                 $1, $2, $3, $1, 1,
+                 '{\"version\":1,\"log_encryption\":null}'::jsonb,
+                 $4, false, true, $1, $5, NULL, 'setup_pending'
+             )",
+        )
+        .bind(held)
+        .bind(app_id)
+        .bind(org_id)
+        .bind(vec![7u8; 32])
+        .bind(&held_hash)
+        .execute(&mut *tx)
+        .await
+        .expect("insert pending redeploy apply job");
+        insert_test_deployment_in_tx(&mut tx, org_id, app_id, held, "pending").await;
+        sqlx::query(
+            "INSERT INTO workload_artifacts (
+                 descriptor_core_hash, app_id, deploy_id, descriptor_payload,
+                 descriptor_signature, descriptor_signing_key_id,
+                 org_keyring_payload, org_keyring_signature,
+                 signed_policy_artifact
+             ) VALUES ($1, $2, $3, '{}'::jsonb, $4, 'test-key',
+                       '{}'::jsonb, $5, $6)",
+        )
+        .bind(&held_hash)
+        .bind(app_id)
+        .bind(held)
+        .bind(vec![1u8; 64])
+        .bind(vec![2u8; 64])
+        .bind(serde_json::to_value(&held_artifact).unwrap())
+        .execute(&mut *tx)
+        .await
+        .expect("insert held redeploy signed artifact");
+        tx.commit().await.expect("commit held redeploy fixture");
+        HoldExpiryFixture {
+            org_id,
+            app_id,
+            prior,
+            prior_artifact,
+            held,
+            held_artifact,
+        }
+    }
+
+    /// The sweeper's own trigger, verbatim from the deployment_jobs unit
+    /// test (`expired_customer_config_hold_fails_the_deployment`): arm the
+    /// hold and backdate it past the deadline, schedule the row out of the
+    /// claim window, and null the remaining selection guards.
+    async fn arm_expired_hold(pool: &PgPool, deployment_id: Uuid) {
+        sqlx::query(
+            "UPDATE deployment_apply_jobs
+                SET customer_config_hold = true,
+                    customer_config_hold_until = clock_timestamp() - interval '1 second',
+                    next_attempt_at = 'infinity'::timestamptz,
+                    customer_config_released_at = NULL,
+                    lock_token = NULL
+              WHERE deployment_id = $1",
+        )
+        .bind(deployment_id)
+        .execute(pool)
+        .await
+        .expect("arm and backdate the customer-config hold");
+    }
+
+    #[tokio::test]
+    async fn expired_unreleased_hold_never_rolls_the_running_workload() {
+        // paas#459: the deterministic hold-expiry property on the RUNNING
+        // shape. Sweeping an expired unreleased hold must terminalize the
+        // redeploy WITHOUT touching the serving workload: no apply entry,
+        // app status unchanged, the prior authorization stays selected, and
+        // a late release stays refused. The sweeper is pool-only (it never
+        // receives a cluster client), so the no-roll evidence is the
+        // apply-entry columns on the deployment row (migrations 0071/0072,
+        // the DEPLOY-16/17 e2e rows' evidence surface) staying NULL.
+        // Asserts on the global hold-deferral probe and the global candidate
+        // set, so run on a per-process database.
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap_hold_expiry_never_rolls").await;
+        let fixture = insert_running_app_hold_expiry_fixture(&pool, "1a", "1b").await;
+        arm_expired_hold(&pool, fixture.held).await;
+
+        let expired = crate::deployment_jobs::expire_customer_config_holds(&pool)
+            .await
+            .expect("sweep the expired hold");
+        assert_eq!(
+            expired, 1,
+            "exactly the fixture's hold is due in this database"
+        );
+
+        // (a) The apply job failed with the hold-expiry code.
+        let (job_state, error_code): (String, String) = sqlx::query_as(
+            "SELECT state, last_error_code FROM deployment_apply_jobs WHERE deployment_id = $1",
+        )
+        .bind(fixture.held)
+        .fetch_one(&pool)
+        .await
+        .expect("load the swept job");
+        assert_eq!(job_state, "failed");
+        assert_eq!(
+            error_code,
+            crate::deployment_jobs::CUSTOMER_CONFIG_HOLD_EXPIRED
+        );
+
+        // (b) The deployment failed with the setup-failed state and a
+        // completion stamp.
+        let (deploy_status, completed, setup_state, error_message): (String, bool, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT status::text, completed_at IS NOT NULL, spec_snapshot->>'setup_state', error_message FROM deployments WHERE id = $1",
+            )
+            .bind(fixture.held)
+            .fetch_one(&pool)
+            .await
+            .expect("load the swept deployment");
+        assert_eq!(deploy_status, "failed");
+        assert!(completed, "the failed redeploy must be stamped completed");
+        assert_eq!(
+            setup_state.as_deref(),
+            Some(crate::deployment_jobs::DEPLOYMENT_SETUP_FAILED)
+        );
+        assert_eq!(
+            error_message.as_deref(),
+            Some(crate::deployment_jobs::CUSTOMER_CONFIG_HOLD_EXPIRED)
+        );
+
+        // (c) The hold was never released.
+        let released: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT customer_config_released_at FROM deployment_apply_jobs WHERE deployment_id = $1")
+                .bind(fixture.held)
+                .fetch_one(&pool)
+                .await
+                .expect("load the release stamp");
+        assert!(released.is_none(), "the expired hold must stay unreleased");
+
+        // (d) NO roll: the apply phase was never entered — NONE of the
+        // deployment row's apply-entry evidence is stamped (apply_started_at
+        // is the first-Kubernetes-write marker; sts_apply_started_at marks
+        // the StatefulSet step; sts_uid/sts_created_at the proven lineage;
+        // apply_committed_at the workload write) — and the serving workload
+        // is untouched.
+        let apply_entry_recorded: bool = sqlx::query_scalar(
+            "SELECT apply_started_at IS NOT NULL
+                OR sts_apply_started_at IS NOT NULL
+                OR sts_uid IS NOT NULL
+                OR sts_created_at IS NOT NULL
+                OR apply_committed_at IS NOT NULL
+               FROM deployments WHERE id = $1",
+        )
+        .bind(fixture.held)
+        .fetch_one(&pool)
+        .await
+        .expect("load the apply-entry evidence");
+        assert!(
+            !apply_entry_recorded,
+            "the sweeper must not enter the apply phase: apply-entry evidence was recorded"
+        );
+        let app_status: String = sqlx::query_scalar("SELECT status::text FROM apps WHERE id = $1")
+            .bind(fixture.app_id)
+            .fetch_one(&pool)
+            .await
+            .expect("load the app status");
+        assert_eq!(
+            app_status, "running",
+            "the app's current status is unchanged"
+        );
+        let prior_status: String =
+            sqlx::query_scalar("SELECT status::text FROM deployments WHERE id = $1")
+                .bind(fixture.prior)
+                .fetch_one(&pool)
+                .await
+                .expect("load the prior deployment status");
+        assert_eq!(
+            prior_status, "healthy",
+            "the serving prior generation stays healthy"
+        );
+
+        // (e) The previous authorization stays: the failed expired unreleased
+        // job is excluded from policy selection while no newer generation
+        // exists, so the prior generation's policy stays selected and the
+        // app stays under the hold deferral.
+        let hold_apps = unreleased_signed_customer_config_hold_apps(&pool)
+            .await
+            .expect("probe the hold deferral after the sweep");
+        assert!(
+            hold_apps.contains(&fixture.app_id.to_string()),
+            "the expired hold still defers while the workload it preserved keeps running"
+        );
+        let candidates = load_signed_policy_candidates(&pool, 8)
+            .await
+            .expect("select authorities after the sweep");
+        required(&candidates, &fixture.prior_artifact);
+        absent(&candidates, &fixture.held_artifact);
+        let running_authorities = load_required_app_artifacts(&pool, fixture.app_id)
+            .await
+            .expect("load the running workload's required authorities");
+        assert!(
+            running_authorities.iter().any(|artifact| {
+                artifact.metadata.descriptor_core_hash
+                    == fixture.prior_artifact.metadata.descriptor_core_hash
+            }),
+            "the prior generation stays the workload's legitimate identity"
+        );
+        assert!(
+            running_authorities.iter().all(|artifact| {
+                artifact.metadata.descriptor_core_hash
+                    != fixture.held_artifact.metadata.descriptor_core_hash
+            }),
+            "the expired redeploy's authority must never become legitimate"
+        );
+
+        // (f) A late release is refused.
+        let late = crate::deployment_jobs::release_customer_config_hold(
+            &pool,
+            fixture.org_id,
+            fixture.held,
+        )
+        .await
+        .expect("late release attempt");
+        assert!(matches!(
+            late,
+            crate::deployment_jobs::CustomerConfigHoldRelease::Unavailable(_)
+        ));
+
+        crate::test_support::drop_isolated_database("cap_hold_expiry_never_rolls", pool).await;
+    }
+
+    #[tokio::test]
+    async fn expired_hold_recovery_rolls_on_a_fresh_generation() {
+        // paas#459, recovery leg: after the expiry, a NEW deploy of the
+        // changed config (fresh generation, hold not armed) applies and the
+        // workload rolls THIS time; the new generation becomes the running
+        // workload and the expired hold's protection ends. The committed
+        // apply states are mirrored with the kbs fixture convention (the
+        // runner's lease API is private; driving the full runner is the
+        // dormant DEPLOY-17 e2e row's territory).
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap_hold_expiry_recovery").await;
+        let fixture = insert_running_app_hold_expiry_fixture(&pool, "2a", "2b").await;
+        arm_expired_hold(&pool, fixture.held).await;
+        let expired = crate::deployment_jobs::expire_customer_config_holds(&pool)
+            .await
+            .expect("sweep the expired hold before the recovery");
+        assert_eq!(expired, 1);
+
+        // The recovery deploy: a fresh generation, hold not armed. The
+        // committed handoff state is mirrored with the kbs fixture
+        // convention (a terminal deployment needs no job-first trigger, so
+        // the healthy replacement lands before its completed job — the
+        // hold-deferral test's replacement shape): the new generation's job
+        // completed and the apply WAS entered this time (the roll evidence
+        // the never-rolls test proves stays NULL on the expired one).
+        let recovery = Uuid::new_v4();
+        insert_test_deployment(
+            &pool,
+            fixture.org_id,
+            fixture.app_id,
+            recovery,
+            "healthy",
+            Utc::now(),
+        )
+        .await;
+        let recovery_artifact = insert_test_artifact(&pool, fixture.app_id, recovery, "2c").await;
+        insert_test_job(
+            &pool,
+            fixture.org_id,
+            fixture.app_id,
+            recovery,
+            recovery,
+            Some((recovery, &recovery_artifact)),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE deployments
+                SET apply_started_at = clock_timestamp() - interval '5 minutes'
+              WHERE id = $1",
+        )
+        .bind(recovery)
+        .execute(&pool)
+        .await
+        .expect("stamp the recovery apply entry");
+
+        // The fresh deploy is not held back: no hold, claimable now.
+        let (hold, claimable): (bool, bool) = sqlx::query_as(
+            "SELECT customer_config_hold, next_attempt_at <= clock_timestamp() FROM deployment_apply_jobs WHERE deployment_id = $1",
+        )
+        .bind(recovery)
+        .fetch_one(&pool)
+        .await
+        .expect("load the recovery job claim shape");
+        assert!(!hold, "the recovery deploy must not arm a hold");
+        assert!(
+            claimable,
+            "the recovery deploy must be claimable immediately"
+        );
+
+        let (recovery_state, apply_started): (String, bool) = sqlx::query_as(
+            "SELECT job.state, deployment.apply_started_at IS NOT NULL FROM deployment_apply_jobs job JOIN deployments deployment ON deployment.id = job.deployment_id WHERE job.deployment_id = $1",
+        )
+        .bind(recovery)
+        .fetch_one(&pool)
+        .await
+        .expect("load the recovery job state");
+        assert_eq!(recovery_state, "completed");
+        assert!(apply_started, "the recovery roll entered the apply phase");
+
+        // The new generation became the running workload.
+        let running_authorities = load_required_app_artifacts(&pool, fixture.app_id)
+            .await
+            .expect("load the recovered workload's required authorities");
+        assert!(
+            running_authorities.iter().any(|artifact| {
+                artifact.metadata.descriptor_core_hash
+                    == recovery_artifact.metadata.descriptor_core_hash
+            }),
+            "the recovery generation is the workload's legitimate identity"
+        );
+        assert!(
+            running_authorities.iter().all(|artifact| {
+                artifact.metadata.descriptor_core_hash
+                    != fixture.held_artifact.metadata.descriptor_core_hash
+            }),
+            "the expired redeploy's authority stays excluded"
+        );
+        let hold_apps = unreleased_signed_customer_config_hold_apps(&pool)
+            .await
+            .expect("probe the hold deferral after the recovery");
+        assert!(
+            hold_apps.is_empty(),
+            "a newer durable operation ends the expired hold's protection"
+        );
+        let app_status: String = sqlx::query_scalar("SELECT status::text FROM apps WHERE id = $1")
+            .bind(fixture.app_id)
+            .fetch_one(&pool)
+            .await
+            .expect("load the app status after recovery");
+        assert_eq!(app_status, "running");
+
+        crate::test_support::drop_isolated_database("cap_hold_expiry_recovery", pool).await;
+    }
+
+    struct HoldExpiryFixture {
+        org_id: Uuid,
+        app_id: Uuid,
+        /// The serving prior generation: a healthy deployment + its completed
+        /// signed apply job.
+        prior: Uuid,
+        prior_artifact: crate::signing_service::SignedPolicyArtifact,
+        /// The pending changed-key redeploy: setup_pending, hold armed and
+        /// backdated by the caller.
+        held: Uuid,
+        held_artifact: crate::signing_service::SignedPolicyArtifact,
+    }
+
     #[tokio::test]
     async fn unrelated_unsigned_hold_does_not_defer_an_empty_policy() {
         // Asserts on the global hold-deferral probe, so run on a per-process
@@ -9653,6 +16499,8 @@ resource_bindings := {
             required: false,
             signed_policy_retention: 8,
             signed_policy_max_bytes: 1024 * 1024,
+            policy_probe: None,
+            publish_quiescence: std::time::Duration::ZERO,
         };
 
         let deferred = reconcile_pending_signed_policy_artifacts_with_client(

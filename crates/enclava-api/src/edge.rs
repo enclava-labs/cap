@@ -7,7 +7,7 @@ use k8s_openapi::api::{
 };
 use kube::{
     Api, Client,
-    api::{ApiResource, DynamicObject, ListParams, PostParams},
+    api::{ApiResource, DynamicObject, ListParams, Patch, PatchParams, PostParams},
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -18,6 +18,8 @@ use uuid::Uuid;
 use crate::state::AppState;
 
 const HAPROXY_CONFIG_GENERATION_ANNOTATION: &str = "config.enclava.dev/haproxy-sha256";
+const HAPROXY_CONFIG_APPLIED_ANNOTATION: &str = "config.enclava.dev/haproxy-sha256-applied";
+const HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION: &str = "config.enclava.dev/haproxy-reload-error";
 const HAPROXY_MUTATION_GENERATION_ANNOTATION: &str =
     "config.enclava.dev/haproxy-mutation-generation";
 const HAPROXY_CONFIGMAP_SERIALIZED_BUDGET_BYTES: usize = 900 * 1024;
@@ -25,6 +27,12 @@ const KUBERNETES_CAS_ATTEMPTS: usize = 8;
 const KUBERNETES_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const HAPROXY_ROLLOUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 const HAPROXY_ROLLOUT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+/// The in-pod reload watcher's container name in enclava-infra's
+/// haproxy-tenant substrate (the container after `haproxy-config-init`).
+/// Only the substrate can put it on a pod, so a settled DaemonSet whose
+/// pods all lack it never writes the stamps the rollout wait polls. Pinned
+/// by test against the template's name; never read from the environment.
+const WATCHER_CONTAINER: &str = "haproxy-config-watcher";
 
 #[derive(Debug, thiserror::Error)]
 pub enum EdgeRouteError {
@@ -52,15 +60,56 @@ pub enum EdgeRouteError {
     ConfigTooLarge { actual: usize, limit: usize },
     #[error("Kubernetes accepted the HAProxy ConfigMap patch without returning the desired config")]
     ConfigNotApplied,
-    #[error(
-        "Kubernetes accepted the HAProxy DaemonSet patch without applying generation {expected} (found {actual:?})"
-    )]
+    #[error("the edge proxy did not apply config generation {expected} (per-pod: {actual:?})")]
     GenerationNotApplied {
         expected: String,
         actual: Option<String>,
     },
-    #[error("HAProxy DaemonSet rollout did not converge within 5 minutes")]
-    DaemonSetRolloutTimeout,
+    #[error(
+        "HAProxy DaemonSet rollout did not converge within 5 minutes{}",
+        per_pod_suffix(.observations)
+    )]
+    DaemonSetRolloutTimeout { observations: Vec<String> },
+    #[error(
+        "no tenant HAProxy pod runs the reload watcher (container {container}): the per-pod \
+         reload stamps this CAP polls are never written; apply the enclava-infra \
+         haproxy-tenant substrate BEFORE this CAP image (DEPLOYMENT.md, \
+         \"Tenant edge HAProxy upgrade order\"), or set \
+         CAP_DISABLE_EDGE_RECONCILIATION as the emergency bypass - with it, \
+         route writes do not converge{}",
+        per_pod_suffix(.observations)
+    )]
+    WatcherAbsent {
+        container: String,
+        observations: Vec<String>,
+    },
+}
+
+/// The per-pod suffix both startup diagnostics share: ` (per-pod: [a; b; c])`
+/// through the 256-byte char-boundary summariser, or the named empty form
+/// when a hung poll was cancelled before any observation existed.
+fn per_pod_suffix(observations: &[String]) -> String {
+    if observations.is_empty() {
+        return " (no per-pod observation was collected)".to_string();
+    }
+    format!(" (per-pod: [{}])", summarize_per_pod(observations))
+}
+
+/// One summariser for every per-pod list an operator reads: the
+/// observations joined with `; `, cut to 256 bytes on a char boundary (byte
+/// 256 may fall inside a multi-byte character; `String::truncate` panics
+/// otherwise) and marked with an ellipsis when cut.
+fn summarize_per_pod(observations: &[String]) -> String {
+    let mut summary = observations.join("; ");
+    if summary.len() > 256 {
+        let mut end = 256;
+        while end > 0 && !summary.is_char_boundary(end) {
+            end -= 1;
+        }
+        summary.truncate(end);
+        summary.push('…');
+    }
+    summary
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -110,6 +159,12 @@ struct DesiredEdgeApp {
     domain: String,
     tee_domain: Option<String>,
     custom_domain: Option<String>,
+    /// Outgoing custom domains with a pending swap (cap F1): while a
+    /// marker exists the desired set keeps serving them alongside the
+    /// row's domain, so a replacement never opens a zero-domain window.
+    /// The swap settler deletes the markers once the rollout settles.
+    #[sqlx(default)]
+    swap_outgoing_domains: Vec<String>,
     org_slug: String,
 }
 
@@ -192,12 +247,15 @@ pub async fn remove_haproxy_routes(
 }
 
 /// Rebuild every CAP-owned route from current Postgres and Kubernetes state.
-pub async fn reconcile_all_haproxy_routes(state: &AppState) -> Result<(), EdgeReconciliationError> {
+pub async fn reconcile_all_haproxy_routes(
+    state: &AppState,
+    operation_id: Uuid,
+) -> Result<(), EdgeReconciliationError> {
     let fence = crate::mutation_leases::ResourceFence::edge_config();
     let lease = crate::mutation_leases::claim_resources(
         state,
         "edge_config_reconcile",
-        Uuid::new_v4(),
+        operation_id,
         vec![fence.clone()],
     )
     .await?;
@@ -236,20 +294,64 @@ async fn reconcile_all_haproxy_routes_for_generation(
 pub async fn reconcile_all_haproxy_routes_at_startup(
     state: &AppState,
 ) -> Result<(), EdgeReconciliationError> {
+    // One operation id for the whole wait, so every holder line of this
+    // start names the same waiter (the background reconciler mints one per
+    // attempt, as before).
+    let operation_id = Uuid::new_v4();
+    let mut announced = false;
     loop {
-        match reconcile_all_haproxy_routes(state).await {
+        match reconcile_all_haproxy_routes(state, operation_id).await {
             Err(EdgeReconciliationError::Mutation(
                 crate::mutation_leases::MutationLeaseError::Busy,
-            )) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+            )) => {
+                startup_wait_on_busy_fence(state, operation_id, &mut announced).await;
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
             result => return result,
         }
     }
 }
 
+/// One Busy arm of the startup wait: says once that the wait began, then
+/// names the holder at WARN through `warn_claim_busy`'s process-global 30 s
+/// window (its database read runs only when that window is due, so a poll
+/// every 2 s never floods the log). The holder may be a previous dead
+/// start or a live other replica, hence the neutral wording.
+///
+/// The wait's length, from source: LEASE_SECONDS 180 + RECLAIM_QUARANTINE_SECONDS 360 = 540 s from the holder's LAST renewal. Every claim sets
+/// `reclaim_after = now + 540 s` and `renew_resources` re-arms it on each
+/// heartbeat; `Drop` only stops the heartbeat (the row keeps its
+/// owner_token), and the next claim succeeds only on `owner_token IS NULL
+/// OR reclaim_after <= clock_timestamp()`. No `owner_token = NULL` writer
+/// shortens the edge_config wait and RETAINED_FENCE_SETTLE_SECONDS is not
+/// in this path - so a refused start's fence is reclaimable 510-540 s
+/// after its death (about 9 minutes).
+async fn startup_wait_on_busy_fence(state: &AppState, operation_id: Uuid, announced: &mut bool) {
+    if !*announced {
+        *announced = true;
+        tracing::info!(
+            "startup is waiting on the edge_config mutation fence; the holder is named at most every 30 s"
+        );
+    }
+    crate::mutation_leases::warn_claim_busy(
+        &state.db,
+        "edge_config_reconcile",
+        operation_id,
+        None,
+        &[crate::mutation_leases::ResourceFence::edge_config()],
+    )
+    .await;
+}
+
+/// The shared 30 s cadence of the edge background loops (the HAProxy
+/// reconciler and the custom-domain swap settler) — one const so they
+/// cannot drift apart (review suggestion).
+const EDGE_BACKGROUND_LOOP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub fn spawn_haproxy_reconciler(state: AppState, shutdown: tokio_util::sync::CancellationToken) {
     crate::reconciler::spawn_reconciler("haproxy-reconciler", shutdown, async move {
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            tokio::time::sleep(EDGE_BACKGROUND_LOOP_INTERVAL).await;
             match haproxy_routes_need_reconciliation(&state).await {
                 Ok(false) => continue,
                 Ok(true) => {}
@@ -258,7 +360,7 @@ pub fn spawn_haproxy_reconciler(state: AppState, shutdown: tokio_util::sync::Can
                     continue;
                 }
             }
-            match reconcile_all_haproxy_routes(&state).await {
+            match reconcile_all_haproxy_routes(&state, Uuid::new_v4()).await {
                 Ok(()) => {}
                 Err(EdgeReconciliationError::Mutation(
                     crate::mutation_leases::MutationLeaseError::Busy,
@@ -269,6 +371,222 @@ pub fn spawn_haproxy_reconciler(state: AppState, shutdown: tokio_util::sync::Can
             }
         }
     });
+}
+
+/// cap F1: settle pending custom-domain swaps. A swap marker keeps the
+/// OUTGOING domain in the desired route set (no zero-domain window while
+/// the replacement's certificate arrives); the marker is deleted only
+/// once the app's workload rollout has settled — the serving certificate
+/// then carries the row's (incoming) domain — and the HAProxy reconciler
+/// removes the outgoing route on its next pass.
+pub fn spawn_custom_domain_swap_settler(
+    state: AppState,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    crate::reconciler::spawn_reconciler("custom-domain-swap-settler", shutdown, async move {
+        loop {
+            tokio::time::sleep(EDGE_BACKGROUND_LOOP_INTERVAL).await;
+            if let Err(error) = settle_custom_domain_swaps(&state).await {
+                tracing::warn!(%error, "custom-domain swap settlement remains pending");
+            }
+        }
+    });
+}
+
+/// Total-time bound for one swap-settlement rollout probe. The kube client
+/// carries no default total timeout, and the settler must never stall
+/// behind a hung StatefulSet GET (the next pass retries).
+const SWAP_SETTLEMENT_PROBE_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn settle_custom_domain_swaps(state: &AppState) -> Result<(), sqlx::Error> {
+    // The row's domain is captured WITH the probe: the settlement proof is
+    // only valid for that row state. A concurrent replacement flips the
+    // row and inserts fresh markers; the DELETE is scoped to the fetched
+    // list AND re-checks the row, so a stale proof can never retire a
+    // newer swap's markers (review: TOCTOU between the probe and the
+    // delete).
+    let apps: Vec<(Uuid, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT DISTINCT app.id, app.name, app.namespace, app.custom_domain
+           FROM apps AS app
+           JOIN custom_domain_swaps AS s ON s.app_id = app.id
+          ORDER BY app.id",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let engine = enclava_engine::apply::engine::ApplyEngine::new(
+        state.kube_client.clone(),
+        enclava_engine::apply::types::ApplyConfig::default(),
+    );
+    for (app_id, name, namespace, probed_row_domain) in apps {
+        let probe = crate::deploy::workload_rollout_settled(&engine, &namespace, &name);
+        let verdict = match tokio::time::timeout(SWAP_SETTLEMENT_PROBE_BOUND, probe).await {
+            Ok(verdict) => verdict,
+            Err(_) => {
+                tracing::warn!(
+                    app_id = %app_id,
+                    "swap settlement probe exceeded its bound; keeping the outgoing domain served"
+                );
+                continue;
+            }
+        };
+        if !swap_settlement_verdict(verdict) {
+            continue;
+        }
+        // The rollout has settled: the serving certificate carries the
+        // row's domain. A stale proof must apply NOTHING: if the row moved
+        // since the probe (a concurrent replacement or a flip-back), the
+        // settlement waits for a fresh proof against the new row state —
+        // releasing the outgoing DNS records while their route markers
+        // survive would let another app claim the released domain while
+        // this app still routes it (review: stale route for a released
+        // domain).
+        let outgoing: Vec<String> = sqlx::query_scalar(
+            "SELECT outgoing_domain FROM custom_domain_swaps WHERE app_id = $1 ORDER BY outgoing_domain",
+        )
+        .bind(app_id)
+        .fetch_all(&state.db)
+        .await?;
+        let row_domain: Option<String> =
+            sqlx::query_scalar("SELECT custom_domain FROM apps WHERE id = $1")
+                .bind(app_id)
+                .fetch_one(&state.db)
+                .await?;
+        if row_domain != probed_row_domain {
+            tracing::info!(
+                app_id = %app_id,
+                "swap settlement proof is stale (the row moved); keeping the outgoing domain served"
+            );
+            continue;
+        }
+        // Claim the outgoing domains' dns/edge fences for the destructive
+        // steps: a concurrent `verify <outgoing> --replace` (this app or
+        // another) holds the same fences, so the DNS release and any
+        // concurrent claim of the domain cannot interleave. Busy means a
+        // request is mid-flight — skip the pass and retry.
+        let mut resources = Vec::new();
+        for domain in &outgoing {
+            resources.push(crate::mutation_leases::ResourceFence::dns(domain));
+            resources.push(crate::mutation_leases::ResourceFence::edge(domain));
+        }
+        let lease = match crate::mutation_leases::claim_resources(
+            state,
+            "custom_domain_swap_settle",
+            Uuid::new_v4(),
+            resources,
+        )
+        .await
+        {
+            Ok(lease) => lease,
+            Err(crate::mutation_leases::MutationLeaseError::Busy) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    app_id = %app_id,
+                    %error,
+                    "swap settlement lease claim failed; retrying on the next pass"
+                );
+                continue;
+            }
+        };
+        // Retire the outgoing domains' DNS records first (idempotent; a
+        // failure keeps the markers for the next pass) and then drop the
+        // fetched markers so the reconciler stops serving the outgoing
+        // domains.
+        let mut dns_failed = false;
+        for domain in &outgoing {
+            if row_domain.as_deref() == Some(domain.as_str()) {
+                continue;
+            }
+            if let Err(error) = crate::dns::delete_dns_record(
+                &state.db,
+                &state.http_client,
+                state.dns.as_ref(),
+                app_id,
+                domain,
+            )
+            .await
+            {
+                tracing::warn!(
+                    app_id = %app_id,
+                    domain = %domain,
+                    %error,
+                    "outgoing-domain DNS cleanup failed; retrying on the next settlement pass"
+                );
+                dns_failed = true;
+            }
+        }
+        let removed = if dns_failed {
+            0
+        } else {
+            // cap#436 review follow-up (2): a hard sqlx error here must
+            // not propagate past the lease — `?` skipped lease.finish(),
+            // stranding the outgoing domain fences on the mutation-lease
+            // reclaim clock. The markers stay for the next settlement
+            // pass (the same retry semantics as the DNS-failure path
+            // above); the lease is released now, so a same-key fence
+            // claim never waits on the reclaim clock for a failure the
+            // next pass would retry anyway.
+            match retire_settled_swap_markers(&state.db, app_id, &outgoing, &probed_row_domain)
+                .await
+            {
+                Ok(removed) => removed,
+                Err(error) => {
+                    tracing::warn!(
+                        app_id = %app_id,
+                        %error,
+                        "settled-swap marker retirement failed; the markers stay for the next settlement pass"
+                    );
+                    0
+                }
+            }
+        };
+        if let Err(error) = lease.finish().await {
+            tracing::warn!(
+                app_id = %app_id,
+                %error,
+                "swap settlement lease release failed; the reclaim clock will free the fences"
+            );
+        }
+        tracing::info!(
+            app_id = %app_id,
+            removed,
+            "custom-domain swap settled: the rollout serves the row's domain; outgoing route(s) may now be removed"
+        );
+    }
+    Ok(())
+}
+
+/// Retire the swap markers the settler proved settled. The DELETE is
+/// scoped to the fetched list (a marker inserted by a concurrent
+/// replacement after the fetch survives with its own proof) and guarded by
+/// the row state the proof was taken against (a row flip — replacement or
+/// flip-back — fails the guard, so a stale proof can never retire a newer
+/// swap's markers).
+pub(crate) async fn retire_settled_swap_markers(
+    pool: &PgPool,
+    app_id: Uuid,
+    outgoing: &[String],
+    probed_row_domain: &Option<String>,
+) -> Result<u64, sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM custom_domain_swaps
+          WHERE app_id = $1
+            AND outgoing_domain = ANY($2)
+            AND (SELECT custom_domain FROM apps WHERE id = $1) IS NOT DISTINCT FROM $3",
+    )
+    .bind(app_id)
+    .bind(outgoing)
+    .bind(probed_row_domain)
+    .execute(pool)
+    .await
+    .map(|result| result.rows_affected())
+}
+
+/// Whether a rollout probe outcome authorizes deleting a swap marker: only
+/// a positively settled rollout does. A missing workload (None — not yet
+/// deployed), an in-flight rollout (Some(false)), a probe error, and a
+/// probe that exceeds its bound all keep the outgoing domain served.
+fn swap_settlement_verdict(verdict: Result<Option<bool>, crate::deploy::DeployError>) -> bool {
+    matches!(verdict, Ok(Some(true)))
 }
 
 async fn haproxy_routes_need_reconciliation(state: &AppState) -> Result<bool, EdgeRouteError> {
@@ -301,7 +619,8 @@ async fn haproxy_routes_need_reconciliation(state: &AppState) -> Result<bool, Ed
 
     Ok(
         !haproxy_daemonset_rollout_complete(client, &config, &haproxy_config_generation(current))
-            .await?,
+            .await?
+            .complete,
     )
 }
 
@@ -342,6 +661,16 @@ async fn load_desired_haproxy_routes(
                 &format!("{address}:443"),
             )?);
         }
+        for outgoing in &app.swap_outgoing_domains {
+            // cap F1: a pending swap keeps the outgoing domain served until
+            // the settler deletes the marker (the rollout has settled and
+            // the serving certificate carries the row's domain by then).
+            routes.push(SniRoute::new(
+                outgoing,
+                &app_backend,
+                &format!("{address}:443"),
+            )?);
+        }
     }
     Ok(routes)
 }
@@ -350,6 +679,12 @@ async fn load_desired_edge_apps(pool: &PgPool) -> Result<Vec<DesiredEdgeApp>, sq
     sqlx::query_as::<_, DesiredEdgeApp>(
         "SELECT app.id AS app_id, app.name, app.namespace, app.domain,
                 app.tee_domain, app.custom_domain,
+                COALESCE(
+                    (SELECT array_agg(s.outgoing_domain ORDER BY s.outgoing_domain)
+                       FROM custom_domain_swaps AS s
+                      WHERE s.app_id = app.id),
+                    '{}'
+                ) AS swap_outgoing_domains,
                 organization.cust_slug AS org_slug
            FROM apps AS app
            JOIN organizations AS organization ON organization.id = app.org_id
@@ -542,30 +877,32 @@ where
                 name: config.configmap_name.clone(),
             })?;
         let generation = haproxy_config_generation(current);
-        let mut daemonset = ds_api.get(&config.daemonset_name).await?;
+        let daemonset = ds_api.get(&config.daemonset_name).await?;
         if daemonset_config_generation(&daemonset) == Some(generation.as_str()) {
             return Ok(changed);
         }
-        daemonset
-            .spec
-            .as_mut()
-            .ok_or_else(|| EdgeRouteError::GenerationNotApplied {
-                expected: generation.clone(),
-                actual: None,
-            })?
-            .template
-            .metadata
-            .get_or_insert_default()
-            .annotations
-            .get_or_insert_default()
-            .insert(
-                HAPROXY_CONFIG_GENERATION_ANNOTATION.to_string(),
-                generation.clone(),
-            );
-        match bounded_kube_write(ds_api.replace(
+        // C6: the DaemonSet spec belongs to ansible; CAP never replaces the
+        // object, it merge-patches exactly one top-level annotation.
+        // Daemonset-level annotations do not roll pods, so this write is a
+        // publication, not a rollout: the in-pod watcher sidecar delivers
+        // the config as a master-worker reload and stamps each pod's
+        // applied hash, which the wait below polls. The patch carries the
+        // object's current resourceVersion so an intervening DaemonSet
+        // write is a 409 the CAS loop retries on (merge patches do not
+        // otherwise compare-and-swap).
+        let mut patch_metadata = serde_json::json!({
+            "annotations": {
+                HAPROXY_CONFIG_GENERATION_ANNOTATION: generation.clone(),
+            }
+        });
+        if let Some(resource_version) = &daemonset.metadata.resource_version {
+            patch_metadata["resourceVersion"] = serde_json::json!(resource_version);
+        }
+        let patch = serde_json::json!({ "metadata": patch_metadata });
+        match bounded_kube_write(ds_api.patch(
             &config.daemonset_name,
-            &PostParams::default(),
-            &daemonset,
+            &PatchParams::default(),
+            &Patch::Merge(&patch),
         ))
         .await
         {
@@ -622,12 +959,15 @@ fn configmap_mutation_generation(configmap: &ConfigMap) -> Result<i64, EdgeRoute
 }
 
 fn daemonset_config_generation(daemonset: &DaemonSet) -> Option<&str> {
+    // The hash lives on the DaemonSet's own metadata (top-level): a
+    // daemonset-level annotation does not roll pods, so writing it is a
+    // publication, not a rollout. A stale pod-template annotation of the
+    // same key may linger on live DaemonSets during the interim after the
+    // substrate PR lands (old CAP kept writing it there) and must never be
+    // read as the generation - which is also why this function never
+    // touches spec.template.
     daemonset
-        .spec
-        .as_ref()?
-        .template
         .metadata
-        .as_ref()?
         .annotations
         .as_ref()?
         .get(HAPROXY_CONFIG_GENERATION_ANNOTATION)
@@ -639,18 +979,49 @@ async fn wait_for_haproxy_daemonset_rollout(
     config: &EdgeRouteConfig,
     expected_generation: &str,
 ) -> Result<(), EdgeRouteError> {
-    tokio::time::timeout(HAPROXY_ROLLOUT_TIMEOUT, async {
+    wait_for_haproxy_daemonset_rollout_within(
+        client,
+        config,
+        expected_generation,
+        HAPROXY_ROLLOUT_TIMEOUT,
+    )
+    .await
+}
+
+/// The rollout wait under a caller-given bound (the public form passes the
+/// 300 s constant; tests pass shorter ones). The bound is enforced twice by
+/// design: the loop returns the informative `DaemonSetRolloutTimeout` with
+/// the observations of the poll it just made as soon as the NEXT poll could
+/// no longer finish before the deadline, and `tokio::time::timeout` stays
+/// the hard arm that cancels a hung poll - which reports the empty form,
+/// since that poll's observations never existed.
+async fn wait_for_haproxy_daemonset_rollout_within(
+    client: Client,
+    config: &EdgeRouteConfig,
+    expected_generation: &str,
+    limit: std::time::Duration,
+) -> Result<(), EdgeRouteError> {
+    let deadline = tokio::time::Instant::now() + limit;
+    tokio::time::timeout(limit, async {
         loop {
-            if haproxy_daemonset_rollout_complete(client.clone(), config, expected_generation)
-                .await?
-            {
+            let poll =
+                haproxy_daemonset_rollout_complete(client.clone(), config, expected_generation)
+                    .await?;
+            if poll.complete {
                 return Ok(());
+            }
+            if tokio::time::Instant::now() + HAPROXY_ROLLOUT_POLL_INTERVAL >= deadline {
+                return Err(EdgeRouteError::DaemonSetRolloutTimeout {
+                    observations: poll.observations,
+                });
             }
             tokio::time::sleep(HAPROXY_ROLLOUT_POLL_INTERVAL).await;
         }
     })
     .await
-    .map_err(|_| EdgeRouteError::DaemonSetRolloutTimeout)?
+    .map_err(|_| EdgeRouteError::DaemonSetRolloutTimeout {
+        observations: Vec::new(),
+    })?
 }
 
 async fn current_haproxy_config_generation(
@@ -670,23 +1041,40 @@ async fn current_haproxy_config_generation(
     Ok(haproxy_config_generation(current))
 }
 
+/// One poll of the rollout: the verdict, and the per-pod observations it
+/// was built from (empty when the DaemonSet status itself was not complete
+/// - the pods are not inspected before that).
+#[derive(Debug)]
+struct RolloutPoll {
+    complete: bool,
+    observations: Vec<String>,
+}
+
 async fn haproxy_daemonset_rollout_complete(
     client: Client,
     config: &EdgeRouteConfig,
     expected_generation: &str,
-) -> Result<bool, EdgeRouteError> {
+) -> Result<RolloutPoll, EdgeRouteError> {
     let daemonsets: Api<DaemonSet> = Api::namespaced(client.clone(), &config.namespace);
     let daemonset = daemonsets.get(&config.daemonset_name).await?;
     if !daemonset_rollout_status_complete(&daemonset, expected_generation) {
-        return Ok(false);
+        return Ok(RolloutPoll {
+            complete: false,
+            observations: Vec::new(),
+        });
     }
     let pods: Api<Pod> = Api::namespaced(client, &config.namespace);
     let pods = pods.list(&ListParams::default()).await?;
-    Ok(daemonset_pods_rollout_complete(
-        &daemonset,
-        &pods.items,
-        expected_generation,
-    ))
+    match daemonset_pods_rollout_complete(&daemonset, &pods.items, expected_generation)? {
+        DaemonSetPodsRollout::Complete => Ok(RolloutPoll {
+            complete: true,
+            observations: Vec::new(),
+        }),
+        DaemonSetPodsRollout::Incomplete { observations } => Ok(RolloutPoll {
+            complete: false,
+            observations,
+        }),
+    }
 }
 
 fn daemonset_rollout_status_complete(daemonset: &DaemonSet, expected_generation: &str) -> bool {
@@ -711,13 +1099,30 @@ fn daemonset_rollout_status_complete(daemonset: &DaemonSet, expected_generation:
         && status.number_misscheduled == 0
 }
 
+/// Per-pod rollout verdict for the reload-delivery model.
+///
+/// `Complete` means every owned pod's applied hash equals the expected
+/// generation (and the pods are Ready and not deleting). A reload-error
+/// marker on any owned pod is returned as `Err(GenerationNotApplied)`
+/// directly: the in-pod watcher already tried and the master rejected the
+/// config, so waiting cannot converge - the caller fails fast instead of
+/// polling to the 300 s timeout. `Incomplete` is every transient state
+/// (reload still in flight, stamp not yet written, pod briefly not
+/// Ready).
+#[derive(Debug)]
+enum DaemonSetPodsRollout {
+    Complete,
+    Incomplete { observations: Vec<String> },
+}
 fn daemonset_pods_rollout_complete(
     daemonset: &DaemonSet,
     pods: &[Pod],
     expected_generation: &str,
-) -> bool {
+) -> Result<DaemonSetPodsRollout, EdgeRouteError> {
     let Some(uid) = daemonset.metadata.uid.as_deref() else {
-        return false;
+        return Ok(DaemonSetPodsRollout::Incomplete {
+            observations: Vec::new(),
+        });
     };
     let Some(desired) = daemonset
         .status
@@ -725,7 +1130,9 @@ fn daemonset_pods_rollout_complete(
         .map(|status| status.desired_number_scheduled)
         .filter(|desired| *desired > 0)
     else {
-        return false;
+        return Ok(DaemonSetPodsRollout::Incomplete {
+            observations: Vec::new(),
+        });
     };
     let owned = pods.iter().filter(|pod| {
         pod.metadata
@@ -738,14 +1145,67 @@ fn daemonset_pods_rollout_complete(
             })
     });
     let mut count = 0;
+    let mut observations: Vec<String> = Vec::new();
+    let mut failed = false;
+    let mut incomplete = false;
+    let mut watcher_present = false;
+    let mut unready_or_deleting = false;
     for pod in owned {
         count += 1;
-        let exact_generation = pod
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|annotations| annotations.get(HAPROXY_CONFIG_GENERATION_ANNOTATION))
-            .is_some_and(|generation| generation == expected_generation);
+        // Only `spec.containers` counts: the substrate's init container
+        // (`haproxy-config-init`) is an initContainer, and a crashed
+        // watcher keeps its place in the spec.
+        if pod
+            .spec
+            .iter()
+            .flat_map(|spec| spec.containers.iter())
+            .any(|container| container.name == WATCHER_CONTAINER)
+        {
+            watcher_present = true;
+        }
+        let annotations = pod.metadata.annotations.as_ref();
+        let applied = annotations
+            .and_then(|annotations| annotations.get(HAPROXY_CONFIG_APPLIED_ANNOTATION))
+            .map(String::as_str);
+        let reload_error = annotations
+            .and_then(|annotations| annotations.get(HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION))
+            .map(String::as_str);
+        // Freshness: the watcher prefixes the reload-error marker with the
+        // sha256 of the config its failed reload attempted. A marker naming
+        // a different generation is a stale failure from before this
+        // publication - the correction is still in flight - so it must not
+        // fail the wait (the startup reconciler publishes the correction
+        // BEFORE polling; an unconditional fail-fast would abort startup on
+        // the previous config's marker while the watcher is already
+        // delivering the fixed one). A marker that does not parse as a
+        // hash-prefixed value is likewise not treated as fresh.
+        let fresh_reload_error = reload_error.is_some_and(|error| {
+            error
+                .split_once(' ')
+                .is_some_and(|(attempted, _)| attempted == expected_generation)
+        });
+        // Only the watcher's runtime stamp counts: a leftover pod-template
+        // annotation (same key family, written by old CAP during the
+        // interim) never satisfies this check.
+        let exact_generation = applied == Some(expected_generation);
+        if !exact_generation {
+            let name = pod.metadata.name.as_deref().unwrap_or("<unnamed>");
+            let observed = match reload_error {
+                Some(error) => format!("{name}: reload-error: {error}"),
+                None => match applied {
+                    Some(applied) => format!("{name}: applied {applied}"),
+                    None => format!("{name}: no applied stamp"),
+                },
+            };
+            observations.push(observed);
+            if fresh_reload_error {
+                // The watcher reported a failed reload of exactly this
+                // generation: the master rejected the config and the old
+                // one keeps serving. Polling cannot converge until the
+                // config is fixed.
+                failed = true;
+            }
+        }
         let ready = pod.status.as_ref().is_some_and(|status| {
             status.conditions.as_ref().is_some_and(|conditions| {
                 conditions
@@ -753,11 +1213,35 @@ fn daemonset_pods_rollout_complete(
                     .any(|condition| condition.type_ == "Ready" && condition.status == "True")
             })
         });
+        if !ready || pod.metadata.deletion_timestamp.is_some() {
+            unready_or_deleting = true;
+        }
         if !exact_generation || !ready || pod.metadata.deletion_timestamp.is_some() {
-            return false;
+            incomplete = true;
         }
     }
-    count == desired as usize
+    if failed {
+        return Err(EdgeRouteError::GenerationNotApplied {
+            expected: expected_generation.to_string(),
+            actual: Some(summarize_per_pod(&observations)),
+        });
+    }
+    // Fail fast only on a SETTLED set: count == desired, every owned pod
+    // Ready and not deleting (the status was already complete on this
+    // path). Every transient "not yet" - a mid-rollout status, an unready
+    // or deleting pod - returns Incomplete above/below instead; a settled
+    // set without the watcher container can never converge, because
+    // nothing will ever write the stamps.
+    if count == desired as usize && !unready_or_deleting && !watcher_present {
+        return Err(EdgeRouteError::WatcherAbsent {
+            container: WATCHER_CONTAINER.to_string(),
+            observations,
+        });
+    }
+    if incomplete || count != desired as usize {
+        return Ok(DaemonSetPodsRollout::Incomplete { observations });
+    }
+    Ok(DaemonSetPodsRollout::Complete)
 }
 
 fn serialized_configmap_size_with_config(
@@ -800,6 +1284,19 @@ impl BackendTag {
             BackendTag::Tee => "tee",
         }
     }
+}
+
+/// True when the edge error is Kubernetes NotFound for the looked-up
+/// object — e.g. the app's Service on an app that was never deployed
+/// (cap#422: the same-domain re-verification path distinguishes
+/// "not deployed" from real backend failures this way, mirroring the
+/// first-verification rule). `resolve_backend_target`'s other callers are
+/// unaffected.
+pub fn is_kube_not_found(error: &EdgeRouteError) -> bool {
+    matches!(
+        error,
+        EdgeRouteError::Kube(kube::Error::Api(api)) if api.code == 404
+    )
 }
 
 /// Build the backend target string for a Service in the given namespace and
@@ -1128,6 +1625,7 @@ mod tests {
 
     const CONFIGMAP_PATH: &str = "/api/v1/namespaces/tenant-envoy/configmaps/haproxy-tenant";
     const DAEMONSET_PATH: &str = "/apis/apps/v1/namespaces/tenant-envoy/daemonsets/haproxy-tenant";
+    const PODS_PATH: &str = "/api/v1/namespaces/tenant-envoy/pods";
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum FakePatchOutcome {
@@ -1147,9 +1645,24 @@ mod tests {
         daemonset_patch_attempts: usize,
         configmap_resource_version: u64,
         daemonset_resource_version: u64,
+        /// T-C3 seam: when set, the next DaemonSet GET serves the CURRENT
+        /// object and then silently advances the stored resourceVersion,
+        /// simulating an intervening write between the read and the patch.
+        bump_daemonset_resource_version_on_next_get: bool,
+        /// The resourceVersion each DaemonSet PATCH actually carried, in
+        /// order (T-C3's assertion that the retry re-reads the fresh one).
+        daemonset_patch_resource_versions: Vec<String>,
         pause_next_configmap_replace: bool,
         configmap_replace_entered: Arc<tokio::sync::Notify>,
         configmap_replace_release: Arc<tokio::sync::Notify>,
+        /// The owned pods a pod LIST serves (cap#558): a fixed set, or one
+        /// set per poll from `pods_polls` while that queue is not empty.
+        pods: Vec<Value>,
+        pods_polls: VecDeque<Vec<Value>>,
+        /// Replaces the rendered DaemonSet `status` when set (mid-rollout
+        /// shapes).
+        daemonset_status: Option<Value>,
+        daemonset_gets: usize,
     }
 
     impl FakeKubeState {
@@ -1164,9 +1677,15 @@ mod tests {
                 daemonset_patch_attempts: 0,
                 configmap_resource_version: 1,
                 daemonset_resource_version: 1,
+                bump_daemonset_resource_version_on_next_get: false,
+                daemonset_patch_resource_versions: Vec::new(),
                 pause_next_configmap_replace: false,
                 configmap_replace_entered: Arc::new(tokio::sync::Notify::new()),
                 configmap_replace_release: Arc::new(tokio::sync::Notify::new()),
+                pods: Vec::new(),
+                pods_polls: VecDeque::new(),
+                daemonset_status: None,
+                daemonset_gets: 0,
             }
         }
 
@@ -1190,6 +1709,9 @@ mod tests {
         }
 
         fn daemonset(&self) -> Value {
+            // The generation annotation lives on the DaemonSet's own
+            // metadata (the reload-delivery model: daemonset-level
+            // annotations do not roll pods; the pod template is static).
             let annotations = self
                 .generation
                 .as_ref()
@@ -1203,29 +1725,31 @@ mod tests {
                     "resourceVersion": self.daemonset_resource_version.to_string(),
                     "generation": self.daemonset_resource_version,
                     "uid": "fake-haproxy-daemonset",
+                    "annotations": annotations,
                 },
                 "spec": {
                     "selector": { "matchLabels": { "app": "haproxy-tenant" } },
                     "template": {
                         "metadata": {
                             "labels": { "app": "haproxy-tenant" },
-                            "annotations": annotations,
                         },
                         "spec": {
                             "containers": [{ "name": "haproxy", "image": "haproxy:3" }],
                         },
                     },
                 },
-                "status": {
-                    "currentNumberScheduled": 1,
-                    "desiredNumberScheduled": 1,
-                    "numberAvailable": 1,
-                    "numberMisscheduled": 0,
-                    "numberReady": 1,
-                    "numberUnavailable": 0,
-                    "observedGeneration": self.daemonset_resource_version,
-                    "updatedNumberScheduled": 1,
-                },
+                "status": self.daemonset_status.clone().unwrap_or_else(|| {
+                    json!({
+                        "currentNumberScheduled": 1,
+                        "desiredNumberScheduled": 1,
+                        "numberAvailable": 1,
+                        "numberMisscheduled": 0,
+                        "numberReady": 1,
+                        "numberUnavailable": 0,
+                        "observedGeneration": self.daemonset_resource_version,
+                        "updatedNumberScheduled": 1,
+                    })
+                }),
             })
         }
     }
@@ -1255,12 +1779,41 @@ mod tests {
                     .expect("fake Kubernetes state poisoned")
                     .configmap(),
             )),
-            (Method::GET, DAEMONSET_PATH) => Ok(json_response(
-                state
+            (Method::GET, DAEMONSET_PATH) => {
+                let response = {
+                    let mut locked = state.lock().expect("fake Kubernetes state poisoned");
+                    locked.daemonset_gets += 1;
+                    json_response(locked.daemonset())
+                };
+                // One-shot intervening write (T-C3): the GET response
+                // carries the old resourceVersion, and the store moves
+                // forward immediately after, so a PATCH built from this
+                // GET answers 409 Conflict until the CAS loop re-reads the
+                // fresh one within the same call.
+                if state
                     .lock()
                     .expect("fake Kubernetes state poisoned")
-                    .daemonset(),
-            )),
+                    .bump_daemonset_resource_version_on_next_get
+                {
+                    let mut locked = state.lock().expect("fake Kubernetes state poisoned");
+                    locked.bump_daemonset_resource_version_on_next_get = false;
+                    locked.daemonset_resource_version += 1;
+                }
+                Ok(response)
+            }
+            (Method::GET, PODS_PATH) => {
+                let mut locked = state.lock().expect("fake Kubernetes state poisoned");
+                let items = match locked.pods_polls.pop_front() {
+                    Some(pods) => pods,
+                    None => locked.pods.clone(),
+                };
+                Ok(json_response(json!({
+                    "apiVersion": "v1",
+                    "kind": "PodList",
+                    "metadata": { "resourceVersion": "1" },
+                    "items": items,
+                })))
+            }
             (Method::PUT, CONFIGMAP_PATH) => {
                 let replacement: Value =
                     serde_json::from_slice(&body).expect("valid ConfigMap replacement");
@@ -1322,17 +1875,21 @@ mod tests {
                 }
                 Ok(json_response(locked.configmap()))
             }
-            (Method::PUT, DAEMONSET_PATH) => {
-                let replacement: Value =
-                    serde_json::from_slice(&body).expect("valid DaemonSet replacement");
+            (Method::PATCH, DAEMONSET_PATH) => {
+                // CAP only ever merge-patches the DaemonSet's top-level
+                // annotations (never replaces the object, never touches
+                // spec) - a PUT here must fail the fake loudly.
+                let patch: Value =
+                    serde_json::from_slice(&body).expect("valid DaemonSet merge patch");
                 let mut locked = state.lock().expect("fake Kubernetes state poisoned");
                 locked.daemonset_patch_attempts += 1;
-                let expected_resource_version = replacement
+                if let Some(resource_version) = patch
                     .pointer("/metadata/resourceVersion")
-                    .and_then(Value::as_str);
-                let current_resource_version = locked.daemonset_resource_version.to_string();
-                if expected_resource_version != Some(current_resource_version.as_str()) {
-                    return Ok(conflict_response());
+                    .and_then(Value::as_str)
+                {
+                    locked
+                        .daemonset_patch_resource_versions
+                        .push(resource_version.to_string());
                 }
                 let outcome = locked
                     .daemonset_patch_outcomes
@@ -1341,26 +1898,39 @@ mod tests {
                 if outcome == FakePatchOutcome::FailBeforeApply {
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionReset,
-                        "DaemonSet replacement failed before apply",
+                        "DaemonSet patch failed before apply",
                     ));
                 }
+                assert!(
+                    patch.pointer("/spec").is_none(),
+                    "CAP must never patch the DaemonSet spec"
+                );
+                // The merge patch carries the observed resourceVersion: a
+                // mismatch is a conflict the CAS loop retries on.
+                let expected_resource_version = patch
+                    .pointer("/metadata/resourceVersion")
+                    .and_then(Value::as_str);
+                let current_resource_version = locked.daemonset_resource_version.to_string();
+                if expected_resource_version != Some(current_resource_version.as_str()) {
+                    return Ok(conflict_response());
+                }
                 locked.generation = Some(
-                    replacement
+                    patch
                         .pointer(&format!(
-                            "/spec/template/metadata/annotations/{}",
+                            "/metadata/annotations/{}",
                             HAPROXY_CONFIG_GENERATION_ANNOTATION
                                 .replace('~', "~0")
                                 .replace('/', "~1")
                         ))
                         .and_then(Value::as_str)
-                        .expect("DaemonSet replacement includes the HAProxy generation")
+                        .expect("DaemonSet merge patch includes the HAProxy generation")
                         .to_string(),
                 );
                 locked.daemonset_resource_version += 1;
                 if outcome == FakePatchOutcome::LoseResponseAfterApply {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "DaemonSet replacement response timed out after apply",
+                        "DaemonSet patch response timed out after apply",
                     ));
                 }
                 Ok(json_response(locked.daemonset()))
@@ -1414,18 +1984,14 @@ mod tests {
         let expected = haproxy_config_generation("global\n");
         assert!(daemonset_rollout_status_complete(&ready, &expected));
 
+        // daemonset_config_generation reads the DaemonSet's own metadata,
+        // never the pod template (a stale template annotation of the same
+        // key must not be read as the generation).
         let mut wrong_config = ready.clone();
         wrong_config
-            .spec
-            .as_mut()
-            .unwrap()
-            .template
             .metadata
-            .as_mut()
-            .unwrap()
             .annotations
-            .as_mut()
-            .unwrap()
+            .get_or_insert_default()
             .insert(
                 HAPROXY_CONFIG_GENERATION_ANNOTATION.to_string(),
                 "wrong".to_string(),
@@ -1473,7 +2039,7 @@ mod tests {
             "metadata": {
                 "name": "haproxy-ready",
                 "namespace": "tenant-envoy",
-                "annotations": { HAPROXY_CONFIG_GENERATION_ANNOTATION: expected },
+                "annotations": { HAPROXY_CONFIG_APPLIED_ANNOTATION: expected },
                 "ownerReferences": [{
                     "apiVersion": "apps/v1",
                     "kind": "DaemonSet",
@@ -1482,18 +2048,119 @@ mod tests {
                     "controller": true,
                 }],
             },
+            "spec": {
+                "initContainers": [{ "name": "haproxy-config-init", "image": "haproxy:3" }],
+                "containers": [
+                    { "name": "haproxy", "image": "haproxy:3" },
+                    { "name": WATCHER_CONTAINER, "image": "haproxy:3" },
+                ],
+            },
             "status": { "conditions": [{ "type": "Ready", "status": "True" }] },
         }))
         .expect("valid ready HAProxy pod");
-        assert!(daemonset_pods_rollout_complete(
+        assert!(matches!(
+            daemonset_pods_rollout_complete(&ready, std::slice::from_ref(&ready_pod), &expected,)
+                .expect("ready pods verdict"),
+            DaemonSetPodsRollout::Complete
+        ));
+
+        // The old shape must never satisfy the new wait: a pod carrying
+        // only the (legacy) pod-template annotation has no applied stamp.
+        let mut legacy_only = ready_pod.clone();
+        legacy_only.metadata.annotations.as_mut().unwrap().insert(
+            HAPROXY_CONFIG_GENERATION_ANNOTATION.to_string(),
+            expected.clone(),
+        );
+        legacy_only
+            .metadata
+            .annotations
+            .as_mut()
+            .unwrap()
+            .remove(HAPROXY_CONFIG_APPLIED_ANNOTATION);
+        assert!(matches!(
+            daemonset_pods_rollout_complete(&ready, std::slice::from_ref(&legacy_only), &expected)
+                .expect("legacy-only pods verdict"),
+            DaemonSetPodsRollout::Incomplete { .. }
+        ));
+
+        // A reload-error marker naming THIS generation fails fast with the
+        // marker text instead of polling to the timeout: the watcher
+        // already tried and the master rejected the config (the applied
+        // stamp stays at the old value). The marker is hash-prefixed with
+        // the config the failed reload attempted.
+        let mut reload_failed = ready_pod.clone();
+        reload_failed.metadata.name = Some("haproxy-reload-failed".to_string());
+        let alert =
+            "[ALERT] 123/5678 (54321) : config : parsing [haproxy.cfg:13] : unknown keyword";
+        let marker = format!("{expected} {alert}");
+        {
+            let annotations = reload_failed.metadata.annotations.as_mut().unwrap();
+            annotations.insert(
+                HAPROXY_CONFIG_APPLIED_ANNOTATION.to_string(),
+                "old".to_string(),
+            );
+            annotations.insert(
+                HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION.to_string(),
+                marker.clone(),
+            );
+        }
+        let error = daemonset_pods_rollout_complete(
             &ready,
-            std::slice::from_ref(&ready_pod),
+            std::slice::from_ref(&reload_failed),
             &expected,
+        )
+        .expect_err("reload-error marker fails fast");
+        match error {
+            EdgeRouteError::GenerationNotApplied { actual, .. } => {
+                let actual = actual.expect("per-pod summary");
+                assert!(actual.contains("haproxy-reload-failed"), "{actual}");
+                assert!(actual.contains(alert), "{actual}");
+            }
+            error => panic!("expected GenerationNotApplied, got {error:?}"),
+        }
+
+        // A STALE marker - the failure of an earlier generation, still on
+        // the pod while the corrected config is being delivered - must NOT
+        // fail the wait: the startup reconciler publishes the correction
+        // before it polls, so an unconditional fail-fast would abort
+        // startup on the previous config's marker.
+        let mut stale_marker = reload_failed.clone();
+        stale_marker.metadata.name = Some("haproxy-stale-marker".to_string());
+        let stale_generation = haproxy_config_generation("global\n  stale\n");
+        stale_marker.metadata.annotations.as_mut().unwrap().insert(
+            HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION.to_string(),
+            format!("{stale_generation} {alert}"),
+        );
+        assert!(matches!(
+            daemonset_pods_rollout_complete(
+                &ready,
+                std::slice::from_ref(&stale_marker),
+                &expected,
+            )
+            .expect("stale-marker pods verdict"),
+            DaemonSetPodsRollout::Incomplete { .. }
+        ));
+
+        // An unparseable marker (no hash prefix) is likewise not fresh.
+        let mut legacy_marker = reload_failed.clone();
+        legacy_marker.metadata.name = Some("haproxy-legacy-marker".to_string());
+        legacy_marker.metadata.annotations.as_mut().unwrap().insert(
+            HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION.to_string(),
+            alert.to_string(),
+        );
+        assert!(matches!(
+            daemonset_pods_rollout_complete(
+                &ready,
+                std::slice::from_ref(&legacy_marker),
+                &expected,
+            )
+            .expect("legacy-marker pods verdict"),
+            DaemonSetPodsRollout::Incomplete { .. }
         ));
 
         let mut old_ready = ready_pod.clone();
         old_ready.metadata.annotations.as_mut().unwrap().insert(
-            HAPROXY_CONFIG_GENERATION_ANNOTATION.to_string(),
+            HAPROXY_CONFIG_APPLIED_ANNOTATION.to_string(),
             "old".to_string(),
         );
         let mut updated_unready = ready_pod;
@@ -1506,11 +2173,186 @@ mod tests {
             .as_mut()
             .unwrap()[0]
             .status = "False".to_string();
-        assert!(!daemonset_pods_rollout_complete(
-            &ready,
-            &[old_ready, updated_unready],
-            &expected,
+        assert!(matches!(
+            daemonset_pods_rollout_complete(&ready, &[old_ready, updated_unready], &expected)
+                .expect("mixed pods verdict"),
+            DaemonSetPodsRollout::Incomplete { .. }
         ));
+    }
+
+    // T-C2 (cap#470 review round 2, thread 4749807370): the marker shape is
+    // pinned to the producer, not re-derived here. These two lines are
+    // copied VERBATIM from enclava-infra @ 4733689c,
+    // ansible/roles/envoy-gateway/templates/haproxy-tenant.yaml.j2:272-273
+    // (the stamp_error function). If the watcher's emitted shape changes,
+    // this constant is what to update - the test below fails until the
+    // constant and the parsing agree with the new producer output.
+    const WATCHER_STAMP_ERROR_ESCAPE_LINE: &str = r#"esc=$(printf '%s' "$text" | awk '{ gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); printf "%s", $0 }')"#;
+    const WATCHER_STAMP_ERROR_PATCH_LINE: &str = r#"api_patch_pod "$(printf '{"metadata":{"annotations":{"%s":"%s %s"}}}' "$ERROR_ANN" "$hash" "$esc")""#;
+
+    /// The awk gsub semantics of WATCHER_STAMP_ERROR_ESCAPE_LINE: the
+    /// marker's text part has backslashes doubled and double quotes
+    /// backslash-escaped, because it is embedded in a JSON patch payload
+    /// (api_patch_pod PATCHes `{"metadata":{"annotations":{...}}}` with the
+    /// value interpolated directly into the JSON string).
+    fn watcher_escape(text: &str) -> String {
+        text.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
+    /// The JSON string the watcher's patch payload carries is DECODED by
+    /// the API server before the annotation is stored, so the value CAP
+    /// reads back is the original text, not the wire form: undo exactly the
+    /// two escapes the awk produced (the only escapes it can produce, so
+    /// this decode is total on watcher-escaped input).
+    fn decode_json_string(text: &str) -> String {
+        let mut decoded = String::with_capacity(text.len());
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => decoded.push('\\'),
+                    Some('"') => decoded.push('"'),
+                    // Not reachable for watcher-escaped input; keep the
+                    // escaped byte literally rather than silently dropping
+                    // it.
+                    Some(other) => {
+                        decoded.push('\\');
+                        decoded.push(other);
+                    }
+                    None => decoded.push('\\'),
+                }
+            } else {
+                decoded.push(ch);
+            }
+        }
+        decoded
+    }
+
+    #[test]
+    fn reload_error_marker_pinned_to_the_watchers_literal_emitted_shape() {
+        // The annotation value the watcher writes is
+        // `<sha256 of the attempted cfg> <escaped first ALERT line>` - one
+        // literal space, the escaped text, nothing else. Pin that shape at
+        // the producer's own printf line before consuming it.
+        assert!(
+            WATCHER_STAMP_ERROR_PATCH_LINE.contains("%s %s"),
+            "the watcher's stamp_error printf must still emit `<hash> <text>` with one literal space"
+        );
+        assert!(
+            WATCHER_STAMP_ERROR_ESCAPE_LINE.contains(r#"gsub(/\\/, "\\\\")"#)
+                && WATCHER_STAMP_ERROR_ESCAPE_LINE.contains(r#"gsub(/"/, "\\\"")"#),
+            "the watcher's stamp_error awk must still double backslashes and escape quotes"
+        );
+
+        let state = Arc::new(Mutex::new(FakeKubeState::new("global\n")));
+        let ready: DaemonSet = serde_json::from_value(state.lock().unwrap().daemonset())
+            .expect("valid ready DaemonSet");
+        let expected = haproxy_config_generation("global\n");
+        // A realistic HAProxy alert whose text contains exactly the two
+        // characters the watcher's escape transformation touches, so the
+        // consumed marker is genuinely the watcher's emitted shape rather
+        // than a hand-rolled plain string.
+        let alert = "[ALERT] 2847/10 (812) : config : parsing [haproxy.cfg:23] : unknown keyword \"balance\\uvw\"";
+        // Round-trip the watcher's wire form exactly as it travels: the
+        // awk escape makes the value a valid JSON string, and Kubernetes
+        // decodes the patch before storing the annotation, so the marker
+        // CAP reads is the DECODED text (review thread 4750751490: the
+        // fixture must exercise the value CAP reads, not the wire form).
+        let wire_escaped_alert = watcher_escape(alert);
+        let decoded_alert = decode_json_string(&wire_escaped_alert);
+        assert_eq!(decoded_alert, alert, "the wire escape must round-trip");
+        let base_pod: Pod = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "haproxy-marker-shape",
+                "namespace": "tenant-envoy",
+                "annotations": {
+                    HAPROXY_CONFIG_APPLIED_ANNOTATION: "old",
+                    HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION:
+                        format!("{expected} {decoded_alert}"),
+                },
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "DaemonSet",
+                    "name": "haproxy-tenant",
+                    "uid": "fake-haproxy-daemonset",
+                    "controller": true,
+                }],
+            },
+            // The substrate's watcher rides every real pod (cap#558's
+            // fail-fast reads it); the marker cases below are about the
+            // stamp, not the container.
+            "spec": {
+                "containers": [
+                    { "name": "haproxy", "image": "haproxy:3" },
+                    { "name": WATCHER_CONTAINER, "image": "haproxy:3" },
+                ],
+            },
+            "status": { "conditions": [{ "type": "Ready", "status": "True" }] },
+        }))
+        .expect("valid marker-shape pod");
+
+        // Hash-matching marker in the watcher's literal emitted shape,
+        // as decoded by the API server: the wait must fail fast and carry
+        // the original alert text (that is what the annotation holds).
+        let error =
+            daemonset_pods_rollout_complete(&ready, std::slice::from_ref(&base_pod), &expected)
+                .expect_err("matching-generation marker fails fast");
+        match error {
+            EdgeRouteError::GenerationNotApplied { actual, .. } => {
+                let actual = actual.expect("per-pod summary");
+                assert!(actual.contains("haproxy-marker-shape"), "{actual}");
+                assert!(actual.contains(&decoded_alert), "{actual}");
+            }
+            error => panic!("expected GenerationNotApplied, got {error:?}"),
+        }
+
+        // Hash-mismatching marker (a stale generation's failure, still on
+        // the pod while the corrected config is in flight): keep polling.
+        let mut stale = base_pod.clone();
+        stale.metadata.name = Some("haproxy-marker-stale".to_string());
+        stale.metadata.annotations.as_mut().unwrap().insert(
+            HAPROXY_CONFIG_RELOAD_ERROR_ANNOTATION.to_string(),
+            format!(
+                "{} {decoded_alert}",
+                haproxy_config_generation("global\n  stale\n")
+            ),
+        );
+        assert!(matches!(
+            daemonset_pods_rollout_complete(&ready, std::slice::from_ref(&stale), &expected,)
+                .expect("stale-shape pods verdict"),
+            DaemonSetPodsRollout::Incomplete { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn daemonset_patch_conflict_retries_with_fresh_resource_version_within_the_call() {
+        // T-C3 (cap#470 review round 2, thread 4749807500): the first
+        // DaemonSet PATCH answers 409 Conflict because an intervening
+        // write advances the resourceVersion after the GET; the CAS loop
+        // must re-read the fresh resourceVersion and retry WITHIN the same
+        // reconcile_haproxy_config call, and the second PATCH must carry
+        // that fresh resourceVersion.
+        let desired = "global\n  maxconn 4096\n";
+        let state = Arc::new(Mutex::new(FakeKubeState::new("global\n")));
+        state
+            .lock()
+            .unwrap()
+            .bump_daemonset_resource_version_on_next_get = true;
+        let client = fake_kube_client(Arc::clone(&state));
+
+        assert!(reconcile_to(client, desired).await.unwrap());
+
+        let converged = state.lock().unwrap();
+        assert_eq!(converged.daemonset_patch_attempts, 2);
+        // The first PATCH carried the stale resourceVersion (1) and was
+        // refused with 409; the second carried the fresh one (2).
+        assert_eq!(converged.daemonset_patch_resource_versions, ["1", "2"]);
+        assert_eq!(
+            converged.generation.as_deref(),
+            Some(haproxy_config_generation(desired).as_str())
+        );
     }
 
     async fn edge_database_test_pool() -> PgPool {
@@ -1736,6 +2578,308 @@ mod tests {
             converged.generation.as_deref(),
             Some(haproxy_config_generation(desired).as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn pending_swap_keeps_outgoing_domain_in_the_desired_route_set() {
+        // cap F1 (C3): while a swap marker exists, the desired route set
+        // keeps the OUTGOING domain alongside the row's (incoming) domain.
+        // The marker is the only thing standing between the HAProxy
+        // reconciler and a zero-domain window: without it the reconciler
+        // would drop the outgoing route within one pass, long before the
+        // replacement's certificate exists.
+        let pool = edge_database_test_pool().await;
+        let org_id = Uuid::new_v4();
+        let app_id = Uuid::new_v4();
+        let suffix = app_id.simple().to_string();
+        sqlx::query("INSERT INTO organizations (id, name, cust_slug) VALUES ($1, $2, $3)")
+            .bind(org_id)
+            .bind(format!("edge-{suffix}"))
+            .bind(&suffix[..8])
+            .execute(&pool)
+            .await
+            .expect("insert edge test organization");
+        sqlx::query(
+            "INSERT INTO apps (
+                 id, org_id, name, namespace, instance_id, tenant_id,
+                 service_account, bootstrap_owner_pubkey_hash,
+                 tenant_instance_identity_hash, domain, tee_domain,
+                 custom_domain, status
+             ) VALUES (
+                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'running'
+             )",
+        )
+        .bind(app_id)
+        .bind(org_id)
+        .bind(format!("edge-{}", &suffix[..12]))
+        .bind(format!("cap-edge-{}", &suffix[..12]))
+        .bind(format!("instance-{suffix}"))
+        .bind(&suffix[..8])
+        .bind(format!("cap-edge-{}-sa", &suffix[..12]))
+        .bind("11".repeat(32))
+        .bind("22".repeat(32))
+        .bind(format!("edge-{}.example.test", &suffix[..12]))
+        .bind(format!("edge-{}.tee.example.test", &suffix[..12]))
+        .bind("incoming.example.com")
+        .execute(&pool)
+        .await
+        .expect("insert edge test app");
+
+        insert_edge_deployment_job(
+            &pool,
+            org_id,
+            app_id,
+            Uuid::new_v4(),
+            "healthy",
+            "completed",
+        )
+        .await;
+
+        // No swap marker: the desired set carries only the row's domain.
+        let selected = load_desired_edge_apps(&pool)
+            .await
+            .expect("select without a swap marker");
+        let row = selected
+            .iter()
+            .find(|app| app.app_id == app_id)
+            .expect("healthy app is routable");
+        assert_eq!(row.custom_domain.as_deref(), Some("incoming.example.com"));
+        assert!(row.swap_outgoing_domains.is_empty());
+
+        // The swap lands: the outgoing domain must stay in the desired set
+        // (a chained swap can leave more than one marker).
+        sqlx::query(
+            "INSERT INTO custom_domain_swaps (app_id, outgoing_domain)
+             VALUES ($1, 'outgoing.example.com'), ($1, 'older.example.com')",
+        )
+        .bind(app_id)
+        .execute(&pool)
+        .await
+        .expect("insert swap markers");
+        let selected = load_desired_edge_apps(&pool)
+            .await
+            .expect("select with pending swap markers");
+        let row = selected
+            .iter()
+            .find(|app| app.app_id == app_id)
+            .expect("healthy app stays routable");
+        assert_eq!(
+            row.swap_outgoing_domains,
+            vec![
+                "older.example.com".to_string(),
+                "outgoing.example.com".to_string()
+            ],
+            "the desired set keeps every outgoing domain until the marker is settled"
+        );
+
+        // The settler deletes the markers (the rollout settled): the
+        // outgoing domains leave the desired set, and the HAProxy
+        // reconciler removes their routes on its next pass.
+        sqlx::query("DELETE FROM custom_domain_swaps WHERE app_id = $1")
+            .bind(app_id)
+            .execute(&pool)
+            .await
+            .expect("settle the swap markers");
+        let selected = load_desired_edge_apps(&pool)
+            .await
+            .expect("select after settlement");
+        let row = selected
+            .iter()
+            .find(|app| app.app_id == app_id)
+            .expect("healthy app stays routable after settlement");
+        assert!(row.swap_outgoing_domains.is_empty());
+
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .execute(&pool)
+            .await
+            .expect("delete edge swap fixture");
+    }
+
+    #[tokio::test]
+    async fn settled_marker_retirement_is_scoped_and_row_guarded() {
+        // cap F1 (review): the settler's DELETE must (a) retire only the
+        // markers it fetched — a marker inserted by a concurrent
+        // replacement after the fetch survives with its own proof — and
+        // (b) fail when the row moved since the proof was taken, so a
+        // stale rollout can never retire a newer swap's markers.
+        let pool = edge_database_test_pool().await;
+        let org_id = Uuid::new_v4();
+        let app_id = Uuid::new_v4();
+        let suffix = app_id.simple().to_string();
+        sqlx::query("INSERT INTO organizations (id, name, cust_slug) VALUES ($1, $2, $3)")
+            .bind(org_id)
+            .bind(format!("edge-{suffix}"))
+            .bind(&suffix[..8])
+            .execute(&pool)
+            .await
+            .expect("insert edge test organization");
+        sqlx::query(
+            "INSERT INTO apps (
+                 id, org_id, name, namespace, instance_id, tenant_id,
+                 service_account, bootstrap_owner_pubkey_hash,
+                 tenant_instance_identity_hash, domain, tee_domain,
+                 custom_domain, status
+             ) VALUES (
+                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'running'
+             )",
+        )
+        .bind(app_id)
+        .bind(org_id)
+        .bind(format!("edge-{}", &suffix[..12]))
+        .bind(format!("cap-edge-{}", &suffix[..12]))
+        .bind(format!("instance-{suffix}"))
+        .bind(&suffix[..8])
+        .bind(format!("cap-edge-{}-sa", &suffix[..12]))
+        .bind("11".repeat(32))
+        .bind("22".repeat(32))
+        .bind(format!("edge-{}.example.test", &suffix[..12]))
+        .bind(format!("edge-{}.tee.example.test", &suffix[..12]))
+        .bind("incoming.example.com")
+        .execute(&pool)
+        .await
+        .expect("insert edge test app");
+        sqlx::query(
+            "INSERT INTO custom_domain_swaps (app_id, outgoing_domain)
+             VALUES ($1, 'outgoing.example.com'), ($1, 'older.example.com')",
+        )
+        .bind(app_id)
+        .execute(&pool)
+        .await
+        .expect("insert swap markers");
+
+        // (a) A row flip after the proof (a concurrent replacement, or a
+        // flip-back) fails the guard: every marker survives.
+        let removed = retire_settled_swap_markers(
+            &pool,
+            app_id,
+            &[
+                "older.example.com".to_string(),
+                "outgoing.example.com".to_string(),
+            ],
+            &Some("moved-on.example.com".to_string()),
+        )
+        .await
+        .expect("guarded retirement");
+        assert_eq!(removed, 0, "a moved row must fail the retirement guard");
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM custom_domain_swaps WHERE app_id = $1")
+                .bind(app_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count markers");
+        assert_eq!(remaining, 2);
+
+        // (b) A marker NOT in the fetched list (inserted after the fetch)
+        // survives even when the row matches the proof.
+        sqlx::query(
+            "INSERT INTO custom_domain_swaps (app_id, outgoing_domain)
+             VALUES ($1, 'concurrent.example.com')",
+        )
+        .bind(app_id)
+        .execute(&pool)
+        .await
+        .expect("insert concurrent marker");
+        let removed = retire_settled_swap_markers(
+            &pool,
+            app_id,
+            &[
+                "older.example.com".to_string(),
+                "outgoing.example.com".to_string(),
+            ],
+            &Some("incoming.example.com".to_string()),
+        )
+        .await
+        .expect("scoped retirement");
+        assert_eq!(removed, 2, "only the fetched markers retire");
+        let remaining: Option<Vec<String>> = sqlx::query_scalar(
+            "SELECT array_agg(outgoing_domain ORDER BY outgoing_domain)
+               FROM custom_domain_swaps WHERE app_id = $1",
+        )
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("list remaining markers");
+        assert_eq!(
+            remaining,
+            Some(vec!["concurrent.example.com".to_string()]),
+            "the concurrent replacement's marker survives with its own proof"
+        );
+
+        // (c) A REUSED domain (review: no retirement test for reused
+        // domains): the retired hostname becomes an outgoing marker again
+        // (a later swap back to it), the row moves, and the guard must
+        // fail again — a name-based guard that had "remembered" the
+        // retirement would wrongly release the reused marker.
+        // The row moves ON from the concurrent replacement's landing
+        // (another swap): the surviving marker is now a REUSED outgoing
+        // domain, and only a fresh proof against the new row retires it.
+        sqlx::query("UPDATE apps SET custom_domain = 'moved-on.example.com' WHERE id = $1")
+            .bind(app_id)
+            .execute(&pool)
+            .await
+            .expect("move the row for the reuse leg");
+        let removed = retire_settled_swap_markers(
+            &pool,
+            app_id,
+            &["concurrent.example.com".to_string()],
+            &Some("moved-on.example.com".to_string()),
+        )
+        .await
+        .expect("reuse retirement");
+        assert_eq!(
+            removed, 1,
+            "a fresh proof against the moved row retires the reused marker"
+        );
+        // (d) A RECREATED marker (review: the reuse test never recreates
+        // one): the hostname retired in the scoped leg becomes outgoing
+        // AGAIN (a later swap away from it), and a fresh proof retires
+        // the recreated row — the retirement is keyed to the proof's row
+        // capture, never to the marker's history.
+        sqlx::query(
+            "INSERT INTO custom_domain_swaps (app_id, outgoing_domain)
+             VALUES ($1, 'outgoing.example.com')",
+        )
+        .bind(app_id)
+        .execute(&pool)
+        .await
+        .expect("recreate the retired hostname's marker");
+        let removed = retire_settled_swap_markers(
+            &pool,
+            app_id,
+            &["outgoing.example.com".to_string()],
+            &Some("moved-on.example.com".to_string()),
+        )
+        .await
+        .expect("recreated-marker retirement");
+        assert_eq!(removed, 1, "a fresh proof retires the recreated marker");
+        let remaining: Option<Vec<String>> = sqlx::query_scalar(
+            "SELECT array_agg(outgoing_domain ORDER BY outgoing_domain)
+               FROM custom_domain_swaps WHERE app_id = $1",
+        )
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("list markers after the recreated retirement");
+        assert_eq!(remaining, None, "every marker is retired by a valid proof");
+
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .execute(&pool)
+            .await
+            .expect("delete edge retirement fixture");
+    }
+
+    #[test]
+    fn swap_settlement_verdict_deletes_only_on_a_settled_rollout() {
+        // cap F1: only a positively settled rollout authorizes deleting a
+        // swap marker. A missing workload (not yet deployed), an in-flight
+        // rollout, and a probe error all keep the outgoing domain served.
+        use crate::deploy::DeployError;
+        assert!(swap_settlement_verdict(Ok(Some(true))));
+        assert!(!swap_settlement_verdict(Ok(Some(false))));
+        assert!(!swap_settlement_verdict(Ok(None)));
+        assert!(!swap_settlement_verdict(Err(DeployError::NoContainers)));
     }
 
     #[tokio::test]
@@ -2522,5 +3666,549 @@ mod tests {
                 .await
                 .expect("delete edge fixture organization");
         }
+    }
+
+    // ---- cap#558: say which pods lack the stamp when the edge wait times out ----
+
+    /// An owned, Ready HAProxy pod carrying the substrate's init container
+    /// and the `haproxy` container only - the watcher is added by
+    /// `with_watcher`.
+    fn fake_owned_pod(name: &str, stamp: Option<&str>) -> Value {
+        let annotations = match stamp {
+            Some(stamp) => json!({ HAPROXY_CONFIG_APPLIED_ANNOTATION: stamp }),
+            None => json!({}),
+        };
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": name,
+                "namespace": "tenant-envoy",
+                "annotations": annotations,
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "DaemonSet",
+                    "name": "haproxy-tenant",
+                    "uid": "fake-haproxy-daemonset",
+                    "controller": true,
+                }],
+            },
+            "spec": {
+                "initContainers": [{ "name": "haproxy-config-init", "image": "haproxy:3" }],
+                "containers": [{ "name": "haproxy", "image": "haproxy:3" }],
+            },
+            "status": { "conditions": [{ "type": "Ready", "status": "True" }] },
+        })
+    }
+
+    fn with_watcher(mut pod: Value) -> Value {
+        pod.pointer_mut("/spec/containers")
+            .and_then(Value::as_array_mut)
+            .expect("pod containers")
+            .push(json!({ "name": WATCHER_CONTAINER, "image": "haproxy:3" }));
+        pod
+    }
+
+    fn settled_fake_kube(pods: Vec<Value>) -> Arc<Mutex<FakeKubeState>> {
+        let state = Arc::new(Mutex::new(FakeKubeState::new("global\n")));
+        state.lock().expect("fake Kubernetes state poisoned").pods = pods;
+        state
+    }
+
+    async fn rollout_poll(
+        state: &Arc<Mutex<FakeKubeState>>,
+    ) -> Result<RolloutPoll, EdgeRouteError> {
+        let client = fake_kube_client(Arc::clone(state));
+        haproxy_daemonset_rollout_complete(
+            client,
+            &edge_config(),
+            &haproxy_config_generation("global\n"),
+        )
+        .await
+    }
+
+    /// A transient state must come back `Incomplete` with its observations,
+    /// never as a fail-fast.
+    fn expect_incomplete(poll: Result<RolloutPoll, EdgeRouteError>, case: &str) -> Vec<String> {
+        match poll {
+            Ok(RolloutPoll {
+                complete: false,
+                observations,
+            }) => observations,
+            Ok(RolloutPoll { complete: true, .. }) => panic!("{case}: the rollout is not complete"),
+            Err(error) => panic!("{case}: a transient state is not a fail-fast, got {error:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_with_zero_timeout_reports_the_last_polls_observations() {
+        let state = settled_fake_kube(vec![with_watcher(fake_owned_pod(
+            "haproxy-unstamped",
+            None,
+        ))]);
+        let client = fake_kube_client(Arc::clone(&state));
+        let expected = haproxy_config_generation("global\n");
+        match wait_for_haproxy_daemonset_rollout_within(
+            client,
+            &edge_config(),
+            &expected,
+            std::time::Duration::ZERO,
+        )
+        .await
+        {
+            Err(EdgeRouteError::DaemonSetRolloutTimeout { observations }) => {
+                assert_eq!(
+                    observations,
+                    vec!["haproxy-unstamped: no applied stamp".to_string()]
+                );
+            }
+            Err(error) => panic!("expected DaemonSetRolloutTimeout, got {error:?}"),
+            Ok(()) => panic!("a zero bound must not report convergence"),
+        }
+        assert_eq!(
+            state
+                .lock()
+                .expect("fake Kubernetes state poisoned")
+                .daemonset_gets,
+            1,
+            "exactly one poll runs"
+        );
+        let text = EdgeRouteError::DaemonSetRolloutTimeout {
+            observations: vec!["haproxy-unstamped: no applied stamp".to_string()],
+        }
+        .to_string();
+        assert!(
+            text.starts_with("HAProxy DaemonSet rollout did not converge within 5 minutes"),
+            "{text}"
+        );
+        assert!(
+            text.contains(" (per-pod: [haproxy-unstamped: no applied stamp])"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_returns_ok_once_the_stamps_converge() {
+        let expected = haproxy_config_generation("global\n");
+        let unstamped = vec![with_watcher(fake_owned_pod("haproxy-converging", None))];
+        let stamped = vec![with_watcher(fake_owned_pod(
+            "haproxy-converging",
+            Some(&expected),
+        ))];
+        let state = settled_fake_kube(unstamped.clone());
+        state
+            .lock()
+            .expect("fake Kubernetes state poisoned")
+            .pods_polls = VecDeque::from(vec![unstamped, stamped.clone(), stamped]);
+        let client = fake_kube_client(Arc::clone(&state));
+        wait_for_haproxy_daemonset_rollout_within(
+            client,
+            &edge_config(),
+            &expected,
+            HAPROXY_ROLLOUT_TIMEOUT,
+        )
+        .await
+        .expect("a converging rollout returns Ok");
+        assert_eq!(
+            state
+                .lock()
+                .expect("fake Kubernetes state poisoned")
+                .daemonset_gets,
+            2,
+            "the stamp appears on the second poll"
+        );
+    }
+
+    #[test]
+    fn rollout_timeout_summary_truncates_on_a_char_boundary() {
+        assert_eq!(
+            summarize_per_pod(&["a".to_string(), "b".to_string()]),
+            "a; b"
+        );
+        // Each observation is 50 bytes and ends in a 3-byte character, so
+        // observation 4 spans bytes 208..258 and its checkmark sits at
+        // 255..258: byte 256 falls inside it, where a cut made without the
+        // char-boundary backup panics. (The first form of this data used
+        // 38-byte observations, in which byte 256 was a boundary - the cut
+        // never reached a multi-byte character and a bare truncate(256)
+        // stayed green.)
+        let observations: Vec<String> = (0..80)
+            .map(|index| format!("haproxy-tenant-{index:04}: no applied stamp: missing ✓"))
+            .collect();
+        assert!(
+            !observations.join("; ").is_char_boundary(256),
+            "the data must put a multi-byte character across byte 256"
+        );
+        let text = EdgeRouteError::DaemonSetRolloutTimeout { observations }.to_string();
+        let prefix = "HAProxy DaemonSet rollout did not converge within 5 minutes (per-pod: [";
+        assert!(text.starts_with(prefix), "{text}");
+        let summary = text[prefix.len()..]
+            .strip_suffix("])")
+            .expect("the closing bracket");
+        let body = summary.strip_suffix('…').expect("a cut list is marked");
+        assert!(body.len() <= 256, "{} bytes", body.len());
+        assert!(
+            body.chars().all(|c| c != '�'),
+            "cut on a char boundary: {body}"
+        );
+        assert_eq!(
+            EdgeRouteError::DaemonSetRolloutTimeout {
+                observations: Vec::new()
+            }
+            .to_string(),
+            "HAProxy DaemonSet rollout did not converge within 5 minutes (no per-pod observation was collected)"
+        );
+    }
+
+    #[tokio::test]
+    async fn settled_pods_without_the_watcher_container_fail_fast_with_the_stamp_observations() {
+        let state = settled_fake_kube(vec![fake_owned_pod("haproxy-unstamped", None)]);
+        match rollout_poll(&state).await {
+            Err(EdgeRouteError::WatcherAbsent {
+                container,
+                observations,
+            }) => {
+                assert_eq!(container, "haproxy-config-watcher");
+                assert_eq!(
+                    observations,
+                    vec!["haproxy-unstamped: no applied stamp".to_string()]
+                );
+                let text = EdgeRouteError::WatcherAbsent {
+                    container,
+                    observations,
+                }
+                .to_string();
+                assert!(
+                    text.starts_with(
+                        "no tenant HAProxy pod runs the reload watcher (container haproxy-config-watcher)"
+                    ),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("DEPLOYMENT.md, \"Tenant edge HAProxy upgrade order\""),
+                    "{text}"
+                );
+                assert!(text.contains("CAP_DISABLE_EDGE_RECONCILIATION"), "{text}");
+                assert!(text.contains("route writes do not converge"), "{text}");
+                assert!(
+                    text.ends_with(" (per-pod: [haproxy-unstamped: no applied stamp])"),
+                    "{text}"
+                );
+            }
+            Err(error) => panic!("expected WatcherAbsent, got {error:?}"),
+            Ok(poll) => panic!("expected WatcherAbsent, got {poll:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_rollout_status_is_not_fail_fast() {
+        let state = settled_fake_kube(vec![fake_owned_pod("haproxy-unstamped", None)]);
+        {
+            let mut locked = state.lock().expect("fake Kubernetes state poisoned");
+            let mut status = locked
+                .daemonset()
+                .pointer("/status")
+                .cloned()
+                .expect("the fixture renders a status");
+            status["updatedNumberScheduled"] = json!(0);
+            status["numberReady"] = json!(0);
+            status["numberAvailable"] = json!(0);
+            status["numberUnavailable"] = json!(1);
+            locked.daemonset_status = Some(status);
+        }
+        let observations = expect_incomplete(rollout_poll(&state).await, "mid-rollout status");
+        assert!(
+            observations.is_empty(),
+            "pods are not inspected before the status is complete: {observations:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unready_owned_pod_is_not_fail_fast() {
+        let mut pod = fake_owned_pod("haproxy-unready", None);
+        pod["status"]["conditions"] = json!([{ "type": "Ready", "status": "False" }]);
+        let state = settled_fake_kube(vec![pod]);
+        let observations = expect_incomplete(rollout_poll(&state).await, "unready pod");
+        assert_eq!(
+            observations,
+            vec!["haproxy-unready: no applied stamp".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_pod_is_not_fail_fast() {
+        let mut pod = fake_owned_pod("haproxy-deleting", None);
+        pod["metadata"]["deletionTimestamp"] = json!("2026-12-16T00:00:00Z");
+        let state = settled_fake_kube(vec![pod]);
+        expect_incomplete(rollout_poll(&state).await, "deleting pod");
+    }
+
+    #[tokio::test]
+    async fn crashed_watcher_container_still_counts_as_present() {
+        // A crash changes containerStatuses (restartCount), never the spec:
+        // the container stays listed, so the pod is merely not Ready.
+        let mut pod = with_watcher(fake_owned_pod("haproxy-crashed-watcher", None));
+        pod["status"]["conditions"] = json!([{ "type": "Ready", "status": "False" }]);
+        let state = settled_fake_kube(vec![pod]);
+        expect_incomplete(rollout_poll(&state).await, "crashed watcher");
+    }
+
+    #[tokio::test]
+    async fn stale_pod_template_annotation_does_not_count_as_a_watcher() {
+        // A pod created from an old CAP's pod template carries the stamp key
+        // with a stale value: the key is present, the watcher is not.
+        let state = settled_fake_kube(vec![fake_owned_pod("haproxy-stale-stamp", Some("old"))]);
+        match rollout_poll(&state).await {
+            Err(EdgeRouteError::WatcherAbsent { observations, .. }) => assert_eq!(
+                observations,
+                vec!["haproxy-stale-stamp: applied old".to_string()]
+            ),
+            other => panic!("a stale stamp is not a watcher: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn watcher_container_name_pinned_to_the_infra_template() {
+        // enclava-infra ansible/roles/envoy-gateway/templates/haproxy-tenant.yaml.j2
+        // names the sidecar container `haproxy-config-watcher` (and its init
+        // container `haproxy-config-init`, which the predicate never counts).
+        assert_eq!(WATCHER_CONTAINER, "haproxy-config-watcher");
+        assert_ne!(WATCHER_CONTAINER, "haproxy-config-init");
+        let pod: Pod =
+            serde_json::from_value(fake_owned_pod("haproxy-init-only", None)).expect("valid pod");
+        assert!(
+            !pod.spec
+                .iter()
+                .flat_map(|spec| spec.containers.iter())
+                .any(|container| container.name == WATCHER_CONTAINER),
+            "an init container alone is not the watcher"
+        );
+    }
+
+    // ---- cap#558: the startup lease wait names its holder ----
+
+    fn startup_test_state(pool: PgPool) -> AppState {
+        let mut state = crate::test_support::lazy_state();
+        state.side_effect_admission = crate::state::side_effect_admission_for_pool(&pool);
+        state.db = pool;
+        state
+    }
+
+    async fn startup_test_pool() -> PgPool {
+        let database_url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://test:test@localhost:5432/test".to_string());
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&database_url)
+            .await
+            .expect("connect startup-wait test database");
+        crate::db::pool::run_migrations(&pool)
+            .await
+            .expect("migrate startup-wait test database");
+        pool
+    }
+
+    /// A start holding the edge fence, claimed through the production path
+    /// and handed back ALIVE: the test releases it through `finish` (the
+    /// holder's own release) before its assertions, because later tests in
+    /// this binary claim edge_config themselves - a row left owned for
+    /// LEASE_SECONDS + RECLAIM_QUARANTINE_SECONDS would refuse them.
+    async fn start_holding_the_edge_fence(
+        state: &AppState,
+    ) -> (Uuid, crate::mutation_leases::ResourceMutationLease) {
+        // The table's owner-shape constraint forbids a half-cleared row, so
+        // the fixture removes the row; the production claim recreates it.
+        sqlx::query(
+            "DELETE FROM external_resource_mutation_leases
+              WHERE resource_scope = 'edge_config' AND resource_key = 'global'",
+        )
+        .execute(&state.db)
+        .await
+        .expect("clear the edge_config fence fixture");
+        let operation_id = Uuid::new_v4();
+        let lease = crate::mutation_leases::claim_resources(
+            state,
+            "previous_start",
+            operation_id,
+            vec![crate::mutation_leases::ResourceFence::edge_config()],
+        )
+        .await
+        .expect("the fixture start claims the edge fence");
+        (operation_id, lease)
+    }
+
+    async fn release_edge_fence_fixture(
+        lease: crate::mutation_leases::ResourceMutationLease,
+        pool: &PgPool,
+    ) {
+        lease
+            .finish()
+            .await
+            .expect("the fixture holder finishes its lease");
+        sqlx::query(
+            "DELETE FROM external_resource_mutation_leases
+              WHERE resource_scope = 'edge_config' AND resource_key = 'global'",
+        )
+        .execute(pool)
+        .await
+        .expect("remove the edge_config fence fixture row");
+    }
+
+    struct CapturedStartupLogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedStartupLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("captured log mutex").extend(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn captured_startup_logs() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer({
+                let logs = Arc::clone(&logs);
+                move || CapturedStartupLogWriter(Arc::clone(&logs))
+            })
+            .finish();
+        (
+            Arc::clone(&logs),
+            tracing::subscriber::set_default(subscriber),
+        )
+    }
+
+    fn captured_startup_log_text(logs: &Arc<Mutex<Vec<u8>>>) -> String {
+        String::from_utf8(logs.lock().expect("captured log mutex").clone())
+            .expect("captured logs are UTF-8")
+    }
+
+    async fn wait_for_startup_log(logs: &Arc<Mutex<Vec<u8>>>, needle: &str) -> String {
+        for _ in 0..250 {
+            let text = captured_startup_log_text(logs);
+            if text.contains(needle) {
+                return text;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        panic!(
+            "no log line containing {needle:?}; captured:\n{}",
+            captured_startup_log_text(logs)
+        )
+    }
+
+    const STARTUP_WAIT_INFO: &str = "startup is waiting on the edge_config mutation fence";
+
+    /// `warn_claim_busy` logs through one process-global window
+    /// (`BUSY_CLAIM_LOGGED_AT`), and both leg-C tests reset and arm it at
+    /// their start: run concurrently at the default thread count, the first
+    /// to arm it suppressed the other's WARN. Each holds this lock for its
+    /// whole body, so the two never share the window at the same time. The
+    /// lock is tokio's: its guard may be held across the tests' await points
+    /// (clippy's `await_holding_lock` is about `std` guards), and it
+    /// serializes across the tests' separate runtimes.
+    static LEG_C_LOG_WINDOW: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn startup_wait_names_the_edge_fence_holder_at_warn() {
+        let _serialized = LEG_C_LOG_WINDOW.lock().await;
+        crate::mutation_leases::reset_busy_claim_log_window_for_tests();
+        let pool = startup_test_pool().await;
+        let state = startup_test_state(pool.clone());
+        let (holder, lease) = start_holding_the_edge_fence(&state).await;
+        let (logs, _guard) = captured_startup_logs();
+        let waiter =
+            tokio::spawn(async move { reconcile_all_haproxy_routes_at_startup(&state).await });
+        let text = wait_for_startup_log(&logs, "mutation_fence_busy").await;
+        waiter.abort();
+        release_edge_fence_fixture(lease, &pool).await;
+        let warns: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("error_code=\"mutation_fence_busy\""))
+            .collect();
+        assert_eq!(warns.len(), 1, "one WARN names the holder:\n{text}");
+        let warn = warns[0];
+        assert!(
+            warn.contains("fence_scope=edge_config") && warn.contains("fence_key=global"),
+            "{warn}"
+        );
+        assert!(
+            warn.contains(&format!("holder_operation_id=Some({holder})")),
+            "{warn}"
+        );
+        assert!(warn.contains("waiter=\"edge_config_reconcile\""), "{warn}");
+        let reclaimable = warn
+            .split("reclaimable_in_seconds=Some(")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .and_then(|number| number.parse::<f64>().ok())
+            .expect("a numeric reclaimable_in_seconds");
+        assert!((0.0..=540.0).contains(&reclaimable), "{reclaimable}");
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.contains(STARTUP_WAIT_INFO))
+                .count(),
+            1,
+            "one INFO:\n{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn busy_arm_logs_at_most_once_per_thirty_seconds() {
+        let _serialized = LEG_C_LOG_WINDOW.lock().await;
+        crate::mutation_leases::reset_busy_claim_log_window_for_tests();
+        let pool = startup_test_pool().await;
+        let state = startup_test_state(pool.clone());
+        let (_holder, lease) = start_holding_the_edge_fence(&state).await;
+        let (logs, _guard) = captured_startup_logs();
+        let mut announced = false;
+        for _ in 0..20 {
+            startup_wait_on_busy_fence(&state, Uuid::new_v4(), &mut announced).await;
+        }
+        let text = captured_startup_log_text(&logs);
+        release_edge_fence_fixture(lease, &pool).await;
+        let lines = text.lines().filter(|line| !line.trim().is_empty()).count();
+        assert!(
+            lines <= 2,
+            "20 Busy polls announce once and name the holder once:\n{text}"
+        );
+        // "At most once" bounds the WARN that names the holder, so that WARN
+        // must be present: exactly one line carrying the error code and the
+        // holder fields of the leg-C contract. (Without this, a wait that
+        // named no holder at all passed - QA's S5 removed the warn_claim_busy
+        // call and this test stayed green.)
+        let warns: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("error_code=\"mutation_fence_busy\""))
+            .collect();
+        assert_eq!(warns.len(), 1, "one WARN names the holder:\n{text}");
+        let warn = warns[0];
+        assert!(warn.contains(" WARN "), "a WARN line:\n{warn}");
+        for field in [
+            "waiter=\"edge_config_reconcile\"",
+            "fence_scope=edge_config",
+            "fence_key=global",
+            "holder_operation_kind=",
+            "holder_operation_id=Some(",
+            "holder_generation=",
+            "holder_heartbeat_live=",
+            "holder_seconds_since_renewal=",
+            "reclaimable_in_seconds=Some(",
+        ] {
+            assert!(warn.contains(field), "the WARN carries {field}:\n{warn}");
+        }
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.contains(STARTUP_WAIT_INFO))
+                .count(),
+            1,
+            "{text}"
+        );
     }
 }

@@ -42,13 +42,22 @@ the workload-attested broker and validates retained state on the encrypted
   calls.
 - Invalid retained state aborts init without ordering a replacement
   certificate and without replacing the retained private key. This covers
-  malformed, untrusted, hostname-mismatched, and key-mismatched state, and
-  certificates that are expired but were *not* otherwise valid within their
-  own window (see renewal below). Recovery is explicit operator removal of
-  the stale `tls.crt`.
-- Only an actually missing certificate (`ENOENT`) starts issuance. A
-  certificate-less retained key is kept and reused for the new CSR, so an
-  interrupted first issuance retries with the same key.
+  malformed, untrusted, and key-mismatched state, and certificates that are
+  expired but were *not* otherwise valid within their own window (see
+  renewal below). Recovery is explicit operator removal of the stale
+  `tls.crt`.
+- One coverage exception: a retained chain that is otherwise trustworthy
+  (regular files, key binding, anchored path — re-checked with the
+  hostname test removed) but does not cover the configured hostname set is
+  re-ordered with the retained key instead of aborting: the configured set
+  can legitimately grow after the first deploy (a custom domain verified
+  on an already-deployed app). An un-parseable *configured* hostname is
+  NOT a coverage miss and still aborts.
+- Only an actually missing certificate (`ENOENT`) starts FIRST issuance
+  — distinct from the re-ordering paths above (coverage miss, renewal),
+  which run with `tls.crt` present. A certificate-less retained key is
+  kept and reused for the new CSR, so an interrupted first issuance
+  retries with the same key.
 - Fresh broker responses are validated with the same anchored checks before
   `tls.crt` is written.
 
@@ -114,3 +123,20 @@ for a 90-day Let's Encrypt certificate).
   in about 45 s (≤10 s check cadence + 5 s handshake deadline + the
   Kubernetes probe's 30 s threshold) while a failed probe retries every
   5 s, letting a not-yet-listening caddy at boot recover within seconds.
+
+### Failed re-order backoff
+
+When a *coverage re-order* — the retained certificate is still valid but
+the configured hostname set grew — fails for a non-waitable reason (broker
+5xx, ACME rejection, delegation CNAME removed after verify), init persists
+a 30-minute backoff deadline in the same `certificates/acme-retry.json`
+marker the rate-limit cooldown uses, keyed by the same request
+fingerprint. Until the deadline passes, every later attempt — pod restart
+*or* renewal tick — defers instead of re-ordering, logging
+`coverage re-order failed; bounding re-orders with a persisted backoff`
+with the `retry_after` deadline: the workload keeps booting and serving on
+the retained certificate. The backoff costs at most one broker order per
+30-minute window per app. Any change to the hostname set changes the
+fingerprint and bypasses the marker immediately, and the first successful
+order clears it; a failed marker write is only a warning — it never masks
+the broker failure.
