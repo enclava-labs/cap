@@ -2963,48 +2963,36 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
             publication_token,
             proven_sha256,
             proven_generation,
-            prior_proven_sha256,
         ) = match cm_result {
             ConfigMapConvergence::Current {
                 resource_version,
                 publication_token,
                 proven_sha256,
                 proven_generation,
-                prior_proven_sha256,
             } => (
                 false,
                 resource_version,
                 publication_token,
                 proven_sha256,
                 proven_generation,
-                prior_proven_sha256,
             ),
             ConfigMapConvergence::Replaced {
                 resource_version,
                 publication_token,
                 proven_sha256,
                 proven_generation,
-                prior_proven_sha256,
             } => (
                 true,
                 resource_version,
                 publication_token,
                 proven_sha256,
                 proven_generation,
-                prior_proven_sha256,
             ),
             ConfigMapConvergence::Superseded => continue,
         };
         // The remembered proof vouches for THIS publication only when the
         // body it proved is byte-identical to the one being published.
         let served_body_proof = proven_sha256.as_deref() == Some(policy_sha256_hex.as_str());
-        // cap#561 follow-up 1: the pre-write record named ANOTHER body, so an
-        // in-place reload happened since the pod template's roll and the
-        // template's body hash may be stale; the template-hash arm then
-        // confirms with the served-policy-hash gauge before it answers.
-        let template_may_be_stale = prior_proven_sha256
-            .as_deref()
-            .is_some_and(|sha256| sha256 != policy_sha256_hex.as_str());
         // Commit both debts after publication. A concurrent revocation changes
         // the observed triple, so retry with fresh candidates instead of sealing
         // a stale policy generation.
@@ -3057,7 +3045,6 @@ async fn reconcile_pending_signed_policy_artifacts_with_client(
             reset_bootstrap,
             policy_reload_baseline,
             served_body_proof,
-            template_may_be_stale,
             if served_body_proof {
                 proven_generation
             } else {
@@ -3127,18 +3114,12 @@ enum ConfigMapConvergence {
         publication_token: String,
         proven_sha256: Option<String>,
         proven_generation: Option<i64>,
-        /// The record the ConfigMap carried BEFORE this call (cap#561
-        /// follow-up 1): a body other than the one being published means an
-        /// in-place reload happened since the pod template's roll.
-        prior_proven_sha256: Option<String>,
     },
     Replaced {
         resource_version: String,
         publication_token: String,
         proven_sha256: Option<String>,
         proven_generation: Option<i64>,
-        /// As `Current`: the record before the write replaced the body.
-        prior_proven_sha256: Option<String>,
     },
     Superseded,
 }
@@ -3257,7 +3238,10 @@ const TEMPLATE_BODY_HASH_ARM: &str = "pod template body hash";
 /// across three same-body publications in a row is confirming nothing, so
 /// the streak itself vetoes the next short-circuit and the fence (and, if
 /// need be, its roll) runs as for an unproven body. Any readable read —
-/// equal, absent or not equal — resets the streak.
+/// equal, absent or not equal — resets the streak. The streak is per
+/// process: the publication lease serializes API replicas but does not pin
+/// the work to one, so with N replicas alternating publications the bound is
+/// reached after at most N x 3 unreadable confirmations, never later.
 const MAX_CONSECUTIVE_UNREADABLE_SERVED_HASH_READS: u32 = 3;
 
 fn served_hash_read_streak() -> &'static std::sync::atomic::AtomicU32 {
@@ -3431,13 +3415,11 @@ async fn converge_signed_policy_configmap(
                     let proven_sha256 = proven_reload.as_ref().map(|(sha256, _)| sha256.clone());
                     let proven_generation =
                         proven_reload.map(|(_, proven_generation)| proven_generation);
-                    let prior_proven_sha256 = proven_sha256.clone();
                     return Ok(ConfigMapConvergence::Current {
                         resource_version: prior_resource_version,
                         publication_token,
                         proven_sha256,
                         proven_generation,
-                        prior_proven_sha256,
                     });
                 }
             }
@@ -3459,7 +3441,6 @@ async fn converge_signed_policy_configmap(
         // pair explicitly — the replace below writes this fetched map back, so
         // leaving the keys out would drop nothing. A token-retained write
         // leaves the bytes identical and keeps the pair (D3b).
-        let prior_proven_sha256 = proven_reload.as_ref().map(|(sha256, _)| sha256.clone());
         let proven_reload = if retained_publication_token.is_none() {
             annotations.remove(POLICY_PROVEN_SHA256_ANNOTATION);
             annotations.remove(POLICY_PROVEN_GENERATION_ANNOTATION);
@@ -3506,7 +3487,6 @@ async fn converge_signed_policy_configmap(
                     publication_token,
                     proven_sha256,
                     proven_generation,
-                    prior_proven_sha256,
                 });
             }
             Err(KbsPolicyError::ProviderWriteFailed(error)) if is_kubernetes_conflict(&error) => {
@@ -3570,11 +3550,8 @@ async fn record_applied_generation(
 /// Converge the Trustee deployment onto one published policy generation.
 ///
 /// `served_body_proof` says the policy ConfigMap remembers a reload-fence
-/// proof of exactly this body (D4); `template_may_be_stale` says its pre-write
-/// record named another body, so an in-place reload happened since the pod
-/// template's roll and the template's body hash cannot be trusted alone
-/// (cap#561 follow-up 1); `proven_generation` is the generation that proved
-/// it, logged when that proof short-circuits the roll.
+/// proof of exactly this body (D4); `proven_generation` is the generation
+/// that proved it, logged when that proof short-circuits the roll.
 #[allow(clippy::too_many_arguments)]
 async fn converge_trustee_policy_generation(
     client: kube::Client,
@@ -3585,7 +3562,6 @@ async fn converge_trustee_policy_generation(
     allow_generation_reset: bool,
     policy_reload_baseline: PolicyReloadBaseline,
     served_body_proof: bool,
-    template_may_be_stale: bool,
     proven_generation: Option<i64>,
 ) -> Result<GenerationDecision, KbsPolicyError> {
     let cm_api: Api<ConfigMap> = Api::namespaced(client.clone(), &config.namespace);
@@ -3631,27 +3607,27 @@ async fn converge_trustee_policy_generation(
         )?;
         if template_body_arm_applies(decision, template_names_this_body, template_arm_vetoed) {
             // cap#561 follow-up 1: the template-hash arm's answer is confirmed
-            // by the same served-policy-hash read as the remembered proof
-            // whenever the pre-write record named another body. The template
-            // names a body a roll onto it stamped — but a later in-place
-            // proven reload (route O2) leaves it naming the previous body
-            // while the Trustee serves the new one, and a same-body
-            // republication of that previous body would otherwise return
-            // Current with the Trustee still serving the other body, unproven.
-            // With no such record the template names the last written body
-            // (every write either rolls or is proven in place, and a proof
-            // keeps its record), so the arm answers as before, without a read.
-            // A veto sends this publication on to the fence below, as for an
+            // by the same served-policy-hash read as the remembered proof —
+            // always, because the template names the body a roll onto it
+            // stamped, not the body the Trustee serves now: a later in-place
+            // proven reload (route O2, which skips the template patch) leaves
+            // it naming the previous body while the Trustee serves the new
+            // one, and the record that would tell is best-effort (a refused
+            // record write, or the retry after this write, leaves none). A
+            // same-body republication of the template's body would otherwise
+            // return Current with the Trustee still serving the other body,
+            // unproven. One GET per such republication — never on a steady
+            // reconcile, where the decision is Current before this arm. A veto
+            // sends this publication on to the fence below, as for an
             // unproven body, and is not reopened by the next reread.
-            if template_may_be_stale
-                && served_hash_vetoes_the_short_circuit(
-                    config,
-                    generation,
-                    policy_sha256_hex,
-                    proven_generation,
-                    TEMPLATE_BODY_HASH_ARM,
-                )
-                .await
+            if served_hash_vetoes_the_short_circuit(
+                config,
+                generation,
+                policy_sha256_hex,
+                proven_generation,
+                TEMPLATE_BODY_HASH_ARM,
+            )
+            .await
             {
                 template_arm_vetoed = true;
             } else {
@@ -6580,7 +6556,6 @@ resource_bindings := {
             false,
             PolicyReloadBaseline::NotProbing,
             false,
-            false,
             None,
         )
         .await
@@ -6703,7 +6678,6 @@ resource_bindings := {
             "forged-token",
             false,
             PolicyReloadBaseline::NotProbing,
-            false,
             false,
             None,
         )
@@ -8116,7 +8090,6 @@ resource_bindings := {
             false,
             PolicyReloadBaseline::NotProbing,
             true,
-            false,
             Some(1),
         )
         .await
@@ -8135,7 +8108,6 @@ resource_bindings := {
             true,
             PolicyReloadBaseline::Counts(5),
             true,
-            false,
             Some(1),
         )
         .await
@@ -8560,8 +8532,10 @@ resource_bindings := {
         .await;
 
         // The Trustee is on body A and its template says so: the next
-        // same-body generation converges on #533's template rule with no
-        // further roll.
+        // same-body generation converges on the template rule with no further
+        // roll - and, since cap#561 follow-up 1, with ONE confirming read of
+        // the served-policy-hash gauge beside the baseline capture (the
+        // template names the body a roll stamped, not the body served now).
         let requests_settled = metrics.requests();
         assert_eq!(enqueue_next_signed_policy_generation(&pool).await, 5);
         reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
@@ -8574,8 +8548,8 @@ resource_bindings := {
         );
         assert_eq!(
             metrics.requests(),
-            requests_settled + 1,
-            "only the pre-write baseline capture: the template already names this body"
+            requests_settled + 2,
+            "the baseline capture and the template arm's one confirming read: the Trustee serves the body the template names"
         );
         assert_eq!(reconciliation_state(&pool).await, (5, 5));
     }
@@ -8793,7 +8767,6 @@ resource_bindings := {
             false,
             PolicyReloadBaseline::Counts(5),
             true,
-            false,
             Some(2),
         )
         .await
@@ -8843,7 +8816,6 @@ resource_bindings := {
             false,
             PolicyReloadBaseline::Counts(5),
             false,
-            true,
             None,
         )
         .await
@@ -8862,18 +8834,17 @@ resource_bindings := {
         assert!(metrics.requests() >= 1, "the gauge was read");
     }
 
-    /// The control for the test above: the same template and body with no
-    /// record of another body before the write — the common same-body
-    /// republication — answers Current as before, with no gauge read and no
-    /// roll (the arm's cost stays zero where nothing can be stale).
+    /// The control for the test above: the same stale-looking sequence with
+    /// the Trustee serving the published body — the gauge reads equal, the arm
+    /// answers Current, and nothing rolls. (The read itself is the proof the
+    /// arm no longer skips.)
     #[tokio::test]
-    async fn a_template_body_hash_without_a_stale_record_answers_current_without_a_read() {
+    async fn a_template_body_hash_the_trustee_serves_answers_current_after_the_read() {
+        let served = policy_sha("policy-a");
         let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        metrics.serve_served_policy_hashes(vec![Some(served)]);
         let fake = FakeKubeState::new();
         publish(&fake, 1, "policy-a").await;
-        // body B in place of A, then A again under a fresh token: the
-        // publication token no longer matches the template's stamp, so only
-        // the template's body hash can answer for it
         publish_configmap(&fake, 2, "policy-b").await;
         publish_configmap(&fake, 3, "policy-a").await;
         let sha256 = policy_sha("policy-a");
@@ -8893,14 +8864,13 @@ resource_bindings := {
             false,
             PolicyReloadBaseline::Counts(5),
             false,
-            false,
             None,
         )
         .await
         .expect("the publication answers");
 
         assert_eq!(decision, GenerationDecision::Current);
-        assert_eq!(metrics.requests(), 0, "no gauge read");
+        assert_eq!(metrics.requests(), 1, "exactly one gauge read");
         assert_eq!(fake.trustee_rolls().await, rolls_before, "no roll");
     }
 
