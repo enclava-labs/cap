@@ -5836,6 +5836,17 @@ mod tests {
             test_signing_artifacts(&app, deploy_id, image_digest, api_signing_pubkey);
         let stored_command = "[\"/bin/old\"]";
         let stored_paths = vec!["/data".to_string()];
+        // The signing-service key is a PRECONDITION of this test. Without it
+        // the commit refuses with its own 503 ("platform signing-service
+        // pubkey required ...") before any artifact is validated, and that
+        // refusal would satisfy the status assertion below without testing it.
+        let signing_service_pubkey_hex = "11".repeat(32);
+        let signing_service_pubkey_hex: Option<&str> = Some(signing_service_pubkey_hex.as_str());
+        assert!(
+            signing_service_pubkey_hex.is_some(),
+            "precondition: the signing-service key must be present; absent, the commit's own 503 \
+             satisfies this test without validating the signed artifact"
+        );
 
         let result = commit_unlock_mode_transition(
             &pool,
@@ -5864,7 +5875,7 @@ mod tests {
                 api_signing_pubkey,
                 api_url: "https://api.example.test",
                 attestation_config: None,
-                signing_service_pubkey_hex: None,
+                signing_service_pubkey_hex,
                 signed_required: false,
                 fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
                 kube_client: None,
@@ -5879,6 +5890,16 @@ mod tests {
             ),
             "invalid signed authority must fail before persistence, got {status} {}",
             body.0
+        );
+        assert_eq!(
+            body.0["error"], "signed_artifact_mismatch",
+            "with the key present the refusal is the signed artifact's authority itself: {body:?}"
+        );
+        assert_ne!(
+            body.0["error"],
+            "platform signing-service pubkey required for signed deployment verification",
+            "a missing signing-service key is a precondition failure of this test, never the \
+             artifact refusal it pins"
         );
 
         let persisted_mode: String =
