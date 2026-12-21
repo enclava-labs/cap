@@ -4401,6 +4401,60 @@ async fn existing_app_storage_resize_is_refused_before_persistence() {
         "expected small_shape_downsize_unsupported: {downsize_body}"
     );
 
+    // The shape is read from the rendered deployments, not from the resource
+    // row: an unapplied candidate that raised the row must not make a
+    // small-shape app's own limit look like a downsize.
+    let small_app_name = format!("small-{}", &suffix[..12]);
+    server
+        .post("/apps")
+        .add_header("x-forwarded-for", "127.0.0.1")
+        .authorization_bearer(&session_token)
+        .json(&serde_json::json!({
+            "name": small_app_name,
+            "unlock_mode": "password",
+            "bootstrap_pubkey_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        }))
+        .await
+        .assert_status(StatusCode::CREATED);
+    let small_app_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM apps WHERE org_id = $1 AND name = $2")
+            .bind(org_id)
+            .bind(&small_app_name)
+            .fetch_one(&pool)
+            .await
+            .expect("small app");
+    sqlx::query(
+        "INSERT INTO deployments (
+             id, org_id, app_id, trigger, status, spec_snapshot, image_digest, manifest_hash
+         ) VALUES (
+             $1, $2, $3, 'api', 'healthy',
+             '{\"resolved_resources\": {\"memory\": \"256Mi\"}}'::jsonb, $4, 'seeded-small-hash'
+         )",
+    )
+    .bind(Uuid::new_v4())
+    .bind(org_id)
+    .bind(small_app_id)
+    .bind("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    .execute(&pool)
+    .await
+    .expect("seed rendered small deployment");
+    sqlx::query("UPDATE app_resources SET memory_limit = '1Gi' WHERE app_id = $1")
+        .bind(small_app_id)
+        .execute(&pool)
+        .await
+        .expect("leave an unapplied standard candidate in the resource row");
+    let small_redeploy = server
+        .post(&format!("/apps/{small_app_name}/deploy"))
+        .add_header("x-forwarded-for", "127.0.0.1")
+        .authorization_bearer(&session_token)
+        .json(&serde_json::json!({ "image": image, "resources": { "memory": "256Mi" } }))
+        .await;
+    let small_redeploy_body: Value = small_redeploy.json();
+    assert_ne!(
+        small_redeploy_body["reason"], "small_shape_downsize_unsupported",
+        "a small app's own limit was refused as a downsize: {small_redeploy_body}"
+    );
+
     // Numerically equal quantities are not resizes and must pass the guard.
     let same_size = server
         .post(&format!("/apps/{app_name}/deploy"))
