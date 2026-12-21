@@ -83,7 +83,7 @@ fn small_app_renders_small_pod_shape() {
         annotations
             .get("io.katacontainers.config.hypervisor.default_memory")
             .map(String::as_str),
-        Some("1536")
+        Some("768")
     );
     assert_eq!(
         annotations
@@ -97,30 +97,22 @@ fn small_app_renders_small_pod_shape() {
         memory_of(container(spec, "web")),
         ("128Mi".into(), "128Mi".into())
     );
-    // Sidecars keep the standard budget: their claim-path working set is
-    // fixed platform overhead that does not shrink with the app.
+    // Every platform container requests exactly what it can pin: the VM is
+    // sized from the limits, so a lower request would under-count the pod.
     assert_eq!(
         memory_of(container(spec, "attestation-proxy")),
-        ("128Mi".into(), "256Mi".into())
+        ("128Mi".into(), "128Mi".into())
     );
     assert_eq!(
         memory_of(container(spec, "tenant-ingress")),
-        ("128Mi".into(), "256Mi".into())
+        ("128Mi".into(), "128Mi".into())
     );
-    // enclava-init keeps a fixed ceiling (Argon2 cost is not weakened); the
-    // 768Mi limit covers two concurrent volume pipelines' keyslot derivations.
-    // It is a regular container alongside the app, not an init container.
-    let init = container(spec, "enclava-init");
-    let init_resources = init.resources.as_ref().unwrap();
+    // enclava-init formats small-shape volumes with the PBKDF2 keyslot, so it
+    // needs no Argon2 arena. It is a regular container alongside the app, not
+    // an init container.
     assert_eq!(
-        init_resources
-            .limits
-            .as_ref()
-            .unwrap()
-            .get("memory")
-            .unwrap()
-            .0,
-        enclava_engine::manifest::shape::INIT_MEMORY_LIMIT
+        memory_of(container(spec, "enclava-init")),
+        ("128Mi".into(), "128Mi".into())
     );
 }
 
@@ -144,17 +136,17 @@ fn small_app_cross_artifact_agreement() {
     verify_runtime_class_binding(&manifests.statefulset, &app)
         .expect("small app must bind runtime class");
 
-    // ResourceQuota agrees with the small shape: app request 128 + sidecars
-    // 128+128 + init 64 + RuntimeClass overhead 1536 = 1984Mi requested;
-    // limits 128+256+256+768+1536 = 2944Mi.
+    // ResourceQuota agrees with the small shape, and requests equal limits:
+    // app 128 + sidecars 128+128 + init 128 + RuntimeClass overhead 768 =
+    // 1280Mi, the size of the VM.
     let hard = manifests
         .resource_quota
         .spec
         .as_ref()
         .and_then(|s| s.hard.as_ref())
         .expect("quota hard limits");
-    assert_eq!(hard.get("requests.memory").unwrap().0, "1984Mi");
-    assert_eq!(hard.get("limits.memory").unwrap().0, "2944Mi");
+    assert_eq!(hard.get("requests.memory").unwrap().0, "1280Mi");
+    assert_eq!(hard.get("limits.memory").unwrap().0, "1280Mi");
 }
 
 #[test]
@@ -210,8 +202,8 @@ fn fractional_small_limit_quota_rounds_up() {
         .as_ref()
         .and_then(|s| s.hard.as_ref())
         .expect("quota hard limits");
-    // 128.5 + 128 + 128 + 64 + 1536 = 1984.5Mi -> 1985Mi.
-    assert_eq!(hard.get("requests.memory").unwrap().0, "1985Mi");
+    // 128.5 + 128 + 128 + 128 + 768 = 1280.5Mi -> 1281Mi.
+    assert_eq!(hard.get("requests.memory").unwrap().0, "1281Mi");
 }
 
 #[test]
@@ -271,7 +263,7 @@ fn standard_app_output_is_unchanged() {
         .and_then(|s| s.hard.as_ref())
         .expect("quota hard limits");
     assert_eq!(hard.get("requests.memory").unwrap().0, "4928Mi");
-    // limits.memory includes shape::INIT_MEMORY_LIMIT (768Mi, parallel volume
+    // limits.memory includes shape::STANDARD_INIT_MEMORY_LIMIT (768Mi, parallel volume
     // pipelines), up from the 512Mi that summed to 6Gi.
     assert_eq!(hard.get("limits.memory").unwrap().0, "6400Mi");
 

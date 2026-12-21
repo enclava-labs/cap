@@ -19,7 +19,7 @@ fn resource_quota_has_memory_limits() {
     let rq = generate_resource_quota(&app);
     let hard = rq.spec.as_ref().unwrap().hard.as_ref().unwrap();
     assert_eq!(hard.get("requests.memory").unwrap().0, "4928Mi");
-    // 6400Mi: sum includes shape::INIT_MEMORY_LIMIT (768Mi) — raised from
+    // 6400Mi: sum includes shape::STANDARD_INIT_MEMORY_LIMIT (768Mi) — raised from
     // 512Mi so two concurrent volume pipelines fit their argon2id budgets.
     assert_eq!(hard.get("limits.memory").unwrap().0, "6400Mi");
 }
@@ -37,7 +37,7 @@ fn resource_quota_is_unchanged_by_encrypted_log_relay() {
     let rq = generate_resource_quota(&app);
     let hard = rq.spec.as_ref().unwrap().hard.as_ref().unwrap();
     assert_eq!(hard.get("requests.memory").unwrap().0, "4928Mi");
-    // 6400Mi: sum includes shape::INIT_MEMORY_LIMIT (768Mi) — raised from
+    // 6400Mi: sum includes shape::STANDARD_INIT_MEMORY_LIMIT (768Mi) — raised from
     // 512Mi so two concurrent volume pipelines fit their argon2id budgets.
     assert_eq!(hard.get("limits.memory").unwrap().0, "6400Mi");
 }

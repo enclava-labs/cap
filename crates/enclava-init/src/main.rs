@@ -15,10 +15,10 @@ use enclava_init::config::{
 };
 use enclava_init::guest_flush::{self, FlushReason};
 use enclava_init::safe_diagnostics::{InitFailedStep, InitStepError, SafeBootstrapDiagnostic};
-use enclava_init::secrets::{DerivedSeed, OwnerSeed, Password};
+use enclava_init::secrets::{DerivedSeed, OwnerSeed};
 use enclava_init::{
     dev_no_luks_override, env_override, log_relay, luks, luks2_seal, seeds, served_certificate,
-    socket, tls_certificate, trustee_verify, unlock, writes,
+    socket, tls_certificate, trustee_verify, writes,
 };
 use serde::Deserialize;
 
@@ -1000,12 +1000,6 @@ fn log_flush_report(reason: FlushReason, report: &guest_flush::FlushReport) {
 }
 
 fn acquire_owner_seed_password(cfg: &Config) -> Result<OwnerSeed> {
-    let salt_hex = cfg
-        .argon2_salt_hex
-        .as_deref()
-        .ok_or_else(|| anyhow!("password mode requires argon2_salt_hex in config"))?;
-    let salt = hex::decode(salt_hex).context("decoding argon2_salt_hex")?;
-
     let listener =
         socket::bind_with_peer_gid(Path::new(&cfg.unlock_socket), unlock_socket_peer_gid())?;
     tracing::info!(socket = %cfg.unlock_socket, "awaiting unlock request");
@@ -1026,25 +1020,16 @@ fn acquire_owner_seed_password(cfg: &Config) -> Result<OwnerSeed> {
                 socket::reply_ok(&mut stream).ok();
                 return Ok(seed);
             }
-            socket::UnlockRequest::Password(pw_str) => {
-                let now = unlock::now_secs();
-                if let Err(e) = unlock::check_rate_limit(Path::new(&cfg.attempts_path), now) {
-                    return Err(anyhow!("rate limit: {e}"));
-                }
-
-                let password = Password::from_plaintext(&pw_str);
-                unlock::record_attempt(Path::new(&cfg.attempts_path), now)?;
-
-                match unlock::derive_owner_seed(&password, &salt) {
-                    Ok(seed) => {
-                        clear_error_file(&error_file_path());
-                        socket::reply_ok(&mut stream).ok();
-                        return Ok(seed);
-                    }
-                    Err(e) => {
-                        socket::reply_err(&mut stream, &format!("derive: {e}")).ok();
-                    }
-                }
+            // The attestation proxy is the only unlock client and always
+            // sends the random owner seed. A password-derived seed would make
+            // the LUKS header an offline guessing oracle for whoever holds
+            // the disk, so a bare password line is refused, not derived.
+            socket::UnlockRequest::Password(_) => {
+                socket::reply_err(
+                    &mut stream,
+                    "password unlock is not supported; send owner-seed-v1",
+                )
+                .ok();
             }
         }
     }
