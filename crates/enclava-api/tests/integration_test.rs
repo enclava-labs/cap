@@ -4401,9 +4401,11 @@ async fn existing_app_storage_resize_is_refused_before_persistence() {
         "expected small_shape_downsize_unsupported: {downsize_body}"
     );
 
-    // The shape is read from the rendered deployments, not from the resource
-    // row: an unapplied candidate that raised the row must not make a
-    // small-shape app's own limit look like a downsize.
+    // The shape is read from the app's first rendered deployment, where its
+    // volumes were formatted, not from the resource row or from later
+    // deployments: neither an unapplied candidate that raised the row nor a
+    // later standard deployment (upsize, then rollback) makes a small-born
+    // app's own limit a downsize.
     let small_app_name = format!("small-{}", &suffix[..12]);
     server
         .post("/apps")
@@ -4438,6 +4440,23 @@ async fn existing_app_storage_resize_is_refused_before_persistence() {
     .execute(&pool)
     .await
     .expect("seed rendered small deployment");
+    sqlx::query(
+        "INSERT INTO deployments (
+             id, org_id, app_id, trigger, status, spec_snapshot, image_digest, manifest_hash,
+             created_at
+         ) VALUES (
+             $1, $2, $3, 'api', 'healthy',
+             '{\"resolved_resources\": {\"memory\": \"1Gi\"}}'::jsonb, $4, 'seeded-upsize-hash',
+             now() + interval '1 second'
+         )",
+    )
+    .bind(Uuid::new_v4())
+    .bind(org_id)
+    .bind(small_app_id)
+    .bind("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    .execute(&pool)
+    .await
+    .expect("seed a later standard deployment");
     sqlx::query("UPDATE app_resources SET memory_limit = '1Gi' WHERE app_id = $1")
         .bind(small_app_id)
         .execute(&pool)
