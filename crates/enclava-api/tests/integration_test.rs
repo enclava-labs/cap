@@ -4385,6 +4385,22 @@ async fn existing_app_storage_resize_is_refused_before_persistence() {
         );
     }
 
+    // A rendered standard-shape app may hold Argon2id-keyslot volumes that
+    // the small shape's enclava-init cannot open: lowering its memory limit
+    // below the standard request is refused before anything is written.
+    let downsize = server
+        .post(&format!("/apps/{app_name}/deploy"))
+        .add_header("x-forwarded-for", "127.0.0.1")
+        .authorization_bearer(&session_token)
+        .json(&serde_json::json!({ "image": image, "resources": { "memory": "256Mi" } }))
+        .await;
+    downsize.assert_status(StatusCode::CONFLICT);
+    let downsize_body: Value = downsize.json();
+    assert_eq!(
+        downsize_body["reason"], "small_shape_downsize_unsupported",
+        "expected small_shape_downsize_unsupported: {downsize_body}"
+    );
+
     // Numerically equal quantities are not resizes and must pass the guard.
     let same_size = server
         .post(&format!("/apps/{app_name}/deploy"))

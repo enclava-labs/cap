@@ -1512,6 +1512,28 @@ async fn deploy_app_candidate(
                         ));
                     }
                 }
+                // A workload rendered on the standard shape may hold volumes
+                // formatted with the 256-MiB Argon2id keyslot, which the small
+                // shape's 128Mi enclava-init cannot open. The keyslot profile
+                // is not visible outside the TEE, so the move is refused for
+                // every rendered standard app, before the serving pod is
+                // replaced by one that cannot unlock its storage.
+                let downsizes_to_small = resources.memory.as_deref().is_some_and(|requested| {
+                    crate::shape_admission::is_small_shape(requested)
+                        && !crate::shape_admission::is_small_shape(
+                            &candidate_resources.memory_limit,
+                        )
+                });
+                if downsizes_to_small {
+                    return Err(deploy_blocked_response(
+                        StatusCode::CONFLICT,
+                        "small_shape_downsize_unsupported",
+                        format!(
+                            "this app was deployed with a memory limit of {} or more; lowering it below that would start its storage sidecar with too little memory to open volumes formatted before the PBKDF2 keyslot; create a new app instead",
+                            enclava_engine::manifest::shape::STANDARD_APP_MEMORY_REQUEST
+                        ),
+                    ));
+                }
             }
         }
         if let Some(cpu) = resources.cpu.as_ref() {
