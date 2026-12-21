@@ -7,13 +7,16 @@
 //!   sidecar budgets, the deployment-default Kata baseline (no annotation), the
 //!   deployment-default RuntimeClass, and the 4Gi/1 RuntimeClass overhead in
 //!   the tenant ResourceQuota.
-//! - `Small` — the capacity-test shape used when the application memory limit
-//!   is below the standard app request (512Mi). Such limits are otherwise
-//!   undeployable (request must not exceed limit), so gating on them cannot
-//!   regress an existing workload. Small apps render with the app request
-//!   lowered to the limit, standard sidecar budgets, a 1536Mi Kata baseline via
-//!   the allow-listed `default_memory` annotation, the dedicated small
-//!   RuntimeClass, and that class's 1536Mi/500m overhead in the quota.
+//! - `Small` — the shape used when the application memory limit is below the
+//!   standard app request (512Mi). Such limits are otherwise undeployable
+//!   (request must not exceed limit), so gating on them cannot regress an
+//!   existing workload. A confidential VM pins its whole size on the host
+//!   (baseline + every container limit), so this shape keeps each of those
+//!   terms as small as the measurements allow and requests exactly what it
+//!   pins: every container request equals its limit, 128Mi for each platform
+//!   container, a 768Mi Kata baseline via the allow-listed `default_memory`
+//!   annotation, the dedicated small RuntimeClass, and that class's
+//!   768Mi/500m overhead in the quota.
 //!   The class is installed per cluster: the API admits this shape, at
 //!   deploy time, only where the cluster lists it (`kata-qemu-snp-small`).
 //!
@@ -34,35 +37,42 @@ pub const SMALL_RUNTIME_CLASS: &str = "kata-qemu-snp-small";
 
 /// Kata `default_memory` annotation (MiB) for small-shape pods. Matches the
 /// RuntimeClass podFixed overhead carried in the tenant quota so accounting
-/// stays exact, and leaves room for worst-case simultaneous peaks (claim-time
-/// proxy burst + init Argon2 + guest OS) that exceed the container requests.
-pub const SMALL_VM_BASELINE_MIB: u32 = 1536;
+/// stays exact. The baseline pays for the guest kernel and agent (about
+/// 190 MiB is never visible to the guest at this size) and for every
+/// unpacked image layer: with guest pull the layers sit on a guest tmpfs
+/// capped at half of guest RAM. The three platform images and a small app
+/// image measured 318 MiB there (DEV, Kata 4.3.1, 21 December 2026), which
+/// leaves the container limits fully backed at 768.
+pub const SMALL_VM_BASELINE_MIB: u32 = 768;
 
 /// RuntimeClass podFixed overhead carried in the tenant ResourceQuota.
 pub const STANDARD_RC_OVERHEAD_CPU: &str = "1";
 pub const STANDARD_RC_OVERHEAD_MEMORY: &str = "4Gi";
 pub const SMALL_RC_OVERHEAD_CPU: &str = "500m";
-pub const SMALL_RC_OVERHEAD_MEMORY: &str = "1536Mi";
+pub const SMALL_RC_OVERHEAD_MEMORY: &str = "768Mi";
 
 /// Fixed app/sidecar request and limit values.
 pub const APP_CPU_REQUEST: &str = "250m";
 pub const STANDARD_APP_MEMORY_REQUEST: &str = "512Mi";
 pub const STANDARD_SIDECAR_MEMORY_REQUEST: &str = "128Mi";
 pub const STANDARD_SIDECAR_MEMORY_LIMIT: &str = "256Mi";
-/// Small-shape sidecars keep the standard budget. Sidecar working set is
-/// fixed platform overhead, not density-scalable: the attestation proxy's
-/// claim path (TLS, attestation, seed envelope, KBS handoff) demonstrably
-/// exceeds 64Mi and a request below the working set would make the pod a
-/// prime eviction candidate under node pressure — exactly the regime the
-/// density test exercises.
+/// Small-shape sidecars: request equals limit. The attestation proxy's one
+/// large allocation is the 64-MiB Argon2id arena of the owner-seed envelope
+/// (it was OOM-killed mid-claim at a 64Mi limit); tenant-ingress idles near
+/// 15 MiB.
 pub const SMALL_SIDECAR_MEMORY_REQUEST: &str = "128Mi";
-pub const SMALL_SIDECAR_MEMORY_LIMIT: &str = "256Mi";
-pub const INIT_MEMORY_REQUEST: &str = "64Mi";
-/// enclava-init keeps a fixed memory ceiling in every shape: Argon2 must not
-/// be weakened for density. 768Mi covers TWO concurrent keyslot derivations
-/// (state + tls volume pipelines run in parallel; each cryptsetup argon2id
-/// peaks at the 256-MiB PBKDF budget plus process overhead).
-pub const INIT_MEMORY_LIMIT: &str = "768Mi";
+pub const SMALL_SIDECAR_MEMORY_LIMIT: &str = "128Mi";
+pub const STANDARD_INIT_MEMORY_REQUEST: &str = "64Mi";
+/// Standard-shape enclava-init ceiling. Volumes formatted before the PBKDF2
+/// keyslot carry a 256-MiB Argon2id keyslot, and the state and tls volume
+/// pipelines open in parallel: 768Mi covers two such derivations.
+pub const STANDARD_INIT_MEMORY_LIMIT: &str = "768Mi";
+/// Small-shape enclava-init. Its volumes are formatted with the PBKDF2
+/// keyslot (the passphrase is derived from the random owner seed, so the
+/// keyslot KDF hardens nothing); enclava-init refuses an older Argon2id
+/// keyslot under this limit with an explicit error.
+pub const SMALL_INIT_MEMORY_REQUEST: &str = "128Mi";
+pub const SMALL_INIT_MEMORY_LIMIT: &str = "128Mi";
 pub const SIDECAR_CPU_REQUEST: &str = "100m";
 pub const SIDECAR_CPU_LIMIT: &str = "500m";
 /// tenant-ingress limit where [`tenant_ingress_cpu_limit`] finds a spare core.
@@ -186,6 +196,14 @@ pub fn sidecar_memory(shape: WorkloadShape) -> (&'static str, &'static str) {
             STANDARD_SIDECAR_MEMORY_LIMIT,
         ),
         WorkloadShape::Small => (SMALL_SIDECAR_MEMORY_REQUEST, SMALL_SIDECAR_MEMORY_LIMIT),
+    }
+}
+
+/// enclava-init memory request and limit.
+pub fn init_memory(shape: WorkloadShape) -> (&'static str, &'static str) {
+    match shape {
+        WorkloadShape::Standard => (STANDARD_INIT_MEMORY_REQUEST, STANDARD_INIT_MEMORY_LIMIT),
+        WorkloadShape::Small => (SMALL_INIT_MEMORY_REQUEST, SMALL_INIT_MEMORY_LIMIT),
     }
 }
 
@@ -741,9 +759,9 @@ mod tests {
             SMALL_RUNTIME_CLASS
         );
         assert_eq!(runtime_class_for("1Gi", "kata-qemu-snp"), "kata-qemu-snp");
-        assert_eq!(vm_baseline_annotation("128Mi"), Some("1536".to_string()));
+        assert_eq!(vm_baseline_annotation("128Mi"), Some("768".to_string()));
         assert_eq!(vm_baseline_annotation("1Gi"), None);
-        assert_eq!(rc_overhead(WorkloadShape::Small), ("500m", "1536Mi"));
+        assert_eq!(rc_overhead(WorkloadShape::Small), ("500m", "768Mi"));
         assert_eq!(rc_overhead(WorkloadShape::Standard), ("1", "4Gi"));
     }
 }

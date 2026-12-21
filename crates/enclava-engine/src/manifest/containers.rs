@@ -546,6 +546,8 @@ pub const ENCLAVA_INIT_CONTAINER_NAME: &str = "enclava-init";
 /// The sidecar needs device-mapper and mount namespace rights. App and caddy
 /// remain unprivileged and only consume the decrypted mountpoints.
 pub fn build_enclava_init_container(app: &ConfidentialApp) -> Container {
+    let init_memory =
+        crate::manifest::shape::init_memory(crate::manifest::shape::shape_for_app(app));
     let primary = app.primary_container().unwrap();
     let wait_containers = format!("{},tenant-ingress,attestation-proxy", primary.name);
     let mut env_vars = vec![
@@ -657,18 +659,15 @@ pub fn build_enclava_init_container(app: &ConfidentialApp) -> Container {
         resources: Some(k8s_openapi::api::core::v1::ResourceRequirements {
             requests: Some({
                 let mut m = std::collections::BTreeMap::new();
-                m.insert("memory".to_string(), Quantity("64Mi".to_string()));
+                m.insert("memory".to_string(), Quantity(init_memory.0.to_string()));
                 m.insert("cpu".to_string(), Quantity("50m".to_string()));
                 m
             }),
             limits: Some({
                 let mut m = std::collections::BTreeMap::new();
-                // Single definition lives in shape::INIT_MEMORY_LIMIT: it also
+                // Single definition lives in shape::init_memory: it also
                 // feeds the namespace ResourceQuota sum in resource_quota.rs.
-                m.insert(
-                    "memory".to_string(),
-                    Quantity(crate::manifest::shape::INIT_MEMORY_LIMIT.to_string()),
-                );
+                m.insert("memory".to_string(), Quantity(init_memory.1.to_string()));
                 m.insert(
                     "cpu".to_string(),
                     Quantity(crate::manifest::shape::INIT_CPU_LIMIT.to_string()),

@@ -1512,6 +1512,51 @@ async fn deploy_app_candidate(
                         ));
                     }
                 }
+                // Volumes keep the keyslot they were formatted with, at the
+                // app's first rendered deployment. If that one was on the
+                // standard shape they may carry the 256-MiB Argon2id keyslot,
+                // which the small shape's 128Mi enclava-init cannot open; the
+                // keyslot profile is not visible outside the TEE, so the move
+                // is refused for every such app, before the serving pod is
+                // replaced by one that cannot unlock its storage. An app
+                // first rendered on the small shape can change shape freely.
+                // The limit comes from that deployment's own snapshot, not
+                // from the mutable resource row; a snapshot without the
+                // resolved limit predates the small shape.
+                let requests_small = resources
+                    .memory
+                    .as_deref()
+                    .is_some_and(crate::shape_admission::is_small_shape);
+                let downsizes_to_small = requests_small && {
+                    let first_rendered_limit: Option<Option<String>> = sqlx::query_scalar(
+                        "SELECT spec_snapshot->'resolved_resources'->>'memory'
+                           FROM deployments
+                          WHERE app_id = $1
+                            AND (status <> 'failed'::deploy_status_enum
+                                 OR manifest_hash IS NOT NULL)
+                          ORDER BY created_at ASC, id ASC
+                          LIMIT 1",
+                    )
+                    .bind(app.id)
+                    .fetch_optional(&state.db)
+                    .await
+                    .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+                    first_rendered_limit.is_some_and(|limit| {
+                        !limit
+                            .as_deref()
+                            .is_some_and(crate::shape_admission::is_small_shape)
+                    })
+                };
+                if downsizes_to_small {
+                    return Err(deploy_blocked_response(
+                        StatusCode::CONFLICT,
+                        "small_shape_downsize_unsupported",
+                        format!(
+                            "this app's storage was provisioned with a memory limit of {} or more; lowering it below that would start its storage sidecar with too little memory to open volumes formatted before the PBKDF2 keyslot; create a new app instead",
+                            enclava_engine::manifest::shape::STANDARD_APP_MEMORY_REQUEST
+                        ),
+                    ));
+                }
             }
         }
         if let Some(cpu) = resources.cpu.as_ref() {
