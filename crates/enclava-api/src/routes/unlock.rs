@@ -1600,7 +1600,25 @@ pub async fn unlock_status(
 /// Returns `None` on transport, non-2xx, or malformed responses.
 async fn tee_ownership_state(client: &reqwest::Client, domain: &str) -> Option<String> {
     let status_url = format!("https://{domain}/.well-known/confidential/status");
-    match client.get(&status_url).send().await {
+    tee_ownership_state_at(client, &status_url, None).await
+}
+
+/// The same read at an explicit status URL. `bound` is a per-request
+/// timeout; `None` leaves the client's own defaults in force (the unlock
+/// status read's behaviour). The app-delete path passes a bound (paas#521,
+/// CAP half): its read follows a LOCKED teardown refusal inside the delete
+/// lane and must never hold that lane open without one.
+pub(crate) async fn tee_ownership_state_at(
+    client: &reqwest::Client,
+    status_url: &str,
+    bound: Option<std::time::Duration>,
+) -> Option<String> {
+    let request = client.get(status_url);
+    let request = match bound {
+        Some(bound) => request.timeout(bound),
+        None => request,
+    };
+    match request.send().await {
         Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
             Ok(v) => tee_ownership_state_from_value(&v),
             Err(_) => {

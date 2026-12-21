@@ -1546,6 +1546,7 @@ dependencies = [
  "httpdate",
  "instant-acme",
  "jiff",
+ "json-patch",
  "jsonwebtoken",
  "k8s-openapi",
  "kube",
@@ -1698,7 +1699,6 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
- "argon2",
  "base64 0.22.1",
  "chrono",
  "ed25519-dalek",

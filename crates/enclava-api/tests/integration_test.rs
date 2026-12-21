@@ -4400,6 +4400,95 @@ async fn existing_app_storage_resize_is_refused_before_persistence() {
         );
     }
 
+    // A rendered standard-shape app may hold Argon2id-keyslot volumes that
+    // the small shape's enclava-init cannot open: lowering its memory limit
+    // below the standard request is refused before anything is written.
+    let downsize = server
+        .post(&format!("/apps/{app_name}/deploy"))
+        .add_header("x-forwarded-for", "127.0.0.1")
+        .authorization_bearer(&session_token)
+        .json(&serde_json::json!({ "image": image, "resources": { "memory": "256Mi" } }))
+        .await;
+    downsize.assert_status(StatusCode::CONFLICT);
+    let downsize_body: Value = downsize.json();
+    assert_eq!(
+        downsize_body["reason"], "small_shape_downsize_unsupported",
+        "expected small_shape_downsize_unsupported: {downsize_body}"
+    );
+
+    // The shape is read from the app's first rendered deployment, where its
+    // volumes were formatted, not from the resource row or from later
+    // deployments: neither an unapplied candidate that raised the row nor a
+    // later standard deployment (upsize, then rollback) makes a small-born
+    // app's own limit a downsize.
+    let small_app_name = format!("small-{}", &suffix[..12]);
+    server
+        .post("/apps")
+        .add_header("x-forwarded-for", "127.0.0.1")
+        .authorization_bearer(&session_token)
+        .json(&serde_json::json!({
+            "name": small_app_name,
+            "unlock_mode": "password",
+            "bootstrap_pubkey_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        }))
+        .await
+        .assert_status(StatusCode::CREATED);
+    let small_app_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM apps WHERE org_id = $1 AND name = $2")
+            .bind(org_id)
+            .bind(&small_app_name)
+            .fetch_one(&pool)
+            .await
+            .expect("small app");
+    sqlx::query(
+        "INSERT INTO deployments (
+             id, org_id, app_id, trigger, status, spec_snapshot, image_digest, manifest_hash
+         ) VALUES (
+             $1, $2, $3, 'api', 'healthy',
+             '{\"resolved_resources\": {\"memory\": \"256Mi\"}}'::jsonb, $4, 'seeded-small-hash'
+         )",
+    )
+    .bind(Uuid::new_v4())
+    .bind(org_id)
+    .bind(small_app_id)
+    .bind("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    .execute(&pool)
+    .await
+    .expect("seed rendered small deployment");
+    sqlx::query(
+        "INSERT INTO deployments (
+             id, org_id, app_id, trigger, status, spec_snapshot, image_digest, manifest_hash,
+             created_at
+         ) VALUES (
+             $1, $2, $3, 'api', 'healthy',
+             '{\"resolved_resources\": {\"memory\": \"1Gi\"}}'::jsonb, $4, 'seeded-upsize-hash',
+             now() + interval '1 second'
+         )",
+    )
+    .bind(Uuid::new_v4())
+    .bind(org_id)
+    .bind(small_app_id)
+    .bind("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    .execute(&pool)
+    .await
+    .expect("seed a later standard deployment");
+    sqlx::query("UPDATE app_resources SET memory_limit = '1Gi' WHERE app_id = $1")
+        .bind(small_app_id)
+        .execute(&pool)
+        .await
+        .expect("leave an unapplied standard candidate in the resource row");
+    let small_redeploy = server
+        .post(&format!("/apps/{small_app_name}/deploy"))
+        .add_header("x-forwarded-for", "127.0.0.1")
+        .authorization_bearer(&session_token)
+        .json(&serde_json::json!({ "image": image, "resources": { "memory": "256Mi" } }))
+        .await;
+    let small_redeploy_body: Value = small_redeploy.json();
+    assert_ne!(
+        small_redeploy_body["reason"], "small_shape_downsize_unsupported",
+        "a small app's own limit was refused as a downsize: {small_redeploy_body}"
+    );
+
     // Numerically equal quantities are not resizes and must pass the guard.
     let same_size = server
         .post(&format!("/apps/{app_name}/deploy"))

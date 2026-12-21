@@ -1,11 +1,11 @@
 use super::{
     AppDeleteFailure, CreateAppRequest, EgressAllowlistAuditReason, RotateSignerRequest,
-    SignerRotationTokenRequest, WorkloadTeardownDecision, app_delete_failure, create_app,
-    delete_tenant_namespace_with_timeouts, derive_identity, egress_allowlist_host_audit_reasons,
-    issue_signer_rotation_token_route, list_apps, post_workload_teardown,
-    request_workload_teardown, requires_workload_teardown, rotate_signer,
-    teardown_live_pod_failure, validate_egress_allowlist, validate_egress_mode,
-    workload_teardown_http_failure, workload_teardown_instance_id,
+    SignerRotationTokenRequest, TeardownRefusal, WorkloadTeardownDecision, app_delete_failure,
+    create_app, delete_tenant_namespace_with_timeouts, derive_identity,
+    egress_allowlist_host_audit_reasons, issue_signer_rotation_token_route, list_apps,
+    post_workload_teardown, request_workload_teardown, requires_workload_teardown, rotate_signer,
+    teardown_failure_exit, teardown_live_pod_failure, validate_egress_allowlist,
+    validate_egress_mode, workload_teardown_http_failure, workload_teardown_instance_id,
 };
 use crate::auth::jwt::SignerRotationTokenInput;
 use crate::auth::middleware::{AuthContext, ManagementOrigin};
@@ -472,7 +472,7 @@ async fn unreachable_running_workload_teardown_blocks_deletion_and_diagnostics_a
     };
 
     let (logs, guard) = captured_warn_logs();
-    let (status, Json(body)) = request_workload_teardown(
+    let refusal = request_workload_teardown(
         &state,
         &auth,
         &app,
@@ -484,6 +484,11 @@ async fn unreachable_running_workload_teardown_blocks_deletion_and_diagnostics_a
     .await
     .expect_err("unreachable workload teardown endpoint must block deletion");
     drop(guard);
+    let (status, Json(body)) = refusal.failure;
+    assert_eq!(
+        refusal.ownership_state, None,
+        "a transport failure reads no state"
+    );
 
     let diagnostics = captured_log_text(&logs);
     let response = serde_json::to_string(&body).expect("delete error response serializes");
@@ -773,11 +778,17 @@ async fn locked_running_workload_teardown_http_status_fails_destroy() {
     let url = format!("http://{address}/.well-known/confidential/teardown");
 
     let (logs, guard) = captured_warn_logs();
-    let (status, Json(body)) = post_workload_teardown(&state, &app, "teardown-token", &url)
+    let refusal = post_workload_teardown(&state, &app, "teardown-token", &url)
         .await
         .expect_err("locked password-mode TEE must block destroy");
     drop(guard);
     task.abort();
+
+    let (status, Json(body)) = refusal.failure;
+    assert_eq!(
+        refusal.ownership_state, None,
+        "a guest whose status route is absent reads no state"
+    );
 
     let diagnostics = captured_log_text(&logs);
     assert_eq!(status, StatusCode::LOCKED);
@@ -4422,4 +4433,394 @@ async fn non_running_app_with_seed_evidence_requires_teardown_on_destroy() {
     );
 
     crate::test_support::drop_isolated_database("cap_seed_evidence_delete", pool).await;
+}
+
+// paas#521 (CAP half): the teardown-failure exit's `unclaimed` key, C1a'.
+// Every test drives the path from the POST issuer as cap-api runs it — the
+// real `post_workload_teardown` against a mock guest on an isolated database,
+// then the real exit — because the client selection in
+// `request_workload_teardown` is attested or Gateway-resolved and cannot be
+// pointed at a plain listener here; that selection is unchanged by this
+// change.
+macro_rules! unclaimed_app_lane {
+    ($name:literal, $pool:ident, $lane:ident, $app_id:ident) => {
+        let (_cleanup, $pool) = crate::test_support::isolated_database_test_pool($name).await;
+        let (_, _, $app_id) = insert_signer_rotation_app(&$pool, None, None).await;
+        sqlx::query("DELETE FROM kbs_owner_bindings WHERE app_id = $1")
+            .bind($app_id)
+            .execute(&$pool)
+            .await
+            .unwrap();
+        // enclava-paas#521's fixture: a signed app — a deployments row makes
+        // the delete teardown-required through `EXISTS(deployments)` — whose
+        // TEE never claimed the owner seed, so no legacy binding row exists.
+        let org_id: uuid::Uuid = sqlx::query_scalar("SELECT org_id FROM apps WHERE id = $1")
+            .bind($app_id)
+            .fetch_one(&$pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO deployments
+                 (id, org_id, app_id, trigger, status, spec_snapshot)
+             VALUES ($1, $2, $3, 'api', 'healthy', '{}'::jsonb)",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(org_id)
+        .bind($app_id)
+        .execute(&$pool)
+        .await
+        .unwrap();
+        let (bindings, deployments): (i64, i64) = sqlx::query_as(
+            "SELECT (
+                 SELECT count(*) FROM kbs_owner_bindings WHERE app_id = $1
+             ), (
+                 SELECT count(*) FROM deployments WHERE app_id = $1
+             )",
+        )
+        .bind($app_id)
+        .fetch_one(&$pool)
+        .await
+        .unwrap();
+        assert_eq!(bindings, 0, "the never-claimed shape: no KBS owner binding");
+        assert_eq!(
+            deployments, 1,
+            "a signed app: its deployments row is present"
+        );
+        let mut $lane = $pool.begin().await.unwrap();
+        let _ = &_cleanup;
+    };
+}
+
+/// What the mock guest answers `GET /.well-known/confidential/status`.
+#[derive(Clone, Debug)]
+enum GuestStatus {
+    Json(StatusCode, serde_json::Value),
+    Raw(StatusCode, &'static str),
+    Stall,
+}
+
+/// The mock guest: the teardown POST answers `teardown_status`; the status
+/// route answers `status`. Both routes count their requests.
+struct MockGuest {
+    url: String,
+    teardown_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    status_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn spawn_mock_guest(teardown_status: StatusCode, status: GuestStatus) -> MockGuest {
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let teardown_requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let status_requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let teardown_seen = teardown_requests.clone();
+    let status_seen = status_requests.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = axum::Router::new()
+        .route(
+            "/.well-known/confidential/teardown",
+            axum::routing::post(move || {
+                let seen = teardown_seen.clone();
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    teardown_status
+                }
+            }),
+        )
+        .route(
+            "/.well-known/confidential/status",
+            axum::routing::get(move || {
+                let seen = status_seen.clone();
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    match status {
+                        GuestStatus::Json(status, body) => {
+                            (status, axum::Json(body)).into_response()
+                        }
+                        GuestStatus::Raw(status, body) => {
+                            (status, body.to_string()).into_response()
+                        }
+                        GuestStatus::Stall => {
+                            std::future::pending::<axum::response::Response>().await
+                        }
+                    }
+                }
+            }),
+        );
+    let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    MockGuest {
+        url: format!("http://{address}/.well-known/confidential/teardown"),
+        teardown_requests,
+        status_requests,
+        task,
+    }
+}
+
+/// The refusal the real POST issuer returns after meeting the mock guest.
+async fn mock_teardown_refusal(
+    pool: &sqlx::PgPool,
+    app_id: uuid::Uuid,
+    guest: &MockGuest,
+) -> TeardownRefusal {
+    let auth = crate::test_support::auth_context(Role::Admin, &["apps:write"]);
+    let mut app = teardown_test_app(&auth, AppStatus::Running, "secret-teardown-host.invalid");
+    app.id = app_id;
+    let mut state = crate::test_support::lazy_state();
+    state.tee_http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    state.db = pool.clone();
+    post_workload_teardown(&state, &app, "teardown-token", &guest.url)
+        .await
+        .expect_err("the mock guest refuses the teardown")
+}
+
+/// main's LOCKED deferral as the exit answered it before this change: the
+/// 423 failure with `reason` and nothing else added.
+fn locked_deferral_without_the_key(app_id: uuid::Uuid, restored: bool) -> (StatusCode, String) {
+    let (status, Json(mut body)) = workload_teardown_http_failure(app_id, StatusCode::LOCKED);
+    body["reason"] = serde_json::json!(if restored {
+        "app_restored"
+    } else {
+        "app_kept_deleting"
+    });
+    (status, serde_json::to_string(&body).unwrap())
+}
+
+fn request_counts(guest: &MockGuest) -> (usize, usize) {
+    use std::sync::atomic::Ordering;
+    (
+        guest.teardown_requests.load(Ordering::SeqCst),
+        guest.status_requests.load(Ordering::SeqCst),
+    )
+}
+
+#[tokio::test]
+async fn locked_teardown_reads_the_unclaimed_signal_from_the_guest_status() {
+    unclaimed_app_lane!("cap_unclaimed_signal_positive", pool, lane, app_id);
+    // Positive: the legacy `state` key and the `ownership_state` key, each on
+    // the issue's fixture, in both dispositions.
+    for body in [
+        serde_json::json!({"state": "unclaimed"}),
+        serde_json::json!({"ownership_state": "unclaimed"}),
+    ] {
+        for restored in [true, false] {
+            let guest = spawn_mock_guest(
+                StatusCode::LOCKED,
+                GuestStatus::Json(StatusCode::OK, body.clone()),
+            )
+            .await;
+            let refusal = mock_teardown_refusal(&pool, app_id, &guest).await;
+            guest.task.abort();
+            assert_eq!(refusal.ownership_state.as_deref(), Some("unclaimed"));
+            let (status, Json(out)) = teardown_failure_exit(refusal, restored);
+            let expected_reason = if restored {
+                "app_restored"
+            } else {
+                "app_kept_deleting"
+            };
+            assert_eq!(status, StatusCode::LOCKED, "the status is unchanged");
+            assert_eq!(
+                out["error"], "app_delete_teardown_locked",
+                "the code is unchanged"
+            );
+            assert_eq!(out["reason"], expected_reason);
+            assert_eq!(
+                out["unclaimed"], true,
+                "{body}: the guest's own state reads the key"
+            );
+            // `unclaimed` is the only addition beside `reason`.
+            let (plain_status, plain) = locked_deferral_without_the_key(app_id, restored);
+            let mut expected: serde_json::Value = serde_json::from_str(&plain).unwrap();
+            expected["unclaimed"] = serde_json::json!(true);
+            assert_eq!(
+                (status, serde_json::to_string(&out).unwrap()),
+                (plain_status, serde_json::to_string(&expected).unwrap())
+            );
+            assert_eq!(request_counts(&guest), (1, 1), "one POST, one status read");
+        }
+    }
+    sqlx::query("SELECT 1").execute(&mut *lane).await.unwrap();
+    lane.rollback().await.unwrap();
+    crate::test_support::drop_isolated_database("cap_unclaimed_signal_positive", pool).await;
+}
+
+#[tokio::test]
+async fn any_other_guest_state_carries_no_unclaimed_key() {
+    unclaimed_app_lane!("cap_unclaimed_signal_other_states", pool, lane, app_id);
+    // `locked` is Devin's regression on cap#542: a claimed signed workload has
+    // no legacy binding row either, and its 423 must read NO key.
+    for body in [
+        serde_json::json!({"ownership_state": "locked"}),
+        serde_json::json!({"state": "locked"}),
+        serde_json::json!({"ownership_state": "unlocking"}),
+        serde_json::json!({"ownership_state": "unlocked"}),
+        serde_json::json!({"ownership_state": "error", "error": "kbs_unreachable"}),
+    ] {
+        let guest = spawn_mock_guest(
+            StatusCode::LOCKED,
+            GuestStatus::Json(StatusCode::OK, body.clone()),
+        )
+        .await;
+        let refusal = mock_teardown_refusal(&pool, app_id, &guest).await;
+        guest.task.abort();
+        assert_eq!(
+            refusal.ownership_state.as_deref(),
+            body["ownership_state"].as_str().or(body["state"].as_str())
+        );
+        let (status, Json(out)) = teardown_failure_exit(refusal, true);
+        let expected = locked_deferral_without_the_key(app_id, true);
+        assert_eq!(
+            (status, serde_json::to_string(&out).unwrap()),
+            expected,
+            "{body}: byte-identical to main's LOCKED deferral"
+        );
+        assert!(out.get("unclaimed").is_none(), "{body}: no key");
+        assert_eq!(request_counts(&guest), (1, 1));
+    }
+    // The read left the delete lane usable for the statement after it.
+    sqlx::query("SELECT 1").execute(&mut *lane).await.unwrap();
+    lane.rollback().await.unwrap();
+    crate::test_support::drop_isolated_database("cap_unclaimed_signal_other_states", pool).await;
+}
+
+#[tokio::test]
+async fn unreadable_guest_status_carries_no_unclaimed_key() {
+    unclaimed_app_lane!("cap_unclaimed_signal_unreadable", pool, lane, app_id);
+    for status in [
+        GuestStatus::Json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error": "owner_seed_refresh_unavailable"}),
+        ),
+        GuestStatus::Json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"error": "not_found"}),
+        ),
+        GuestStatus::Raw(StatusCode::OK, "not json"),
+        GuestStatus::Json(StatusCode::OK, serde_json::json!({})),
+    ] {
+        let guest = spawn_mock_guest(StatusCode::LOCKED, status.clone()).await;
+        let refusal = mock_teardown_refusal(&pool, app_id, &guest).await;
+        guest.task.abort();
+        assert_eq!(
+            refusal.ownership_state, None,
+            "{status:?}: no state was read"
+        );
+        let (got, Json(out)) = teardown_failure_exit(refusal, true);
+        let expected = locked_deferral_without_the_key(app_id, true);
+        assert_eq!(
+            (got, serde_json::to_string(&out).unwrap()),
+            expected,
+            "{status:?}: byte-identical to main's LOCKED deferral"
+        );
+        assert_eq!(request_counts(&guest), (1, 1));
+    }
+    // The read left the delete lane usable for the statement after it.
+    sqlx::query("SELECT 1").execute(&mut *lane).await.unwrap();
+    lane.rollback().await.unwrap();
+    crate::test_support::drop_isolated_database("cap_unclaimed_signal_unreadable", pool).await;
+}
+
+#[tokio::test]
+async fn stalled_guest_status_is_bounded_and_leaves_the_lane_usable() {
+    unclaimed_app_lane!("cap_unclaimed_signal_stalled", pool, lane, app_id);
+    let guest = spawn_mock_guest(StatusCode::LOCKED, GuestStatus::Stall).await;
+    let started = std::time::Instant::now();
+    let refusal = mock_teardown_refusal(&pool, app_id, &guest).await;
+    let elapsed = started.elapsed();
+    guest.task.abort();
+    assert_eq!(
+        refusal.ownership_state, None,
+        "a status that never answers reads no state"
+    );
+    let (status, Json(out)) = teardown_failure_exit(refusal, true);
+    let expected = locked_deferral_without_the_key(app_id, true);
+    assert_eq!(
+        (status, serde_json::to_string(&out).unwrap()),
+        expected,
+        "byte-identical to main's LOCKED deferral"
+    );
+    assert!(
+        std::time::Duration::from_secs(10) <= elapsed
+            && elapsed < std::time::Duration::from_secs(20),
+        "the delete path returned at the 10 s bound: {elapsed:?}"
+    );
+    // The bounded read held nothing: a later lane statement still succeeds.
+    let one: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&mut *lane)
+        .await
+        .unwrap();
+    assert_eq!(
+        one, 1,
+        "the delete lane is still usable after the bounded read"
+    );
+    lane.commit().await.unwrap();
+    crate::test_support::drop_isolated_database("cap_unclaimed_signal_stalled", pool).await;
+}
+
+#[tokio::test]
+async fn guest_status_is_read_only_after_a_locked_refusal() {
+    unclaimed_app_lane!("cap_unclaimed_signal_counter", pool, lane, app_id);
+    let auth = crate::test_support::auth_context(Role::Admin, &["apps:write"]);
+    let mut app = teardown_test_app(&auth, AppStatus::Running, "secret-teardown-host.invalid");
+    app.id = app_id;
+    let mut state = crate::test_support::lazy_state();
+    state.tee_http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    state.db = pool.clone();
+    let unclaimed = || {
+        GuestStatus::Json(
+            StatusCode::OK,
+            serde_json::json!({"ownership_state": "unclaimed"}),
+        )
+    };
+
+    // A 2xx teardown: the wrap is erased and nothing is read, even though the
+    // guest would answer `unclaimed`.
+    let guest = spawn_mock_guest(StatusCode::OK, unclaimed()).await;
+    post_workload_teardown(&state, &app, "teardown-token", &guest.url)
+        .await
+        .expect("a 2xx teardown completes the delete step");
+    guest.task.abort();
+    assert_eq!(
+        request_counts(&guest),
+        (1, 0),
+        "ZERO status requests after a 2xx teardown"
+    );
+
+    // A non-LOCKED refusal (502 / 503 / 500): the key never, and nothing read.
+    for status in [
+        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+        let guest = spawn_mock_guest(status, unclaimed()).await;
+        let refusal = mock_teardown_refusal(&pool, app_id, &guest).await;
+        guest.task.abort();
+        assert_eq!(refusal.ownership_state, None, "{status}: no state was read");
+        let expected_status = refusal.failure.0;
+        let (got, Json(body)) = teardown_failure_exit(refusal, true);
+        assert_eq!(got, expected_status, "{status}: the status is unchanged");
+        assert_eq!(body["reason"], "app_restored");
+        assert!(
+            body.get("unclaimed").is_none(),
+            "{status}: only the LOCKED refusal can carry the key"
+        );
+        assert_eq!(
+            request_counts(&guest),
+            (1, 0),
+            "{status}: ZERO status requests after a non-LOCKED refusal"
+        );
+    }
+
+    // The LOCKED refusal: exactly one status read for the one teardown POST.
+    let guest = spawn_mock_guest(StatusCode::LOCKED, unclaimed()).await;
+    let refusal = mock_teardown_refusal(&pool, app_id, &guest).await;
+    guest.task.abort();
+    let (status, Json(body)) = teardown_failure_exit(refusal, true);
+    assert_eq!(status, StatusCode::LOCKED);
+    assert_eq!(body["unclaimed"], true);
+    assert_eq!(request_counts(&guest), (1, 1));
+    // The read left the delete lane usable for the statement after it.
+    sqlx::query("SELECT 1").execute(&mut *lane).await.unwrap();
+    lane.rollback().await.unwrap();
+    crate::test_support::drop_isolated_database("cap_unclaimed_signal_counter", pool).await;
 }

@@ -49,11 +49,13 @@ The generated runtime uses:
 
 ## Modes
 
-Password mode:
+Owner-seed mode:
 
-- receives the owner password over the local unlock socket;
-- rate limits failed attempts at 5 per 60 seconds;
-- derives the owner seed with Argon2id;
+- receives the 32-byte random owner seed from the attestation proxy over the
+  local unlock socket (`owner-seed-v1:<base64url>`);
+- refuses a bare password line: password hardening happens once, in the
+  proxy's owner-seed envelope, and a password-derived seed would turn the
+  LUKS header into an offline guessing oracle for whoever holds the disk;
 - prints the recovery mnemonic only through the ownership flow.
 
 Auto-unlock mode:
@@ -236,14 +238,17 @@ and the libcryptsetup fallback. The fallback initializes tags through a
 temporary private, no-journal mapping, then closes it; normal opens retain
 journaled integrity. Both paths write the entire data area at first format.
 
-Both format paths use a fixed Argon2id keyslot budget: **4 passes, 262144 KiB
-(256 MiB), one lane**, with benchmarking disabled. The CLI uses
-`--pbkdf argon2id --pbkdf-force-iterations 4 --pbkdf-memory 262144 --pbkdf-parallel 1`;
-the library sets the same budget for format and keyslot creation with
-`CRYPT_PBKDF_NO_BENCHMARK`. CPU throttling therefore cannot change the chosen
-work factors or add per-volume calibration. Password-to-owner-seed derivation
-is unchanged. The 512-MiB init container limit must cover the KDF plus the
-remaining process and header material.
+Both format paths use a fixed keyslot KDF: **PBKDF2-SHA256, 1000 iterations**,
+with benchmarking disabled. The CLI uses
+`--pbkdf pbkdf2 --hash sha256 --pbkdf-force-iterations 1000`; the library sets
+the same profile for format and keyslot creation with
+`CRYPT_PBKDF_NO_BENCHMARK`. The keyslot passphrase is an HKDF branch of the
+random owner seed, so a memory-hard keyslot KDF adds no guessing cost and only
+pins guest RAM (256 MiB per volume at every unlock with the earlier Argon2id
+profile). Volumes formatted with that earlier profile still open; they need
+about 280 MiB per volume to do so, which the standard shape's 768-MiB init
+limit covers. Under the small shape's 128-MiB limit such a volume is refused
+with an explicit error instead of an out-of-memory kill.
 
 This is a greenfield format cutover: only 4096-byte, HMAC-integrity headers
 are accepted. Older 512-byte and non-integrity layouts fail closed; there is

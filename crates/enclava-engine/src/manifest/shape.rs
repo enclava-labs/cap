@@ -7,13 +7,18 @@
 //!   sidecar budgets, the deployment-default Kata baseline (no annotation), the
 //!   deployment-default RuntimeClass, and the 4Gi/1 RuntimeClass overhead in
 //!   the tenant ResourceQuota.
-//! - `Small` — the capacity-test shape used when the application memory limit
-//!   is below the standard app request (512Mi). Such limits are otherwise
-//!   undeployable (request must not exceed limit), so gating on them cannot
-//!   regress an existing workload. Small apps render with the app request
-//!   lowered to the limit, standard sidecar budgets, a 1536Mi Kata baseline via
-//!   the allow-listed `default_memory` annotation, the dedicated small
-//!   RuntimeClass, and that class's 1536Mi/500m overhead in the quota.
+//! - `Small` — the shape used when the application memory limit is below the
+//!   standard app request (512Mi). Such limits are otherwise undeployable
+//!   (request must not exceed limit), so gating on them cannot regress an
+//!   existing workload. A confidential VM pins its whole size on the host
+//!   (baseline + every container limit), so this shape keeps each of those
+//!   terms as small as the measurements allow and requests exactly what it
+//!   pins: every container request equals its limit, 128Mi for each platform
+//!   container, a 768Mi Kata baseline via the allow-listed `default_memory`
+//!   annotation, the dedicated small RuntimeClass, and that class's
+//!   768Mi/500m overhead in the quota.
+//!   The class is installed per cluster: the API admits this shape, at
+//!   deploy time, only where the cluster lists it (`kata-qemu-snp-small`).
 //!
 //! Everything here is a pure function of `app.resources.memory`, which flows
 //! through the signed descriptor and the deployment record, so the descriptor's
@@ -22,44 +27,56 @@
 
 use crate::types::ConfidentialApp;
 
-/// RuntimeClass used by small-shape workloads. The class is provisioned per
-/// test window (existing SNP handler, scoped scheduling); it is never a valid
-/// deployment-global default.
+/// RuntimeClass used by small-shape workloads. The class is installed per
+/// cluster by the installation's operator (existing SNP handler, scoped
+/// scheduling): a deployment on the small shape is admitted only where the
+/// cluster lists it, read live by the API before anything is signed or
+/// written — never from settings, environment or a startup declaration. It
+/// is not a deployment-global default.
 pub const SMALL_RUNTIME_CLASS: &str = "kata-qemu-snp-small";
 
 /// Kata `default_memory` annotation (MiB) for small-shape pods. Matches the
 /// RuntimeClass podFixed overhead carried in the tenant quota so accounting
-/// stays exact, and leaves room for worst-case simultaneous peaks (claim-time
-/// proxy burst + init Argon2 + guest OS) that exceed the container requests.
-pub const SMALL_VM_BASELINE_MIB: u32 = 1536;
+/// stays exact. The baseline pays for the guest kernel and agent (about
+/// 190 MiB is never visible to the guest at this size) and for every
+/// unpacked image layer: with guest pull the layers sit on a guest tmpfs
+/// capped at half of guest RAM. The three platform images and a small app
+/// image measured 318 MiB there (DEV, Kata 4.3.1, 21 December 2026), which
+/// leaves the container limits fully backed at 768.
+pub const SMALL_VM_BASELINE_MIB: u32 = 768;
 
 /// RuntimeClass podFixed overhead carried in the tenant ResourceQuota.
 pub const STANDARD_RC_OVERHEAD_CPU: &str = "1";
 pub const STANDARD_RC_OVERHEAD_MEMORY: &str = "4Gi";
 pub const SMALL_RC_OVERHEAD_CPU: &str = "500m";
-pub const SMALL_RC_OVERHEAD_MEMORY: &str = "1536Mi";
+pub const SMALL_RC_OVERHEAD_MEMORY: &str = "768Mi";
 
 /// Fixed app/sidecar request and limit values.
 pub const APP_CPU_REQUEST: &str = "250m";
 pub const STANDARD_APP_MEMORY_REQUEST: &str = "512Mi";
 pub const STANDARD_SIDECAR_MEMORY_REQUEST: &str = "128Mi";
 pub const STANDARD_SIDECAR_MEMORY_LIMIT: &str = "256Mi";
-/// Small-shape sidecars keep the standard budget. Sidecar working set is
-/// fixed platform overhead, not density-scalable: the attestation proxy's
-/// claim path (TLS, attestation, seed envelope, KBS handoff) demonstrably
-/// exceeds 64Mi and a request below the working set would make the pod a
-/// prime eviction candidate under node pressure — exactly the regime the
-/// density test exercises.
+/// Small-shape sidecars: request equals limit. The attestation proxy's one
+/// large allocation is the 64-MiB Argon2id arena of the owner-seed envelope
+/// (it was OOM-killed mid-claim at a 64Mi limit); tenant-ingress idles near
+/// 15 MiB.
 pub const SMALL_SIDECAR_MEMORY_REQUEST: &str = "128Mi";
-pub const SMALL_SIDECAR_MEMORY_LIMIT: &str = "256Mi";
-pub const INIT_MEMORY_REQUEST: &str = "64Mi";
-/// enclava-init keeps a fixed memory ceiling in every shape: Argon2 must not
-/// be weakened for density. 768Mi covers TWO concurrent keyslot derivations
-/// (state + tls volume pipelines run in parallel; each cryptsetup argon2id
-/// peaks at the 256-MiB PBKDF budget plus process overhead).
-pub const INIT_MEMORY_LIMIT: &str = "768Mi";
+pub const SMALL_SIDECAR_MEMORY_LIMIT: &str = "128Mi";
+pub const STANDARD_INIT_MEMORY_REQUEST: &str = "64Mi";
+/// Standard-shape enclava-init ceiling. Volumes formatted before the PBKDF2
+/// keyslot carry a 256-MiB Argon2id keyslot, and the state and tls volume
+/// pipelines open in parallel: 768Mi covers two such derivations.
+pub const STANDARD_INIT_MEMORY_LIMIT: &str = "768Mi";
+/// Small-shape enclava-init. Its volumes are formatted with the PBKDF2
+/// keyslot (the passphrase is derived from the random owner seed, so the
+/// keyslot KDF hardens nothing); enclava-init refuses an older Argon2id
+/// keyslot under this limit with an explicit error.
+pub const SMALL_INIT_MEMORY_REQUEST: &str = "128Mi";
+pub const SMALL_INIT_MEMORY_LIMIT: &str = "128Mi";
 pub const SIDECAR_CPU_REQUEST: &str = "100m";
 pub const SIDECAR_CPU_LIMIT: &str = "500m";
+/// tenant-ingress limit where [`tenant_ingress_cpu_limit`] finds a spare core.
+pub const TENANT_INGRESS_HEADROOM_CPU_LIMIT: &str = "1";
 pub const INIT_CPU_REQUEST: &str = "50m";
 pub const INIT_CPU_LIMIT: &str = "500m";
 pub const TOOLS_MEMORY_REQUEST: &str = "16Mi";
@@ -182,6 +199,14 @@ pub fn sidecar_memory(shape: WorkloadShape) -> (&'static str, &'static str) {
     }
 }
 
+/// enclava-init memory request and limit.
+pub fn init_memory(shape: WorkloadShape) -> (&'static str, &'static str) {
+    match shape {
+        WorkloadShape::Standard => (STANDARD_INIT_MEMORY_REQUEST, STANDARD_INIT_MEMORY_LIMIT),
+        WorkloadShape::Small => (SMALL_INIT_MEMORY_REQUEST, SMALL_INIT_MEMORY_LIMIT),
+    }
+}
+
 /// RuntimeClass podFixed overhead reflected in the tenant ResourceQuota.
 pub fn rc_overhead(shape: WorkloadShape) -> (&'static str, &'static str) {
     match shape {
@@ -290,20 +315,61 @@ fn cpu_quantity_parts(value: &str) -> Option<(u64, bool)> {
     Some((millis, sub_millicore))
 }
 
-/// Summed CPU limit, in millicores, of the platform containers that share the
-/// pod with the application container. Must match the containers
-/// `generate_statefulset` renders: attestation-proxy and tenant-ingress always,
-/// plus the enclava-init sidecar outside the legacy bootstrap layout.
-pub fn platform_container_cpu_limit_millis(legacy_bootstrap: bool) -> u64 {
-    let limit = |quantity: &str| {
-        cpu_quantity_millis(quantity).expect("platform CPU limit constants are valid quantities")
-    };
-    let sidecars = 2 * limit(SIDECAR_CPU_LIMIT);
+fn platform_cpu_limit_millis(quantity: &str) -> u64 {
+    cpu_quantity_millis(quantity).expect("platform CPU limit constants are valid quantities")
+}
+
+/// Summed CPU limit, in millicores, of the platform containers with
+/// tenant-ingress at its standard limit: attestation-proxy and tenant-ingress
+/// always, plus the enclava-init sidecar outside the legacy bootstrap layout.
+fn standard_platform_container_cpu_limit_millis(legacy_bootstrap: bool) -> u64 {
+    let sidecars = 2 * platform_cpu_limit_millis(SIDECAR_CPU_LIMIT);
     if legacy_bootstrap {
         sidecars
     } else {
-        sidecars + limit(INIT_CPU_LIMIT)
+        sidecars + platform_cpu_limit_millis(INIT_CPU_LIMIT)
     }
+}
+
+/// CPU limit of the tenant-ingress container for an application CPU limit.
+///
+/// tenant-ingress serves every tenant connection, so its limit caps what the
+/// pod can answer; it takes a whole core where the approved VM has one free.
+/// Two bands keep the standard limit:
+///
+/// - an application limit that leaves no room for the larger one within
+///   [`APPROVED_SNP_VM_VCPUS`];
+/// - a pod that carries the padded Kata baseline. The signing service derives
+///   that annotation from the standard platform sum (see the mirrored golden
+///   vectors), so the sum must not move where the annotation is rendered.
+pub fn tenant_ingress_cpu_limit(app_cpu_limit: &str, legacy_bootstrap: bool) -> &'static str {
+    let boots_approved_count = |millis: u64| millis.div_ceil(1000) == APPROVED_SNP_VM_VCPUS;
+    let headroom = platform_cpu_limit_millis(TENANT_INGRESS_HEADROOM_CPU_LIMIT)
+        - platform_cpu_limit_millis(SIDECAR_CPU_LIMIT);
+    let standard_vm = cpu_quantity_millis(app_cpu_limit).and_then(|app| {
+        (KATA_BASELINE_VCPU_MILLIS + standard_platform_container_cpu_limit_millis(legacy_bootstrap))
+            .checked_add(app)
+    });
+    match standard_vm {
+        Some(millis)
+            if boots_approved_count(millis)
+                && millis
+                    .checked_add(headroom)
+                    .is_some_and(boots_approved_count) =>
+        {
+            TENANT_INGRESS_HEADROOM_CPU_LIMIT
+        }
+        _ => SIDECAR_CPU_LIMIT,
+    }
+}
+
+/// Summed CPU limit, in millicores, of the platform containers that share the
+/// pod with the application container. Must match the containers
+/// `generate_statefulset` renders for that application CPU limit.
+pub fn platform_container_cpu_limit_millis(app_cpu_limit: &str, legacy_bootstrap: bool) -> u64 {
+    standard_platform_container_cpu_limit_millis(legacy_bootstrap)
+        - platform_cpu_limit_millis(SIDECAR_CPU_LIMIT)
+        + platform_cpu_limit_millis(tenant_ingress_cpu_limit(app_cpu_limit, legacy_bootstrap))
 }
 
 /// Kata annotation that overrides the runtime's `default_vcpus` for one pod.
@@ -311,7 +377,7 @@ pub const KATA_DEFAULT_VCPUS_ANNOTATION: &str = "io.katacontainers.config.hyperv
 
 /// Summed CPU limit of every long-running container in the pod, in millicores.
 fn pod_cpu_limit_millis(app_cpu_limit: &str, legacy_bootstrap: bool) -> Option<u64> {
-    platform_container_cpu_limit_millis(legacy_bootstrap)
+    platform_container_cpu_limit_millis(app_cpu_limit, legacy_bootstrap)
         .checked_add(cpu_quantity_millis(app_cpu_limit)?)
 }
 
@@ -362,7 +428,8 @@ pub fn snp_vm_vcpus(app_cpu_limit: &str, legacy_bootstrap: bool) -> Option<u64> 
 /// Largest application CPU limit, in millicores, that still boots the
 /// approved vCPU count. Lower limits are padded up to it.
 pub fn max_app_cpu_limit_millis(legacy_bootstrap: bool) -> u64 {
-    let fixed = KATA_BASELINE_VCPU_MILLIS + platform_container_cpu_limit_millis(legacy_bootstrap);
+    let fixed =
+        KATA_BASELINE_VCPU_MILLIS + standard_platform_container_cpu_limit_millis(legacy_bootstrap);
     (APPROVED_SNP_VM_VCPUS * 1000).saturating_sub(fixed)
 }
 
@@ -490,7 +557,7 @@ mod tests {
     #[test]
     fn only_the_approved_vcpu_count_passes() {
         let snp = "kata-qemu-snp";
-        // baseline 1 + proxy 0.5 + ingress 0.5 + init 0.5 + app
+        // baseline 1 + proxy 0.5 + ingress 0.5 or 1 + init 0.5 + app
         assert_eq!(snp_vm_vcpus("1", false), Some(4));
         assert_eq!(snp_vm_vcpus("501m", false), Some(4));
         assert_eq!(snp_vm_vcpus("1500m", false), Some(4));
@@ -562,7 +629,7 @@ mod tests {
         for legacy in [false, true] {
             for app_millis in 1..=max_app_cpu_limit_millis(legacy) {
                 let cpu = format!("{app_millis}m");
-                let pod_millis = platform_container_cpu_limit_millis(legacy) + app_millis;
+                let pod_millis = platform_container_cpu_limit_millis(&cpu, legacy) + app_millis;
                 let baseline: f32 = match vm_vcpu_baseline_annotation(&cpu, legacy) {
                     Some(value) => value.parse().unwrap(),
                     None => 1.0,
@@ -578,7 +645,7 @@ mod tests {
         // to a whole millicore before deriving the quota Kata reads.
         for cpu in ["0.0001", "0.1005", "249.5m", "499.5m", "500.5m", "1.0005"] {
             let pod_millis =
-                platform_container_cpu_limit_millis(false) + cpu_quantity_millis(cpu).unwrap();
+                platform_container_cpu_limit_millis(cpu, false) + cpu_quantity_millis(cpu).unwrap();
             let baseline: f32 = match vm_vcpu_baseline_annotation(cpu, false) {
                 Some(value) => value.parse().unwrap(),
                 None => 1.0,
@@ -624,6 +691,54 @@ mod tests {
     }
 
     #[test]
+    fn tenant_ingress_takes_a_core_only_where_the_vm_has_one_free() {
+        let headroom = TENANT_INGRESS_HEADROOM_CPU_LIMIT;
+        let standard = SIDECAR_CPU_LIMIT;
+        for (cpu, legacy, expected) in [
+            // Padded pods keep the sum the signing service mirrors.
+            ("100m", false, standard),
+            ("500m", false, standard),
+            ("500.5m", false, headroom),
+            ("501m", false, headroom),
+            ("1", false, headroom),
+            // One more millicore would boot a fifth vCPU.
+            ("1.0005", false, standard),
+            ("1001m", false, standard),
+            ("1.5", false, standard),
+            ("bogus", false, standard),
+            // Without the init sidecar every band sits half a core higher.
+            ("1", true, standard),
+            ("1001m", true, headroom),
+            ("1.5", true, headroom),
+            ("1501m", true, standard),
+        ] {
+            assert_eq!(
+                tenant_ingress_cpu_limit(cpu, legacy),
+                expected,
+                "cpu={cpu} legacy={legacy}"
+            );
+        }
+
+        for legacy in [false, true] {
+            for app_millis in 1..=max_app_cpu_limit_millis(legacy) {
+                let cpu = format!("{app_millis}m");
+                if tenant_ingress_cpu_limit(&cpu, legacy) != headroom {
+                    continue;
+                }
+                assert_eq!(vm_vcpu_baseline_annotation(&cpu, legacy), None, "cpu={cpu}");
+                let standard_vm = KATA_BASELINE_VCPU_MILLIS
+                    + standard_platform_container_cpu_limit_millis(legacy)
+                    + app_millis;
+                assert_eq!(
+                    standard_vm.div_ceil(1000),
+                    APPROVED_SNP_VM_VCPUS,
+                    "the standard layout must not pad cpu={cpu} legacy={legacy}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn simulated_dev_runtime_class_is_not_measured() {
         let dev = crate::manifest::cc_init_data::COCO_DEV_RUNTIME_CLASS;
         assert!(check_vm_cpu_shape("250m", dev, false).is_ok());
@@ -644,9 +759,9 @@ mod tests {
             SMALL_RUNTIME_CLASS
         );
         assert_eq!(runtime_class_for("1Gi", "kata-qemu-snp"), "kata-qemu-snp");
-        assert_eq!(vm_baseline_annotation("128Mi"), Some("1536".to_string()));
+        assert_eq!(vm_baseline_annotation("128Mi"), Some("768".to_string()));
         assert_eq!(vm_baseline_annotation("1Gi"), None);
-        assert_eq!(rc_overhead(WorkloadShape::Small), ("500m", "1536Mi"));
+        assert_eq!(rc_overhead(WorkloadShape::Small), ("500m", "768Mi"));
         assert_eq!(rc_overhead(WorkloadShape::Standard), ("1", "4Gi"));
     }
 }
