@@ -1,11 +1,11 @@
 use super::{
     AppDeleteFailure, CreateAppRequest, EgressAllowlistAuditReason, RotateSignerRequest,
-    SignerRotationTokenRequest, WorkloadTeardownDecision, app_delete_failure, create_app,
-    delete_tenant_namespace_with_timeouts, derive_identity, egress_allowlist_host_audit_reasons,
-    issue_signer_rotation_token_route, list_apps, post_workload_teardown,
-    request_workload_teardown, requires_workload_teardown, rotate_signer,
-    teardown_live_pod_failure, validate_egress_allowlist, validate_egress_mode,
-    workload_teardown_http_failure, workload_teardown_instance_id,
+    SignerRotationTokenRequest, TeardownRefusal, WorkloadTeardownDecision, app_delete_failure,
+    create_app, delete_tenant_namespace_with_timeouts, derive_identity,
+    egress_allowlist_host_audit_reasons, issue_signer_rotation_token_route, list_apps,
+    post_workload_teardown, request_workload_teardown, requires_workload_teardown, rotate_signer,
+    teardown_failure_exit, teardown_live_pod_failure, validate_egress_allowlist,
+    validate_egress_mode, workload_teardown_http_failure, workload_teardown_instance_id,
 };
 use crate::auth::jwt::SignerRotationTokenInput;
 use crate::auth::middleware::{AuthContext, ManagementOrigin};
@@ -472,7 +472,7 @@ async fn unreachable_running_workload_teardown_blocks_deletion_and_diagnostics_a
     };
 
     let (logs, guard) = captured_warn_logs();
-    let (status, Json(body)) = request_workload_teardown(
+    let refusal = request_workload_teardown(
         &state,
         &auth,
         &app,
@@ -484,6 +484,11 @@ async fn unreachable_running_workload_teardown_blocks_deletion_and_diagnostics_a
     .await
     .expect_err("unreachable workload teardown endpoint must block deletion");
     drop(guard);
+    let (status, Json(body)) = refusal.failure;
+    assert_eq!(
+        refusal.ownership_state, None,
+        "a transport failure reads no state"
+    );
 
     let diagnostics = captured_log_text(&logs);
     let response = serde_json::to_string(&body).expect("delete error response serializes");
@@ -773,11 +778,17 @@ async fn locked_running_workload_teardown_http_status_fails_destroy() {
     let url = format!("http://{address}/.well-known/confidential/teardown");
 
     let (logs, guard) = captured_warn_logs();
-    let (status, Json(body)) = post_workload_teardown(&state, &app, "teardown-token", &url)
+    let refusal = post_workload_teardown(&state, &app, "teardown-token", &url)
         .await
         .expect_err("locked password-mode TEE must block destroy");
     drop(guard);
     task.abort();
+
+    let (status, Json(body)) = refusal.failure;
+    assert_eq!(
+        refusal.ownership_state, None,
+        "a guest whose status route is absent reads no state"
+    );
 
     let diagnostics = captured_log_text(&logs);
     assert_eq!(status, StatusCode::LOCKED);
@@ -1163,6 +1174,7 @@ fn test_kbs_policy_config() -> crate::kbs::KbsPolicyConfig {
         signed_policy_retention: 6,
         signed_policy_max_bytes: 900 * 1024,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     }
 }
 
@@ -3675,6 +3687,7 @@ async fn delete_admission_does_not_autocommit_a_recovered_publication_stamp() {
         signed_policy_retention: 6,
         signed_policy_max_bytes: 1,
         policy_probe: None,
+        publish_quiescence: std::time::Duration::ZERO,
     });
 
     let app_name: String = sqlx::query_scalar("SELECT name FROM apps WHERE id = $1")
@@ -3744,6 +3757,461 @@ async fn delete_admission_does_not_autocommit_a_recovered_publication_stamp() {
     );
 
     crate::test_support::drop_isolated_database("cap_delete_recovery_stamp", pool).await;
+}
+
+/// A fake kube client for the destroy-classifier admission path (cap piece
+/// i of the silent-destroy fix): serves the namespaced pods LIST (the
+/// field-selected point query the live-pod probe uses) with one ordinal-0
+/// pod owned by the statefulset and labeled with the live deployment id,
+/// and the statefulset GET with the publication identity (label, mutation
+/// generation 4, manifest hash "written") plus the uid the pod's owner
+/// reference carries. Every other request fails closed with a 404.
+async fn classifier_kube_client(
+    namespace: &str,
+    app_name: &str,
+    statefulset_uid: &str,
+    live_deployment_id: uuid::Uuid,
+) -> kube::Client {
+    use axum::http::{Request, Response};
+    use http_body_util::BodyExt;
+    use kube::client::Body;
+    use tower::service_fn;
+
+    let pod_list = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "PodList",
+        "items": [{
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": format!("{app_name}-0"),
+                "namespace": namespace,
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "StatefulSet",
+                    "name": app_name,
+                    "uid": statefulset_uid,
+                    "controller": true,
+                }],
+                "labels": {
+                    "enclava.dev/deployment-id": live_deployment_id.to_string(),
+                },
+            },
+            "spec": { "containers": [{ "name": "app" }] },
+        }],
+    });
+    let statefulset = serde_json::json!({
+        "apiVersion": "apps/v1",
+        "kind": "StatefulSet",
+        "metadata": {
+            "name": app_name,
+            "namespace": namespace,
+            "uid": statefulset_uid,
+            "annotations": {
+                "enclava.dev/cap-provider-mutation-generation": "4",
+                "enclava.dev/manifest-hash": "written",
+            },
+        },
+        "spec": {
+            "replicas": 1,
+            "template": {
+                "metadata": {
+                    "labels": {
+                        (enclava_engine::manifest::DEPLOYMENT_ID_LABEL):
+                            live_deployment_id.to_string(),
+                    },
+                },
+            },
+        },
+    });
+    let pods_path = format!("/api/v1/namespaces/{namespace}/pods");
+    let sets_path = format!("/apis/apps/v1/namespaces/{namespace}/statefulsets/{app_name}");
+    kube::Client::new(
+        service_fn(move |request: Request<Body>| {
+            let pod_list = pod_list.clone();
+            let statefulset = statefulset.clone();
+            let pods_path = pods_path.clone();
+            let sets_path = sets_path.clone();
+            async move {
+                let path = request.uri().path().to_string();
+                let _ = request.into_body().collect().await;
+                let (status, body) = if path == pods_path {
+                    (200, pod_list)
+                } else if path == sets_path {
+                    (200, statefulset)
+                } else {
+                    (404, serde_json::json!({"kind": "Status", "code": 404}))
+                };
+                Ok::<_, std::io::Error>(
+                    Response::builder()
+                        .status(status)
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+            }
+        }),
+        "default",
+    )
+}
+
+/// Seed one already-deleting app with the destroy-classifier's diagnosed
+/// shape: a PUBLISHED label row whose manifest hash agrees with the live
+/// object, plus an unpublished competitor claiming the live generation.
+/// `competitor_entered` opens the crash window (apply_committed_at set);
+/// leaving it false is the diagnosed fixture — the competitor completed
+/// out of band WITHOUT the pod ever running its spec.
+#[allow(clippy::too_many_arguments)]
+async fn seed_classifier_wedge(
+    pool: &sqlx::PgPool,
+    competitor_status: &str,
+    competitor_job_state: &str,
+    competitor_entered: bool,
+) -> (AuthContext, uuid::Uuid, uuid::Uuid, uuid::Uuid) {
+    let (org_id, app_id) = crate::kbs::tests::insert_test_app(pool, "deleting").await;
+    let mut auth = unique_admin_auth();
+    auth.org_id = org_id;
+    sqlx::query("INSERT INTO users (id, display_name) VALUES ($1, 'Classifier Test')")
+        .bind(auth.user_id)
+        .execute(pool)
+        .await
+        .expect("insert classifier user");
+    sqlx::query(
+        "INSERT INTO memberships (user_id, org_id, role, removed_at)
+         VALUES ($1, $2, 'admin'::role_enum, NULL)",
+    )
+    .bind(auth.user_id)
+    .bind(org_id)
+    .execute(pool)
+    .await
+    .expect("insert classifier membership");
+    sqlx::query("UPDATE apps SET workload_teardown_required = true WHERE id = $1")
+        .bind(app_id)
+        .execute(pool)
+        .await
+        .expect("mark workload teardown pending");
+
+    let now = chrono::Utc::now();
+    // Unsigned apply jobs throughout (artifact columns null): the fixture
+    // needs no workload_artifacts rows, which keeps the signed-policy
+    // revocation enqueue inactive so the admission can run its teardown
+    // stage against the unreachable TEE.
+
+    // The intermediate-publication ladder the teardown pin probe keys on:
+    // a completed generation 1, then the label watching at generation 2,
+    // then a newer published generation 3. The live pod runs the label.
+    let completed_old = uuid::Uuid::new_v4();
+    crate::kbs::tests::insert_test_deployment(pool, org_id, app_id, completed_old, "healthy", now)
+        .await;
+    crate::kbs::tests::insert_test_job(pool, org_id, app_id, completed_old, completed_old, None)
+        .await;
+    crate::kbs::tests::mark_test_workload_published(pool, completed_old).await;
+
+    // The label: the recorded writer. Published, hash agreeing with the
+    // live object, fence 2 (the live generation 4 is the competitor's
+    // claim).
+    let label = uuid::Uuid::new_v4();
+    crate::kbs::tests::insert_test_deployment(pool, org_id, app_id, label, "healthy", now).await;
+    crate::kbs::tests::insert_test_job(pool, org_id, app_id, label, label, None).await;
+    sqlx::query(
+        "UPDATE deployments
+            SET manifest_hash = 'written',
+                namespace_fence_generations = ARRAY[2]::bigint[]
+          WHERE id = $1",
+    )
+    .bind(label)
+    .execute(pool)
+    .await
+    .expect("seed the label row");
+    crate::kbs::tests::mark_test_workload_published(pool, label).await;
+
+    // A newer published generation, so the label is an intermediate
+    // publication (completed gen 1 < label gen 2 < newest gen 3): the pin
+    // probe must read the live pod and pin the generation it runs.
+    let newer = uuid::Uuid::new_v4();
+    crate::kbs::tests::insert_test_deployment(
+        pool,
+        org_id,
+        app_id,
+        newer,
+        "healthy",
+        now + chrono::Duration::seconds(1),
+    )
+    .await;
+    crate::kbs::tests::insert_test_job(pool, org_id, app_id, newer, newer, None).await;
+    crate::kbs::tests::mark_test_workload_published(pool, newer).await;
+
+    // The competitor: a redeploy whose CLI call dropped mid-flight. Claims
+    // the live generation 4; unpublished; entered only when the fixture
+    // asks for the crash window. A nonterminal status needs its durable
+    // apply job to exist first (the require_nonterminal trigger), so the
+    // row lands terminal and the pending fixture flips it after the job.
+    let competitor = uuid::Uuid::new_v4();
+    crate::kbs::tests::insert_test_deployment(
+        pool,
+        org_id,
+        app_id,
+        competitor,
+        "failed",
+        now + chrono::Duration::seconds(2),
+    )
+    .await;
+    crate::kbs::tests::insert_test_job(pool, org_id, app_id, competitor, competitor, None).await;
+    sqlx::query(
+        "UPDATE deployments
+            SET manifest_hash = NULL,
+                namespace_fence_generations = ARRAY[4]::bigint[]
+          WHERE id = $1",
+    )
+    .bind(competitor)
+    .execute(pool)
+    .await
+    .expect("seed the competitor row");
+    if competitor_entered {
+        sqlx::query(
+            "UPDATE deployments
+                SET apply_committed_at = clock_timestamp()
+              WHERE id = $1",
+        )
+        .bind(competitor)
+        .execute(pool)
+        .await
+        .expect("open the crash window on the competitor");
+    }
+
+    // The apply jobs' identity generations follow the insertion ladder
+    // (the column is GENERATED ALWAYS): 1 completed, the label pending at
+    // 2, the newer published pending at 3, and the competitor at 4 in the
+    // given terminal/in-flight state. A pending (never completed) job is
+    // exactly the intermediate-publication shape the pin probe exists for.
+    for (deployment_id, state) in [
+        (completed_old, "completed"),
+        (label, "pending"),
+        (newer, "pending"),
+        (competitor, competitor_job_state),
+    ] {
+        sqlx::query(
+            "UPDATE deployment_apply_jobs
+                SET state = $2
+              WHERE deployment_id = $1",
+        )
+        .bind(deployment_id)
+        .bind(state)
+        .execute(pool)
+        .await
+        .expect("space the apply job ladder");
+    }
+    // Flip the competitor's deployment to its in-flight status only now:
+    // the nonterminal trigger requires its durable apply job (the ladder
+    // above set it) to exist first.
+    if competitor_status != "failed" {
+        sqlx::query("UPDATE deployments SET status = $2::deploy_status_enum WHERE id = $1")
+            .bind(competitor)
+            .bind(competitor_status)
+            .execute(pool)
+            .await
+            .expect("flip the competitor to its in-flight status");
+    }
+
+    (auth, app_id, label, competitor)
+}
+
+/// The admission path of the destroy-classifier override (cap piece i of
+/// the silent-destroy fix). The diagnosed shape — a published label whose
+/// hash agrees with the live object, plus a competitor that completed out
+/// of band without ever entering the StatefulSet step — must PROCEED past
+/// the publication recovery: the phase transaction commits, the teardown
+/// pin selects the label's artifact, and supersede_incomplete_deployments
+/// terminalizes only a pending competitor (a completed one is untouched).
+/// A competitor that DID enter still gets the 503, now carrying the
+/// machine-readable sibling code.
+#[tokio::test]
+async fn delete_admission_admits_the_diagnosed_wedge_and_pins_the_label() {
+    let (_db_cleanup, pool) =
+        crate::test_support::isolated_database_test_pool("cap_destroy_classifier").await;
+
+    // Fixture A: the diagnosed shape, the competitor completed out of band.
+    let (auth, app_id, label, competitor) =
+        seed_classifier_wedge(&pool, "failed", "failed", false).await;
+    let app_name: String = sqlx::query_scalar("SELECT name FROM apps WHERE id = $1")
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read fixture app name");
+    let namespace: String = sqlx::query_scalar("SELECT namespace FROM apps WHERE id = $1")
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read fixture namespace");
+    let statefulset_uid = format!("uid-{}", uuid::Uuid::new_v4().simple());
+    let mut state = unreachable_tee_state();
+    state.db = pool.clone();
+    state.kube_client =
+        classifier_kube_client(&namespace, &app_name, &statefulset_uid, label).await;
+
+    // The admission proceeds past the publication recovery into the
+    // teardown stage against the unreachable TEE: whatever THAT stage
+    // answers — Ok, or its own teardown refusal — is never the
+    // publication-recovery 503 that wedged the destroy forever.
+    let publication_refusal = "live workload publication could not be verified; retry deletion. abandon_teardown skips this check and selects teardown authority without a classified live spec";
+    match crate::routes::apps::delete_app_before(
+        auth,
+        State(state.clone()),
+        Path(app_name.clone()),
+        None,
+        false,
+    )
+    .await
+    {
+        Ok(status) => assert_ne!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "an admitted delete never answers the publication 503"
+        ),
+        Err((status, body)) => assert!(
+            !(status == StatusCode::SERVICE_UNAVAILABLE && body.0["error"] == publication_refusal),
+            "the diagnosed shape must not 503 on publication: {status} {:?}",
+            body.0
+        ),
+    }
+    // The phase transaction committed: the teardown pin selects the LABEL's
+    // artifact (the live pod still runs the label's spec — the competitor
+    // never wrote).
+    let pinned: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT deployment_id FROM teardown_live_deployment_pins WHERE app_id = $1",
+    )
+    .bind(app_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read the teardown pin");
+    assert_eq!(
+        pinned,
+        Some(label),
+        "the teardown pin must select the label's artifact"
+    );
+    // The completed-but-unpublished competitor is untouched: supersede only
+    // terminalizes in-flight rows, and the completed one already is.
+    let competitor_status: String =
+        sqlx::query_scalar("SELECT status::text FROM deployments WHERE id = $1")
+            .bind(competitor)
+            .fetch_one(&pool)
+            .await
+            .expect("read competitor status");
+    assert_eq!(
+        competitor_status, "failed",
+        "the completed competitor is untouched by supersede"
+    );
+
+    // Fixture B: the competitor is PENDING (in flight) — same admission,
+    // and supersede_incomplete_deployments terminalizes it failed.
+    let (auth_b, app_id_b, label_b, competitor_b) =
+        seed_classifier_wedge(&pool, "pending", "pending", false).await;
+    let app_name_b: String = sqlx::query_scalar("SELECT name FROM apps WHERE id = $1")
+        .bind(app_id_b)
+        .fetch_one(&pool)
+        .await
+        .expect("read fixture b app name");
+    let namespace_b: String = sqlx::query_scalar("SELECT namespace FROM apps WHERE id = $1")
+        .bind(app_id_b)
+        .fetch_one(&pool)
+        .await
+        .expect("read fixture b namespace");
+    let statefulset_uid_b = format!("uid-{}", uuid::Uuid::new_v4().simple());
+    let mut state_b = unreachable_tee_state();
+    state_b.db = pool.clone();
+    state_b.kube_client =
+        classifier_kube_client(&namespace_b, &app_name_b, &statefulset_uid_b, label_b).await;
+    match crate::routes::apps::delete_app_before(
+        auth_b,
+        State(state_b),
+        Path(app_name_b),
+        None,
+        false,
+    )
+    .await
+    {
+        Ok(status_b) => assert_ne!(
+            status_b,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "an admitted delete never answers the publication 503"
+        ),
+        Err((status_b, body_b)) => assert!(
+            !(status_b == StatusCode::SERVICE_UNAVAILABLE
+                && body_b.0["error"] == publication_refusal),
+            "the pending-competitor shape must not 503 on publication: {status_b} {:?}",
+            body_b.0
+        ),
+    }
+    let (pinned_b, superseded_b): (Option<uuid::Uuid>, i64) = sqlx::query_as(
+        "SELECT (SELECT deployment_id FROM teardown_live_deployment_pins WHERE app_id = $2),
+                (SELECT COUNT(*) FROM deployments
+                  WHERE id = $1 AND status::text = 'failed')",
+    )
+    .bind(competitor_b)
+    .bind(app_id_b)
+    .fetch_one(&pool)
+    .await
+    .expect("read fixture b pin and supersede");
+    assert_eq!(
+        pinned_b,
+        Some(label_b),
+        "fixture b pins the label's artifact"
+    );
+    assert_eq!(
+        superseded_b, 1,
+        "the pending competitor is terminalized failed by supersede"
+    );
+}
+
+/// The competing-ENTERED fixture: a competitor that DID enter the
+/// StatefulSet step keeps the ambiguous answer, and the 503 carries BOTH
+/// keys — the byte-identical error sentence and the machine-readable
+/// sibling code the PaaS sanitizer forwards.
+#[tokio::test]
+async fn delete_admission_refuses_a_competing_entered_row_with_both_keys() {
+    let (_db_cleanup, pool) =
+        crate::test_support::isolated_database_test_pool("cap_destroy_classifier_refused").await;
+    let (auth, app_id, label, _competitor) =
+        seed_classifier_wedge(&pool, "failed", "failed", true).await;
+    let app_name: String = sqlx::query_scalar("SELECT name FROM apps WHERE id = $1")
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read fixture app name");
+    let namespace: String = sqlx::query_scalar("SELECT namespace FROM apps WHERE id = $1")
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read fixture namespace");
+    let statefulset_uid = format!("uid-{}", uuid::Uuid::new_v4().simple());
+    let mut state = unreachable_tee_state();
+    state.db = pool.clone();
+    state.kube_client =
+        classifier_kube_client(&namespace, &app_name, &statefulset_uid, label).await;
+
+    let (status, body) =
+        crate::routes::apps::delete_app_before(auth, State(state), Path(app_name), None, false)
+            .await
+            .expect_err("a competing ENTERED row must keep the 503 refusal");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body.0["error"],
+        "live workload publication could not be verified; retry deletion. abandon_teardown skips this check and selects teardown authority without a classified live spec",
+        "the error sentence stays byte-identical"
+    );
+    assert_eq!(
+        body.0["code"],
+        crate::deploy::DeployError::PublicationUnclassified.public_code(),
+        "the sibling code is the refusal's own public code"
+    );
+    // The refusal rolled the phase transaction back: no pin was written.
+    let pinned: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT deployment_id FROM teardown_live_deployment_pins WHERE app_id = $1",
+    )
+    .bind(app_id)
+    .fetch_optional(&pool)
+    .await
+    .expect("read the teardown pin");
+    assert_eq!(pinned, None, "the refusal writes no pin");
 }
 
 #[tokio::test]
@@ -3965,4 +4433,394 @@ async fn non_running_app_with_seed_evidence_requires_teardown_on_destroy() {
     );
 
     crate::test_support::drop_isolated_database("cap_seed_evidence_delete", pool).await;
+}
+
+// paas#521 (CAP half): the teardown-failure exit's `unclaimed` key, C1a'.
+// Every test drives the path from the POST issuer as cap-api runs it — the
+// real `post_workload_teardown` against a mock guest on an isolated database,
+// then the real exit — because the client selection in
+// `request_workload_teardown` is attested or Gateway-resolved and cannot be
+// pointed at a plain listener here; that selection is unchanged by this
+// change.
+macro_rules! unclaimed_app_lane {
+    ($name:literal, $pool:ident, $lane:ident, $app_id:ident) => {
+        let (_cleanup, $pool) = crate::test_support::isolated_database_test_pool($name).await;
+        let (_, _, $app_id) = insert_signer_rotation_app(&$pool, None, None).await;
+        sqlx::query("DELETE FROM kbs_owner_bindings WHERE app_id = $1")
+            .bind($app_id)
+            .execute(&$pool)
+            .await
+            .unwrap();
+        // enclava-paas#521's fixture: a signed app — a deployments row makes
+        // the delete teardown-required through `EXISTS(deployments)` — whose
+        // TEE never claimed the owner seed, so no legacy binding row exists.
+        let org_id: uuid::Uuid = sqlx::query_scalar("SELECT org_id FROM apps WHERE id = $1")
+            .bind($app_id)
+            .fetch_one(&$pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO deployments
+                 (id, org_id, app_id, trigger, status, spec_snapshot)
+             VALUES ($1, $2, $3, 'api', 'healthy', '{}'::jsonb)",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(org_id)
+        .bind($app_id)
+        .execute(&$pool)
+        .await
+        .unwrap();
+        let (bindings, deployments): (i64, i64) = sqlx::query_as(
+            "SELECT (
+                 SELECT count(*) FROM kbs_owner_bindings WHERE app_id = $1
+             ), (
+                 SELECT count(*) FROM deployments WHERE app_id = $1
+             )",
+        )
+        .bind($app_id)
+        .fetch_one(&$pool)
+        .await
+        .unwrap();
+        assert_eq!(bindings, 0, "the never-claimed shape: no KBS owner binding");
+        assert_eq!(
+            deployments, 1,
+            "a signed app: its deployments row is present"
+        );
+        let mut $lane = $pool.begin().await.unwrap();
+        let _ = &_cleanup;
+    };
+}
+
+/// What the mock guest answers `GET /.well-known/confidential/status`.
+#[derive(Clone, Debug)]
+enum GuestStatus {
+    Json(StatusCode, serde_json::Value),
+    Raw(StatusCode, &'static str),
+    Stall,
+}
+
+/// The mock guest: the teardown POST answers `teardown_status`; the status
+/// route answers `status`. Both routes count their requests.
+struct MockGuest {
+    url: String,
+    teardown_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    status_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn spawn_mock_guest(teardown_status: StatusCode, status: GuestStatus) -> MockGuest {
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let teardown_requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let status_requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let teardown_seen = teardown_requests.clone();
+    let status_seen = status_requests.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = axum::Router::new()
+        .route(
+            "/.well-known/confidential/teardown",
+            axum::routing::post(move || {
+                let seen = teardown_seen.clone();
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    teardown_status
+                }
+            }),
+        )
+        .route(
+            "/.well-known/confidential/status",
+            axum::routing::get(move || {
+                let seen = status_seen.clone();
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    match status {
+                        GuestStatus::Json(status, body) => {
+                            (status, axum::Json(body)).into_response()
+                        }
+                        GuestStatus::Raw(status, body) => {
+                            (status, body.to_string()).into_response()
+                        }
+                        GuestStatus::Stall => {
+                            std::future::pending::<axum::response::Response>().await
+                        }
+                    }
+                }
+            }),
+        );
+    let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    MockGuest {
+        url: format!("http://{address}/.well-known/confidential/teardown"),
+        teardown_requests,
+        status_requests,
+        task,
+    }
+}
+
+/// The refusal the real POST issuer returns after meeting the mock guest.
+async fn mock_teardown_refusal(
+    pool: &sqlx::PgPool,
+    app_id: uuid::Uuid,
+    guest: &MockGuest,
+) -> TeardownRefusal {
+    let auth = crate::test_support::auth_context(Role::Admin, &["apps:write"]);
+    let mut app = teardown_test_app(&auth, AppStatus::Running, "secret-teardown-host.invalid");
+    app.id = app_id;
+    let mut state = crate::test_support::lazy_state();
+    state.tee_http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    state.db = pool.clone();
+    post_workload_teardown(&state, &app, "teardown-token", &guest.url)
+        .await
+        .expect_err("the mock guest refuses the teardown")
+}
+
+/// main's LOCKED deferral as the exit answered it before this change: the
+/// 423 failure with `reason` and nothing else added.
+fn locked_deferral_without_the_key(app_id: uuid::Uuid, restored: bool) -> (StatusCode, String) {
+    let (status, Json(mut body)) = workload_teardown_http_failure(app_id, StatusCode::LOCKED);
+    body["reason"] = serde_json::json!(if restored {
+        "app_restored"
+    } else {
+        "app_kept_deleting"
+    });
+    (status, serde_json::to_string(&body).unwrap())
+}
+
+fn request_counts(guest: &MockGuest) -> (usize, usize) {
+    use std::sync::atomic::Ordering;
+    (
+        guest.teardown_requests.load(Ordering::SeqCst),
+        guest.status_requests.load(Ordering::SeqCst),
+    )
+}
+
+#[tokio::test]
+async fn locked_teardown_reads_the_unclaimed_signal_from_the_guest_status() {
+    unclaimed_app_lane!("cap_unclaimed_signal_positive", pool, lane, app_id);
+    // Positive: the legacy `state` key and the `ownership_state` key, each on
+    // the issue's fixture, in both dispositions.
+    for body in [
+        serde_json::json!({"state": "unclaimed"}),
+        serde_json::json!({"ownership_state": "unclaimed"}),
+    ] {
+        for restored in [true, false] {
+            let guest = spawn_mock_guest(
+                StatusCode::LOCKED,
+                GuestStatus::Json(StatusCode::OK, body.clone()),
+            )
+            .await;
+            let refusal = mock_teardown_refusal(&pool, app_id, &guest).await;
+            guest.task.abort();
+            assert_eq!(refusal.ownership_state.as_deref(), Some("unclaimed"));
+            let (status, Json(out)) = teardown_failure_exit(refusal, restored);
+            let expected_reason = if restored {
+                "app_restored"
+            } else {
+                "app_kept_deleting"
+            };
+            assert_eq!(status, StatusCode::LOCKED, "the status is unchanged");
+            assert_eq!(
+                out["error"], "app_delete_teardown_locked",
+                "the code is unchanged"
+            );
+            assert_eq!(out["reason"], expected_reason);
+            assert_eq!(
+                out["unclaimed"], true,
+                "{body}: the guest's own state reads the key"
+            );
+            // `unclaimed` is the only addition beside `reason`.
+            let (plain_status, plain) = locked_deferral_without_the_key(app_id, restored);
+            let mut expected: serde_json::Value = serde_json::from_str(&plain).unwrap();
+            expected["unclaimed"] = serde_json::json!(true);
+            assert_eq!(
+                (status, serde_json::to_string(&out).unwrap()),
+                (plain_status, serde_json::to_string(&expected).unwrap())
+            );
+            assert_eq!(request_counts(&guest), (1, 1), "one POST, one status read");
+        }
+    }
+    sqlx::query("SELECT 1").execute(&mut *lane).await.unwrap();
+    lane.rollback().await.unwrap();
+    crate::test_support::drop_isolated_database("cap_unclaimed_signal_positive", pool).await;
+}
+
+#[tokio::test]
+async fn any_other_guest_state_carries_no_unclaimed_key() {
+    unclaimed_app_lane!("cap_unclaimed_signal_other_states", pool, lane, app_id);
+    // `locked` is Devin's regression on cap#542: a claimed signed workload has
+    // no legacy binding row either, and its 423 must read NO key.
+    for body in [
+        serde_json::json!({"ownership_state": "locked"}),
+        serde_json::json!({"state": "locked"}),
+        serde_json::json!({"ownership_state": "unlocking"}),
+        serde_json::json!({"ownership_state": "unlocked"}),
+        serde_json::json!({"ownership_state": "error", "error": "kbs_unreachable"}),
+    ] {
+        let guest = spawn_mock_guest(
+            StatusCode::LOCKED,
+            GuestStatus::Json(StatusCode::OK, body.clone()),
+        )
+        .await;
+        let refusal = mock_teardown_refusal(&pool, app_id, &guest).await;
+        guest.task.abort();
+        assert_eq!(
+            refusal.ownership_state.as_deref(),
+            body["ownership_state"].as_str().or(body["state"].as_str())
+        );
+        let (status, Json(out)) = teardown_failure_exit(refusal, true);
+        let expected = locked_deferral_without_the_key(app_id, true);
+        assert_eq!(
+            (status, serde_json::to_string(&out).unwrap()),
+            expected,
+            "{body}: byte-identical to main's LOCKED deferral"
+        );
+        assert!(out.get("unclaimed").is_none(), "{body}: no key");
+        assert_eq!(request_counts(&guest), (1, 1));
+    }
+    // The read left the delete lane usable for the statement after it.
+    sqlx::query("SELECT 1").execute(&mut *lane).await.unwrap();
+    lane.rollback().await.unwrap();
+    crate::test_support::drop_isolated_database("cap_unclaimed_signal_other_states", pool).await;
+}
+
+#[tokio::test]
+async fn unreadable_guest_status_carries_no_unclaimed_key() {
+    unclaimed_app_lane!("cap_unclaimed_signal_unreadable", pool, lane, app_id);
+    for status in [
+        GuestStatus::Json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error": "owner_seed_refresh_unavailable"}),
+        ),
+        GuestStatus::Json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"error": "not_found"}),
+        ),
+        GuestStatus::Raw(StatusCode::OK, "not json"),
+        GuestStatus::Json(StatusCode::OK, serde_json::json!({})),
+    ] {
+        let guest = spawn_mock_guest(StatusCode::LOCKED, status.clone()).await;
+        let refusal = mock_teardown_refusal(&pool, app_id, &guest).await;
+        guest.task.abort();
+        assert_eq!(
+            refusal.ownership_state, None,
+            "{status:?}: no state was read"
+        );
+        let (got, Json(out)) = teardown_failure_exit(refusal, true);
+        let expected = locked_deferral_without_the_key(app_id, true);
+        assert_eq!(
+            (got, serde_json::to_string(&out).unwrap()),
+            expected,
+            "{status:?}: byte-identical to main's LOCKED deferral"
+        );
+        assert_eq!(request_counts(&guest), (1, 1));
+    }
+    // The read left the delete lane usable for the statement after it.
+    sqlx::query("SELECT 1").execute(&mut *lane).await.unwrap();
+    lane.rollback().await.unwrap();
+    crate::test_support::drop_isolated_database("cap_unclaimed_signal_unreadable", pool).await;
+}
+
+#[tokio::test]
+async fn stalled_guest_status_is_bounded_and_leaves_the_lane_usable() {
+    unclaimed_app_lane!("cap_unclaimed_signal_stalled", pool, lane, app_id);
+    let guest = spawn_mock_guest(StatusCode::LOCKED, GuestStatus::Stall).await;
+    let started = std::time::Instant::now();
+    let refusal = mock_teardown_refusal(&pool, app_id, &guest).await;
+    let elapsed = started.elapsed();
+    guest.task.abort();
+    assert_eq!(
+        refusal.ownership_state, None,
+        "a status that never answers reads no state"
+    );
+    let (status, Json(out)) = teardown_failure_exit(refusal, true);
+    let expected = locked_deferral_without_the_key(app_id, true);
+    assert_eq!(
+        (status, serde_json::to_string(&out).unwrap()),
+        expected,
+        "byte-identical to main's LOCKED deferral"
+    );
+    assert!(
+        std::time::Duration::from_secs(10) <= elapsed
+            && elapsed < std::time::Duration::from_secs(20),
+        "the delete path returned at the 10 s bound: {elapsed:?}"
+    );
+    // The bounded read held nothing: a later lane statement still succeeds.
+    let one: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&mut *lane)
+        .await
+        .unwrap();
+    assert_eq!(
+        one, 1,
+        "the delete lane is still usable after the bounded read"
+    );
+    lane.commit().await.unwrap();
+    crate::test_support::drop_isolated_database("cap_unclaimed_signal_stalled", pool).await;
+}
+
+#[tokio::test]
+async fn guest_status_is_read_only_after_a_locked_refusal() {
+    unclaimed_app_lane!("cap_unclaimed_signal_counter", pool, lane, app_id);
+    let auth = crate::test_support::auth_context(Role::Admin, &["apps:write"]);
+    let mut app = teardown_test_app(&auth, AppStatus::Running, "secret-teardown-host.invalid");
+    app.id = app_id;
+    let mut state = crate::test_support::lazy_state();
+    state.tee_http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    state.db = pool.clone();
+    let unclaimed = || {
+        GuestStatus::Json(
+            StatusCode::OK,
+            serde_json::json!({"ownership_state": "unclaimed"}),
+        )
+    };
+
+    // A 2xx teardown: the wrap is erased and nothing is read, even though the
+    // guest would answer `unclaimed`.
+    let guest = spawn_mock_guest(StatusCode::OK, unclaimed()).await;
+    post_workload_teardown(&state, &app, "teardown-token", &guest.url)
+        .await
+        .expect("a 2xx teardown completes the delete step");
+    guest.task.abort();
+    assert_eq!(
+        request_counts(&guest),
+        (1, 0),
+        "ZERO status requests after a 2xx teardown"
+    );
+
+    // A non-LOCKED refusal (502 / 503 / 500): the key never, and nothing read.
+    for status in [
+        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+        let guest = spawn_mock_guest(status, unclaimed()).await;
+        let refusal = mock_teardown_refusal(&pool, app_id, &guest).await;
+        guest.task.abort();
+        assert_eq!(refusal.ownership_state, None, "{status}: no state was read");
+        let expected_status = refusal.failure.0;
+        let (got, Json(body)) = teardown_failure_exit(refusal, true);
+        assert_eq!(got, expected_status, "{status}: the status is unchanged");
+        assert_eq!(body["reason"], "app_restored");
+        assert!(
+            body.get("unclaimed").is_none(),
+            "{status}: only the LOCKED refusal can carry the key"
+        );
+        assert_eq!(
+            request_counts(&guest),
+            (1, 0),
+            "{status}: ZERO status requests after a non-LOCKED refusal"
+        );
+    }
+
+    // The LOCKED refusal: exactly one status read for the one teardown POST.
+    let guest = spawn_mock_guest(StatusCode::LOCKED, unclaimed()).await;
+    let refusal = mock_teardown_refusal(&pool, app_id, &guest).await;
+    guest.task.abort();
+    let (status, Json(body)) = teardown_failure_exit(refusal, true);
+    assert_eq!(status, StatusCode::LOCKED);
+    assert_eq!(body["unclaimed"], true);
+    assert_eq!(request_counts(&guest), (1, 1));
+    // The read left the delete lane usable for the statement after it.
+    sqlx::query("SELECT 1").execute(&mut *lane).await.unwrap();
+    lane.rollback().await.unwrap();
+    crate::test_support::drop_isolated_database("cap_unclaimed_signal_counter", pool).await;
 }

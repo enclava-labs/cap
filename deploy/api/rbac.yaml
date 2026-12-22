@@ -12,6 +12,13 @@ rules:
 - apiGroups: [""]
   resources: ["services"]
   verbs: ["get"]
+# The small workload shape (memory limit below 512Mi) is admitted only where
+# the cluster lists its RuntimeClass (cap#545): one cluster-wide list per
+# such deploy. Without this grant the API refuses every small deploy with
+# runtime_class_unreadable, so apply it before rolling out the new API.
+- apiGroups: ["node.k8s.io"]
+  resources: ["runtimeclasses"]
+  verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

@@ -73,9 +73,22 @@ pub struct CliPaths {
     pub api_release_baseline: PathBuf,
 }
 
+/// State root chosen on the command line (`enclava partner --keys-dir`).
+/// It wins over `ENCLAVA_STATE_DIR` and the home directory, so every state
+/// reader (keyring pins, keyring floor, keys) uses that one directory.
+static STATE_ROOT: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// Set or clear the command-line state root. See [`STATE_ROOT`].
+pub fn set_state_root(root: Option<PathBuf>) {
+    *STATE_ROOT.write().unwrap_or_else(|e| e.into_inner()) = root;
+}
+
 impl CliPaths {
     /// Resolve paths using the user's home directory.
     pub fn resolve() -> Result<Self, ConfigError> {
+        if let Some(root) = STATE_ROOT.read().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Self::from_root(root);
+        }
         if let Some(root) = std::env::var_os("ENCLAVA_STATE_DIR") {
             return Self::from_root(root.into());
         }

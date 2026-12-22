@@ -25,7 +25,8 @@ pub struct VerifyArgs {
     /// Verify a previously saved proof bundle (historical evidence)
     #[arg(long, value_name = "PATH", conflicts_with = "origin")]
     bundle: Option<PathBuf>,
-    /// Save the exact live proof-bundle bytes
+    /// Save the exact live proof-bundle bytes. The run then asks for a v1
+    /// bundle, which is a standalone record
     #[arg(long, value_name = "PATH", requires = "origin")]
     save_bundle: Option<PathBuf>,
     /// Emit the canonical result schema as compact JSON
@@ -43,9 +44,18 @@ pub async fn run(args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>> {
             SysRng
                 .try_fill_bytes(&mut nonce)
                 .map_err(|err| format!("os entropy unavailable: {err}"))?;
-            let (bundle, media, channel_spki) =
-                fetch_bundle(&origin, &nonce, BundleMedia::V2).await?;
+            let (bundle, media, channel_spki) = fetch_bundle(
+                &origin,
+                &nonce,
+                media_to_advertise(args.save_bundle.is_some()),
+            )
+            .await?;
             if let Some(path) = &args.save_bundle {
+                if media != BundleMedia::V1 {
+                    return Err(
+                        "the endpoint answered a v1-only request with a v2 proof bundle; nothing was saved".into(),
+                    );
+                }
                 tokio::fs::write(path, &bundle).await?;
             }
             if media == BundleMedia::V2 {
@@ -163,6 +173,18 @@ pub(crate) fn normalize_origin(input: &str) -> Result<String, Box<dyn std::error
 pub(crate) enum BundleMedia {
     V1,
     V2,
+}
+
+/// A saved bundle is kept as a historical record and must stand on its
+/// own. Only a v1 bundle carries its material; a v2 response needs the
+/// material route again, which stops serving a digest after a restart.
+/// So a run that saves asks for v1.
+pub(crate) fn media_to_advertise(saving: bool) -> BundleMedia {
+    if saving {
+        BundleMedia::V1
+    } else {
+        BundleMedia::V2
+    }
 }
 
 /// The Accept header each consumer sends (cap#459): a v2-capable
@@ -503,6 +525,18 @@ mod tests {
         assert_eq!(
             accept_header_for(BundleMedia::V1),
             "application/vnd.enclava.proof-bundle.v1"
+        );
+    }
+
+    #[test]
+    fn a_saving_run_asks_for_the_standalone_v1_bundle() {
+        assert_eq!(
+            accept_header_for(media_to_advertise(true)),
+            "application/vnd.enclava.proof-bundle.v1"
+        );
+        assert_eq!(
+            accept_header_for(media_to_advertise(false)),
+            "application/vnd.enclava.proof-bundle.v2, application/vnd.enclava.proof-bundle.v1"
         );
     }
 

@@ -95,7 +95,8 @@ RUN cargo build --locked --release --bin enclava-api --bin cap-migrate --feature
 
 FROM alpine:3.24.4@sha256:93b41ef40b1677fce8fcc64ff4af09daddfacf5040afde618bc46c1e2d1cc7d4 AS runtime-release
 
-RUN apk add --no-cache ca-certificates tzdata wget && \
+RUN apk upgrade --no-cache && \
+    apk add --no-cache ca-certificates tzdata wget && \
     addgroup -g 1000 enclava && \
     adduser -D -u 1000 -G enclava enclava
 

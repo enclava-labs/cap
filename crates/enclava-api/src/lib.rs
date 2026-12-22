@@ -1,6 +1,7 @@
 pub mod acme;
 pub mod auth;
 pub mod clients;
+pub mod compensation_reconcile;
 pub mod cosign;
 pub mod db;
 pub mod deploy;
@@ -19,6 +20,7 @@ pub mod ratelimit;
 pub mod reconciler;
 pub mod registry;
 pub mod routes;
+mod shape_admission;
 pub mod signing_service;
 pub mod source_provider;
 pub mod state;
@@ -317,7 +319,8 @@ fn internal_routes() -> Router<AppState> {
         )
         .route(
             "/internal/paas/orgs/{paas_org_id}/apps/{app_name}",
-            axum::routing::delete(routes::internal::delete_paas_app),
+            axum::routing::get(routes::internal::get_paas_app)
+                .delete(routes::internal::delete_paas_app),
         )
         .route(
             "/internal/paas/orgs/{paas_org_id}/apps/{app_name}/desired-state",
@@ -1144,7 +1147,7 @@ mod runtime_gate_tests {
             ),
             (
                 "/internal/paas/orgs/{paas_org_id}/apps/{app_name}",
-                &[("DELETE", ALLOW)],
+                &[("GET", ALLOW), ("DELETE", ALLOW)],
             ),
             (
                 "/internal/paas/orgs/{paas_org_id}/apps/{app_name}/desired-state",

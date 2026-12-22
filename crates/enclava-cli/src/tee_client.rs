@@ -146,14 +146,16 @@ pub struct ChallengeResponse {
     pub ttl_seconds: u64,
 }
 
-/// Response from the claim endpoint.
+/// Response from the claim endpoint and the mnemonic re-export endpoint.
 #[derive(Debug, serde::Deserialize)]
 pub struct ClaimResponse {
     pub status: String,
-    /// BIP39 mnemonic backup (emitted exactly once; persisted to the protected
-    /// local keystore after a successful claim — never printed; deliberate
-    /// export happens via `enclava key backup`). The TEE emits this under the
-    /// `owner_seed_mnemonic` key.
+    /// BIP39 mnemonic backup (persisted to the protected local keystore after
+    /// a successful claim — never printed; deliberate export happens via
+    /// `enclava key backup`). The TEE emits this under the
+    /// `owner_seed_mnemonic` key at claim time and again — the same value,
+    /// re-derived — on an attested re-export
+    /// ([`TeeClient::bootstrap_mnemonic_export`]).
     #[serde(rename = "owner_seed_mnemonic")]
     pub mnemonic: Option<String>,
 }
@@ -392,8 +394,8 @@ pub fn parse_terminal_bootstrap_error(body: &serde_json::Value) -> Option<Termin
     };
     let bounded_u64 =
         |value: &serde_json::Value| value.as_u64().filter(|bounded| *bounded <= 3_600_000);
-    let transport_attempts = field.get("transport_attempts").and_then(&bounded_u32);
-    let transport_elapsed_ms = field.get("transport_elapsed_ms").and_then(&bounded_u64);
+    let transport_attempts = field.get("transport_attempts").and_then(bounded_u32);
+    let transport_elapsed_ms = field.get("transport_elapsed_ms").and_then(bounded_u64);
     // The failing step (cap#428): a sibling read AFTER recognition, so an
     // unknown, malformed, or missing step can never turn a recognized
     // diagnostic into None — the fast terminal path is preserved.
@@ -774,6 +776,21 @@ impl TeeClient {
         Ok(resp.json().await?)
     }
 
+    /// Request a bootstrap challenge for the recovery-mnemonic re-export.
+    /// The purpose tag keeps this nonce single-scope: it can only be consumed
+    /// by [`TeeClient::bootstrap_mnemonic_export`], never by a claim.
+    pub async fn bootstrap_mnemonic_challenge(&self) -> Result<ChallengeResponse, TeeError> {
+        let body = serde_json::json!({ "purpose": "export-mnemonic" });
+        let resp = self
+            .http
+            .post(self.url("/bootstrap/challenge"))
+            .json(&body)
+            .send()
+            .await?;
+        let resp = self.check_response(resp).await?;
+        Ok(resp.json().await?)
+    }
+
     /// Claim ownership of the app (first-time setup, password mode).
     pub async fn bootstrap_claim(
         &self,
@@ -791,6 +808,34 @@ impl TeeClient {
         let resp = self
             .http
             .post(self.url("/bootstrap/claim"))
+            .json(&body)
+            .send()
+            .await?;
+        let resp = self.check_response(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    /// Re-export the one-time recovery mnemonic to a caller that repeats the
+    /// claim-time ownership proof (a fresh challenge signed by the bootstrap
+    /// key pinned in the workload identity) and presents the unlock password
+    /// (enclava-labs/cap#404). The TEE re-derives the SAME mnemonic from its
+    /// escrowed owner-seed envelope; nothing is minted or rewrapped.
+    pub async fn bootstrap_mnemonic_export(
+        &self,
+        challenge_nonce: &str,
+        bootstrap_pubkey: &str,
+        signature: &str,
+        password: &str,
+    ) -> Result<ClaimResponse, TeeError> {
+        let body = serde_json::json!({
+            "challenge": challenge_nonce,
+            "bootstrap_pubkey": bootstrap_pubkey,
+            "signature": signature,
+            "password": password,
+        });
+        let resp = self
+            .http
+            .post(self.url("/bootstrap/mnemonic"))
             .json(&body)
             .send()
             .await?;
@@ -928,17 +973,41 @@ impl TeeClient {
     pub async fn attest_receipt_key(
         &self,
     ) -> Result<(TransitionReceiptAttestation, TeeClient), TeeError> {
-        match self.attest_receipt_key_once().await {
-            Err(error) if self.resolve_ip.is_some() && is_tee_tcp_connect_error(&error) => {
-                Self::new_with_timeout_and_resolve_ip(
+        let mut attempts = 1_u32;
+        loop {
+            let error = match self.attest_receipt_key_once().await {
+                Ok(attested) => return Ok(attested),
+                Err(error) => error,
+            };
+            // A resolve-pinned attempt whose address refuses can retry through
+            // normal resolution: the pinned IP may be stale.
+            let error = if self.resolve_ip.is_some() && is_tee_tcp_connect_error(&error) {
+                match Self::new_with_timeout_and_resolve_ip(
                     &self.confidential_base_url,
                     self.timeout,
                     None,
                 )
                 .attest_receipt_key_once()
                 .await
+                {
+                    Ok(attested) => return Ok(attested),
+                    Err(error) => error,
+                }
+            } else {
+                error
+            };
+            // Fresh-boot race: the tenant edge routes by SNI to a backend its
+            // own health check still holds down, so the first connection can
+            // be refused or dropped mid-handshake while the TEE answers
+            // fine in-cluster (seen live: "tls handshake eof" 10s into a
+            // first boot, which stranded the instance unclaimed). Ride the
+            // window out with a bounded transport-only retry — an error that
+            // could only follow a committed request never retries.
+            if attempts >= TEE_SETUP_RETRY_ATTEMPTS || !is_tee_transport_setup_error(&error) {
+                return Err(error);
             }
-            result => result,
+            attempts += 1;
+            tokio::time::sleep(TEE_SETUP_RETRY_INTERVAL).await;
         }
     }
 
@@ -1041,6 +1110,28 @@ impl TeeClient {
 
 fn is_tee_tcp_connect_error(error: &TeeError) -> bool {
     matches!(error, TeeError::Attestation(message) if message.starts_with("TEE TCP connect "))
+}
+
+/// Bound and cadence for the TEE connection-setup retry: 4 attempts 5s apart
+/// covers the tenant edge's backend health-check convergence (defaults: 2s
+/// interval, fall 3, rise 2 ≈ 4s up after the pod answers) with margin, while
+/// a dead endpoint still fails visibly inside ~20s.
+pub const TEE_SETUP_RETRY_ATTEMPTS: u32 = 4;
+pub const TEE_SETUP_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Transport-phase failures of the connection setup: the peer was
+/// unreachable or dropped the handshake, so nothing was sent that could have
+/// committed state. The prefixes are the fixed messages minted in
+/// `tee_client::tls`; `Http` covers the pinned-channel GET (connect refused,
+/// reset, or timed out before any response bytes).
+pub fn is_tee_transport_setup_error(error: &TeeError) -> bool {
+    match error {
+        TeeError::Attestation(message) => {
+            message.starts_with("TEE TCP connect ") || message.starts_with("TEE TLS handshake ")
+        }
+        TeeError::Http(error) => error.is_connect() || error.is_timeout(),
+        _ => false,
+    }
 }
 
 fn build_tee_http_client(

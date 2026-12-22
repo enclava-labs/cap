@@ -437,6 +437,24 @@ pub(crate) fn select_local_signed_artifact_delivery(
     attestation.local_trustee_policy_json = Some("{}".to_string());
 }
 
+/// Acceptance-time gate mirroring the publisher's structural quarantine: a
+/// deploy request whose signed artifact's `rego_text` is not Rego (notably
+/// an embedded artifact/set JSON) is rejected here, on that deploy, instead
+/// of being stored and poisoning the shared published policy body.
+fn validate_artifact_rego_is_publishable(
+    artifact: &crate::signing_service::SignedPolicyArtifact,
+    operation_id: Option<&str>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if crate::kbs::artifact_rego_is_publishable(&artifact.rego_text) {
+        return Ok(());
+    }
+    let error = crate::signing_service::SigningServiceError::Mismatch(format!(
+        "signed_policy_artifact.rego_text is not Rego ({} bytes); refusing to store an artifact that would poison the published policy body",
+        artifact.rego_text.len(),
+    ));
+    Err(signing_error_response(error, operation_id))
+}
+
 pub(crate) async fn resolve_signed_policy_artifact(
     state: &AppState,
     artifacts: &crate::signing_service::DeploymentSigningArtifacts,
@@ -493,6 +511,7 @@ pub(crate) async fn resolve_signed_policy_artifact(
                 })?;
         match artifacts.validate_signed_artifact(&artifact, policy_authority_pubkey_hex) {
             Ok(()) => {
+                validate_artifact_rego_is_publishable(&artifact, operation_id)?;
                 artifacts
                     .validate_canonical_agent_policy(&artifact, &generated)
                     .map_err(|e| signing_error_response(e, operation_id))?;
@@ -524,6 +543,7 @@ pub(crate) async fn resolve_signed_policy_artifact(
     artifacts
         .validate_signed_artifact(&artifact, policy_authority_pubkey_hex)
         .map_err(|e| signing_error_response(e, operation_id))?;
+    validate_artifact_rego_is_publishable(&artifact, operation_id)?;
     artifacts
         .validate_canonical_agent_policy(&artifact, &generated)
         .map_err(|e| signing_error_response(e, operation_id))?;
@@ -1492,6 +1512,51 @@ async fn deploy_app_candidate(
                         ));
                     }
                 }
+                // Volumes keep the keyslot they were formatted with, at the
+                // app's first rendered deployment. If that one was on the
+                // standard shape they may carry the 256-MiB Argon2id keyslot,
+                // which the small shape's 128Mi enclava-init cannot open; the
+                // keyslot profile is not visible outside the TEE, so the move
+                // is refused for every such app, before the serving pod is
+                // replaced by one that cannot unlock its storage. An app
+                // first rendered on the small shape can change shape freely.
+                // The limit comes from that deployment's own snapshot, not
+                // from the mutable resource row; a snapshot without the
+                // resolved limit predates the small shape.
+                let requests_small = resources
+                    .memory
+                    .as_deref()
+                    .is_some_and(crate::shape_admission::is_small_shape);
+                let downsizes_to_small = requests_small && {
+                    let first_rendered_limit: Option<Option<String>> = sqlx::query_scalar(
+                        "SELECT spec_snapshot->'resolved_resources'->>'memory'
+                           FROM deployments
+                          WHERE app_id = $1
+                            AND (status <> 'failed'::deploy_status_enum
+                                 OR manifest_hash IS NOT NULL)
+                          ORDER BY created_at ASC, id ASC
+                          LIMIT 1",
+                    )
+                    .bind(app.id)
+                    .fetch_optional(&state.db)
+                    .await
+                    .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+                    first_rendered_limit.is_some_and(|limit| {
+                        !limit
+                            .as_deref()
+                            .is_some_and(crate::shape_admission::is_small_shape)
+                    })
+                };
+                if downsizes_to_small {
+                    return Err(deploy_blocked_response(
+                        StatusCode::CONFLICT,
+                        "small_shape_downsize_unsupported",
+                        format!(
+                            "this app's storage was provisioned with a memory limit of {} or more; lowering it below that would start its storage sidecar with too little memory to open volumes formatted before the PBKDF2 keyslot; create a new app instead",
+                            enclava_engine::manifest::shape::STANDARD_APP_MEMORY_REQUEST
+                        ),
+                    ));
+                }
             }
         }
         if let Some(cpu) = resources.cpu.as_ref() {
@@ -1511,6 +1576,15 @@ async fn deploy_app_candidate(
     // Fail fast on malformed or over-limit candidate values. Acceptance
     // repeats this check under the entitlement lane against the latest
     // management/entitlement generation.
+    // cap#545: the small shape is admitted only where the cluster lists its
+    // RuntimeClass, read live here — after the candidate resources are final, before the org read, any signing and any write.
+    // The standard shape makes no call.
+    let admission =
+        crate::shape_admission::admit_shape(&state.kube_client, &candidate_resources.memory_limit)
+            .await;
+    if let Some(refusal) = crate::shape_admission::refusal_response(admission) {
+        return Err(refusal);
+    }
     let org: crate::models::Organization =
         sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
             .bind(auth.org_id)
@@ -1782,6 +1856,34 @@ async fn deploy_app_candidate(
                 )
             })?
     };
+
+    // #402 (cap#385-1, D1): classify workload publication BEFORE the
+    // authority transaction opens — the probe's kube GET is bounded by
+    // WORKLOAD_PUBLICATION_PROBE_TIMEOUT (10 s), and under the old order it
+    // held the app deployment lane and the row locks for that whole window
+    // on the pool's second connection. The pre-tx app read (the one
+    // lock_and_verify_existing_app_authority re-verifies inside the
+    // transaction) is the probe's app identity. The error mapping is
+    // byte-identical to the old in-tx probe's.
+    let probed_publication = crate::deploy::recover_unpublished_workload_spec_for_supersession(
+        &state.db,
+        &state.kube_client,
+        app.id,
+        &app.namespace,
+        &app.name,
+    )
+    .await
+    .map_err(|error| {
+        tracing::warn!(
+            app_id = %app.id,
+            error = %error,
+            "refusing supersession until workload publication can be classified"
+        );
+        json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "live workload publication could not be verified; retry the deployment",
+        )
+    })?;
 
     // No requested app/container state has been persisted before this point.
     // Commit every accepted deployment row and its app/container changes as a
@@ -2134,22 +2236,24 @@ async fn deploy_app_candidate(
                 ));
             }
         };
-    crate::deploy::recover_unpublished_workload_spec(
-        &state.db,
-        &state.kube_client,
-        app.id,
-        &app.namespace,
-        &app.name,
-        crate::deploy::PublicationRecoveryMode::BeforeSupersession,
-    )
-    .await
-    .map_err(|error| {
-        tracing::warn!(app_id = %app.id, error = %error, "refusing supersession until workload publication can be classified");
-        json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "live workload publication could not be verified; retry the deployment",
-        )
-    })?;
+    // #402 (cap#385-1, D2): the probe now runs before the transaction, so
+    // restore the original invariant at the supersession point: a
+    // generation that entered its StatefulSet step after the probe would be
+    // terminalized unstamped (supersede's own guard only covers live
+    // leases). Refuse with the probe's own 503 mapping, superseding nothing.
+    crate::deploy::refuse_unprobed_publication(&mut tx, app.id, &probed_publication)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                app_id = %app.id,
+                error = %error,
+                "refusing supersession until workload publication can be classified"
+            );
+            json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "live workload publication could not be verified; retry the deployment",
+            )
+        })?;
     crate::deploy::supersede_incomplete_deployments(&mut tx, app.id)
         .await
         .map_err(|error| match error {
@@ -2384,6 +2488,7 @@ pub async fn deployment_history(
 
 mod rollback;
 pub use rollback::rollback;
+pub(crate) use rollback::rollback_with_operation_id;
 
 #[cfg(test)]
 mod tests {
@@ -2606,6 +2711,243 @@ mod tests {
     /// #424 T1: a stable per-app snapshot of every table a signed deploy
     /// writes before commit, so a refused admission is provably
     /// byte-identical.
+    /// A deploy request for the digest-pinned fixture image with this memory
+    /// limit (the shape input of cap#545).
+    fn small_shape_deploy_request(memory: &str) -> DeployRequest {
+        serde_json::from_value(serde_json::json!({
+            "image": format!("ghcr.io/enclava-labs/test@sha256:{}", "aa".repeat(32)),
+            "resources": {"cpu": "1", "memory": memory},
+        }))
+        .expect("decode deploy request")
+    }
+
+    fn admission_auth(app: &App, org_name: &str) -> AuthContext {
+        AuthContext {
+            user_id: Uuid::new_v4(),
+            org_id: app.org_id,
+            org_name: org_name.to_string(),
+            role: crate::models::Role::Owner,
+            api_key: None,
+            management_origin: crate::auth::middleware::ManagementOrigin::Public,
+        }
+    }
+
+    // cap#545: the small shape is admitted only where the cluster lists its
+    // RuntimeClass, read live before anything is signed or written.
+
+    #[tokio::test]
+    async fn small_shape_is_refused_when_the_runtime_class_is_absent() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.require_customer_signed_policy_artifact = false;
+        state.attestation = None;
+        // The setup fixture writes no app_resources row; the deploy handler
+        // loads it before the admission, so the test supplies it.
+        sqlx::query(
+            "INSERT INTO app_resources (app_id) VALUES ($1) ON CONFLICT (app_id) DO NOTHING",
+        )
+        .bind(app.id)
+        .execute(&pool)
+        .await
+        .expect("fixture app_resources row");
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(vec![
+            crate::shape_admission::fake::Listed::Names(vec!["kata-qemu-snp", "runc"]),
+        ]);
+        state.kube_client = kube;
+        let before = deploy_row_snapshot(&pool, app.id).await;
+        let error = deploy_app_candidate(
+            admission_auth(&app, "cap545-absent-test"),
+            state,
+            app.clone(),
+            small_shape_deploy_request("128Mi"),
+            AppMutation::None,
+            false,
+            None,
+        )
+        .await
+        .expect_err("a small-shape deploy must be refused where the class is absent");
+        assert_eq!(error.0, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", error.1.0);
+        assert_eq!(
+            error.1.0["error"], "deployment_validation_error",
+            "the existing validation code, no new one"
+        );
+        assert_eq!(error.1.0["reason"], "small_runtime_class_unavailable");
+        assert_eq!(
+            deploy_row_snapshot(&pool, app.id).await,
+            before,
+            "a refused deploy must leave every row byte-identical"
+        );
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(
+                seen.seen
+                    .iter()
+                    .map(|(_, path)| path.as_str())
+                    .collect::<Vec<_>>(),
+                vec![crate::shape_admission::fake::RUNTIME_CLASSES_PATH],
+                "exactly one cluster call, the list: no namespace write, no step-1 call"
+            );
+        }
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    #[tokio::test]
+    async fn small_shape_is_refused_when_the_runtime_class_read_fails() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.require_customer_signed_policy_artifact = false;
+        state.attestation = None;
+        // The setup fixture writes no app_resources row; the deploy handler
+        // loads it before the admission, so the test supplies it.
+        sqlx::query(
+            "INSERT INTO app_resources (app_id) VALUES ($1) ON CONFLICT (app_id) DO NOTHING",
+        )
+        .bind(app.id)
+        .execute(&pool)
+        .await
+        .expect("fixture app_resources row");
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(vec![
+            crate::shape_admission::fake::Listed::Status(503),
+        ]);
+        state.kube_client = kube;
+        let before = deploy_row_snapshot(&pool, app.id).await;
+        let error = deploy_app_candidate(
+            admission_auth(&app, "cap545-unreadable-test"),
+            state,
+            app.clone(),
+            small_shape_deploy_request("128Mi"),
+            AppMutation::None,
+            false,
+            None,
+        )
+        .await
+        .expect_err("a failed read must refuse the small shape too");
+        assert_eq!(error.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error.1.0["reason"], "runtime_class_unreadable");
+        assert!(
+            error.1.0["detail"].as_str().unwrap().contains("(HTTP 503)"),
+            "the detail names the API server's status"
+        );
+        assert_eq!(
+            deploy_row_snapshot(&pool, app.id).await,
+            before,
+            "a refused deploy must leave every row byte-identical"
+        );
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.seen.len(), 1, "one list call, then the refusal");
+        }
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    #[tokio::test]
+    async fn small_shape_is_accepted_when_the_class_exists() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.require_customer_signed_policy_artifact = false;
+        state.attestation = None;
+        // The setup fixture writes no app_resources row; the deploy handler
+        // loads it before the admission, so the test supplies it.
+        sqlx::query(
+            "INSERT INTO app_resources (app_id) VALUES ($1) ON CONFLICT (app_id) DO NOTHING",
+        )
+        .bind(app.id)
+        .execute(&pool)
+        .await
+        .expect("fixture app_resources row");
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(vec![
+            crate::shape_admission::fake::Listed::Names(vec![
+                "runc",
+                enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS,
+            ]),
+        ]);
+        state.kube_client = kube;
+        // The fixture is not a complete deploy: with the class listed the
+        // request passes the admission and fails for some later reason —
+        // never the admission's, and after exactly one list.
+        match deploy_app_candidate(
+            admission_auth(&app, "cap545-present-test"),
+            state,
+            app.clone(),
+            small_shape_deploy_request("128Mi"),
+            AppMutation::None,
+            false,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("the fixture's later stages must refuse this deploy"),
+            Err((_, Json(error_body))) => {
+                assert_eq!(
+                    seen.lock().unwrap().seen.len(),
+                    1,
+                    "one list before the later stages; error body: {error_body}"
+                );
+                assert_ne!(
+                    error_body["reason"], "small_runtime_class_unavailable",
+                    "the admission passed: {error_body}"
+                );
+                assert_ne!(error_body["reason"], "runtime_class_unreadable");
+            }
+        }
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(
+                seen.seen
+                    .iter()
+                    .map(|(_, path)| path.as_str())
+                    .collect::<Vec<_>>(),
+                vec![crate::shape_admission::fake::RUNTIME_CLASSES_PATH],
+                "one list, then the later stages"
+            );
+        }
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    #[tokio::test]
+    async fn standard_shape_never_lists_runtime_classes_on_deploy() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.require_customer_signed_policy_artifact = false;
+        state.attestation = None;
+        // The setup fixture writes no app_resources row; the deploy handler
+        // loads it before the admission, so the test supplies it.
+        sqlx::query(
+            "INSERT INTO app_resources (app_id) VALUES ($1) ON CONFLICT (app_id) DO NOTHING",
+        )
+        .bind(app.id)
+        .execute(&pool)
+        .await
+        .expect("fixture app_resources row");
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(Vec::new());
+        state.kube_client = kube;
+        // A standard-shape deploy with a fake that answers nothing: the
+        // admission must not ask it anything, whatever the later stages do.
+        let _ = deploy_app_candidate(
+            admission_auth(&app, "cap545-standard-test"),
+            state,
+            app.clone(),
+            small_shape_deploy_request("512Mi"),
+            AppMutation::None,
+            false,
+            None,
+        )
+        .await;
+        assert!(
+            seen.lock().unwrap().seen.is_empty(),
+            "the standard shape performs no cluster call"
+        );
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
     async fn deploy_row_snapshot(pool: &sqlx::PgPool, app_id: Uuid) -> serde_json::Value {
         let snapshot: sqlx::types::Json<serde_json::Value> = sqlx::query_scalar(
             "SELECT jsonb_build_object(

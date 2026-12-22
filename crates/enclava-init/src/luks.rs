@@ -20,8 +20,8 @@
 //! wait-exec helpers first, then this mounter sidecar bind-mounts the decrypted
 //! paths into their mount namespaces and stays alive for the pod lifetime.
 //! Fresh LUKS2 volumes are formatted AES-256-XTS with hmac-sha256
-//! (dm-integrity) tags, 4096-byte sectors and a fixed Argon2id keyslot
-//! profile (4 passes, 256 MiB, 1 lane, no benchmark) (cap#248) and then
+//! (dm-integrity) tags, 4096-byte sectors and a fixed PBKDF2-SHA256 keyslot
+//! (1000 iterations, no benchmark; the passphrase is seed-derived) and then
 //! ext4 before the first mount, so the runtime image must include
 //! `mkfs.ext4`.
 
@@ -30,6 +30,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use libcryptsetup_rs::{
@@ -57,6 +58,18 @@ const MIN_VOLUME_BYTES: u64 = 32 * 1024 * 1024;
 static KEY_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 static DETACHED_HEADER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// libcryptsetup keeps process-global device state, so its fallback paths
+/// must not run concurrently. The volume pipelines in main run in parallel
+/// threads; this lock only bites when the cryptsetup CLI is unavailable and
+/// two threads fall back to the library at once.
+static LIBCRYPTSETUP_GUARD: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+fn libcryptsetup_guard() -> MutexGuard<'static, ()> {
+    LIBCRYPTSETUP_GUARD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Total LUKS2 volume-key bytes: 64 cipher key (AES-256-XTS) + 32 integrity
 /// key (hmac-sha256). The library takes the total; 64 silently downgrades to
 /// a non-integrity volume (cap#248).
@@ -69,12 +82,16 @@ const WIPE_BLOCK_BYTES: usize = 1024 * 1024;
 /// CLI spelling of the integrity algorithm.
 const INTEGRITY_CLI: &str = "hmac-sha256";
 
-// A fixed memory/work budget avoids calibrating against throttled startup CPU.
-// Keep this below the 512-MiB container limit without reducing password-unlock costs.
-const LUKS2_PBKDF_CLI: &str = "argon2id";
-const LUKS2_PBKDF_PASSES: u32 = 4;
-const LUKS2_PBKDF_MEMORY_KIB: u32 = 262144;
-const LUKS2_PBKDF_PARALLEL: u32 = 1;
+// Keyslot KDF for fresh volumes: PBKDF2-SHA256 at cryptsetup's floor, no
+// benchmark. The passphrase is an HKDF branch of the 32-byte random owner
+// seed, so the KDF adds no guessing cost and a memory-hard one only pins
+// guest RAM (see `luks2_seal::KeyslotKdf`).
+const LUKS2_PBKDF_CLI: &str = "pbkdf2";
+const LUKS2_PBKDF_HASH: &str = "sha256";
+const LUKS2_PBKDF_ITERATIONS: u32 = luks2_seal::KEYSLOT_PBKDF2_ITERATIONS as u32;
+/// Working memory one open of an older Argon2id keyslot needs: the 256-MiB
+/// arena plus cryptsetup itself (277 MiB measured in the guest).
+const ARGON2ID_KEYSLOT_OPEN_BYTES: u64 = 320 * 1024 * 1024;
 
 /// Path to the activated mapper device.
 #[derive(Debug, Clone)]
@@ -252,6 +269,7 @@ fn authenticated_open(
     policy: &LuksOpenPolicy,
 ) -> Result<()> {
     let seal = luks2_seal::verify_header_seal(region, &keys.header_mac_key)?;
+    refuse_argon2id_keyslot_without_memory(device, region, container_memory_limit_bytes())?;
     let detached_path = detached_header_path(mapping_name);
 
     // Remove detached header copies orphaned by earlier (crashed/killed)
@@ -319,6 +337,42 @@ fn authenticated_open(
 
     luks2_seal::wipe_detached_copy(&detached_path, region.bytes.len());
     result
+}
+
+/// This container's cgroup v2 memory limit; `None` when unlimited or unreadable.
+fn container_memory_limit_bytes() -> Option<u64> {
+    std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// An older Argon2id keyslot needs its 256-MiB arena to open. Under a smaller
+/// container limit cryptsetup is OOM-killed mid-derivation, which reads as an
+/// unexplained crash loop; say what is wrong instead. Nothing is weakened: the
+/// volume stays closed.
+fn refuse_argon2id_keyslot_without_memory(
+    device: &Path,
+    region: &Luks2Region,
+    memory_limit: Option<u64>,
+) -> Result<()> {
+    let Some(limit) = memory_limit.filter(|limit| {
+        argon2id_keyslot_exceeds_limit(luks2_seal::region_keyslot_kdf(region).ok(), *limit)
+    }) else {
+        return Ok(());
+    };
+    Err(InitError::Luks(format!(
+        "volume {} was formatted with the 256-MiB Argon2id keyslot and cannot be opened \
+         within this workload's {}-MiB enclava-init memory limit; deploy the app with a \
+         memory limit of 512Mi or more, or recreate it",
+        device.display(),
+        limit / (1024 * 1024)
+    )))
+}
+
+fn argon2id_keyslot_exceeds_limit(kdf: Option<luks2_seal::KeyslotKdf>, limit: u64) -> bool {
+    kdf == Some(luks2_seal::KeyslotKdf::Argon2id) && limit < ARGON2ID_KEYSLOT_OPEN_BYTES
 }
 
 fn activate_detached(
@@ -836,6 +890,9 @@ fn format_with_libcryptsetup(
     key: &DerivedSeed,
     profile: &mut VolumeProfile,
 ) -> Result<()> {
+    // libcryptsetup is process-global: serialize the fallback while the
+    // sibling volume pipeline may be formatting concurrently.
+    let _guard = libcryptsetup_guard();
     let mut dev = CryptInit::init(device)
         .map_err(|e| InitError::Luks(format!("init {}: {e}", device.display())))?;
     let params = luks2_format_params();
@@ -859,7 +916,7 @@ fn format_with_libcryptsetup(
     profile.run(Stage::Keyslot, |_| {
         // Keyslot creation reads device-level settings, not the format parameters.
         dev.settings_handle()
-            .set_pbkdf_type(&fixed_argon2id_pbkdf())
+            .set_pbkdf_type(&fixed_keyslot_pbkdf())
             .map_err(|e| InitError::Luks(format!("set_pbkdf_type: {e}")))?;
         dev.keyslot_handle()
             .add_by_key(
@@ -879,7 +936,7 @@ fn format_with_libcryptsetup(
 fn luks2_format_params() -> CryptParamsLuks2 {
     CryptParamsLuks2 {
         // Apply the same budget to format and subsequent keyslot creation.
-        pbkdf: Some(fixed_argon2id_pbkdf()),
+        pbkdf: Some(fixed_keyslot_pbkdf()),
         integrity: Some(INTEGRITY_LIB.to_string()),
         // Let libcryptsetup derive dm-integrity defaults; the binding emits
         // empty CStrings for CryptParamsIntegrity fields.
@@ -892,15 +949,14 @@ fn luks2_format_params() -> CryptParamsLuks2 {
     }
 }
 
-// The C API calls Argon2 passes "iterations" and validates the hash at format.
-fn fixed_argon2id_pbkdf() -> CryptPbkdfType {
+fn fixed_keyslot_pbkdf() -> CryptPbkdfType {
     CryptPbkdfType {
-        type_: CryptKdf::Argon2Id,
-        hash: "sha256".to_string(),
+        type_: CryptKdf::Pbkdf2,
+        hash: LUKS2_PBKDF_HASH.to_string(),
         time_ms: 0,
-        iterations: LUKS2_PBKDF_PASSES,
-        max_memory_kb: LUKS2_PBKDF_MEMORY_KIB,
-        parallel_threads: LUKS2_PBKDF_PARALLEL,
+        iterations: LUKS2_PBKDF_ITERATIONS,
+        max_memory_kb: 0,
+        parallel_threads: 0,
         flags: CryptPbkdf::NO_BENCHMARK,
     }
 }
@@ -1027,15 +1083,13 @@ fn format_with_cryptsetup_cli(device: &Path, key: &DerivedSeed) -> Result<()> {
             "--integrity".to_string(),
             INTEGRITY_CLI.to_string(),
             // --pbkdf-force-iterations disables the benchmark (cryptsetup
-            // requires --pbkdf alongside it); memory is in KiB.
+            // requires --pbkdf alongside it).
             "--pbkdf".to_string(),
             LUKS2_PBKDF_CLI.to_string(),
+            "--hash".to_string(),
+            LUKS2_PBKDF_HASH.to_string(),
             "--pbkdf-force-iterations".to_string(),
-            LUKS2_PBKDF_PASSES.to_string(),
-            "--pbkdf-memory".to_string(),
-            LUKS2_PBKDF_MEMORY_KIB.to_string(),
-            "--pbkdf-parallel".to_string(),
-            LUKS2_PBKDF_PARALLEL.to_string(),
+            LUKS2_PBKDF_ITERATIONS.to_string(),
             "--batch-mode".to_string(),
         ];
         run_command(luks2_seal::CRYPTSETUP_BIN, &args)
@@ -1073,6 +1127,7 @@ fn activate_detached_with_libcryptsetup(
     mapping_name: &str,
     key: &DerivedSeed,
 ) -> Result<()> {
+    let _guard = libcryptsetup_guard();
     let mut dev =
         CryptInit::init_with_data_device(libcryptsetup_rs::Either::Right((detached_path, device)))
             .map_err(|e| {
@@ -1620,6 +1675,17 @@ mod unit_tests {
     }
 
     #[test]
+    fn argon2id_keyslot_is_refused_only_under_a_limit_it_cannot_fit() {
+        use luks2_seal::KeyslotKdf::{Argon2id, Pbkdf2};
+        const MIB: u64 = 1024 * 1024;
+        assert!(argon2id_keyslot_exceeds_limit(Some(Argon2id), 128 * MIB));
+        assert!(!argon2id_keyslot_exceeds_limit(Some(Argon2id), 512 * MIB));
+        assert!(!argon2id_keyslot_exceeds_limit(Some(Argon2id), 768 * MIB));
+        assert!(!argon2id_keyslot_exceeds_limit(Some(Pbkdf2), 128 * MIB));
+        assert!(!argon2id_keyslot_exceeds_limit(None, 128 * MIB));
+    }
+
+    #[test]
     fn format_decision_only_formats_blank_unformatted_devices() {
         assert_eq!(
             format_decision(false, None, true).expect("blank device is first boot"),
@@ -1898,20 +1964,11 @@ mod tests {
             Some(LUKS2_PBKDF_CLI),
             "keyslot KDF type"
         );
+        assert_eq!(kdf["hash"].as_str(), Some(LUKS2_PBKDF_HASH), "pbkdf2 hash");
         assert_eq!(
-            kdf["time"].as_u64(),
-            Some(u64::from(LUKS2_PBKDF_PASSES)),
-            "argon2id passes"
-        );
-        assert_eq!(
-            kdf["memory"].as_u64(),
-            Some(u64::from(LUKS2_PBKDF_MEMORY_KIB)),
-            "argon2id memory KiB"
-        );
-        assert_eq!(
-            kdf["cpus"].as_u64(),
-            Some(u64::from(LUKS2_PBKDF_PARALLEL)),
-            "argon2id lanes"
+            kdf["iterations"].as_u64(),
+            Some(u64::from(LUKS2_PBKDF_ITERATIONS)),
+            "pbkdf2 iterations"
         );
         Ok(())
     }
@@ -2039,7 +2096,7 @@ mod tests {
     }
 
     /// The libcryptsetup fallback must land the identical on-disk profile
-    /// (sector size + fixed Argon2id) as the CLI formatter and produce a
+    /// (sector size + fixed PBKDF2 keyslot) as the CLI formatter and produce a
     /// volume that opens normally (adopted + sealed — the library path
     /// itself does not seal).
     #[test]
@@ -2307,14 +2364,16 @@ mod tests {
             LUKS2_SECTOR_SIZE.to_string(),
             "--integrity".to_string(),
             INTEGRITY_CLI.to_string(),
+            // The keyslot profile of volumes formatted before PBKDF2: the
+            // callers prove such a volume still opens and is adopted.
             "--pbkdf".to_string(),
-            LUKS2_PBKDF_CLI.to_string(),
+            "argon2id".to_string(),
             "--pbkdf-force-iterations".to_string(),
-            LUKS2_PBKDF_PASSES.to_string(),
+            "4".to_string(),
             "--pbkdf-memory".to_string(),
-            LUKS2_PBKDF_MEMORY_KIB.to_string(),
+            "262144".to_string(),
             "--pbkdf-parallel".to_string(),
-            LUKS2_PBKDF_PARALLEL.to_string(),
+            "1".to_string(),
             "--batch-mode".to_string(),
         ]
     }

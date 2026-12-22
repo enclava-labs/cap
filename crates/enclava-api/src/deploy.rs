@@ -5749,22 +5749,33 @@ async fn apply_all_with_tenant_image_pull_secret(
     .await?;
     tracing::info!(namespace = %ns_name, "step 3/5: CiliumNetworkPolicy applied");
 
-    let step = apply_gateway_resources(
-        engine,
-        ns_name,
-        &manifests.envoy_proxy,
-        &manifests.gateway,
-        &manifests.tls_route,
-        &manifests.tee_tls_route,
-        generation,
-    )
-    .await;
-    complete_creation_step(
-        step,
-        persist_and_gate_creation_records(engine, pool, app_id, deployment_id, ns_name, mutation),
-    )
-    .await?;
-    tracing::info!(namespace = %ns_name, "step 4/5: Gateway API resources applied");
+    if enclava_engine::manifest::shape::renders_tenant_gateway(&manifests.statefulset) {
+        let step = apply_gateway_resources(
+            engine,
+            ns_name,
+            &manifests.envoy_proxy,
+            &manifests.gateway,
+            &manifests.tls_route,
+            &manifests.tee_tls_route,
+            generation,
+        )
+        .await;
+        complete_creation_step(
+            step,
+            persist_and_gate_creation_records(
+                engine,
+                pool,
+                app_id,
+                deployment_id,
+                ns_name,
+                mutation,
+            ),
+        )
+        .await?;
+        tracing::info!(namespace = %ns_name, "step 4/5: Gateway API resources applied");
+    } else {
+        tracing::info!(namespace = %ns_name, "step 4/5: no tenant Gateway for the small shape");
+    }
 
     let mut sts = manifests.statefulset.clone();
     sts.metadata
@@ -6830,12 +6841,17 @@ pub(crate) async fn set_app_desired_state(
 ) -> Result<(), (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
     use axum::http::StatusCode;
 
-    let (app_id, namespace, current_status): (Uuid, String, AppStatus) = sqlx::query_as(
-        "SELECT id, namespace, status
-           FROM apps
-          WHERE org_id = $1
-            AND name = $2
-            AND status <> 'deleting'::app_status_enum",
+    let (app_id, namespace, current_status, unlock_mode): (
+        Uuid,
+        String,
+        AppStatus,
+        crate::models::UnlockMode,
+    ) = sqlx::query_as(
+        "SELECT id, namespace, status, unlock_mode
+               FROM apps
+              WHERE org_id = $1
+                AND name = $2
+                AND status <> 'deleting'::app_status_enum",
     )
     .bind(cap_org_id)
     .bind(app_name)
@@ -6948,6 +6964,12 @@ pub(crate) async fn set_app_desired_state(
             ));
         }
     };
+    // A password-mode start cannot be readiness-gated: the restarted TEE
+    // parks locked until the owner's unlock, which the hosted choreography
+    // delivers only after this op settles — the same "Ready on its own
+    // clock" choice the deployment lane makes for its restarts.
+    let require_ready =
+        !(desired_state == "running" && unlock_mode == crate::models::UnlockMode::Password);
     let convergence = mutation
         .guard_provider(
             enclava_engine::apply::cleanup::set_statefulset_desired_replicas(
@@ -6957,6 +6979,7 @@ pub(crate) async fn set_app_desired_state(
                 replicas,
                 std::time::Duration::from_secs(300),
                 generation,
+                require_ready,
             ),
         )
         .await
@@ -7133,8 +7156,16 @@ pub async fn reapply_tenant_ingress(
     let cm = enclava_engine::manifest::ingress::generate_ingress_configmap(&app_spec);
 
     let ledger = crate::deployment_failure_cleanup::load_creation_ledger(pool, app.id).await?;
-    let engine =
-        ApplyEngine::new(client.clone(), ApplyConfig::default()).with_creation_ledger(ledger);
+    // cap#254: persist unresolved post-create compensation UIDs through the
+    // same engine that applies this render's objects.
+    let sink = std::sync::Arc::new(crate::compensation_reconcile::DbCompensationSink::new(
+        pool.clone(),
+        app.id,
+        deployment_id,
+    ));
+    let engine = ApplyEngine::new(client.clone(), ApplyConfig::default())
+        .with_creation_ledger(ledger)
+        .with_compensation_sink(sink);
     ensure_statefulset_exists(&engine, &app_spec.namespace, &app_spec.name).await?;
     let generation = MutationGeneration::new(kubernetes_mutation_generation)?;
     // No infinite namespace fence here, unlike a real deployment apply.
@@ -7513,6 +7544,15 @@ pub(crate) struct PublicationRecoveryDeployment {
     /// generation that did it. The deployment-id label is their proof.
     pub provenance_incomplete: bool,
     pub published: bool,
+    /// Whether the deployment's apply reached the StatefulSet step at all
+    /// (`apply_committed_at`, `sts_apply_started_at`, or `observing_since`
+    /// is set). A NEGATIVE witness only: a row that never entered cannot
+    /// have written the live object, so it cannot compete with a recorded
+    /// writer. It never selects a deployment — an entered row is not proof
+    /// of a write (the apply may have failed after entering), so the
+    /// positive direction stays unused and the fail-closed answers do not
+    /// relax.
+    pub entered_statefulset: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -7568,6 +7608,39 @@ fn hashes_disagree(live: &LiveWorkloadPublication, row: &PublicationRecoveryDepl
     }
 }
 
+/// cap destroy-classifier (piece i of the silent-destroy fix): whether the
+/// label row is admissible as the live object's RECORDED writer even when
+/// other signals would stay ambiguous. The triple guard, all three required:
+///
+/// (i) the label row is published — its spec is the recorded writer, so
+///     its own outcome is AlreadyRecorded, never a stamp of new authority;
+/// (ii) the label's manifest hash does not disagree with the live object —
+///     a missing hash on either side counts as not-disagreeing, exactly as
+///     `hashes_disagree` reads today (a label with no recorded hash cannot
+///     be excluded by one, and the live object may legitimately lack the
+///     annotation);
+/// (iii) every OTHER unpublished row of the app never entered the
+///     StatefulSet step — one helper over the full deployments slice, not
+///     just the rows claiming the live generation: a row that never
+///     entered cannot have written, so no unpublished row can compete with
+///     the label, and a row that DID enter keeps the ambiguous answer.
+///
+/// The override fires only where the decision would otherwise answer
+/// Ambiguous; every NotWritten / Stamp / AlreadyRecorded answer and every
+/// hash disagreement is untouched.
+fn label_override_applies(
+    live: &LiveWorkloadPublication,
+    label: &PublicationRecoveryDeployment,
+    deployments: &[PublicationRecoveryDeployment],
+) -> bool {
+    label.published
+        && !hashes_disagree(live, label)
+        && deployments
+            .iter()
+            .filter(|row| row.id != label.id && !row.published)
+            .all(|row| !row.entered_statefulset)
+}
+
 /// Decide which deployment, if any, the live StatefulSet proves was written.
 ///
 /// `apply_committed_at` and `manifest_hash` are stored before
@@ -7590,6 +7663,15 @@ pub(crate) fn decide_workload_publication_recovery(
                 .filter(|row| row.fence_generations.contains(&generation));
             let first = matches.next();
             if matches.next().is_some() {
+                // Two rows claim the live generation. The label row is
+                // still admissible as the recorded writer when the triple
+                // guard holds: the claiming rows are unpublished and never
+                // entered, so neither can be the live object's writer.
+                if let Some(label) = label_owner
+                    && label_override_applies(live, label, deployments)
+                {
+                    return PublicationRecoveryDecision::AlreadyRecorded;
+                }
                 return PublicationRecoveryDecision::Ambiguous;
             }
             first
@@ -7600,12 +7682,26 @@ pub(crate) fn decide_workload_publication_recovery(
     if let Some(label) = label_owner {
         if let Some(generation) = generation_owner {
             if generation.id != label.id {
+                // Label and generation name different deployments. The
+                // named generation's row is unpublished and never entered
+                // (the triple guard), so it cannot be the writer the live
+                // object's label already names: the label's own outcome
+                // stands.
+                if label_override_applies(live, label, deployments) {
+                    return PublicationRecoveryDecision::AlreadyRecorded;
+                }
                 return PublicationRecoveryDecision::Ambiguous;
             }
         } else if let Some(generation) = live.mutation_generation {
             let fenced = label.fence_generations.contains(&generation);
             let historical = label.provenance_incomplete || label.fence_generations.is_empty();
             if !fenced && !historical {
+                // The live generation is not the label's and the label has
+                // fence provenance. The row that claims it cannot have
+                // written (the triple guard), so the label stands.
+                if label_override_applies(live, label, deployments) {
+                    return PublicationRecoveryDecision::AlreadyRecorded;
+                }
                 return PublicationRecoveryDecision::Ambiguous;
             }
         }
@@ -7664,14 +7760,18 @@ impl PublicationRecoveryRow {
             fence_generations: self.namespace_fence_generations.clone().unwrap_or_default(),
             provenance_incomplete: self.namespace_fence_provenance_incomplete,
             published: self.published,
+            entered_statefulset: self.entered_statefulset,
         }
     }
 }
 
-async fn load_publication_recovery_rows(
-    pool: &PgPool,
+async fn load_publication_recovery_rows<'e, E>(
+    executor: E,
     app_id: Uuid,
-) -> Result<Vec<PublicationRecoveryRow>, DeployError> {
+) -> Result<Vec<PublicationRecoveryRow>, DeployError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     let rows = sqlx::query_as(
         "SELECT id,
                 manifest_hash,
@@ -7688,7 +7788,7 @@ async fn load_publication_recovery_rows(
           WHERE app_id = $1",
     )
     .bind(app_id)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await?;
     Ok(rows)
 }
@@ -7696,11 +7796,101 @@ async fn load_publication_recovery_rows(
 fn recovery_must_classify(rows: &[PublicationRecoveryRow], mode: PublicationRecoveryMode) -> bool {
     match mode {
         PublicationRecoveryMode::BestEffort => false,
-        PublicationRecoveryMode::BeforeSupersession => rows
-            .iter()
-            .any(|row| !row.published && row.in_flight && row.entered_statefulset),
+        PublicationRecoveryMode::BeforeSupersession => {
+            rows.iter().any(before_supersession_candidate)
+        }
         PublicationRecoveryMode::BeforeTeardownSelection => rows.iter().any(|row| !row.published),
     }
+}
+
+/// One predicate (cap#385-1 D2): a deployment row that BeforeSupersession
+/// must classify — in-flight, StatefulSet-entered, and still unstamped.
+/// `recovery_must_classify`, the pre-transaction candidate set and the
+/// in-transaction re-check all read this one definition.
+fn before_supersession_candidate(row: &PublicationRecoveryRow) -> bool {
+    !row.published && row.in_flight && row.entered_statefulset
+}
+
+/// The deployment ids a BeforeSupersession probe must classify, from either
+/// a pool connection or a transaction connection (generic executor so both
+/// read the SAME row loader and the SAME predicate).
+pub(crate) async fn unclassified_entered_deployments<'e, E>(
+    executor: E,
+    app_id: Uuid,
+) -> Result<Vec<Uuid>, DeployError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let rows = load_publication_recovery_rows(executor, app_id).await?;
+    Ok(rows
+        .iter()
+        .filter(|row| before_supersession_candidate(row))
+        .map(|row| row.id)
+        .collect())
+}
+
+/// cap#385-1 D2's in-transaction re-check: after the app deployment lane is
+/// acquired and immediately before `supersede_incomplete_deployments`,
+/// re-evaluate the candidate predicate on the transaction connection. A
+/// generation that entered its StatefulSet step between the pre-transaction
+/// probe and the supersession point (a worker that died after its
+/// StatefulSet write whose lease lapsed inside the window — supersede's own
+/// active-mutation guard only covers live leases) would otherwise be
+/// terminalized unstamped and never classified. Refuses with
+/// `DeployError::PublicationUnclassified` when any candidate exists now
+/// that was not in the probed set; a candidate the probe evaluated and
+/// classified NotWritten legitimately stays unstamped, stays in both sets
+/// and proceeds.
+pub(crate) async fn refuse_unprobed_publication(
+    tx: &mut sqlx::PgConnection,
+    app_id: Uuid,
+    probed: &[Uuid],
+) -> Result<(), DeployError> {
+    let current = unclassified_entered_deployments(&mut *tx, app_id).await?;
+    if current.iter().any(|id| !probed.contains(id)) {
+        return Err(DeployError::PublicationUnclassified);
+    }
+    Ok(())
+}
+
+/// The pre-transaction classification step for the three supersession
+/// sites (cap#385-1 D1): run the publication recovery (plan + autocommit
+/// stamp, BeforeSupersession) OUTSIDE the authority transaction, and return
+/// the set of deployment ids evaluated at probe time as in-flight,
+/// StatefulSet-entered, unstamped — the set `refuse_unprobed_publication`
+/// re-checks under the lane before superseding. The candidate set is read
+/// BEFORE the stamp so the row this probe classifies and stamps itself
+/// never counts as new at the re-check.
+pub(crate) async fn recover_unpublished_workload_spec_for_supersession(
+    pool: &PgPool,
+    client: &kube::Client,
+    app_id: Uuid,
+    namespace: &str,
+    workload_name: &str,
+) -> Result<Vec<Uuid>, DeployError> {
+    let started = std::time::Instant::now();
+    let probed = unclassified_entered_deployments(pool, app_id).await?;
+    recover_unpublished_workload_spec(
+        pool,
+        client,
+        app_id,
+        namespace,
+        workload_name,
+        PublicationRecoveryMode::BeforeSupersession,
+    )
+    .await?;
+    // cap#512 follow-up: the probe's pool reads run before the authority
+    // transaction opens; one line per probe makes that use visible. The
+    // refusal path needs none: the caller already warns with the cause.
+    tracing::info!(
+        app_id = %app_id,
+        namespace,
+        workload = workload_name,
+        probed = probed.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "workload publication probe completed before the authority transaction"
+    );
+    Ok(probed)
 }
 
 /// Decide which deployment `recover_unpublished_workload_spec` would stamp
@@ -8256,7 +8446,16 @@ pub async fn apply_deployment_manifests(
     // fails the apply closed — nothing has been written yet.
     let engine = {
         let ledger = crate::deployment_failure_cleanup::load_creation_ledger(&pool, app.id).await?;
-        engine.with_creation_ledger(ledger)
+        // cap#254: persist unresolved post-create compensation UIDs before the
+        // apply path abandons them.
+        let sink = std::sync::Arc::new(crate::compensation_reconcile::DbCompensationSink::new(
+            pool.clone(),
+            app.id,
+            deployment_id,
+        ));
+        engine
+            .with_creation_ledger(ledger)
+            .with_compensation_sink(sink)
     };
     mutation
         .arm_resource_scope_until_reconciled("kubernetes_namespace")

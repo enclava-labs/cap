@@ -42,6 +42,26 @@ fn live_portable_fixture_passes_offline() {
     }));
 }
 
+/// cap#460 follow-up (a): the UNMUTATED PASS-case canonical result hash,
+/// pinned Rust-side. The four mutation/rejection-case hashes are already
+/// pinned above; the JS harness pins this same value for its default
+/// (no-mutation, no-reject) case as the `fixtureHash` fall-through in
+/// web/verifier/test-harness.js, so wasm and non-wasm consumers stay
+/// byte-equal on the case every consumer sees first.
+#[test]
+fn unmutated_live_case_canonical_hash_matches_the_js_harness_pin() {
+    let (bundle, policy) = fixture();
+    let result = verify(&bundle, &policy, context());
+    assert_eq!(result.verdict, Verdict::Pass, "{:#?}", result.checks);
+    assert_eq!(
+        hex::encode(canonical_result_sha256(&result)),
+        // web/verifier/test-harness.js, the unmutated-case fixtureHash
+        // fall-through (re-anchored at this tree's main, never copied
+        // from a dispatch brief):
+        "fe3c90979a1997c7488fb4276f1c86d6840060683e3fb3cec436cb79dbec44dc"
+    );
+}
+
 fn mutate_record(mut bundle: Vec<u8>, label: &str) -> Vec<u8> {
     let base = bundle.as_ptr() as usize;
     let offset = ce_v1_decode(&bundle)
@@ -415,4 +435,78 @@ fn revocation_freshness_fails_closed_with_null_fields_when_expired() {
     assert_eq!(check.observed, None);
     assert_eq!(check.expected, None);
     assert_eq!(check.reason_code, "REVOCATION_DATA_EXPIRED");
+}
+
+/// cap#549: the mismatch class names which of the three provenance identities
+/// failed. `observed` is the statement's three values, `expected` the
+/// policy's, in one readable format; the reason code does not change.
+fn supply_chain_signatures(
+    result: &enclava_verifier::AppraisalResult,
+) -> &enclava_verifier::CheckResult {
+    result
+        .checks
+        .iter()
+        .find(|check| check.id == "supply_chain.signatures")
+        .expect("the check is always present")
+}
+
+fn policy_with_sigstore_field(field: &str, value: &str) -> Vec<u8> {
+    let mut policy: serde_json::Value =
+        serde_json::from_slice(include_bytes!("fixtures/prove-it-live.policy.json")).unwrap();
+    policy["sigstore"][field] = serde_json::Value::String(value.to_string());
+    serde_json::to_vec(&policy).unwrap()
+}
+
+const STATEMENT_IDENTITIES: &str = "source_repository=aljazceru/prove-it; workflow_ref=aljazceru/prove-it/.github/workflows/image.yml@refs/heads/feat/independent-verification; provenance_builder_id=https://github.com/aljazceru/prove-it/actions/runs/30857701854/attempts/1";
+
+#[test]
+fn wrong_provenance_builder_id_is_named_on_the_mismatch_class() {
+    let (bundle, _) = fixture();
+    let policy = policy_with_sigstore_field(
+        "provenance_builder_id",
+        "https://github.com/aljazceru/prove-it/actions/runs/30857701854/attempts/2",
+    );
+    let result = verify(&bundle, &policy, context());
+    assert_eq!(result.verdict, Verdict::Fail);
+    let check = supply_chain_signatures(&result);
+    assert_eq!(check.outcome, CheckOutcome::Fail);
+    assert_eq!(check.reason_code, "SUPPLY_CHAIN_SIGNATURE_INVALID");
+    assert_eq!(check.observed.as_deref(), Some(STATEMENT_IDENTITIES));
+    assert_eq!(
+        check.expected.as_deref(),
+        Some(
+            "source_repository=aljazceru/prove-it; workflow_ref=aljazceru/prove-it/.github/workflows/image.yml@refs/heads/feat/independent-verification; provenance_builder_id=https://github.com/aljazceru/prove-it/actions/runs/30857701854/attempts/2"
+        )
+    );
+}
+
+#[test]
+fn wrong_workflow_ref_is_named_on_the_mismatch_class() {
+    let (bundle, _) = fixture();
+    let policy = policy_with_sigstore_field(
+        "workflow_ref",
+        "aljazceru/prove-it/.github/workflows/image.yml@refs/heads/main",
+    );
+    let result = verify(&bundle, &policy, context());
+    assert_eq!(result.verdict, Verdict::Fail);
+    let check = supply_chain_signatures(&result);
+    assert_eq!(check.outcome, CheckOutcome::Fail);
+    assert_eq!(check.reason_code, "SUPPLY_CHAIN_SIGNATURE_INVALID");
+    assert_eq!(check.observed.as_deref(), Some(STATEMENT_IDENTITIES));
+    assert_eq!(
+        check.expected.as_deref(),
+        Some(
+            "source_repository=aljazceru/prove-it; workflow_ref=aljazceru/prove-it/.github/workflows/image.yml@refs/heads/main; provenance_builder_id=https://github.com/aljazceru/prove-it/actions/runs/30857701854/attempts/1"
+        )
+    );
+}
+
+#[test]
+fn a_pass_result_leaves_observed_and_expected_empty() {
+    let (bundle, policy) = fixture();
+    let result = verify(&bundle, &policy, context());
+    assert_eq!(result.verdict, Verdict::Pass, "{:#?}", result.checks);
+    let check = supply_chain_signatures(&result);
+    assert_eq!(check.outcome, CheckOutcome::Pass);
+    assert!(check.observed.is_none() && check.expected.is_none());
 }

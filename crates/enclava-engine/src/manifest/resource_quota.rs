@@ -18,7 +18,12 @@ pub fn generate_resource_quota(app: &ConfidentialApp) -> ResourceQuota {
     let app_mem_req = shape::app_memory_request(&app.resources.memory);
     let app_cpu_req = shape::app_cpu_request(&app.resources.cpu);
     let (sidecar_req, sidecar_lim) = shape::sidecar_memory(ws);
+    let (init_req, init_lim) = shape::init_memory(ws);
     let (rc_cpu, rc_mem) = shape::rc_overhead(ws);
+    let ingress_cpu_lim = shape::tenant_ingress_cpu_limit(
+        &app.resources.cpu,
+        crate::manifest::containers::legacy_bootstrap_enabled(),
+    );
 
     let request_cpu = vec![
         app_cpu_req.as_str(),       // workload
@@ -30,22 +35,22 @@ pub fn generate_resource_quota(app: &ConfidentialApp) -> ResourceQuota {
     let limit_cpu = vec![
         app.resources.cpu.as_str(), // workload
         shape::SIDECAR_CPU_LIMIT,   // attestation-proxy
-        shape::SIDECAR_CPU_LIMIT,   // tenant-ingress
+        ingress_cpu_lim,            // tenant-ingress
         shape::INIT_CPU_LIMIT,      // enclava-init sidecar
         rc_cpu,                     // RuntimeClass overhead
     ];
     let request_memory = vec![
-        app_mem_req.as_str(),       // workload
-        sidecar_req,                // attestation-proxy
-        sidecar_req,                // tenant-ingress
-        shape::INIT_MEMORY_REQUEST, // enclava-init sidecar
-        rc_mem,                     // RuntimeClass overhead
+        app_mem_req.as_str(), // workload
+        sidecar_req,          // attestation-proxy
+        sidecar_req,          // tenant-ingress
+        init_req,             // enclava-init sidecar
+        rc_mem,               // RuntimeClass overhead
     ];
     let limit_memory = vec![
         app.resources.memory.as_str(), // workload
         sidecar_lim,                   // attestation-proxy
         sidecar_lim,                   // tenant-ingress
-        shape::INIT_MEMORY_LIMIT,      // enclava-init sidecar
+        init_lim,                      // enclava-init sidecar
         rc_mem,                        // RuntimeClass overhead
     ];
 

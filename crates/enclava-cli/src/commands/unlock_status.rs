@@ -138,10 +138,17 @@ pub async fn run(args: UnlockStatusArgs) -> Result<(), Box<dyn std::error::Error
         .map(|app| app.name)
         .collect();
     known.sort();
+    // cap#466 D2: one fold at entry (see deploy_binding::ownership_app_key): the
+    // resolved key is the only name the lookup, the descriptor comparison and
+    // the record key see; the report labels use it too (ownership's own output).
     let names = if args.apps.is_empty() {
         known
     } else {
-        let mut names = args.apps;
+        let mut names: Vec<String> = args
+            .apps
+            .iter()
+            .map(|name| crate::commands::deploy_binding::ownership_app_key(name))
+            .collect();
         names.sort();
         names.dedup();
         if let Some(missing) = names.iter().find(|name| !known.contains(name)) {
@@ -339,7 +346,10 @@ fn launch_binding(
     deployments: &[TrustedDeploymentExpectation],
     offered: usize,
 ) -> Result<String, String> {
-    match super::ownership::org_signed_launch(identity, deployments, None) {
+    // cap#488: the status projection carries no local high-water gate
+    // (None), so the selection can never hit the refusal the record path
+    // and the override serve; both stay None.
+    match super::ownership::org_signed_launch(identity, deployments, None, None, None) {
         Ok(deployment) => Ok(deployment.deploy_id.clone()),
         Err(_) if deployments.is_empty() => Err(format!(
             "platform relayed no deployment signed by a current deployer of your organization \

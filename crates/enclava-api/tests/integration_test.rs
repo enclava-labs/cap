@@ -2406,6 +2406,15 @@ fn desired_state_kube_response(status: StatusCode, body: Value) -> Response<Body
 }
 
 fn desired_state_kube_client(state: Arc<Mutex<Value>>) -> kube::Client {
+    desired_state_kube_client_with_readiness(state, true)
+}
+
+/// `simulate_readiness=false` keeps `readyReplicas` at zero while the pod
+/// exists — the password-mode locked-TEE shape the start gate must ride out.
+fn desired_state_kube_client_with_readiness(
+    state: Arc<Mutex<Value>>,
+    simulate_readiness: bool,
+) -> kube::Client {
     kube::Client::new(
         service_fn(move |request: Request<Body>| {
             let state = Arc::clone(&state);
@@ -2468,7 +2477,7 @@ fn desired_state_kube_client(state: Arc<Mutex<Value>>) -> kube::Client {
                 );
                 resource["status"] = serde_json::json!({
                     "currentReplicas": replicas,
-                    "readyReplicas": replicas,
+                    "readyReplicas": if simulate_readiness { replicas } else { 0 },
                     "updatedReplicas": replicas,
                 });
                 Ok(desired_state_kube_response(
@@ -2982,6 +2991,7 @@ async fn desired_state_replica_convergence_stops_resumes_and_retains_configurati
         0,
         std::time::Duration::from_secs(1),
         MutationGeneration::new(2).unwrap(),
+        true,
     )
     .await
     .expect("stop converges");
@@ -3006,6 +3016,7 @@ async fn desired_state_replica_convergence_stops_resumes_and_retains_configurati
         0,
         std::time::Duration::from_secs(1),
         MutationGeneration::new(3).unwrap(),
+        true,
     )
     .await
     .expect("no-op stop advances generation fence");
@@ -3021,10 +3032,66 @@ async fn desired_state_replica_convergence_stops_resumes_and_retains_configurati
         1,
         std::time::Duration::from_secs(1),
         MutationGeneration::new(4).unwrap(),
+        true,
     )
     .await
     .expect("resume converges");
     assert_eq!(state.lock().unwrap()["status"]["readyReplicas"], 1);
+}
+
+#[tokio::test]
+async fn desired_state_start_settles_while_a_password_tee_parks_locked() {
+    // A password-mode start cannot wait for readiness: the restarted TEE
+    // parks locked until the owner's unlock, which arrives after the start
+    // op settles. With the pod up but never Ready, the unlocked gate
+    // (require_ready=false) must settle and the readiness gate must keep
+    // failing — the staging P8 start-after-stop deadlock (Dec 11).
+    use enclava_engine::apply::{
+        cleanup::set_statefulset_desired_replicas, engine::ApplyEngine,
+        generation::MutationGeneration,
+    };
+
+    let state = Arc::new(Mutex::new(desired_statefulset(0)));
+    let engine = ApplyEngine::new(
+        desired_state_kube_client_with_readiness(Arc::clone(&state), false),
+        Default::default(),
+    );
+
+    set_statefulset_desired_replicas(
+        &engine,
+        "desired-state-test",
+        "desired-state",
+        1,
+        std::time::Duration::from_secs(1),
+        MutationGeneration::new(2).unwrap(),
+        false,
+    )
+    .await
+    .expect("locked-TEE start settles once the pod exists");
+    {
+        let started = state.lock().unwrap();
+        assert_eq!(started["spec"]["replicas"], 1);
+        assert_eq!(started["status"]["readyReplicas"], 0);
+    }
+
+    let still_waiting = set_statefulset_desired_replicas(
+        &engine,
+        "desired-state-test",
+        "desired-state",
+        1,
+        std::time::Duration::from_millis(20),
+        MutationGeneration::new(2).unwrap(),
+        true,
+    )
+    .await;
+    let error = still_waiting.expect_err("readiness gate must keep waiting on the unlock");
+    assert!(
+        matches!(
+            error,
+            enclava_engine::apply::engine::ApplyError::CleanupStepFailed { .. }
+        ),
+        "unexpected gate error: {error:?}"
+    );
 }
 
 #[tokio::test]
@@ -4317,6 +4384,95 @@ async fn existing_app_storage_resize_is_refused_before_persistence() {
             "expected storage_resize_unsupported for {resources}: {body}"
         );
     }
+
+    // A rendered standard-shape app may hold Argon2id-keyslot volumes that
+    // the small shape's enclava-init cannot open: lowering its memory limit
+    // below the standard request is refused before anything is written.
+    let downsize = server
+        .post(&format!("/apps/{app_name}/deploy"))
+        .add_header("x-forwarded-for", "127.0.0.1")
+        .authorization_bearer(&session_token)
+        .json(&serde_json::json!({ "image": image, "resources": { "memory": "256Mi" } }))
+        .await;
+    downsize.assert_status(StatusCode::CONFLICT);
+    let downsize_body: Value = downsize.json();
+    assert_eq!(
+        downsize_body["reason"], "small_shape_downsize_unsupported",
+        "expected small_shape_downsize_unsupported: {downsize_body}"
+    );
+
+    // The shape is read from the app's first rendered deployment, where its
+    // volumes were formatted, not from the resource row or from later
+    // deployments: neither an unapplied candidate that raised the row nor a
+    // later standard deployment (upsize, then rollback) makes a small-born
+    // app's own limit a downsize.
+    let small_app_name = format!("small-{}", &suffix[..12]);
+    server
+        .post("/apps")
+        .add_header("x-forwarded-for", "127.0.0.1")
+        .authorization_bearer(&session_token)
+        .json(&serde_json::json!({
+            "name": small_app_name,
+            "unlock_mode": "password",
+            "bootstrap_pubkey_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        }))
+        .await
+        .assert_status(StatusCode::CREATED);
+    let small_app_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM apps WHERE org_id = $1 AND name = $2")
+            .bind(org_id)
+            .bind(&small_app_name)
+            .fetch_one(&pool)
+            .await
+            .expect("small app");
+    sqlx::query(
+        "INSERT INTO deployments (
+             id, org_id, app_id, trigger, status, spec_snapshot, image_digest, manifest_hash
+         ) VALUES (
+             $1, $2, $3, 'api', 'healthy',
+             '{\"resolved_resources\": {\"memory\": \"256Mi\"}}'::jsonb, $4, 'seeded-small-hash'
+         )",
+    )
+    .bind(Uuid::new_v4())
+    .bind(org_id)
+    .bind(small_app_id)
+    .bind("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    .execute(&pool)
+    .await
+    .expect("seed rendered small deployment");
+    sqlx::query(
+        "INSERT INTO deployments (
+             id, org_id, app_id, trigger, status, spec_snapshot, image_digest, manifest_hash,
+             created_at
+         ) VALUES (
+             $1, $2, $3, 'api', 'healthy',
+             '{\"resolved_resources\": {\"memory\": \"1Gi\"}}'::jsonb, $4, 'seeded-upsize-hash',
+             now() + interval '1 second'
+         )",
+    )
+    .bind(Uuid::new_v4())
+    .bind(org_id)
+    .bind(small_app_id)
+    .bind("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    .execute(&pool)
+    .await
+    .expect("seed a later standard deployment");
+    sqlx::query("UPDATE app_resources SET memory_limit = '1Gi' WHERE app_id = $1")
+        .bind(small_app_id)
+        .execute(&pool)
+        .await
+        .expect("leave an unapplied standard candidate in the resource row");
+    let small_redeploy = server
+        .post(&format!("/apps/{small_app_name}/deploy"))
+        .add_header("x-forwarded-for", "127.0.0.1")
+        .authorization_bearer(&session_token)
+        .json(&serde_json::json!({ "image": image, "resources": { "memory": "256Mi" } }))
+        .await;
+    let small_redeploy_body: Value = small_redeploy.json();
+    assert_ne!(
+        small_redeploy_body["reason"], "small_shape_downsize_unsupported",
+        "a small app's own limit was refused as a downsize: {small_redeploy_body}"
+    );
 
     // Numerically equal quantities are not resizes and must pass the guard.
     let same_size = server
