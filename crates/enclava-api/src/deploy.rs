@@ -5749,33 +5749,22 @@ async fn apply_all_with_tenant_image_pull_secret(
     .await?;
     tracing::info!(namespace = %ns_name, "step 3/5: CiliumNetworkPolicy applied");
 
-    if enclava_engine::manifest::shape::renders_tenant_gateway(&manifests.statefulset) {
-        let step = apply_gateway_resources(
-            engine,
-            ns_name,
-            &manifests.envoy_proxy,
-            &manifests.gateway,
-            &manifests.tls_route,
-            &manifests.tee_tls_route,
-            generation,
-        )
-        .await;
-        complete_creation_step(
-            step,
-            persist_and_gate_creation_records(
-                engine,
-                pool,
-                app_id,
-                deployment_id,
-                ns_name,
-                mutation,
-            ),
-        )
-        .await?;
-        tracing::info!(namespace = %ns_name, "step 4/5: Gateway API resources applied");
-    } else {
-        tracing::info!(namespace = %ns_name, "step 4/5: no tenant Gateway for the small shape");
-    }
+    let step = apply_gateway_resources(
+        engine,
+        ns_name,
+        &manifests.envoy_proxy,
+        &manifests.gateway,
+        &manifests.tls_route,
+        &manifests.tee_tls_route,
+        generation,
+    )
+    .await;
+    complete_creation_step(
+        step,
+        persist_and_gate_creation_records(engine, pool, app_id, deployment_id, ns_name, mutation),
+    )
+    .await?;
+    tracing::info!(namespace = %ns_name, "step 4/5: Gateway API resources applied");
 
     let mut sts = manifests.statefulset.clone();
     sts.metadata

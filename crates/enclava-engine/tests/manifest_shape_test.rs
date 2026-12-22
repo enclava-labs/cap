@@ -117,18 +117,6 @@ fn small_app_renders_small_pod_shape() {
 }
 
 #[test]
-fn only_the_standard_shape_renders_a_tenant_gateway() {
-    assert!(!shape::renders_tenant_gateway(
-        &generate_all_manifests(&small_app()).statefulset
-    ));
-    let mut standard = small_app();
-    standard.resources.memory = "1Gi".to_string();
-    assert!(shape::renders_tenant_gateway(
-        &generate_all_manifests(&standard).statefulset
-    ));
-}
-
-#[test]
 fn small_app_cross_artifact_agreement() {
     let app = small_app();
     let manifests = generate_all_manifests(&app);

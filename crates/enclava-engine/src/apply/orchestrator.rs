@@ -87,21 +87,17 @@ pub async fn apply_all(
     apply_network_policy(engine, ns_name, &manifests.network_policy, generation).await?;
     tracing::info!(namespace = %ns_name, "step 3/5: CiliumNetworkPolicy applied");
 
-    if crate::manifest::shape::renders_tenant_gateway(&manifests.statefulset) {
-        apply_gateway_resources(
-            engine,
-            ns_name,
-            &manifests.envoy_proxy,
-            &manifests.gateway,
-            &manifests.tls_route,
-            &manifests.tee_tls_route,
-            generation,
-        )
-        .await?;
-        tracing::info!(namespace = %ns_name, "step 4/5: Gateway API resources applied");
-    } else {
-        tracing::info!(namespace = %ns_name, "step 4/5: no tenant Gateway for the small shape");
-    }
+    apply_gateway_resources(
+        engine,
+        ns_name,
+        &manifests.envoy_proxy,
+        &manifests.gateway,
+        &manifests.tls_route,
+        &manifests.tee_tls_route,
+        generation,
+    )
+    .await?;
+    tracing::info!(namespace = %ns_name, "step 4/5: Gateway API resources applied");
 
     let mut sts = manifests.statefulset.clone();
     let hash = manifest_hash(manifests);
