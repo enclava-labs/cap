@@ -83,7 +83,7 @@ fn small_app_renders_small_pod_shape() {
         annotations
             .get("io.katacontainers.config.hypervisor.default_memory")
             .map(String::as_str),
-        Some("768")
+        Some("704")
     );
     assert_eq!(
         annotations
@@ -137,16 +137,16 @@ fn small_app_cross_artifact_agreement() {
         .expect("small app must bind runtime class");
 
     // ResourceQuota agrees with the small shape, and requests equal limits:
-    // app 128 + sidecars 128+128 + init 128 + RuntimeClass overhead 768 =
-    // 1280Mi, the size of the VM.
+    // app 128 + sidecars 128+128 + init 128 + RuntimeClass overhead 704 =
+    // 1216Mi, the size of the VM.
     let hard = manifests
         .resource_quota
         .spec
         .as_ref()
         .and_then(|s| s.hard.as_ref())
         .expect("quota hard limits");
-    assert_eq!(hard.get("requests.memory").unwrap().0, "1280Mi");
-    assert_eq!(hard.get("limits.memory").unwrap().0, "1280Mi");
+    assert_eq!(hard.get("requests.memory").unwrap().0, "1216Mi");
+    assert_eq!(hard.get("limits.memory").unwrap().0, "1216Mi");
 }
 
 #[test]
@@ -202,8 +202,8 @@ fn fractional_small_limit_quota_rounds_up() {
         .as_ref()
         .and_then(|s| s.hard.as_ref())
         .expect("quota hard limits");
-    // 128.5 + 128 + 128 + 128 + 768 = 1280.5Mi -> 1281Mi.
-    assert_eq!(hard.get("requests.memory").unwrap().0, "1281Mi");
+    // 128.5 + 128 + 128 + 128 + 704 = 1216.5Mi -> 1217Mi.
+    assert_eq!(hard.get("requests.memory").unwrap().0, "1217Mi");
 }
 
 #[test]
