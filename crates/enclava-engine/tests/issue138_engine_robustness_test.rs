@@ -221,7 +221,18 @@ fn cap_vct_names_match_statefulset_pvc_pattern() {
     // Kubernetes, so cleanup matches by name shape instead.
     use enclava_engine::manifest::volumes::{CAP_VCT_NAMES, build_volume_claim_templates};
 
-    let vcts = build_volume_claim_templates(&sample_app());
+    // The standard shape renders the two tenant volumes; the small shape adds
+    // the image store. Cleanup knows all three names.
+    let standard = build_volume_claim_templates(&sample_app());
+    let standard_names: Vec<&str> = standard
+        .iter()
+        .filter_map(|vct| vct.metadata.name.as_deref())
+        .collect();
+    assert_eq!(standard_names.as_slice(), &CAP_VCT_NAMES[..2]);
+
+    let mut small_app = sample_app();
+    small_app.resources.memory = "128Mi".to_string();
+    let vcts = build_volume_claim_templates(&small_app);
     let vct_names: Vec<&str> = vcts
         .iter()
         .filter_map(|vct| vct.metadata.name.as_deref())

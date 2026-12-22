@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 use crate::manifest::containers::legacy_bootstrap_enabled;
 use crate::manifest::enclava_init_config;
+use crate::manifest::shape;
 use crate::types::ConfidentialApp;
 
 const GUEST_MEMORY_LAYOUT_MARKER: &str = "# enclava-cap-volume-layout: guest-memory-v1\n";
@@ -71,7 +72,10 @@ pub(crate) fn logs_volume_included(app: &ConfidentialApp) -> bool {
 /// from them are named `<vct>-<statefulset>-<ordinal>`; cleanup identifies
 /// CAP-owned PVCs by these name shapes because VCT metadata is immutable in
 /// Kubernetes (labels cannot be added to an existing StatefulSet's VCTs).
-pub const CAP_VCT_NAMES: [&str; 2] = ["state", "tls-state"];
+///
+/// `image-store` exists only on the small shape; a standard app simply has no
+/// claim of that name.
+pub const CAP_VCT_NAMES: [&str; 3] = ["state", "tls-state", shape::IMAGE_STORE_NAME];
 
 /// Name of the PVC Kubernetes creates for a CAP volumeClaimTemplate on a
 /// replica-0 StatefulSet: `<vct>-<statefulset>-0`. CAP renders `replicas: 1`,
@@ -292,10 +296,15 @@ pub fn build_volumes(app: &ConfidentialApp) -> Vec<Volume> {
 }
 
 pub fn build_volume_claim_templates(app: &ConfidentialApp) -> Vec<PersistentVolumeClaim> {
-    vec![
+    let mut templates = vec![
         build_vct("state", &app.storage.app_data.size),
         build_vct("tls-state", &app.storage.tls_data.size),
-    ]
+    ];
+    // Appended, never inserted: the first two templates stay byte-identical.
+    if shape::renders_image_store(shape::shape_for_app(app), legacy_bootstrap_enabled()) {
+        templates.push(build_vct(shape::IMAGE_STORE_NAME, shape::IMAGE_STORE_SIZE));
+    }
+    templates
 }
 
 fn build_vct(name: &str, size: &str) -> PersistentVolumeClaim {
