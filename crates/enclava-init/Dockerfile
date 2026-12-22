@@ -210,10 +210,13 @@ RUN set -eux; \
     done; \
     : > /tmp/pkgs; \
     for path in $(sort -u /tmp/libs) /sbin/mke2fs /usr/sbin/update-ca-certificates; do \
-        dpkg -S "$path" 2>/dev/null | cut -d: -f1 >> /tmp/pkgs \
-          || dpkg -S "/usr$path" 2>/dev/null | cut -d: -f1 >> /tmp/pkgs \
-          || dpkg -S "${path#/usr}" 2>/dev/null | cut -d: -f1 >> /tmp/pkgs \
-          || echo "no package owns $path (built from source in this stage)" >&2; \
+        if ! owner="$(dpkg -S "$path" 2>/dev/null)" && \
+           ! owner="$(dpkg -S "/usr$path" 2>/dev/null)" && \
+           ! owner="$(dpkg -S "${path#/usr}" 2>/dev/null)"; then \
+            echo "no package owns $path (built from source in this stage)" >&2; \
+            continue; \
+        fi; \
+        printf '%s\n' "$owner" | cut -d: -f1 >> /tmp/pkgs; \
     done; \
     sort -u /tmp/pkgs | while read -r pkg; do \
         dpkg-query -s "$pkg" > "$root/var/lib/dpkg/status.d/$pkg"; \
