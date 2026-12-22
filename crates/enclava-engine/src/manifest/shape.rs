@@ -217,6 +217,21 @@ pub fn rc_overhead(shape: WorkloadShape) -> (&'static str, &'static str) {
     }
 }
 
+/// Whether a rendered workload gets its own tenant Gateway (an Envoy pod in
+/// the gateway namespace). Public traffic never passes through it: the edge
+/// proxy routes by SNI straight to the app's Service. It only gives in-cluster
+/// platform callers a non-hairpin address for the TEE endpoint, and every such
+/// caller already falls back to the public origin when no Gateway exists. The
+/// small shape does without it: one pod slot and about 60 MiB per app.
+pub fn renders_tenant_gateway(statefulset: &k8s_openapi::api::apps::v1::StatefulSet) -> bool {
+    statefulset
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.template.spec.as_ref())
+        .and_then(|pod| pod.runtime_class_name.as_deref())
+        != Some(SMALL_RUNTIME_CLASS)
+}
+
 /// Per-container request values patched onto the small-shape tenant gateway's
 /// envoy Deployment. `None` for standard apps: gateway requests and limits are
 /// left to the platform's existing template.
