@@ -13809,6 +13809,7 @@ resource_bindings := {
                     workload_artifacts_url: None,
                     tls_certificate_broker_url: None,
                     amd_kds_base_url: None,
+                    internal_service_egress_url: None,
                     trustee_policy_url: None,
                     local_workload_artifacts_json: None,
                     local_trustee_policy_json: None,

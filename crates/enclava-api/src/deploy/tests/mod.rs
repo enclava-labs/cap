@@ -26,6 +26,7 @@ fn test_attestation_config() -> AttestationConfig {
             workload_artifacts_url: None,
             tls_certificate_broker_url: None,
             amd_kds_base_url: None,
+            internal_service_egress_url: None,
             trustee_policy_url: None,
             local_workload_artifacts_json: None,
             local_trustee_policy_json: None,
@@ -1198,6 +1199,7 @@ fn descriptor_runtime_overrides_stale_primary_container_fields() {
                 workload_artifacts_url: None,
                 tls_certificate_broker_url: None,
                 amd_kds_base_url: None,
+                internal_service_egress_url: None,
                 trustee_policy_url: None,
                 local_workload_artifacts_json: None,
                 local_trustee_policy_json: None,
@@ -1284,6 +1286,7 @@ fn signed_descriptor_without_subpath_mounts_clears_stale_storage_paths() {
                 workload_artifacts_url: None,
                 tls_certificate_broker_url: None,
                 amd_kds_base_url: None,
+                internal_service_egress_url: None,
                 trustee_policy_url: None,
                 local_workload_artifacts_json: None,
                 local_trustee_policy_json: None,
@@ -11576,4 +11579,39 @@ async fn a_second_recovery_leaves_the_published_stamp_byte_identical() {
         .execute(&pool)
         .await
         .expect("delete the double-write fixture");
+}
+
+#[test]
+fn internal_service_egress_url_requires_an_operator_named_namespace() {
+    let url = "http://postgres-client.enclava-dev.svc.cluster.local:5432";
+    // No URL, no namespaces, or a namespace the operator did not name: no rule.
+    assert_eq!(
+        internal_service_egress_url(None, None, "cap-org-routee"),
+        None
+    );
+    assert_eq!(
+        internal_service_egress_url(Some(url), None, "cap-org-routee"),
+        None
+    );
+    assert_eq!(
+        internal_service_egress_url(Some(url), Some(""), "cap-org-routee"),
+        None
+    );
+    assert_eq!(
+        internal_service_egress_url(Some(url), Some("cap-other-app"), "cap-org-routee"),
+        None
+    );
+    // Exact namespace match only: no prefix or substring matching.
+    assert_eq!(
+        internal_service_egress_url(Some(url), Some("cap-org"), "cap-org-routee"),
+        None
+    );
+    assert_eq!(
+        internal_service_egress_url(
+            Some(url),
+            Some("cap-other-app, cap-org-routee"),
+            "cap-org-routee"
+        ),
+        Some(url.to_string())
+    );
 }

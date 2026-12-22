@@ -563,6 +563,7 @@ fn load_attestation_config(
         workload_artifacts_url,
         tls_certificate_broker_url,
         amd_kds_base_url,
+        internal_service_egress_url: None,
         trustee_policy_url,
         local_workload_artifacts_json: None,
         local_trustee_policy_json: None,

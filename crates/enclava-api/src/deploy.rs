@@ -45,6 +45,11 @@ pub(crate) fn default_tenant_image_pull_secret_name_for_cleanup() -> String {
 const TENANT_IMAGE_PULL_SECRET_NAME_ENV: &str = "TENANT_IMAGE_PULL_SECRET_NAME";
 const TENANT_IMAGE_PULL_ALLOWED_REPOSITORIES_ENV: &str = "TENANT_IMAGE_PULL_ALLOWED_REPOSITORIES";
 const PUBLIC_INTERNET_EGRESS_EXCLUDED_CIDRS_ENV: &str = "CAP_PUBLIC_INTERNET_EGRESS_EXCLUDED_CIDRS";
+/// Operator-configured internal cluster Service egress. Both inputs are
+/// platform-supplied: no create body, CLI flag, or `enclava.toml` field can
+/// set them, and tenant `egress_allowlist` hosts stay DNS-only.
+const INTERNAL_SERVICE_EGRESS_URL_ENV: &str = "CAP_INTERNAL_SERVICE_EGRESS_URL";
+const INTERNAL_SERVICE_EGRESS_NAMESPACES_ENV: &str = "CAP_INTERNAL_SERVICE_EGRESS_NAMESPACES";
 /// Ownership marker on every generated tenant pull secret: the cleanup and
 /// reconcile paths recognize CAP-generated secrets by this label regardless of
 /// the secret's name (review finding on #243 — a changed
@@ -884,6 +889,33 @@ fn public_internet_egress_excluded_cidrs_from_env() -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// Operator-configured internal cluster Service egress for one tenant
+/// namespace. Unset URL, or a namespace the operator did not name, renders no
+/// rule; the engine additionally refuses any host that is not a cluster
+/// Service.
+fn internal_service_egress_url_for(namespace: &str) -> Option<String> {
+    internal_service_egress_url(
+        env_nonempty(INTERNAL_SERVICE_EGRESS_URL_ENV).as_deref(),
+        env_nonempty(INTERNAL_SERVICE_EGRESS_NAMESPACES_ENV).as_deref(),
+        namespace,
+    )
+}
+
+/// Pure decision core for [`internal_service_egress_url_for`], free of
+/// process-env reads so tests pin the contract.
+fn internal_service_egress_url(
+    url: Option<&str>,
+    namespaces: Option<&str>,
+    namespace: &str,
+) -> Option<String> {
+    let url = url?;
+    let named = namespaces?
+        .split(',')
+        .map(str::trim)
+        .any(|candidate| !candidate.is_empty() && candidate == namespace);
+    named.then(|| url.to_string())
 }
 
 fn normalize_ipv4_cidr(value: &str) -> Option<String> {
@@ -6475,7 +6507,7 @@ pub(crate) fn build_confidential_app_from_rows(
     let image_pull_secret_name =
         tenant_image_pull_secret_config_for_containers(&containers).map(|config| config.name);
 
-    Ok(ConfidentialApp {
+    let mut app_spec = ConfidentialApp {
         app_id: app.id,
         deployment_id,
         name: app.name.clone(),
@@ -6514,7 +6546,10 @@ pub(crate) fn build_confidential_app_from_rows(
         log_encryption: None,
         workload_artifact_binding: None,
         generated_agent_policy: None,
-    })
+    };
+    app_spec.attestation.internal_service_egress_url =
+        internal_service_egress_url_for(&app.namespace);
+    Ok(app_spec)
 }
 
 pub(crate) async fn latest_deployment_id_for_app(

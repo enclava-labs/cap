@@ -78,6 +78,7 @@ pub fn sample_app() -> ConfidentialApp {
             amd_kds_base_url: Some(
                 "http://amd-kds-relay.cap-test01.svc.cluster.local:8080/vcek/v1".to_string(),
             ),
+            internal_service_egress_url: None,
             trustee_policy_url: None,
             local_workload_artifacts_json: None,
             local_trustee_policy_json: None,

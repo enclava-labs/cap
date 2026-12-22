@@ -282,6 +282,13 @@ pub struct AttestationConfig {
     /// AMD KDS-compatible endorsement relay used by proof-producing workloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amd_kds_base_url: Option<String>,
+    /// Operator-configured internal cluster Service this workload may reach.
+    /// Platform-supplied, never tenant input: the engine renders a Cilium
+    /// `toServices` rule only for a `service.namespace.svc[.cluster.local]`
+    /// host and renders nothing for anything else. The URL is an egress
+    /// policy input only; it is never delivered to the workload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_service_egress_url: Option<String>,
     /// Trustee workload-attested active policy body endpoint for this platform.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trustee_policy_url: Option<String>,
