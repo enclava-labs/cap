@@ -6507,7 +6507,7 @@ pub(crate) fn build_confidential_app_from_rows(
     let image_pull_secret_name =
         tenant_image_pull_secret_config_for_containers(&containers).map(|config| config.name);
 
-    let mut app_spec = ConfidentialApp {
+    Ok(ConfidentialApp {
         app_id: app.id,
         deployment_id,
         name: app.name.clone(),
@@ -6543,13 +6543,11 @@ pub(crate) fn build_confidential_app_from_rows(
                 !crate::routes::apps::egress_allowlist_host_audit_reasons(&rule.host).is_empty()
             }),
         egress_allowlist: app.egress_allowlist.0.clone(),
+        internal_service_egress_url: internal_service_egress_url_for(&app.namespace),
         log_encryption: None,
         workload_artifact_binding: None,
         generated_agent_policy: None,
-    };
-    app_spec.attestation.internal_service_egress_url =
-        internal_service_egress_url_for(&app.namespace);
-    Ok(app_spec)
+    })
 }
 
 pub(crate) async fn latest_deployment_id_for_app(

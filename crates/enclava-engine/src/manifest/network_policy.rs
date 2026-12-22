@@ -282,13 +282,21 @@ fn amd_kds_relay_egress_rules(app: &ConfidentialApp) -> Vec<Value> {
 /// `app.kubernetes.io/name=<service>`. Anything that is not an explicit
 /// cluster Service host renders no rule at all.
 fn internal_service_egress_rules(app: &ConfidentialApp) -> Vec<Value> {
-    let Some(url) = app.attestation.internal_service_egress_url.as_deref() else {
+    let Some(url) = app.internal_service_egress_url.as_deref() else {
         return Vec::new();
     };
     let Some(authority) = parse_url_authority(url) else {
+        tracing::warn!(
+            url,
+            "internal service egress URL did not parse; rendering no egress rule"
+        );
         return Vec::new();
     };
     let Some((service_name, namespace)) = kubernetes_service_name(authority.host) else {
+        tracing::warn!(
+            url,
+            "internal service egress URL is not a cluster Service host; rendering no egress rule"
+        );
         return Vec::new();
     };
     vec![json!({

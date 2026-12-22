@@ -424,7 +424,7 @@ fn generated_policy_denies_non_public_dns_results_by_default() {
 #[test]
 fn internal_service_egress_url_renders_a_kubernetes_service_rule() {
     let mut app = sample_app();
-    app.attestation.internal_service_egress_url =
+    app.internal_service_egress_url =
         Some("http://postgres-client.enclava-dev.svc.cluster.local:5432".to_string());
 
     let policy = generate_network_policy(&app);
@@ -462,7 +462,7 @@ fn internal_service_egress_url_outside_the_cluster_renders_no_rule() {
         "http://postgres-client.enclava-dev.svc.cluster.local.evil.example:5432",
     ] {
         let mut app = sample_app();
-        app.attestation.internal_service_egress_url = Some(url.to_string());
+        app.internal_service_egress_url = Some(url.to_string());
 
         let policy = generate_network_policy(&app);
         let serialized = serde_json::to_string(&policy["spec"]["egress"]).unwrap();
@@ -533,7 +533,7 @@ fn tenant_egress_allowlist_cannot_render_a_kubernetes_service_rule() {
 #[test]
 fn internal_service_egress_does_not_weaken_the_deny_posture() {
     let mut app = sample_app();
-    app.attestation.internal_service_egress_url =
+    app.internal_service_egress_url =
         Some("http://postgres-client.enclava-dev.svc.cluster.local:5432".to_string());
 
     let policy = generate_network_policy(&app);
