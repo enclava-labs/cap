@@ -100,7 +100,14 @@ fn small_class_overhead_matches(class: &RuntimeClass) -> bool {
     let (cpu, memory) = enclava_engine::manifest::shape::rc_overhead(WorkloadShape::Small);
     let fixed = class.overhead.as_ref().and_then(|o| o.pod_fixed.as_ref());
     let quantity = |key: &str| fixed.and_then(|f| f.get(key)).map(|q| q.0.as_str());
-    quantity("cpu") == Some(cpu) && quantity("memory") == Some(memory)
+    // Compare values, not spellings: "0.5" is 500m and "738197504" is 704Mi.
+    let cpu_matches = quantity("cpu").is_some_and(|found| {
+        let millis = enclava_engine::manifest::shape::cpu_quantity_millis;
+        millis(found).is_some() && millis(found) == millis(cpu)
+    });
+    let memory_matches = quantity("memory")
+        .is_some_and(|found| crate::entitlements::binary_quantities_equal(found, memory));
+    cpu_matches && memory_matches
 }
 
 fn api_server_status(error: &kube::Error) -> Option<u16> {
@@ -364,6 +371,18 @@ mod tests {
             refusal_response(ShapeAdmission::SmallRuntimeClassOverheadMismatch).expect("a refusal");
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body["reason"], SMALL_RUNTIME_CLASS_OVERHEAD_MISMATCH);
+    }
+
+    #[tokio::test]
+    async fn small_shape_accepts_an_equivalent_overhead_spelling() {
+        let mib = enclava_engine::manifest::shape::memory_limit_mib(
+            enclava_engine::manifest::shape::SMALL_RC_OVERHEAD_MEMORY,
+        )
+        .unwrap();
+        let equivalent = format!("small-overhead={}Gi", mib / 1024.0);
+        let name: &'static str = Box::leak(equivalent.into_boxed_str());
+        let (kube, _state) = runtime_class_kube(vec![Listed::Names(vec![name])]);
+        assert_eq!(admit_shape(&kube, "256Mi").await, ShapeAdmission::Admitted);
     }
 
     #[tokio::test]
