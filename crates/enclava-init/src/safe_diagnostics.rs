@@ -251,6 +251,18 @@ pub struct SafeBootstrapDiagnostic {
     /// only by [`Self::diagnose`] from the stage tracker `record_stage`
     /// writes — a caller cannot pass a different string (#402).
     stage: Option<&'static str>,
+    /// `true` only on the persisted-backoff DEFER arm (cap#446 C1): this
+    /// failure is the workload deferring on a marker an earlier call of
+    /// the same request sha persisted — the broker was never contacted.
+    /// Every broker-ANSWERED failure (including a genuine rate limit)
+    /// keeps `false`, so an operator reading the failure file can tell
+    /// "wait out our own backoff" apart from "the broker refused" under
+    /// the SAME `acme_rate_limited` code. Additive sibling
+    /// (`deferred_by_backoff: true`), rendered only when true: absent
+    /// means today's contract byte-for-byte for every existing reader
+    /// (the code list is a closed set on every consumer — see the
+    /// consumer table in the cap#446 follow-ups PR).
+    deferred_by_backoff: bool,
 }
 
 impl SafeBootstrapDiagnostic {
@@ -265,6 +277,25 @@ impl SafeBootstrapDiagnostic {
             code,
             retry_after,
             stage: None,
+            deferred_by_backoff: false,
+        }
+    }
+
+    /// The persisted-backoff DEFER arm (cap#446 C1): the run deferred on a
+    /// deadline an earlier call of the same request sha persisted, without
+    /// contacting the broker. The code stays `acme_rate_limited` (the
+    /// closed public contract) and the deadline rides `retry_after` as
+    /// today; the `deferred_by_backoff` sibling is the only thing that
+    /// distinguishes it from a broker-ANSWERED rate limit.
+    pub fn deferred_by_backoff(deadline: DateTime<Utc>) -> Self {
+        Self {
+            step: None,
+            transport_attempts: None,
+            transport_elapsed_ms: None,
+            code: SafeDiagnosticCode::AcmeRateLimited,
+            retry_after: Some(deadline),
+            stage: None,
+            deferred_by_backoff: true,
         }
     }
 
@@ -282,6 +313,7 @@ impl SafeBootstrapDiagnostic {
             code: SafeDiagnosticCode::TlsBrokerTransportFailed,
             retry_after: None,
             stage: None,
+            deferred_by_backoff: false,
         }
     }
 
@@ -325,6 +357,7 @@ impl SafeBootstrapDiagnostic {
             code: SafeDiagnosticCode::AcmeCertificateIssuanceFailed,
             retry_after: None,
             stage: None,
+            deferred_by_backoff: false,
         }
     }
 
@@ -337,6 +370,7 @@ impl SafeBootstrapDiagnostic {
             code: SafeDiagnosticCode::EnclavaInitFailed,
             retry_after: None,
             stage: None,
+            deferred_by_backoff: false,
         }
     }
 
@@ -403,7 +437,7 @@ impl SafeBootstrapDiagnostic {
     /// Render the single-line safe JSON contract used by the init-error
     /// file, the termination log, stderr, and tracing.
     pub fn render_json(&self) -> String {
-        serde_json::json!({
+        let mut rendered = serde_json::json!({
             "error": self.code.as_str(),
             "terminal": true,
             "retry_after": self.retry_after_rfc3339(),
@@ -413,8 +447,14 @@ impl SafeBootstrapDiagnostic {
             "transport_elapsed_ms": serde_json::Value::Null,
             "transport_attempts": self.transport_attempts,
             "transport_elapsed_ms": self.transport_elapsed_ms,
-        })
-        .to_string()
+        });
+        // cap#446 C1: the additive sibling rides the contract only on the
+        // persisted-backoff defer arm — absent means today's render
+        // byte-for-byte, so no existing reader or pin sees a new key.
+        if self.deferred_by_backoff {
+            rendered["deferred_by_backoff"] = serde_json::Value::Bool(true);
+        }
+        rendered.to_string()
     }
 }
 
@@ -454,6 +494,72 @@ mod tests {
     }
 
     #[test]
+    fn backoff_deferred_render_carries_the_sibling_marker_and_the_closed_code() {
+        // cap#446 C1: the persisted-backoff DEFER arm keeps the closed
+        // public contract (acme_rate_limited, terminal, the deadline in
+        // retry_after) and adds exactly one additive sibling — true only
+        // on this arm, absent everywhere else. An operator reading the
+        // failure file can now tell "wait out our own marker" from a
+        // broker-ANSWERED rate limit.
+        let deadline = now() + TimeDelta::minutes(30);
+        let diagnostic = SafeBootstrapDiagnostic::deferred_by_backoff(deadline);
+        assert_eq!(diagnostic.code, SafeDiagnosticCode::AcmeRateLimited);
+        let rendered = diagnostic.render_json();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&rendered).unwrap(),
+            serde_json::json!({
+                "error": "acme_rate_limited",
+                "terminal": true,
+                "retry_after": deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "failed_stage": null,
+                "failed_step": serde_json::Value::Null,
+                "transport_attempts": serde_json::Value::Null,
+                "transport_elapsed_ms": serde_json::Value::Null,
+                "deferred_by_backoff": true,
+            }),
+            "the defer render is the closed contract plus the sibling: {rendered}"
+        );
+        // diagnose() keeps the marker through the broker-failure
+        // downcast: the init-error file gets the same distinction.
+        let error = anyhow::Error::new(crate::tls_certificate::TlsBrokerFailure {
+            diagnostic: SafeBootstrapDiagnostic::deferred_by_backoff(deadline),
+        });
+        assert!(
+            SafeBootstrapDiagnostic::diagnose(&error)
+                .render_json()
+                .contains("\"deferred_by_backoff\":true")
+        );
+    }
+
+    #[test]
+    fn genuine_broker_failures_render_without_the_sibling_marker() {
+        // cap#446 C1, the other arm: every broker-ANSWERED failure — a
+        // genuine rate limit and a genuine coverage/issuance miss alike —
+        // renders today's contract byte-for-byte, with NO
+        // deferred_by_backoff key. Same code, two distinguishable causes:
+        // the sibling is the only difference.
+        let deadline = now() + TimeDelta::minutes(30);
+        let rate_limited =
+            SafeBootstrapDiagnostic::new(SafeDiagnosticCode::AcmeRateLimited, Some(deadline));
+        let deferred = SafeBootstrapDiagnostic::deferred_by_backoff(deadline);
+        // The rate-limited pair differs ONLY by the sibling: the same code,
+        // the same deadline, the same closed contract.
+        let without = rate_limited.render_json();
+        let with = deferred.render_json();
+        assert!(without.contains("acme_rate_limited") && with.contains("acme_rate_limited"));
+        assert!(!without.contains("deferred_by_backoff"));
+        assert!(with.contains("\"deferred_by_backoff\":true"));
+        let issuance_failed = SafeBootstrapDiagnostic::acme_failed();
+        for rendered in [without.as_str(), issuance_failed.render_json().as_str()] {
+            let value: serde_json::Value = serde_json::from_str(rendered).unwrap();
+            assert!(
+                value.get("deferred_by_backoff").is_none(),
+                "a broker-answered failure never carries the defer sibling: {rendered}"
+            );
+        }
+    }
+
+    #[test]
     fn rate_limited_failure_renders_validated_deadline() {
         let deadline = now() + TimeDelta::hours(3);
         let diagnostic = SafeBootstrapDiagnostic {
@@ -463,6 +569,7 @@ mod tests {
             code: SafeDiagnosticCode::AcmeRateLimited,
             retry_after: Some(deadline),
             stage: Some("provisioning static tls certificate"),
+            deferred_by_backoff: false,
         };
         let rendered = diagnostic.render_json();
         assert_eq!(
@@ -656,6 +763,7 @@ mod tests {
             code: SafeDiagnosticCode::AcmeRateLimited,
             retry_after: Some(deadline),
             stage: None,
+            deferred_by_backoff: false,
         };
         let error = anyhow::Error::new(crate::tls_certificate::TlsBrokerFailure { diagnostic })
             .context("provisioning static TLS certificate")
