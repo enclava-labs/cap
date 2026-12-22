@@ -14,9 +14,9 @@
 //!   (baseline + every container limit), so this shape keeps each of those
 //!   terms as small as the measurements allow and requests exactly what it
 //!   pins: every container request equals its limit, 128Mi for each platform
-//!   container, a 768Mi Kata baseline via the allow-listed `default_memory`
+//!   container, a 704Mi Kata baseline via the allow-listed `default_memory`
 //!   annotation, the dedicated small RuntimeClass, and that class's
-//!   768Mi/500m overhead in the quota.
+//!   704Mi/500m overhead in the quota.
 //!   The class is installed per cluster: the API admits this shape, at
 //!   deploy time, only where the cluster lists it (`kata-qemu-snp-small`).
 //!
@@ -41,15 +41,17 @@ pub const SMALL_RUNTIME_CLASS: &str = "kata-qemu-snp-small";
 /// 190 MiB is never visible to the guest at this size) and for every
 /// unpacked image layer: with guest pull the layers sit on a guest tmpfs
 /// capped at half of guest RAM. The three platform images and a small app
-/// image measured 318 MiB there (DEV, Kata 4.3.1, 21 December 2026), which
-/// leaves the container limits fully backed at 768.
-pub const SMALL_VM_BASELINE_MIB: u32 = 768;
+/// image measure about 250 MiB there (DEV, Kata 4.3.1, 22 December 2026:
+/// enclava-init 32, tenant-ingress 64, attestation-proxy 13, the canary app
+/// 127). With every container at its limit the guest keeps about 125 MiB
+/// free at this baseline; at 64 MiB less it keeps almost none.
+pub const SMALL_VM_BASELINE_MIB: u32 = 704;
 
 /// RuntimeClass podFixed overhead carried in the tenant ResourceQuota.
 pub const STANDARD_RC_OVERHEAD_CPU: &str = "1";
 pub const STANDARD_RC_OVERHEAD_MEMORY: &str = "4Gi";
 pub const SMALL_RC_OVERHEAD_CPU: &str = "500m";
-pub const SMALL_RC_OVERHEAD_MEMORY: &str = "768Mi";
+pub const SMALL_RC_OVERHEAD_MEMORY: &str = "704Mi";
 
 /// Fixed app/sidecar request and limit values.
 pub const APP_CPU_REQUEST: &str = "250m";
@@ -759,9 +761,9 @@ mod tests {
             SMALL_RUNTIME_CLASS
         );
         assert_eq!(runtime_class_for("1Gi", "kata-qemu-snp"), "kata-qemu-snp");
-        assert_eq!(vm_baseline_annotation("128Mi"), Some("768".to_string()));
+        assert_eq!(vm_baseline_annotation("128Mi"), Some("704".to_string()));
         assert_eq!(vm_baseline_annotation("1Gi"), None);
-        assert_eq!(rc_overhead(WorkloadShape::Small), ("500m", "768Mi"));
+        assert_eq!(rc_overhead(WorkloadShape::Small), ("500m", "704Mi"));
         assert_eq!(rc_overhead(WorkloadShape::Standard), ("1", "4Gi"));
     }
 }
