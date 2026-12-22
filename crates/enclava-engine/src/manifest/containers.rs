@@ -777,7 +777,7 @@ pub fn build_image_store_container() -> Container {
         m
     };
     Container {
-        name: shape::IMAGE_STORE_NAME.to_string(),
+        name: shape::IMAGE_STORE_CONTAINER_NAME.to_string(),
         image: Some(enclava_init_image()),
         command: Some(IMAGE_STORE_COMMAND.iter().map(|s| s.to_string()).collect()),
         restart_policy: Some("Always".to_string()),

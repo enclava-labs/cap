@@ -143,7 +143,7 @@ fn small_app_holds_the_image_store_in_a_first_native_sidecar() {
         .flatten()
         .map(|c| c.name.as_str())
         .collect();
-    assert_eq!(init_names, ["image-store", "enclava-tools"]);
+    assert_eq!(init_names, ["enclava-image-store", "enclava-tools"]);
 
     let tools = &spec.init_containers.as_ref().unwrap()[1];
     let sidecar = &spec.init_containers.as_ref().unwrap()[0];
@@ -527,7 +527,7 @@ fn vm_vcpu_model_matches_rendered_pod_cpu_limits() {
             let sidecar_names: Vec<&str> =
                 native_sidecars.iter().map(|c| c.name.as_str()).collect();
             if memory == "128Mi" {
-                assert_eq!(sidecar_names, ["image-store"], "{case}");
+                assert_eq!(sidecar_names, ["enclava-image-store"], "{case}");
             } else {
                 assert!(sidecar_names.is_empty(), "{case}");
             }

@@ -87,9 +87,14 @@ pub const INIT_CPU_LIMIT: &str = "500m";
 /// vCPU model is built on does not move.
 pub const IMAGE_STORE_INIT_CPU_LIMIT: &str = "450m";
 
-/// Name of the small shape's image-store volume claim template and of the
-/// native sidecar that holds its device.
+/// Name of the small shape's image-store volume claim template (and of the
+/// pod volume Kubernetes derives from it). Volume names are CAP's own:
+/// a tenant names containers, never volumes.
 pub const IMAGE_STORE_NAME: &str = "image-store";
+/// Name of the native sidecar that holds the image-store device. Prefixed
+/// like `enclava-init` and `enclava-tools`, so it does not take an ordinary
+/// name a tenant would give a container of their own.
+pub const IMAGE_STORE_CONTAINER_NAME: &str = "enclava-image-store";
 /// Guest device path Kata's agent recognises: when a container is created
 /// with a block device here, the agent formats it as LUKS2 with integrity
 /// under a key generated in the guest and mounts it as the image store.

@@ -4474,6 +4474,22 @@ async fn existing_app_storage_resize_is_refused_before_persistence() {
         "a small app's own limit was refused as a downsize: {small_redeploy_body}"
     );
 
+    // The small shape's StatefulSet has a third, immutable volume claim
+    // template (the image store): a small-born app cannot move to the
+    // standard shape, whatever later deployments or the resource row say.
+    let upsize = server
+        .post(&format!("/apps/{small_app_name}/deploy"))
+        .add_header("x-forwarded-for", "127.0.0.1")
+        .authorization_bearer(&session_token)
+        .json(&serde_json::json!({ "image": image, "resources": { "memory": "1Gi" } }))
+        .await;
+    upsize.assert_status(StatusCode::CONFLICT);
+    let upsize_body: Value = upsize.json();
+    assert_eq!(
+        upsize_body["reason"], "small_shape_upsize_unsupported",
+        "expected small_shape_upsize_unsupported: {upsize_body}"
+    );
+
     // Numerically equal quantities are not resizes and must pass the guard.
     let same_size = server
         .post(&format!("/apps/{app_name}/deploy"))
