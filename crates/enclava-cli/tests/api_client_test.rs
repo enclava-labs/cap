@@ -1438,6 +1438,7 @@ fn invoke_generate_agent_policy(client: &ApiClient) -> MutationInvocation<'_> {
                 &AgentPolicyRequest {
                     descriptor: fixed_agent_policy_descriptor(),
                     supports_pod_supplemental_groups: false,
+                    supports_runtime_class_resolution: false,
                 },
             )
             .await

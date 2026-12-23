@@ -161,6 +161,7 @@ fn test_deployment_context() -> DeploymentContextResponse {
         log_spool_state_bind_supported: false,
         cc_init_data_contract_version: None,
         pod_supplemental_groups_supported: false,
+        runtime_class_resolution_supported: false,
     }
 }
 
@@ -251,6 +252,7 @@ fn deployment_context_platform_release_is_verified_and_selected() {
         log_spool_state_bind_supported: false,
         cc_init_data_contract_version: None,
         pod_supplemental_groups_supported: false,
+        runtime_class_resolution_supported: false,
     };
 
     let release =
@@ -279,6 +281,7 @@ fn deployment_context_platform_release_tampering_fails_closed() {
         log_spool_state_bind_supported: false,
         cc_init_data_contract_version: None,
         pod_supplemental_groups_supported: false,
+        runtime_class_resolution_supported: false,
     };
 
     let err =
@@ -428,6 +431,7 @@ fn signed_cc_hash_app_uses_api_deployment_context_without_env_exports() {
         log_spool_state_bind_supported: false,
         cc_init_data_contract_version: None,
         pod_supplemental_groups_supported: false,
+        runtime_class_resolution_supported: false,
     };
 
     let app = confidential_app_for_cc_hash(
@@ -6926,7 +6930,15 @@ async fn discovery_merges_canonicalizes_and_re_calls_before_any_hash() {
     // Bounded: fail fast instead of hanging if a mock never answers.
     let (policy, log_encryption) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        fetch_policy_with_group_discovery(&api, &release, &mut descriptor, true),
+        fetch_policy_with_group_discovery(
+            &api,
+            &release,
+            &mut descriptor,
+            PreflightCapabilities {
+                pod_supplemental_groups: true,
+                runtime_class_resolution: false,
+            },
+        ),
     )
     .await
     .expect("the discovery flow must complete")
@@ -6983,7 +6995,15 @@ async fn discovery_is_disabled_without_the_capability() {
     // Bounded: a mock that never answers must fail fast, not hang.
     let fetched = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        fetch_policy_with_group_discovery(&api, &release, &mut descriptor, false),
+        fetch_policy_with_group_discovery(
+            &api,
+            &release,
+            &mut descriptor,
+            PreflightCapabilities {
+                pod_supplemental_groups: false,
+                runtime_class_resolution: false,
+            },
+        ),
     )
     .await
     .expect("the legacy single call must complete");
@@ -7018,7 +7038,15 @@ async fn discovery_fails_closed_on_invalid_discovered_groups() {
     // Bounded: fail fast instead of hanging if the fixture never answers.
     let err = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        fetch_policy_with_group_discovery(&api, &release, &mut descriptor, true),
+        fetch_policy_with_group_discovery(
+            &api,
+            &release,
+            &mut descriptor,
+            PreflightCapabilities {
+                pod_supplemental_groups: true,
+                runtime_class_resolution: false,
+            },
+        ),
     )
     .await
     .expect("the invalid-groups call must complete")
@@ -7026,6 +7054,295 @@ async fn discovery_fails_closed_on_invalid_discovered_groups() {
     let rendered = format!("{err:#}");
     assert!(rendered.contains("discovered pod_supplemental_groups"));
     assert_eq!(descriptor.pod_supplemental_groups, None);
+}
+
+/// A platform that answers each /agent-policy call with the next scripted
+/// body and hands every request body back to the test.
+async fn scripted_agent_policy_api(
+    answers: Vec<serde_json::Value>,
+) -> (
+    ApiClient,
+    tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    tokio::spawn(async move {
+        let mut answers = answers.into_iter();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let request = read_full_http_request(&mut stream).await;
+            let body = request.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            let _ = tx.send(serde_json::from_str(&body).unwrap());
+            let body = answers
+                .next()
+                .expect("the CLI made a call the platform script does not answer")
+                .to_string();
+            use tokio::io::AsyncWriteExt;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    (
+        ApiClient::new(&format!("http://{addr}"), Some("test-token".to_string())),
+        rx,
+    )
+}
+
+fn scripted_policy_answer(text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "agent_policy_text": text,
+        "agent_policy_sha256": hex::encode(sha2::Sha256::digest(text.as_bytes())),
+        "genpolicy_version_pin": "test-genpolicy",
+    })
+}
+
+/// The golden descriptor as the CLI drafts it for a 1Gi app: the release's
+/// class, and the fixed 512Mi request under the 1Gi limit.
+fn drafted_1gi_descriptor(
+    release: &PlatformRelease,
+) -> enclava_cli::descriptor::DeploymentDescriptor {
+    let mut descriptor = pod_groups_descriptor_fixture();
+    descriptor.expected_runtime_class = release.expected_runtime_class.clone();
+    let named = |name: &str, value: &str| enclava_common::descriptor::EnvVar {
+        name: name.to_string(),
+        value: value.to_string(),
+    };
+    descriptor.oci_runtime_spec.resources = enclava_common::descriptor::Resources {
+        requests: vec![named("cpu", "250m"), named("memory", "512Mi")],
+        limits: vec![named("cpu", "1"), named("memory", "1Gi")],
+    };
+    descriptor
+}
+
+const RESOLVES_CLASS: PreflightCapabilities = PreflightCapabilities {
+    pod_supplemental_groups: false,
+    runtime_class_resolution: true,
+};
+
+#[tokio::test]
+async fn follows_the_resolved_class_in_descriptor_and_init_data() {
+    // The platform decided the small class for a 1Gi app. The CLI drafted
+    // the release's class, is told the other one, sets it together with the
+    // memory request, and calls again; only that call's policy is used, and
+    // every hash is computed afterwards over the final descriptor.
+    let release = test_release();
+    let mut descriptor = drafted_1gi_descriptor(&release);
+    let drafted = descriptor.clone();
+    let final_policy = "package agent_policy\n// for the small class\n";
+    let mut echoed = scripted_policy_answer(final_policy);
+    echoed["expected_runtime_class"] = serde_json::json!("kata-qemu-snp-small");
+    echoed["workload_recipe"] = serde_json::json!("tuned");
+    let (api, mut requests) = scripted_agent_policy_api(vec![
+        serde_json::json!({
+            "expected_runtime_class": "kata-qemu-snp-small",
+            "workload_recipe": "tuned",
+        }),
+        echoed,
+    ])
+    .await;
+
+    let (policy, _log_encryption) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fetch_policy_with_group_discovery(&api, &release, &mut descriptor, RESOLVES_CLASS),
+    )
+    .await
+    .expect("the class flow must complete")
+    .expect("class flow");
+    assert_eq!(policy.policy_text, final_policy);
+
+    let first = requests.recv().await.unwrap();
+    assert_eq!(first["supports_runtime_class_resolution"], true);
+    assert_eq!(
+        first["descriptor"]["expected_runtime_class"],
+        "kata-qemu-snp"
+    );
+    let second = requests.recv().await.unwrap();
+    assert_eq!(second["supports_runtime_class_resolution"], true);
+    assert_eq!(
+        second["descriptor"]["expected_runtime_class"],
+        "kata-qemu-snp-small"
+    );
+    assert!(requests.try_recv().is_err(), "exactly two calls");
+
+    // The descriptor that gets signed: the small class, requesting its whole
+    // limit, and nothing else moved.
+    assert_eq!(descriptor.expected_runtime_class, "kata-qemu-snp-small");
+    let memory = |entries: &[enclava_common::descriptor::EnvVar]| {
+        entries
+            .iter()
+            .find(|entry| entry.name == "memory")
+            .map(|entry| entry.value.clone())
+    };
+    assert_eq!(
+        memory(&descriptor.oci_runtime_spec.resources.requests).as_deref(),
+        Some("1Gi")
+    );
+    assert_eq!(
+        memory(&descriptor.oci_runtime_spec.resources.limits).as_deref(),
+        Some("1Gi")
+    );
+    let mut reverted = descriptor.clone();
+    reverted.expected_runtime_class = drafted.expected_runtime_class.clone();
+    reverted.oci_runtime_spec.resources = drafted.oci_runtime_spec.resources.clone();
+    assert_eq!(
+        enclava_cli::descriptor::descriptor_canonical_bytes(&reverted),
+        enclava_cli::descriptor::descriptor_canonical_bytes(&drafted)
+    );
+
+    // The signed init-data binds the class on the descriptor, where the
+    // memory limit alone would still say the release's class.
+    assert_eq!(
+        crate::commands::app::signing::init_data_runtime_class(true, &descriptor, "1Gi"),
+        "kata-qemu-snp-small"
+    );
+    assert_eq!(
+        crate::commands::app::signing::init_data_runtime_class(false, &descriptor, "1Gi"),
+        "kata-qemu-snp"
+    );
+}
+
+#[tokio::test]
+async fn legacy_platform_keeps_the_single_call_flow() {
+    // A platform that does not declare class resolution: one call, the
+    // request is the legacy body with neither capability field, and the
+    // descriptor is signed exactly as drafted.
+    let release = test_release();
+    let mut descriptor = drafted_1gi_descriptor(&release);
+    let before = enclava_cli::descriptor::descriptor_canonical_bytes(&descriptor);
+    let policy_text = "package agent_policy\n// legacy\n";
+    let (api, mut requests) =
+        scripted_agent_policy_api(vec![scripted_policy_answer(policy_text)]).await;
+
+    let legacy = PreflightCapabilities::of(&test_deployment_context());
+    assert_eq!(
+        legacy,
+        PreflightCapabilities {
+            pod_supplemental_groups: false,
+            runtime_class_resolution: false,
+        }
+    );
+    let (policy, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fetch_policy_with_group_discovery(&api, &release, &mut descriptor, legacy),
+    )
+    .await
+    .expect("the legacy flow must complete")
+    .expect("legacy flow");
+    assert_eq!(policy.policy_text, policy_text);
+
+    let request = requests.recv().await.unwrap();
+    let keys: Vec<&str> = request
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, ["descriptor"], "the legacy request body");
+    assert!(requests.try_recv().is_err(), "exactly one call");
+    assert_eq!(
+        enclava_cli::descriptor::descriptor_canonical_bytes(&descriptor),
+        before
+    );
+    // And the init-data class is derived from the memory limit, as always.
+    assert_eq!(
+        crate::commands::app::signing::init_data_runtime_class(false, &descriptor, "1Gi"),
+        "kata-qemu-snp"
+    );
+    assert_eq!(
+        crate::commands::app::signing::init_data_runtime_class(false, &descriptor, "256Mi"),
+        "kata-qemu-snp-small"
+    );
+
+    // A class answer to a CLI that did not ask for one is not followed.
+    let mut descriptor = drafted_1gi_descriptor(&release);
+    let (api, _requests) = scripted_agent_policy_api(vec![serde_json::json!({
+        "expected_runtime_class": "kata-qemu-snp-small",
+    })])
+    .await;
+    let error = fetch_policy_with_group_discovery(&api, &release, &mut descriptor, legacy)
+        .await
+        .expect_err("an unrequested class answer fails closed");
+    assert!(error.to_string().contains("did not ask it to resolve"));
+    assert_eq!(
+        enclava_cli::descriptor::descriptor_canonical_bytes(&descriptor),
+        before
+    );
+}
+
+#[tokio::test]
+async fn unknown_class_is_refused() {
+    // The CLI signs only for the two classes a release runs: its own and
+    // the small one. Anything else is refused before another call, with
+    // the descriptor untouched.
+    let release = test_release();
+    for answered in ["kata-qemu-coco-dev", "runc", ""] {
+        let mut descriptor = drafted_1gi_descriptor(&release);
+        let before = enclava_cli::descriptor::descriptor_canonical_bytes(&descriptor);
+        let (api, mut requests) = scripted_agent_policy_api(vec![serde_json::json!({
+            "expected_runtime_class": answered,
+            "workload_recipe": "tuned",
+        })])
+        .await;
+        let error =
+            fetch_policy_with_group_discovery(&api, &release, &mut descriptor, RESOLVES_CLASS)
+                .await
+                .expect_err("an unknown class is refused");
+        assert!(
+            error
+                .to_string()
+                .contains("which the signed platform release does not run"),
+            "{error}"
+        );
+        assert!(requests.recv().await.is_some());
+        assert!(requests.try_recv().is_err(), "no second call");
+        assert_eq!(
+            enclava_cli::descriptor::descriptor_canonical_bytes(&descriptor),
+            before
+        );
+    }
+
+    // A platform that keeps answering a class after the descriptor names
+    // it, or echoes another class next to the policy, is refused too.
+    let mut descriptor = drafted_1gi_descriptor(&release);
+    let (api, _requests) = scripted_agent_policy_api(vec![
+        serde_json::json!({"expected_runtime_class": "kata-qemu-snp-small"}),
+        serde_json::json!({"expected_runtime_class": "kata-qemu-snp"}),
+    ])
+    .await;
+    let error = fetch_policy_with_group_discovery(&api, &release, &mut descriptor, RESOLVES_CLASS)
+        .await
+        .expect_err("a second class answer fails closed");
+    assert!(
+        error.to_string().contains("where a policy was expected"),
+        "{error}"
+    );
+
+    let mut descriptor = drafted_1gi_descriptor(&release);
+    let mut echoed = scripted_policy_answer("package agent_policy\n");
+    echoed["expected_runtime_class"] = serde_json::json!("kata-qemu-snp-small");
+    let (api, _requests) = scripted_agent_policy_api(vec![echoed]).await;
+    let error = fetch_policy_with_group_discovery(&api, &release, &mut descriptor, RESOLVES_CLASS)
+        .await
+        .expect_err("a policy generated for another class is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("generated the policy for the runtime class"),
+        "{error}"
+    );
+
+    // Applying the release's own class restores the standard request.
+    let mut descriptor = drafted_1gi_descriptor(&release);
+    apply_resolved_runtime_class(&mut descriptor, &release, "kata-qemu-snp-small").unwrap();
+    apply_resolved_runtime_class(&mut descriptor, &release, "kata-qemu-snp").unwrap();
+    assert_eq!(
+        enclava_cli::descriptor::descriptor_canonical_bytes(&descriptor),
+        enclava_cli::descriptor::descriptor_canonical_bytes(&drafted_1gi_descriptor(&release))
+    );
 }
 
 #[test]

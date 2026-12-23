@@ -524,3 +524,164 @@ fn create_template_instance_request_can_omit_stable_endpoint_expectation() {
     assert_eq!(value["config"], serde_json::json!({}));
     assert_eq!(value["bootstrap_pubkey_hash"], "11".repeat(32));
 }
+
+/// Class resolution on the agent-policy preflight. The request field and the
+/// context flag must be invisible to every platform that has not enabled it:
+/// a false capability is not serialized, and an absent flag reads as false.
+#[test]
+fn agent_policy_request_announces_class_resolution_only_when_true() {
+    use enclava_cli::api_types::AgentPolicyRequest;
+
+    let descriptor: enclava_common::descriptor::DeploymentDescriptor =
+        serde_json::from_value(serde_json::json!({
+            "schema_version": "v1",
+            "org_id": "11111111-1111-1111-1111-111111111111",
+            "org_slug": "acme",
+            "app_id": "22222222-2222-2222-2222-222222222222",
+            "app_name": "demo",
+            "deploy_id": "33333333-3333-3333-3333-333333333333",
+            "created_at": "2026-04-01T12:00:00Z",
+            "nonce": "07".repeat(32),
+            "app_domain": "demo.acme.enclava.dev",
+            "tee_domain": "demo.acme.tee.enclava.dev",
+            "custom_domains": [],
+            "namespace": "cap-acme-demo",
+            "service_account": "cap-demo-sa",
+            "identity_hash": "08".repeat(32),
+            "image_ref": "ghcr.io/acme/demo",
+            "image_digest": format!("sha256:{}", "aa".repeat(32)),
+            "signer_identity": {"subject": "subject", "issuer": "issuer"},
+            "oci_runtime_spec": {
+                "command": [],
+                "args": [],
+                "env": [],
+                "ports": [],
+                "mounts": [],
+                "capabilities": {"add": [], "drop": ["ALL"]},
+                "security_context": {
+                    "run_as_user": 10001,
+                    "run_as_group": 10001,
+                    "read_only_root_fs": true,
+                    "allow_privilege_escalation": false,
+                    "privileged": false,
+                },
+                "resources": {
+                    "requests": [{"name": "memory", "value": "512Mi"}],
+                    "limits": [{"name": "memory", "value": "1Gi"}],
+                },
+            },
+            "sidecars": {
+                "attestation_proxy_digest": format!("sha256:{}", "11".repeat(32)),
+                "caddy_digest": format!("sha256:{}", "22".repeat(32)),
+            },
+            "api_signing_pubkey": "pubkey",
+            "expected_firmware_measurement": "03".repeat(32),
+            "expected_runtime_class": "kata-qemu-snp",
+            "kbs_resource_path": "default/cap-acme-demo-demo-owner/seed-encrypted",
+            "unlock_mode": "password",
+            "policy_template_id": "enclava-kbs-policy-v1",
+            "policy_template_sha256": "04".repeat(32),
+            "platform_release_version": "test",
+            "expected_agent_policy_hash": "05".repeat(32),
+            "expected_cc_init_data_hash": "06".repeat(32),
+            "expected_kbs_policy_hash": "07".repeat(32),
+        }))
+        .expect("descriptor fixture");
+    let legacy = serde_json::to_value(AgentPolicyRequest {
+        descriptor: descriptor.clone(),
+        supports_pod_supplemental_groups: false,
+        supports_runtime_class_resolution: false,
+    })
+    .unwrap();
+    let keys: Vec<&str> = legacy
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, ["descriptor"]);
+
+    let announced = serde_json::to_value(AgentPolicyRequest {
+        descriptor,
+        supports_pod_supplemental_groups: false,
+        supports_runtime_class_resolution: true,
+    })
+    .unwrap();
+    assert_eq!(announced["supports_runtime_class_resolution"], true);
+    assert!(announced.get("supports_pod_supplemental_groups").is_none());
+}
+
+#[test]
+fn agent_policy_response_is_a_policy_or_a_class() {
+    use enclava_cli::api_types::AgentPolicyResponse;
+
+    // What every platform answers today.
+    let policy: AgentPolicyResponse = serde_json::from_value(serde_json::json!({
+        "agent_policy_text": "package agent_policy\n",
+        "agent_policy_sha256": "ab".repeat(32),
+        "genpolicy_version_pin": "kata-containers/genpolicy@4.3.1",
+    }))
+    .unwrap();
+    assert_eq!(
+        policy.agent_policy_text.as_deref(),
+        Some("package agent_policy\n")
+    );
+    assert_eq!(policy.expected_runtime_class, None);
+    assert_eq!(policy.workload_recipe, None);
+
+    // The class answer: no policy fields at all.
+    let class: AgentPolicyResponse = serde_json::from_value(serde_json::json!({
+        "expected_runtime_class": "kata-qemu-snp-small",
+        "workload_recipe": "tuned",
+    }))
+    .unwrap();
+    assert_eq!(class.agent_policy_text, None);
+    assert_eq!(class.agent_policy_sha256, None);
+    assert_eq!(class.genpolicy_version_pin, None);
+    assert_eq!(
+        class.expected_runtime_class.as_deref(),
+        Some("kata-qemu-snp-small")
+    );
+    assert_eq!(class.workload_recipe.as_deref(), Some("tuned"));
+
+    // A policy that echoes the class it was generated for.
+    let echoed: AgentPolicyResponse = serde_json::from_value(serde_json::json!({
+        "agent_policy_text": "package agent_policy\n",
+        "agent_policy_sha256": "ab".repeat(32),
+        "genpolicy_version_pin": "kata-containers/genpolicy@4.3.1",
+        "expected_runtime_class": "kata-qemu-snp",
+        "workload_recipe": "standard",
+    }))
+    .unwrap();
+    assert!(echoed.agent_policy_text.is_some());
+    assert_eq!(
+        echoed.expected_runtime_class.as_deref(),
+        Some("kata-qemu-snp")
+    );
+}
+
+#[test]
+fn deployment_context_class_resolution_flag_defaults_to_false() {
+    use enclava_cli::api_types::DeploymentContextResponse;
+
+    let legacy: DeploymentContextResponse = serde_json::from_value(serde_json::json!({
+        "api_signing_pubkey": "pubkey",
+        "tls_certificate_broker_url": null,
+        "log_spool_state_bind_supported": false,
+        "cc_init_data_contract_version": 1,
+        "pod_supplemental_groups_supported": false,
+    }))
+    .unwrap();
+    assert!(!legacy.runtime_class_resolution_supported);
+
+    let enabled: DeploymentContextResponse = serde_json::from_value(serde_json::json!({
+        "api_signing_pubkey": "pubkey",
+        "tls_certificate_broker_url": null,
+        "log_spool_state_bind_supported": false,
+        "cc_init_data_contract_version": 1,
+        "pod_supplemental_groups_supported": false,
+        "runtime_class_resolution_supported": true,
+    }))
+    .unwrap();
+    assert!(enabled.runtime_class_resolution_supported);
+}

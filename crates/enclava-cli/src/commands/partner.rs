@@ -33,8 +33,9 @@ use enclava_cli::tee_client::TeeClient;
 use enclava_common::image::ImageRef;
 
 use super::app::{
-    UnsignedDeployParams, apply_discovered_pod_groups, load_or_derive_bootstrap_private_key,
-    release_anchors, require_workload_command, sign_deploy, unsigned_deploy, verified_agent_policy,
+    AgentPolicyAnswer, PreflightCapabilities, UnsignedDeployParams, apply_discovered_pod_groups,
+    apply_resolved_runtime_class, load_or_derive_bootstrap_private_key, release_anchors,
+    require_workload_command, sign_deploy, unsigned_deploy, verified_agent_policy_answer,
     verified_platform_release,
 };
 use super::config::validate_config_key;
@@ -352,12 +353,9 @@ enum SignDeployOutput {
 }
 
 impl SignDeployOutput {
-    fn request(descriptor: DeploymentDescriptor, supports_pod_supplemental_groups: bool) -> Self {
+    fn request(descriptor: DeploymentDescriptor, capabilities: PreflightCapabilities) -> Self {
         Self::AgentPolicyRequest {
-            agent_policy_request: Box::new(AgentPolicyRequest {
-                descriptor,
-                supports_pod_supplemental_groups,
-            }),
+            agent_policy_request: Box::new(capabilities.request(descriptor)),
         }
     }
 }
@@ -424,47 +422,74 @@ fn sign_deploy_round(
         deploy_id,
         created_at,
     })?;
-    let context = &unsigned.deployment_context;
-    let supports_groups = context.pod_supplemental_groups_supported;
+    let capabilities = PreflightCapabilities::of(&unsigned.deployment_context);
+    let supports_groups = capabilities.pod_supplemental_groups;
 
     let Some(request) = inputs.agent_policy_request else {
         if inputs.agent_policy.is_some() {
             return Err("agent_policy needs the agent_policy_request it answers".into());
         }
-        return Ok(SignDeployOutput::request(
-            unsigned.descriptor,
-            supports_groups,
-        ));
+        return Ok(SignDeployOutput::request(unsigned.descriptor, capabilities));
     };
     let Some(answer) = inputs.agent_policy else {
         return Err("agent_policy_request needs the platform's answer in agent_policy".into());
     };
 
-    // The nonce is random and the groups came from an earlier answer: take
-    // both from the request, then require everything else to be what these
-    // inputs produce, so the policy is the one generated for what is signed.
+    // The nonce is random, and the runtime class and the groups came from
+    // earlier answers: take the three from the request, then require
+    // everything else to be what these inputs produce, so the policy is the
+    // one generated for what is signed. A class the platform release does
+    // not run is refused here like anywhere else.
     unsigned.descriptor.nonce = request.descriptor.nonce;
+    let class_was_resolved = capabilities.runtime_class_resolution
+        && request.descriptor.expected_runtime_class != unsigned.descriptor.expected_runtime_class;
+    if class_was_resolved {
+        apply_resolved_runtime_class(
+            &mut unsigned.descriptor,
+            &unsigned.release,
+            &request.descriptor.expected_runtime_class,
+        )?;
+    }
     if let Some(groups) = request.descriptor.pod_supplemental_groups.clone() {
         apply_discovered_pod_groups(&mut unsigned.descriptor, groups)?;
     }
     let rebuilt = descriptor_canonical_bytes(&unsigned.descriptor);
     if request.supports_pod_supplemental_groups != supports_groups
+        || request.supports_runtime_class_resolution != capabilities.runtime_class_resolution
         || descriptor_canonical_bytes(&request.descriptor) != rebuilt
     {
         return Err("agent_policy_request does not match these inputs; start a new round".into());
     }
 
-    let fetched = verified_agent_policy(answer, &unsigned.release)?;
+    let fetched = match verified_agent_policy_answer(answer, &unsigned.release)? {
+        AgentPolicyAnswer::Policy(fetched) => fetched.for_descriptor(&unsigned.descriptor)?,
+        // The platform decided another class than the one drafted: one more
+        // round, with the descriptor naming it.
+        AgentPolicyAnswer::RuntimeClass(runtime_class) => {
+            if !capabilities.runtime_class_resolution {
+                return Err(
+                    "the platform answered a runtime class this request did not ask it to resolve"
+                        .into(),
+                );
+            }
+            if class_was_resolved {
+                return Err("runtime class answered again after being set".into());
+            }
+            apply_resolved_runtime_class(
+                &mut unsigned.descriptor,
+                &unsigned.release,
+                &runtime_class,
+            )?;
+            return Ok(SignDeployOutput::request(unsigned.descriptor, capabilities));
+        }
+    };
     let discovered = fetched.pod_supplemental_groups.filter(|_| supports_groups);
     if let Some(discovered) = discovered {
         if unsigned.descriptor.pod_supplemental_groups.is_some() {
             return Err("pod_supplemental_groups reported again after being declared".into());
         }
         apply_discovered_pod_groups(&mut unsigned.descriptor, discovered)?;
-        return Ok(SignDeployOutput::request(
-            unsigned.descriptor,
-            supports_groups,
-        ));
+        return Ok(SignDeployOutput::request(unsigned.descriptor, capabilities));
     }
 
     let bootstrap_pubkey_hash = unsigned.bootstrap_pubkey_hash.clone();
@@ -1008,9 +1033,14 @@ mod tests {
         let request = AgentPolicyRequest {
             descriptor: interactive.descriptor.clone(),
             supports_pod_supplemental_groups: false,
+            supports_runtime_class_resolution: false,
         };
         let answer = serde_json::from_value(policy_answer(POLICY)).unwrap();
-        let policy = verified_agent_policy(answer, &interactive.release).unwrap();
+        let AgentPolicyAnswer::Policy(policy) =
+            verified_agent_policy_answer(answer, &interactive.release).unwrap()
+        else {
+            panic!("a policy answer");
+        };
         let expected =
             sign_deploy(interactive, policy.policy, policy.log_encryption, now()).unwrap();
 
@@ -1137,6 +1167,107 @@ mod tests {
             descriptor.descriptor.pod_supplemental_groups,
             Some(vec![0, 6])
         );
+    }
+
+    #[test]
+    fn resolved_runtime_class_takes_one_more_round_and_is_signed() {
+        let keys = KeysDir::new();
+        let mut base = inputs_json();
+        base["deployment_context"]["runtime_class_resolution_supported"] = json!(true);
+        let memory = |descriptor: &serde_json::Value, side: &str| {
+            descriptor["oci_runtime_spec"]["resources"][side]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["name"] == "memory")
+                .map(|entry| entry["value"].as_str().unwrap().to_string())
+                .unwrap()
+        };
+
+        // Round one drafts the class as always and announces the capability.
+        let first = request_of(round(&keys, base.clone()).unwrap());
+        assert_eq!(first["supports_runtime_class_resolution"], true);
+        let drafted_class = first["descriptor"]["expected_runtime_class"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(drafted_class, "kata-qemu-snp-small");
+        let limit = memory(&first["descriptor"], "limits");
+
+        // The platform answers the class instead of a policy: one more
+        // round, whose request names it and requests the whole limit.
+        let mut second = base.clone();
+        second["agent_policy_request"] = first.clone();
+        second["agent_policy"] = json!({
+            "expected_runtime_class": "kata-qemu-snp-small",
+            "workload_recipe": "tuned",
+        });
+        let resolved = request_of(round(&keys, second).unwrap());
+        assert_eq!(
+            resolved["descriptor"]["expected_runtime_class"],
+            "kata-qemu-snp-small"
+        );
+        assert_eq!(memory(&resolved["descriptor"], "requests"), limit);
+        assert_eq!(memory(&resolved["descriptor"], "limits"), limit);
+        assert_eq!(
+            resolved["descriptor"]["nonce"],
+            first["descriptor"]["nonce"]
+        );
+        assert_eq!(
+            resolved["descriptor"]["deploy_id"],
+            first["descriptor"]["deploy_id"]
+        );
+
+        // The policy generated for that descriptor is signed.
+        let mut third = base.clone();
+        third["agent_policy_request"] = resolved.clone();
+        third["agent_policy"] = policy_answer(POLICY);
+        third["agent_policy"]["expected_runtime_class"] = json!("kata-qemu-snp-small");
+        third["agent_policy"]["workload_recipe"] = json!("tuned");
+        let (descriptor_blob, _, _) = signed_of(round(&keys, third).unwrap());
+        let descriptor: DeploymentDescriptorEnvelope =
+            serde_json::from_str(&descriptor_blob).unwrap();
+        enclava_cli::descriptor::verify(&descriptor, &keys.owner().public).unwrap();
+        assert_eq!(
+            descriptor.descriptor.expected_runtime_class,
+            "kata-qemu-snp-small"
+        );
+        let signed = serde_json::to_value(&descriptor.descriptor).unwrap();
+        assert_eq!(memory(&signed, "requests"), limit);
+
+        // A class the release does not run is refused, as is a class
+        // answered again after the descriptor names one, a policy generated
+        // for another class, and a class answer nobody asked for.
+        let refusal = |inputs: serde_json::Value| match round(&keys, inputs) {
+            Ok(_) => panic!("the round must be refused"),
+            Err(error) => error.to_string(),
+        };
+        let mut unknown = base.clone();
+        unknown["agent_policy_request"] = first.clone();
+        unknown["agent_policy"] = json!({"expected_runtime_class": "kata-qemu-coco-dev"});
+        assert!(refusal(unknown).contains("platform release does not run"));
+
+        let mut again = base.clone();
+        again["agent_policy_request"] = resolved.clone();
+        again["agent_policy"] = json!({"expected_runtime_class": drafted_class});
+        assert!(refusal(again).contains("runtime class answered again"));
+
+        let mut other_class = base.clone();
+        other_class["agent_policy_request"] = resolved;
+        other_class["agent_policy"] = policy_answer(POLICY);
+        other_class["agent_policy"]["expected_runtime_class"] = json!(drafted_class);
+        assert!(refusal(other_class).contains("generated the policy for the runtime class"));
+
+        let legacy_first = request_of(round(&keys, inputs_json()).unwrap());
+        assert!(
+            legacy_first
+                .get("supports_runtime_class_resolution")
+                .is_none()
+        );
+        let mut unasked = inputs_json();
+        unasked["agent_policy_request"] = legacy_first;
+        unasked["agent_policy"] = json!({"expected_runtime_class": "kata-qemu-snp-small"});
+        assert!(refusal(unasked).contains("did not ask it to resolve"));
     }
 
     fn tee_args(keys: &KeysDir, tee: SocketAddr, deployment: PathBuf) -> TeeArgs {

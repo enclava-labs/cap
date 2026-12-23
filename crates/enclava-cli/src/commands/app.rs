@@ -312,16 +312,17 @@ pub(crate) fn deploy_preflight_needs_claim(
 
 mod signing;
 pub(crate) use enclava_cli::descriptor::TrustedDeploymentExpectation;
+pub(crate) use signing::{
+    AgentPolicyAnswer, PreflightCapabilities, SignedDeployBlobParams, UnsignedDeployParams,
+    apply_discovered_pod_groups, apply_resolved_runtime_class, build_signed_deploy_blobs,
+    ensure_manual_deploy_keyring, fetch_verified_platform_release,
+    load_or_derive_bootstrap_private_key, release_anchors, require_workload_command,
+    resolve_current_user_org, sign_deploy, unsigned_deploy, verified_agent_policy_answer,
+    verified_platform_release,
+};
 #[cfg(test)]
 pub(crate) use signing::{
     ConfidentialAppForCcHash, confidential_app_for_cc_hash, fetch_policy_with_group_discovery,
-};
-pub(crate) use signing::{
-    SignedDeployBlobParams, UnsignedDeployParams, apply_discovered_pod_groups,
-    build_signed_deploy_blobs, ensure_manual_deploy_keyring, fetch_verified_platform_release,
-    load_or_derive_bootstrap_private_key, release_anchors, require_workload_command,
-    resolve_current_user_org, sign_deploy, unsigned_deploy, verified_agent_policy,
-    verified_platform_release,
 };
 
 #[derive(Args)]

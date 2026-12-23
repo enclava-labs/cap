@@ -1423,6 +1423,36 @@ fn small_shape_refusal_hint(reason: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// The one actionable line for the refusals of an app's workload recipe,
+/// or `None` for every other `reason`. The server's own sentence says what
+/// happened; this says what to do.
+fn recipe_refusal_hint(reason: Option<&str>) -> Option<&'static str> {
+    match reason {
+        Some("image_too_large_for_recipe") => Some(
+            "this app only takes small images: deploy a smaller image, or create a new app \
+             with memory 512Mi or above, which takes any image",
+        ),
+        Some("image_size_unreadable") => {
+            Some("the image's registry did not answer the size check; retry the deployment")
+        }
+        Some("image_manifest_unsupported") => {
+            Some("publish the image with a linux/amd64 image manifest and deploy that digest")
+        }
+        Some("recipe_requires_read_only_root") => Some(
+            "the rootful-sudo profile needs memory 512Mi or above on an app created for it: \
+             create a new app with that memory, or use a profile with a read-only root",
+        ),
+        Some("runtime_class_mismatch") => {
+            Some("upgrade the enclava CLI to the current release and deploy again")
+        }
+        Some("signing_service_outdated") => Some(
+            "the platform's policy signing service is older than its API; nothing was \
+             deployed. Report this to the installation operator",
+        ),
+        _ => None,
+    }
+}
+
 fn compose_api_error(status_code: u16, body: ApiErrorBody) -> ComposedApiError {
     let idempotency_disposition = accepted_idempotency_disposition(body.idempotency_disposition);
     let code = body.code.or_else(|| body.error.clone());
@@ -1435,7 +1465,8 @@ fn compose_api_error(status_code: u16, body: ApiErrorBody) -> ComposedApiError {
         .unwrap_or_else(|| label.clone());
     let prefixed = message != label;
     // Read before the generic append below moves the field.
-    let small_shape_hint = small_shape_refusal_hint(body.reason.as_deref());
+    let small_shape_hint = small_shape_refusal_hint(body.reason.as_deref())
+        .or_else(|| recipe_refusal_hint(body.reason.as_deref()));
     if let Some(reason) = body.reason {
         message = format!("{message} ({reason})");
     }
@@ -1854,6 +1885,46 @@ mod tests {
              runtime class kata-qemu-snp-small, which could not be read from the cluster; retry or \
              raise memory to 512Mi or above"
         );
+        // The workload-recipe refusals each carry one line saying what to
+        // do, matched on the FIELD value like the two above.
+        for (reason, hint) in [
+            (
+                "image_too_large_for_recipe",
+                "this app only takes small images: deploy a smaller image, or create a new app \
+                 with memory 512Mi or above, which takes any image",
+            ),
+            (
+                "image_size_unreadable",
+                "the image's registry did not answer the size check; retry the deployment",
+            ),
+            (
+                "image_manifest_unsupported",
+                "publish the image with a linux/amd64 image manifest and deploy that digest",
+            ),
+            (
+                "recipe_requires_read_only_root",
+                "the rootful-sudo profile needs memory 512Mi or above on an app created for it: \
+                 create a new app with that memory, or use a profile with a read-only root",
+            ),
+            (
+                "runtime_class_mismatch",
+                "upgrade the enclava CLI to the current release and deploy again",
+            ),
+            (
+                "signing_service_outdated",
+                "the platform's policy signing service is older than its API; nothing was \
+                 deployed. Report this to the installation operator",
+            ),
+        ] {
+            assert_eq!(
+                compose(Some(reason)).message,
+                format!(
+                    "deployment_validation_error: memory limits below 512Mi render with the \
+                     RuntimeClass kata-qemu-snp-small ({reason})\nhint: {hint}"
+                ),
+                "{reason}"
+            );
+        }
         // Every other reason, and no reason at all, render exactly as today.
         assert_eq!(
             compose(Some("something_else")).message,
