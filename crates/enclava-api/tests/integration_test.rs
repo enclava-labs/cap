@@ -5402,16 +5402,14 @@ async fn hosted_plain_deploy_with_declared_pod_groups_reproduces_the_masked_409(
     );
 }
 
-/// Migration 0097 gives every app that has rendered a workload the recipe it
-/// renders today. That is the engine's shape rule, and the rule lives twice
-/// (Rust for rendering, SQL for the backfill), so this test runs both over
-/// the limits the API admits and requires them to agree. An app that never
-/// rendered stays undecided, and every existing app's storage profile is
-/// `unknown`.
+/// Migration 0097 adds the two recipe columns and records nothing: whatever an
+/// existing app's memory limit and deployment history, it has no recorded
+/// recipe and an `unknown` storage profile afterwards. (A recipe copied from
+/// the memory limit here would be stale once the limit crosses 512Mi before
+/// recipes are turned on.) The columns take only their vocabulary, and the
+/// `App` row that is serialized into job payloads does not grow.
 #[tokio::test]
-async fn migration_0097_backfill_matches_the_engine_shape_rule() {
-    use enclava_engine::manifest::shape::{WorkloadShape, shape_for_memory_limit};
-
+async fn migration_0097_adds_the_recipe_columns_and_records_nothing() {
     // An own database: migrate to 0096, seed, then apply the rest.
     let migrations_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
     let pre_dir = std::env::temp_dir().join(format!(
@@ -5536,9 +5534,9 @@ async fn migration_0097_backfill_matches_the_engine_shape_rule() {
         History::FailedBeforeRenderThenHealthy,
     ];
     // A nonterminal deployment normally needs its durable apply job (a
-    // trigger enforces it). The backfill reads only deployment rows, so the
-    // seed writes those alone, with that trigger off in this scratch database
-    // and back on before the migration runs.
+    // trigger enforces it). Only the deployment rows matter here, so the
+    // seed writes those alone, with that trigger off in this scratch
+    // database and back on before the migration runs.
     sqlx::query("ALTER TABLE deployments DISABLE TRIGGER USER")
         .execute(&pool)
         .await
@@ -5592,7 +5590,7 @@ async fn migration_0097_backfill_matches_the_engine_shape_rule() {
             seeded.push((app_id, *limit, *history));
         }
     }
-    // An app without a resource row cannot have rendered; it stays undecided.
+    // An app without a resource row.
     let bare_app = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO apps (
@@ -5620,41 +5618,24 @@ async fn migration_0097_backfill_matches_the_engine_shape_rule() {
         .await
         .expect("apply 0097 on the seeded database");
 
-    let mut tuned = 0;
-    let mut standard = 0;
+    let mut rendered = 0;
     for (app_id, limit, history) in seeded {
         let (recipe, storage_profile): (Option<String>, String) =
             sqlx::query_as("SELECT workload_recipe, storage_profile FROM apps WHERE id = $1")
                 .bind(app_id)
                 .fetch_one(&pool)
                 .await
-                .expect("read backfilled app");
-        let expected = history
-            .rendered()
-            .then(|| match shape_for_memory_limit(limit) {
-                WorkloadShape::Small => "tuned",
-                WorkloadShape::Standard => "standard",
-            });
-        assert_eq!(
-            recipe.as_deref(),
-            expected,
-            "limit={limit:?} history={history:?}"
-        );
+                .expect("read migrated app");
+        assert_eq!(recipe, None, "limit={limit:?} history={history:?}");
         assert_eq!(
             storage_profile, "unknown",
             "limit={limit:?} history={history:?}"
         );
-        match recipe.as_deref() {
-            Some("tuned") => tuned += 1,
-            Some("standard") => standard += 1,
-            _ => {}
-        }
+        rendered += usize::from(history.rendered());
     }
-    // Both arms of the rule were exercised.
-    assert!(
-        tuned > 0 && standard > 0,
-        "tuned={tuned} standard={standard}"
-    );
+    // Apps that have rendered a workload were among them, on both sides of
+    // 512Mi.
+    assert!(rendered > 0);
     let (recipe, storage_profile): (Option<String>, String) =
         sqlx::query_as("SELECT workload_recipe, storage_profile FROM apps WHERE id = $1")
             .bind(bare_app)
