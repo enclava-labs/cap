@@ -2410,6 +2410,7 @@ fn join_volume_open_passes_through_success() {
     let outcome = VolumeOpenOutcome {
         profile: enclava_init::volume_profile::VolumeProfile::default(),
         elapsed_ms: 42,
+        mapper_path: PathBuf::from("/dev/mapper/cap-state"),
     };
     let joined: std::thread::Result<Result<VolumeOpenOutcome>> = std::thread::Builder::new()
         .spawn(|| Ok(outcome))
@@ -2418,4 +2419,29 @@ fn join_volume_open_passes_through_success() {
     let opened = join_volume_open(joined).expect("success must pass through");
     assert_eq!(opened.elapsed_ms, 42);
     assert!(!opened.profile.format_completed());
+}
+
+#[test]
+fn volumes_mount_parents_first() {
+    // The tls-state mount point lies below the state mount point. Mounted
+    // in the other order, the tls-state volume is hidden under the state
+    // volume for that boot.
+    let cfg = unsigned_config();
+    assert!(mount_depth(&cfg.state.mount_path) < mount_depth(&cfg.tls_state.mount_path));
+    let mut order = vec![
+        cfg.tls_state.mount_path.as_str(),
+        cfg.state.mount_path.as_str(),
+    ];
+    order.sort_by_key(|path| mount_depth(path));
+    assert_eq!(
+        order,
+        vec![
+            cfg.state.mount_path.as_str(),
+            cfg.tls_state.mount_path.as_str()
+        ]
+    );
+    // Equal depths keep their given order (state is listed first).
+    let mut level = vec!["/state", "/other"];
+    level.sort_by_key(|path| mount_depth(path));
+    assert_eq!(level, vec!["/state", "/other"]);
 }

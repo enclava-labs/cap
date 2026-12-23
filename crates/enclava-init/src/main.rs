@@ -1778,10 +1778,22 @@ fn open_luks_volumes(
         });
         (state_handle.join(), tls_handle.join())
     });
-    let state = join_volume_open(state_result)
+    let mut state = join_volume_open(state_result)
         .with_context(|| format!("opening state volume {}", cfg.state.device))?;
-    let tls = join_volume_open(tls_result)
+    let mut tls = join_volume_open(tls_result)
         .with_context(|| format!("opening tls-state volume {}", cfg.tls_state.device))?;
+    // Only the open pipelines run concurrently. The mounts are made here,
+    // parents first: the tls-state mount point lies below the state mount,
+    // so a tls-state volume mounted first is hidden once the state volume
+    // is mounted over it, and that boot keeps its TLS state on the state
+    // volume instead.
+    let mut pending = [(&cfg.state, &mut state), (&cfg.tls_state, &mut tls)];
+    pending.sort_by_key(|(volume, _)| mount_depth(&volume.mount_path));
+    for (volume, outcome) in pending {
+        mount_opened_volume(volume, outcome).with_context(|| {
+            format!("mounting {} volume {}", volume.mapping_name, volume.device)
+        })?;
+    }
     stats.state_profile = state.profile;
     stats.tls_profile = tls.profile;
     // Phase starts are back-computed so the recorded durations stay the
@@ -1804,6 +1816,33 @@ fn open_luks_volumes(
 struct VolumeOpenOutcome {
     profile: enclava_init::volume_profile::VolumeProfile,
     elapsed_ms: u64,
+    /// The activated mapper, mounted after both pipelines have finished.
+    mapper_path: PathBuf,
+}
+
+/// Mount order key: a mount point is mounted after every mount point above
+/// it. The sort is stable, so equal depths keep state before tls-state.
+fn mount_depth(mount_path: &str) -> usize {
+    Path::new(mount_path).components().count()
+}
+
+/// Mount an opened volume and add the mount to its recorded wall time.
+fn mount_opened_volume(vol: &VolumeConfig, outcome: &mut VolumeOpenOutcome) -> Result<()> {
+    let started = Instant::now();
+    let mapper_path = outcome.mapper_path.clone();
+    outcome
+        .profile
+        .run(enclava_init::volume_profile::Stage::Mount, |_| {
+            luks::mount(&mapper_path, Path::new(&vol.mount_path))
+        })?;
+    outcome.elapsed_ms += started.elapsed().as_millis() as u64;
+    tracing::info!(
+        device = %vol.device,
+        mapper = %mapper_path.display(),
+        mount = %vol.mount_path,
+        "opened luks volume"
+    );
+    Ok(())
 }
 
 /// Rejoin a scoped-thread result: a worker panic becomes a boot error
@@ -1844,15 +1883,10 @@ fn open_one_volume(
         policy,
         &mut profile,
     )?;
-    tracing::info!(
-        device = %vol.device,
-        mapper = %opened.mapper_path.display(),
-        mount = %vol.mount_path,
-        "opened luks volume"
-    );
     Ok(VolumeOpenOutcome {
         profile,
         elapsed_ms: started.elapsed().as_millis() as u64,
+        mapper_path: opened.mapper_path,
     })
 }
 
@@ -1874,6 +1908,8 @@ fn open_one_volume_with_profile(
     profile.device_bytes = std::fs::File::open(device)
         .and_then(|mut file| std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0)))
         .unwrap_or(0);
+    // The caller mounts: mount order across volumes matters, and this runs
+    // on one of two concurrent threads.
     let opened = luks::format_if_unformatted_then_open_with_policy(
         device,
         &vol.mapping_name,
@@ -1881,9 +1917,6 @@ fn open_one_volume_with_profile(
         policy,
         profile,
     )?;
-    profile.run(enclava_init::volume_profile::Stage::Mount, |_| {
-        luks::mount(&opened.mapper_path, Path::new(&vol.mount_path))
-    })?;
     Ok(opened)
 }
 
