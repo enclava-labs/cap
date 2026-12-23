@@ -38,7 +38,7 @@ pub(crate) const SMALL_RUNTIME_CLASS_OVERHEAD_MISMATCH: &str =
 pub(crate) const RUNTIME_CLASS_UNREADABLE: &str = "runtime_class_unreadable";
 
 /// The existing validation code the refusal travels under.
-const VALIDATION_CODE: &str = "deployment_validation_error";
+pub(crate) const VALIDATION_CODE: &str = "deployment_validation_error";
 
 /// Whether a memory limit puts its workload on the small shape.
 ///
@@ -75,6 +75,13 @@ pub(crate) async fn admit_shape(kube: &kube::Client, memory_limit: &str) -> Shap
     if !is_small_shape(memory_limit) {
         return ShapeAdmission::Admitted;
     }
+    admit_small_runtime_class(kube).await
+}
+
+/// Whether the cluster behind `kube` lists the small RuntimeClass with the
+/// overhead this build counts, whatever the memory limit: a deployment on
+/// the tuned recipe binds that class at any size. Always one list call.
+pub(crate) async fn admit_small_runtime_class(kube: &kube::Client) -> ShapeAdmission {
     let listed = Api::<RuntimeClass>::all(kube.clone())
         .list(&ListParams::default())
         .await;

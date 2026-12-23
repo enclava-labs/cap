@@ -409,6 +409,19 @@ impl DeploymentApplyJobPayload {
         }
     }
 
+    /// The same payload with other recorded render inputs, and the version
+    /// that goes with them. Fixtures use it to store a deployment that
+    /// recorded its shape.
+    #[cfg(test)]
+    pub(crate) fn with_snapshot_render(
+        mut self,
+        render: Option<enclava_engine::manifest::shape::RenderInputs>,
+    ) -> Self {
+        self.snapshot.render = render;
+        self.version = job_payload_version_for(&self.snapshot);
+        self
+    }
+
     fn validate_for_app(&self, app_id: Uuid, org_id: Uuid) -> Result<(), DeploymentJobError> {
         if self.version != job_payload_version_for(&self.snapshot) {
             return Err(DeploymentJobError::InvalidPayload);
@@ -531,6 +544,44 @@ impl ClaimedJob {
         }
         Ok(payload)
     }
+}
+
+/// The render inputs an accepted deployment recorded, read from its
+/// immutable job payload after the payload's version and hash are checked.
+/// `None` for a deployment that recorded none (payload version 1): it
+/// rendered formula 0. A deployment that repeats another one, such as an
+/// unlock-mode transition, copies this instead of resolving again.
+pub(crate) fn load_stored_render(
+    pool: &PgPool,
+    deployment_id: Uuid,
+    app_id: Uuid,
+    org_id: Uuid,
+) -> crate::workload_recipe::Boxed<
+    '_,
+    Result<Option<enclava_engine::manifest::shape::RenderInputs>, DeploymentJobError>,
+> {
+    Box::pin(async move {
+        let job = sqlx::query_as::<_, ClaimedJob>(
+            "SELECT deployment_id, app_id, org_id, source_deployment_id,
+                    payload_version,
+                    COALESCE(lock_token, '00000000-0000-0000-0000-000000000000'::uuid)
+                        AS lock_token,
+                    payload, payload_sha256, cleanup_app_on_setup_failure,
+                    signed_required, artifact_deployment_id,
+                    artifact_descriptor_core_hash, log_encryption
+               FROM deployment_apply_jobs
+              WHERE deployment_id = $1
+                AND app_id = $2
+                AND org_id = $3",
+        )
+        .bind(deployment_id)
+        .bind(app_id)
+        .bind(org_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(DeploymentJobError::InvalidPayload)?;
+        Ok(job.decode_payload()?.snapshot.render)
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -3916,6 +3967,17 @@ fn validate_signed_render(
     app_spec.workload_artifact_binding = Some(loaded.binding.clone());
     app_spec.log_encryption = payload.log_encryption.clone();
     crate::routes::deployments::select_local_signed_artifact_delivery(&mut app_spec.attestation);
+    // Execution-time repeat of the acceptance check: a recorded render on
+    // the small class needs the baseline annotation in the signed policy,
+    // or Kata refuses the pod after the running one is gone.
+    if let Some(render) = payload.snapshot.render.as_ref()
+        && !crate::workload_recipe::policy_covers_render(
+            &loaded.signed_policy_artifact.agent_policy_text,
+            render,
+        )
+    {
+        return Err(DeploymentJobError::Artifact);
+    }
     let policy_sha256: [u8; 32] = hex::decode(&loaded.signed_policy_artifact.agent_policy_sha256)
         .map_err(|_| DeploymentJobError::Artifact)?
         .try_into()

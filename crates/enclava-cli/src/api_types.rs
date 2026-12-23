@@ -557,13 +557,25 @@ pub struct AgentPolicyRequest {
     /// stay byte-for-byte legacy.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_pod_supplemental_groups: bool,
+    /// This CLI signs whatever RuntimeClass the API answers for the app.
+    /// Sent only when the API declared `runtime_class_resolution_supported`
+    /// (deployment-context), so requests against every other API stay
+    /// byte-for-byte legacy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_runtime_class_resolution: bool,
 }
 
+/// The preflight's answer: a policy (the three policy fields), or, to a
+/// request that announced `supports_runtime_class_resolution`, only the
+/// RuntimeClass the descriptor must name before a policy is generated.
 #[derive(Debug, Deserialize)]
 pub struct AgentPolicyResponse {
-    pub agent_policy_text: String,
-    pub agent_policy_sha256: String,
-    pub genpolicy_version_pin: String,
+    #[serde(default)]
+    pub agent_policy_text: Option<String>,
+    #[serde(default)]
+    pub agent_policy_sha256: Option<String>,
+    #[serde(default)]
+    pub genpolicy_version_pin: Option<String>,
     #[serde(default)]
     pub log_encryption: Option<LogEncryptionConfig>,
     /// Contract v1 (policy-templates#23): present only when the signing
@@ -571,6 +583,15 @@ pub struct AgentPolicyResponse {
     /// (sorted unique), sets it on the descriptor, and re-calls.
     #[serde(default)]
     pub pod_supplemental_groups: Option<Vec<i64>>,
+    /// The RuntimeClass the API decided for this app. Alone, it is the
+    /// class answer; next to a policy, it echoes the class the policy was
+    /// generated for.
+    #[serde(default)]
+    pub expected_runtime_class: Option<String>,
+    /// The app's recipe behind that class (`standard` or `tuned`). Shown
+    /// to the user; the CLI decides nothing from it.
+    #[serde(default)]
+    pub workload_recipe: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -600,6 +621,12 @@ pub struct DeploymentContextResponse {
     /// to false so the CLI keeps the single-call legacy flow.
     #[serde(default)]
     pub pod_supplemental_groups_supported: bool,
+    /// This API decides each app's RuntimeClass and answers it on the
+    /// agent-policy preflight. Absent on older APIs and on APIs that have
+    /// not enabled it, which default to false: the CLI then derives the
+    /// class from the memory limit and never asks, as it always did.
+    #[serde(default)]
+    pub runtime_class_resolution_supported: bool,
     #[serde(default)]
     pub current_platform_release_id: Option<String>,
     #[serde(default)]

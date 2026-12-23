@@ -438,28 +438,12 @@ async fn exchange_registry_basic_auth(
             "registry token realm rejected by credential host/port/HTTPS policy".into(),
         ));
     }
-    let mut token_url = reqwest::Url::parse(realm)
-        .map_err(|_| CosignError::VerificationFailed("invalid registry token realm".into()))?;
-    // The realm is registry-controlled. Remove every preexisting scope and
-    // service (including percent-encoded keys), then supply exactly our pull
-    // scope and the selected challenge's service. Preserve unrelated routing
-    // parameters required by token services.
-    let retained: Vec<(String, String)> = token_url
-        .query_pairs()
-        .filter(|(key, _)| {
-            !key.eq_ignore_ascii_case("scope") && !key.eq_ignore_ascii_case("service")
-        })
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect();
-    token_url.set_query(None);
-    {
-        let mut query = token_url.query_pairs_mut();
-        query.extend_pairs(retained);
-        query.append_pair("scope", &format!("repository:{repository}:pull"));
-        if let Some(service) = challenge.service {
-            query.append_pair("service", &service);
-        }
-    }
+    let token_url = registry_pull_token_url(
+        reqwest::Url::parse(realm)
+            .map_err(|_| CosignError::VerificationFailed("invalid registry token realm".into()))?,
+        challenge.service.as_deref(),
+        repository,
+    );
     let response = client
         .get(token_url)
         .basic_auth(username, Some(password))
@@ -477,15 +461,54 @@ async fn exchange_registry_basic_auth(
         .map_err(|_| CosignError::VerificationFailed("invalid registry token response".into()))?;
     let value: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|_| CosignError::VerificationFailed("invalid registry token JSON".into()))?;
-    let token = value
+    let token = registry_token_from_json(&value).ok_or_else(|| {
+        CosignError::VerificationFailed("registry token response has no token".into())
+    })?;
+    Ok(Auth::Bearer(token.to_string()))
+}
+
+/// The token request for a pull of `repository` at `realm`. The realm is
+/// registry-controlled. Remove every preexisting scope and service
+/// (including percent-encoded keys), then supply exactly our pull scope and
+/// the selected challenge's service. Preserve unrelated routing parameters
+/// required by token services.
+fn registry_pull_token_url(
+    mut token_url: reqwest::Url,
+    service: Option<&str>,
+    repository: &str,
+) -> reqwest::Url {
+    let retained: Vec<(String, String)> = token_url
+        .query_pairs()
+        .filter(|(key, _)| {
+            !key.eq_ignore_ascii_case("scope") && !key.eq_ignore_ascii_case("service")
+        })
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    token_url.set_query(None);
+    {
+        let mut query = token_url.query_pairs_mut();
+        query.extend_pairs(retained);
+        query.append_pair("scope", &format!("repository:{repository}:pull"));
+        if let Some(service) = service {
+            query.append_pair("service", service);
+        }
+    }
+    token_url
+}
+
+/// The token in a registry's token response, under either name it may use.
+fn registry_token_from_json(value: &serde_json::Value) -> Option<&str> {
+    value
         .get("token")
         .or_else(|| value.get("access_token"))
         .and_then(serde_json::Value::as_str)
         .filter(|token| !token.is_empty())
-        .ok_or_else(|| {
-            CosignError::VerificationFailed("registry token response has no token".into())
-        })?;
-    Ok(Auth::Bearer(token.to_string()))
+}
+
+/// [`registry_token_from_json`] of a token response body.
+fn registry_token_from_response(bytes: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    registry_token_from_json(&value).map(str::to_string)
 }
 
 /// True when the auth about to be exchanged is the legacy `GHCR_*` pair, not
@@ -1507,28 +1530,206 @@ pub async fn fetch_attestations(
     Ok((None, None))
 }
 
-/// Preserve the exact OCI manifests and signed layers needed for offline replay.
-///
-/// `policy` is the app's pinned signer policy. Portable `.sig` tag and referrer
-/// blobs are packaged only when those exact bytes verify under it. A mutable
-/// tag rewrite between `verify_image` and this fetch is not stored unless the
-/// replacement itself verifies (cap#227).
-///
-/// `egress` guards the oci-client transport the same way `verify_image`
-/// guards the sigstore one (issue #224): `oci_client::client::Client`
-/// builds its own reqwest stack with the default (follow) redirect policy
-/// and no custom resolver, so the tenant-chosen registry host is validated
-/// before any manifest, blob, or referrers request is issued.
-///
-/// `principal` is the same egress-budget partition key as
-/// [`verify_image`] (cap#266).
-pub async fn fetch_portable_verification_material(
+/// The OCI client, credentials and repository coordinates for one image,
+/// built the guarded way: the registry host is checked against the allowlist,
+/// the literal-IP blocklist and DNS before anything is dialed, the transport
+/// runs through the loopback egress proxy under `principal`, and credentials
+/// are only resolved under the token-realm policy.
+pub(crate) struct GuardedOciTransport {
+    client: oci_client::client::Client,
+    auth: oci_client::secrets::RegistryAuth,
+    registry: String,
+    repository: String,
+    /// The registry endpoint the guard checked and credentials were
+    /// exchanged against.
+    base_url: String,
+    /// The egress proxy URL this transport dials through.
+    proxy_url: String,
+}
+
+/// Why a bounded manifest read returned nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ManifestReadError {
+    /// The registry could not be read. `status` is its HTTP status when it
+    /// answered one. Registry text never leaves the read.
+    Registry { status: Option<u16> },
+    /// The body is longer than the caller's cap. It was not read past it.
+    TooLarge,
+}
+
+/// Largest registry token response that is read.
+const MAX_REGISTRY_TOKEN_BYTES: u64 = 65_536;
+
+/// Reads manifests of one repository, by digest, without buffering more
+/// than a cap of any response. See
+/// [`GuardedOciTransport::bounded_manifest_reader`].
+pub(crate) struct BoundedManifestReader {
+    http: reqwest::Client,
+    base_url: String,
+    repository: String,
+    allow_http: bool,
+    /// The pull token platform credentials for this registry were exchanged
+    /// for, under the token-realm policy. With one, a challenge from the
+    /// registry is never followed.
+    platform_token: Option<String>,
+    /// The registry's anonymous pull token, once it has asked for one.
+    anonymous_token: std::sync::Mutex<Option<String>>,
+}
+
+impl GuardedOciTransport {
+    /// A reader for this image's repository that bounds every body while it
+    /// is read. The OCI client buffers a whole manifest, and a whole token
+    /// response, before it returns either, so the reader makes its own
+    /// requests: to the registry endpoint the guard checked, with the same
+    /// media types, through the same egress proxy. That proxy resolves and
+    /// checks every destination the reader dials, a redirect hop and a token
+    /// realm included, as it does for the OCI client.
+    ///
+    /// It authenticates with the pull token platform credentials were
+    /// exchanged for, when there is one. Otherwise it follows a registry's
+    /// Bearer challenge for an anonymous pull token, as the OCI client
+    /// does. Credentials are never sent by the reader.
+    pub(crate) fn bounded_manifest_reader(
+        &self,
+    ) -> Result<BoundedManifestReader, ManifestReadError> {
+        let unreadable = |_| ManifestReadError::Registry { status: None };
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(&self.proxy_url).map_err(unreadable)?)
+            .build()
+            .map_err(unreadable)?;
+        Ok(BoundedManifestReader {
+            http,
+            base_url: self.base_url.trim_end_matches('/').to_string(),
+            repository: self.repository.clone(),
+            allow_http: env_flag("COSIGN_ALLOW_HTTP_REGISTRY"),
+            platform_token: match &self.auth {
+                oci_client::secrets::RegistryAuth::Bearer(token) => Some(token.clone()),
+                _ => None,
+            },
+            anonymous_token: std::sync::Mutex::new(None),
+        })
+    }
+}
+
+impl BoundedManifestReader {
+    /// The raw manifest stored under `digest`: a response that declares more
+    /// than `max_bytes` is refused unread, and one that does not declare its
+    /// length is read no further than that. The caller checks that the bytes
+    /// hash to `digest`.
+    pub(crate) async fn manifest(
+        &self,
+        digest: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ManifestReadError> {
+        let url = format!(
+            "{}/v2/{}/manifests/{digest}",
+            self.base_url, self.repository
+        );
+        let token = self.platform_token.clone().or_else(|| {
+            self.anonymous_token
+                .lock()
+                .ok()
+                .and_then(|token| token.clone())
+        });
+        let mut response = self.get_manifest(&url, token.as_deref()).await?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && self.platform_token.is_none() {
+            // A registry commonly asks for an anonymous pull token even for
+            // a public repository. The 401's body is not read.
+            let challenge = enclava_common::registry::select_bearer_challenge(
+                response
+                    .headers()
+                    .get_all(reqwest::header::WWW_AUTHENTICATE)
+                    .iter()
+                    .filter_map(|value| value.to_str().ok()),
+            );
+            drop(response);
+            let Some(challenge) = challenge else {
+                return Err(ManifestReadError::Registry { status: Some(401) });
+            };
+            let token = self.anonymous_pull_token(&challenge).await?;
+            response = self.get_manifest(&url, Some(&token)).await?;
+            if let Ok(mut cached) = self.anonymous_token.lock() {
+                *cached = Some(token);
+            }
+        }
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(ManifestReadError::Registry {
+                status: Some(response.status().as_u16()),
+            });
+        }
+        match crate::clients::read_body_capped(response, max_bytes as u64).await {
+            Ok(body) => Ok(body.to_vec()),
+            Err(crate::clients::ClientError::BodyTooLarge { .. }) => {
+                Err(ManifestReadError::TooLarge)
+            }
+            Err(_) => Err(ManifestReadError::Registry { status: None }),
+        }
+    }
+
+    async fn get_manifest(
+        &self,
+        url: &str,
+        token: Option<&str>,
+    ) -> Result<reqwest::Response, ManifestReadError> {
+        let request = self
+            .http
+            .get(url)
+            .header(reqwest::header::ACCEPT, MANIFEST_TYPES.join(", "));
+        let request = match token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        };
+        request.send().await.map_err(registry_read_error)
+    }
+
+    /// The registry's anonymous pull token for this repository. A challenge
+    /// whose realm cannot be asked leaves the registry's 401 as the answer.
+    async fn anonymous_pull_token(
+        &self,
+        challenge: &enclava_common::registry::BearerChallenge,
+    ) -> Result<String, ManifestReadError> {
+        let refused = ManifestReadError::Registry { status: Some(401) };
+        let realm = reqwest::Url::parse(&challenge.realm).map_err(|_| refused)?;
+        // A token is asked for over TLS, like the manifest it is for.
+        if realm.scheme() != "https" && !(self.allow_http && realm.scheme() == "http") {
+            return Err(refused);
+        }
+        let token_url =
+            registry_pull_token_url(realm, challenge.service.as_deref(), &self.repository);
+        let response = self
+            .http
+            .get(token_url)
+            .send()
+            .await
+            .map_err(registry_read_error)?;
+        if !response.status().is_success() {
+            return Err(ManifestReadError::Registry {
+                status: Some(response.status().as_u16()),
+            });
+        }
+        let unreadable = ManifestReadError::Registry { status: None };
+        let bytes = crate::clients::read_body_capped(response, MAX_REGISTRY_TOKEN_BYTES)
+            .await
+            .map_err(|_| unreadable)?;
+        registry_token_from_response(&bytes).ok_or(unreadable)
+    }
+}
+
+/// A request that got no response, or the status of one that did.
+fn registry_read_error(error: reqwest::Error) -> ManifestReadError {
+    ManifestReadError::Registry {
+        status: error.status().map(|status| status.as_u16()),
+    }
+}
+
+/// Build the guarded transport for `image_ref`. See [`GuardedOciTransport`].
+pub(crate) async fn guarded_oci_transport(
     egress: &EgressGuard,
     principal: &str,
     image_ref: &str,
-    image_digest: &str,
-    policy: &VerificationPolicy,
-) -> Result<PortableVerificationMaterial, CosignError> {
+) -> Result<GuardedOciTransport, CosignError> {
     use oci_client::client::{Client, ClientConfig};
 
     // Parse with the same OCI reference grammar the client dials with (not
@@ -1564,7 +1765,7 @@ pub async fn fetch_portable_verification_material(
         .map_err(|e| CosignError::VerificationFailed(format!("egress proxy unavailable: {e}")))?;
     let realm_policy_proxy = proxy_url.clone();
     config.https_proxy = Some(proxy_url.clone());
-    config.http_proxy = Some(proxy_url);
+    config.http_proxy = Some(proxy_url.clone());
     let client = Client::try_from(config)
         .map_err(|e| CosignError::VerificationFailed(format!("OCI client setup failed: {e}")))?;
     let auth = registry_auth_from_env_with_realm_policy(
@@ -1573,6 +1774,45 @@ pub async fn fetch_portable_verification_material(
         &image,
     )
     .await?;
+    Ok(GuardedOciTransport {
+        client,
+        auth,
+        registry,
+        repository,
+        base_url,
+        proxy_url,
+    })
+}
+
+/// Preserve the exact OCI manifests and signed layers needed for offline replay.
+///
+/// `policy` is the app's pinned signer policy. Portable `.sig` tag and referrer
+/// blobs are packaged only when those exact bytes verify under it. A mutable
+/// tag rewrite between `verify_image` and this fetch is not stored unless the
+/// replacement itself verifies (cap#227).
+///
+/// `egress` guards the oci-client transport the same way `verify_image`
+/// guards the sigstore one (issue #224): `oci_client::client::Client`
+/// builds its own reqwest stack with the default (follow) redirect policy
+/// and no custom resolver, so the tenant-chosen registry host is validated
+/// before any manifest, blob, or referrers request is issued.
+///
+/// `principal` is the same egress-budget partition key as
+/// [`verify_image`] (cap#266).
+pub async fn fetch_portable_verification_material(
+    egress: &EgressGuard,
+    principal: &str,
+    image_ref: &str,
+    image_digest: &str,
+    policy: &VerificationPolicy,
+) -> Result<PortableVerificationMaterial, CosignError> {
+    let GuardedOciTransport {
+        client,
+        auth,
+        registry,
+        repository,
+        ..
+    } = guarded_oci_transport(egress, principal, image_ref).await?;
     let source = oci_client::Reference::with_digest(
         registry.clone(),
         repository.clone(),
@@ -3722,6 +3962,442 @@ mod tests {
                 Some("registry-1.docker.io")
             );
         }
+    }
+
+    /// A reader over a plain client, for a loopback registry: what
+    /// `bounded_manifest_reader` builds, without the egress proxy.
+    fn loopback_manifest_reader(
+        base_url: &str,
+        platform_token: Option<&str>,
+    ) -> BoundedManifestReader {
+        BoundedManifestReader {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base_url: base_url.to_string(),
+            repository: "team/app".to_string(),
+            allow_http: true,
+            platform_token: platform_token.map(str::to_string),
+            anonymous_token: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The manifest read behind the image size check never holds more than
+    /// its cap: a declared length above it is refused unread, and a body
+    /// that does not declare its length is read no further than the cap.
+    #[tokio::test]
+    async fn bounded_manifest_read_stops_at_its_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        /// Answer one request with `status` and `body`, with or without a
+        /// Content-Length, and report how many body bytes were written
+        /// before the client went away.
+        async fn spawn_registry(
+            status: u16,
+            body: Vec<u8>,
+            declare_content_length: bool,
+        ) -> (String, tokio::task::JoinHandle<usize>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("loopback bind");
+            let addr = listener.local_addr().expect("loopback address");
+            let served = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut chunk = [0u8; 1024];
+                let mut head = Vec::new();
+                loop {
+                    let read = stream.read(&mut chunk).await.expect("read head");
+                    if read == 0 {
+                        return 0;
+                    }
+                    head.extend_from_slice(&chunk[..read]);
+                    if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let length = if declare_content_length {
+                    format!("Content-Length: {}\r\n", body.len())
+                } else {
+                    String::new()
+                };
+                let head = format!("HTTP/1.1 {status} X\r\n{length}Connection: close\r\n\r\n");
+                if stream.write_all(head.as_bytes()).await.is_err() {
+                    return 0;
+                }
+                // A body without a declared length ends with the connection.
+                let mut written = 0;
+                for piece in body.chunks(16 * 1024) {
+                    if stream.write_all(piece).await.is_err() {
+                        break;
+                    }
+                    written += piece.len();
+                }
+                written
+            });
+            (format!("http://{addr}"), served)
+        }
+
+        const DIGEST: &str =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let cap = 64 * 1024;
+        let read = |base: String| async move {
+            loopback_manifest_reader(&base, None)
+                .manifest(DIGEST, cap)
+                .await
+        };
+
+        // Within the cap, declared or not: the body comes back whole.
+        let manifest = br#"{"schemaVersion":2,"layers":[]}"#.to_vec();
+        for declared in [true, false] {
+            let (base, _) = spawn_registry(200, manifest.clone(), declared).await;
+            assert_eq!(
+                read(base).await,
+                Ok(manifest.clone()),
+                "declared={declared}"
+            );
+        }
+        // Exactly the cap is within it.
+        let (base, _) = spawn_registry(200, vec![b' '; cap], true).await;
+        assert_eq!(read(base).await.map(|body| body.len()), Ok(cap));
+
+        // A declared length above the cap is refused on the header alone.
+        let (base, served) = spawn_registry(200, vec![b' '; cap + 1], true).await;
+        assert_eq!(read(base).await, Err(ManifestReadError::TooLarge));
+        drop(served);
+
+        // An undeclared body far above the cap is abandoned once the cap is
+        // passed: the server is cut off long before it has sent all of it.
+        let huge = 64 * 1024 * 1024;
+        let (base, served) = spawn_registry(200, vec![b' '; huge], false).await;
+        assert_eq!(read(base).await, Err(ManifestReadError::TooLarge));
+        let written = served.await.expect("registry task");
+        assert!(written < huge, "the whole body was sent: {written}");
+
+        // A registry error keeps its status and nothing else, and its body
+        // is not read. A 401 without a Bearer challenge stays a 401.
+        for status in [401u16, 403, 404, 429, 503] {
+            let (base, _) =
+                spawn_registry(status, b"registry text that must not travel".to_vec(), true).await;
+            assert_eq!(
+                read(base).await,
+                Err(ManifestReadError::Registry {
+                    status: Some(status)
+                })
+            );
+        }
+    }
+
+    /// The reader a transport hands out dials that transport's egress proxy
+    /// and nothing else: the proxy is where every destination is resolved
+    /// and checked. The registry here has a name that does not resolve, so a
+    /// request that went anywhere but the proxy could not be answered.
+    #[tokio::test]
+    async fn bounded_manifest_reader_dials_the_transports_egress_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const DIGEST: &str =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback bind");
+        let proxy_url = format!(
+            "http://{}",
+            listener.local_addr().expect("loopback address")
+        );
+        let request_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&request_lines);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(read) if read > 0 => head.extend_from_slice(&chunk[..read]),
+                        _ => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head);
+                seen.lock()
+                    .unwrap()
+                    .push(head.lines().next().unwrap_or_default().to_string());
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let transport = |base_url: &str| GuardedOciTransport {
+            client: oci_client::client::Client::default(),
+            auth: oci_client::secrets::RegistryAuth::Anonymous,
+            registry: "registry.example.test".to_string(),
+            repository: "team/app".to_string(),
+            base_url: base_url.to_string(),
+            proxy_url: proxy_url.clone(),
+        };
+
+        // A TLS registry is reached through a CONNECT tunnel the proxy opens.
+        let reader = transport("https://registry.example.test")
+            .bounded_manifest_reader()
+            .expect("reader");
+        assert_eq!(
+            reader.manifest(DIGEST, 1024).await,
+            Err(ManifestReadError::Registry { status: None })
+        );
+        // A cleartext one (the debug flag) is asked for through the proxy.
+        let reader = transport("http://registry.example.test")
+            .bounded_manifest_reader()
+            .expect("reader");
+        assert_eq!(
+            reader.manifest(DIGEST, 1024).await,
+            Err(ManifestReadError::Registry { status: Some(502) })
+        );
+        assert_eq!(
+            *request_lines.lock().unwrap(),
+            vec![
+                "CONNECT registry.example.test:443 HTTP/1.1".to_string(),
+                format!("GET http://registry.example.test/v2/team/app/manifests/{DIGEST} HTTP/1.1"),
+            ]
+        );
+    }
+
+    /// What a loopback registry with a token service saw.
+    #[derive(Default)]
+    struct TokenFlowLog {
+        manifest_authorizations: Vec<Option<String>>,
+        token_requests: Vec<(Option<String>, String)>,
+    }
+
+    /// A registry that asks for a pull token: the manifest answers 401 with
+    /// a Bearer challenge naming `realm`, unless the request carries
+    /// `Bearer good`; `/token` answers `token_body`.
+    async fn spawn_token_registry(
+        realm: Option<String>,
+        token_body: Vec<u8>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<TokenFlowLog>>) {
+        use axum::http::{HeaderMap, StatusCode, Uri, header};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback bind");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("loopback address")
+        );
+        let log = std::sync::Arc::new(std::sync::Mutex::new(TokenFlowLog::default()));
+        let authorization = |headers: &HeaderMap| {
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+        };
+        let challenge = format!(
+            r#"Bearer realm="{}",service="test-registry",scope="repository:other/repo:pull,push""#,
+            realm.unwrap_or_else(|| format!("{base}/token?scope=repository%3Aother%2Frepo%3Apush"))
+        );
+        let manifests = {
+            let log = std::sync::Arc::clone(&log);
+            move |headers: HeaderMap| {
+                let log = std::sync::Arc::clone(&log);
+                let challenge = challenge.clone();
+                async move {
+                    let sent = authorization(&headers);
+                    log.lock()
+                        .unwrap()
+                        .manifest_authorizations
+                        .push(sent.clone());
+                    if sent.as_deref() == Some("Bearer good") {
+                        (
+                            StatusCode::OK,
+                            HeaderMap::new(),
+                            "{\"layers\":[]}".to_string(),
+                        )
+                    } else {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(header::WWW_AUTHENTICATE, challenge.parse().unwrap());
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            headers,
+                            "registry text that must not travel".to_string(),
+                        )
+                    }
+                }
+            }
+        };
+        let token = {
+            let log = std::sync::Arc::clone(&log);
+            move |headers: HeaderMap, uri: Uri| {
+                let log = std::sync::Arc::clone(&log);
+                let token_body = token_body.clone();
+                async move {
+                    log.lock().unwrap().token_requests.push((
+                        authorization(&headers),
+                        uri.query().unwrap_or_default().to_string(),
+                    ));
+                    token_body
+                }
+            }
+        };
+        let app = axum::Router::new()
+            .route(
+                "/v2/team/app/manifests/{digest}",
+                axum::routing::get(manifests),
+            )
+            .route("/token", axum::routing::get(token));
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve loopback registry");
+        });
+        (base, log)
+    }
+
+    /// A registry that asks for an anonymous pull token gets one request for
+    /// it, without credentials and for exactly this repository's pull scope,
+    /// and the token is used for the reads that follow. The token response
+    /// is capped like the manifest.
+    #[tokio::test]
+    async fn bounded_manifest_read_asks_for_an_anonymous_pull_token_with_a_cap() {
+        const DIGEST: &str =
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let cap = 64 * 1024;
+
+        let (base, log) = spawn_token_registry(None, br#"{"token":"good"}"#.to_vec()).await;
+        let reader = loopback_manifest_reader(&base, None);
+        assert_eq!(
+            reader.manifest(DIGEST, cap).await,
+            Ok(b"{\"layers\":[]}".to_vec())
+        );
+        // A second read (the linux/amd64 child of an index) reuses the token.
+        assert_eq!(
+            reader.manifest(DIGEST, cap).await,
+            Ok(b"{\"layers\":[]}".to_vec())
+        );
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(
+                log.manifest_authorizations,
+                vec![
+                    None,
+                    Some("Bearer good".to_string()),
+                    Some("Bearer good".to_string())
+                ]
+            );
+            // No credentials, and exactly this repository's pull scope: what
+            // the challenge and its realm asked for instead is dropped.
+            assert_eq!(
+                log.token_requests,
+                vec![(
+                    None,
+                    "scope=repository%3Ateam%2Fapp%3Apull&service=test-registry".to_string()
+                )]
+            );
+        }
+
+        // `access_token` is the other name a token may come under.
+        let (base, _) = spawn_token_registry(None, br#"{"access_token":"good"}"#.to_vec()).await;
+        assert!(
+            loopback_manifest_reader(&base, None)
+                .manifest(DIGEST, cap)
+                .await
+                .is_ok()
+        );
+
+        // A token response above its cap, or without a token, is not a read.
+        for token_body in [
+            vec![b' '; MAX_REGISTRY_TOKEN_BYTES as usize + 1],
+            br#"{"token":""}"#.to_vec(),
+            b"not json".to_vec(),
+        ] {
+            let (base, log) = spawn_token_registry(None, token_body).await;
+            assert_eq!(
+                loopback_manifest_reader(&base, None)
+                    .manifest(DIGEST, cap)
+                    .await,
+                Err(ManifestReadError::Registry { status: None })
+            );
+            assert_eq!(log.lock().unwrap().manifest_authorizations, vec![None]);
+        }
+
+        // A token the registry does not take: its 401 is the answer, after
+        // one token request.
+        let (base, log) = spawn_token_registry(None, br#"{"token":"bad"}"#.to_vec()).await;
+        assert_eq!(
+            loopback_manifest_reader(&base, None)
+                .manifest(DIGEST, cap)
+                .await,
+            Err(ManifestReadError::Registry { status: Some(401) })
+        );
+        assert_eq!(log.lock().unwrap().token_requests.len(), 1);
+
+        // A token service on another host than the registry's is asked like
+        // any other, as the OCI client asks it.
+        let (base, log) = spawn_token_registry(None, br#"{"token":"good"}"#.to_vec()).await;
+        let other_host = format!("{}/token", base.replace("127.0.0.1", "localhost"));
+        let (registry, registry_log) =
+            spawn_token_registry(Some(other_host), br#"{"token":"unused"}"#.to_vec()).await;
+        assert!(
+            loopback_manifest_reader(&registry, None)
+                .manifest(DIGEST, cap)
+                .await
+                .is_ok()
+        );
+        assert_eq!(log.lock().unwrap().token_requests.len(), 1);
+        assert!(registry_log.lock().unwrap().token_requests.is_empty());
+
+        // A realm that is not an http(s) URL cannot be asked: no token
+        // request is made, and the registry's 401 is the answer.
+        for realm in ["ftp://127.0.0.1/token", "not a url"] {
+            let (base, log) =
+                spawn_token_registry(Some(realm.to_string()), br#"{"token":"good"}"#.to_vec())
+                    .await;
+            assert_eq!(
+                loopback_manifest_reader(&base, None)
+                    .manifest(DIGEST, cap)
+                    .await,
+                Err(ManifestReadError::Registry { status: Some(401) }),
+                "{realm}"
+            );
+            let log = log.lock().unwrap();
+            assert!(log.token_requests.is_empty(), "{realm}");
+            assert_eq!(log.manifest_authorizations, vec![None], "{realm}");
+        }
+        // Without the cleartext-registry debug flag a token is only asked
+        // for over TLS.
+        let (base, log) = spawn_token_registry(None, br#"{"token":"good"}"#.to_vec()).await;
+        let mut tls_only = loopback_manifest_reader(&base, None);
+        tls_only.allow_http = false;
+        assert_eq!(
+            tls_only.manifest(DIGEST, cap).await,
+            Err(ManifestReadError::Registry { status: Some(401) })
+        );
+        assert!(log.lock().unwrap().token_requests.is_empty());
+
+        // With a platform pull token the registry's challenge is never
+        // followed: the token is sent, and a 401 is the answer.
+        let (base, log) = spawn_token_registry(None, br#"{"token":"good"}"#.to_vec()).await;
+        assert_eq!(
+            loopback_manifest_reader(&base, Some("platform"))
+                .manifest(DIGEST, cap)
+                .await,
+            Err(ManifestReadError::Registry { status: Some(401) })
+        );
+        assert!(
+            loopback_manifest_reader(&base, Some("good"))
+                .manifest(DIGEST, cap)
+                .await
+                .is_ok()
+        );
+        let log = log.lock().unwrap();
+        assert!(log.token_requests.is_empty());
+        assert_eq!(
+            log.manifest_authorizations,
+            vec![
+                Some("Bearer platform".to_string()),
+                Some("Bearer good".to_string())
+            ]
+        );
     }
 
     /// Regression test for issue #125: a malicious registry must not be able

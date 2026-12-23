@@ -711,13 +711,35 @@ pub struct AgentPolicyRequest {
     /// Absent on older CLIs (serde default false).
     #[serde(default)]
     pub supports_pod_supplemental_groups: bool,
+    /// The caller signs whatever RuntimeClass this API answers: when the
+    /// draft descriptor names another class than the app's recipe prefers,
+    /// it gets `expected_runtime_class` back instead of a policy, sets it
+    /// and calls again. Absent on older CLIs (serde default false), which
+    /// are held to the class they drafted.
+    #[serde(default)]
+    pub supports_runtime_class_resolution: bool,
 }
 
+/// The preflight's answer. One of two shapes:
+///
+/// - a policy: the three `agent_policy`/`genpolicy` fields, as always. When
+///   recipes are on and the caller supports class resolution it also echoes
+///   the class and recipe the policy was generated for.
+/// - a class: only `expected_runtime_class` and `workload_recipe`, sent to a
+///   caller that supports class resolution and drafted another class. The
+///   signing service was not called.
+///
+/// With recipes off, and for every caller that does not announce class
+/// resolution, the serialized answer is the policy shape without the two
+/// new fields, byte for byte as before.
 #[derive(Debug, Serialize)]
 pub struct AgentPolicyResponse {
-    pub agent_policy_text: String,
-    pub agent_policy_sha256: String,
-    pub genpolicy_version_pin: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_policy_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_policy_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub genpolicy_version_pin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_encryption: Option<LogEncryptionConfig>,
     /// Contract v1 (policy-templates#23): the effective pod-level
@@ -725,6 +747,12 @@ pub struct AgentPolicyResponse {
     /// discovery. The CLI merges this into the descriptor and re-calls.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pod_supplemental_groups: Option<Vec<i64>>,
+    /// The RuntimeClass the descriptor must name for this app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_runtime_class: Option<String>,
+    /// The app's recipe behind that class: `standard` or `tuned`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workload_recipe: Option<String>,
 }
 
 fn validate_log_encryption_config(
@@ -1117,6 +1145,7 @@ async fn build_accepted_apply_payload(
     artifact_descriptor_core_hash: Option<[u8; 32]>,
     log_encryption: Option<LogEncryptionConfig>,
     delete_app_on_setup_failure: bool,
+    render: Option<enclava_engine::manifest::shape::RenderInputs>,
 ) -> Result<DeploymentApplyJobPayload, sqlx::Error> {
     let accepted_app: App = sqlx::query_as("SELECT * FROM apps WHERE id = $1")
         .bind(app_id)
@@ -1135,7 +1164,8 @@ async fn build_accepted_apply_payload(
             .await?;
     Ok(DeploymentApplyJobPayload::new(
         accepted_app,
-        crate::deploy::DeploymentApplySnapshot::new(accepted_containers, accepted_resources),
+        crate::deploy::DeploymentApplySnapshot::new(accepted_containers, accepted_resources)
+            .with_render(render),
         attestation_config,
         api_signing_pubkey,
         api_url,
@@ -1232,7 +1262,39 @@ pub(crate) async fn deploy_with_operation_id(
     .await
 }
 
-async fn deploy_app_candidate(
+/// What a route in this module answers: its response, or a status with a
+/// JSON error body.
+type RouteResult<T> = Result<T, (StatusCode, Json<serde_json::Value>)>;
+
+/// Validate and accept one deployment of `app`.
+///
+/// The work is [`deploy_app_candidate_unboxed`]. Its future is by far the
+/// largest in the API, and every caller used to carry it by value: on the
+/// caller's stack while it was built, and inside the caller's own future
+/// afterwards. In a debug build that left the route tests a few kilobytes
+/// short of the default 2 MiB thread stack. Building and boxing it here
+/// hands every caller a pointer instead.
+fn deploy_app_candidate<'a>(
+    auth: AuthContext,
+    state: AppState,
+    app: App,
+    body: DeployRequest,
+    app_mutation: AppMutation,
+    honor_customer_config_roll_hold: bool,
+    operation_id: Option<&'a str>,
+) -> crate::workload_recipe::Boxed<'a, RouteResult<(StatusCode, Json<DeploymentResponse>)>> {
+    Box::pin(deploy_app_candidate_unboxed(
+        auth,
+        state,
+        app,
+        body,
+        app_mutation,
+        honor_customer_config_roll_hold,
+        operation_id,
+    ))
+}
+
+async fn deploy_app_candidate_unboxed(
     auth: AuthContext,
     state: AppState,
     app: App,
@@ -1252,6 +1314,9 @@ async fn deploy_app_candidate(
     let workload_security_profile =
         validate_workload_security_profile(body.workload_security_profile.as_deref())?;
     let log_encryption = validate_log_encryption_config(body.log_encryption.clone())?;
+    // One read per request: with the setting unset this deployment takes
+    // every legacy branch below, exactly as before recipes existed.
+    let recipe_image_bound = state.tuned_recipe_image_bound;
 
     if let (Some(provider), Some(repository)) =
         (body.source_provider, body.source_repository.as_deref())
@@ -1527,7 +1592,10 @@ async fn deploy_app_candidate(
                     .memory
                     .as_deref()
                     .is_some_and(crate::shape_admission::is_small_shape);
-                let downsizes_to_small = requests_small && {
+                // With recipes on the stored recipe answers this instead
+                // (a standard app is refused below 512Mi), so the query is
+                // not made.
+                let downsizes_to_small = recipe_image_bound.is_none() && requests_small && {
                     let first_rendered_limit: Option<Option<String>> = sqlx::query_scalar(
                         "SELECT spec_snapshot->'resolved_resources'->>'memory'
                            FROM deployments
@@ -1579,12 +1647,67 @@ async fn deploy_app_candidate(
     // cap#545: the small shape is admitted only where the cluster lists its
     // RuntimeClass, read live here — after the candidate resources are final, before the org read, any signing and any write.
     // The standard shape makes no call.
-    let admission =
-        crate::shape_admission::admit_shape(&state.kube_client, &candidate_resources.memory_limit)
+    //
+    // With recipes on, the app's stored recipe decides instead: which class
+    // this deployment may be signed for, and whether the cluster and the
+    // registry are read at all. Same place, same guarantee: before the org
+    // read, any signing and any write.
+    let resolved_recipe = match recipe_image_bound {
+        None => {
+            let admission = crate::shape_admission::admit_shape(
+                &state.kube_client,
+                &candidate_resources.memory_limit,
+            )
             .await;
-    if let Some(refusal) = crate::shape_admission::refusal_response(admission) {
-        return Err(refusal);
-    }
+            if let Some(refusal) = crate::shape_admission::refusal_response(admission) {
+                return Err(refusal);
+            }
+            None
+        }
+        Some(image_bound_bytes) => Some(
+            crate::workload_recipe::decide(crate::workload_recipe::LiveDecision {
+                state: &state,
+                org_id: auth.org_id,
+                app_id: (app_mutation != AppMutation::Insert).then_some(app.id),
+                image_bound_bytes: u64::from(image_bound_bytes.get()),
+                memory_limit: &candidate_resources.memory_limit,
+                profile: workload_security_profile,
+                class: match signing_artifacts.as_ref() {
+                    Some(artifacts) => crate::workload_recipe::ClassRequest::Fixed(
+                        &artifacts.descriptor.expected_runtime_class,
+                    ),
+                    None => crate::workload_recipe::ClassRequest::Unsigned,
+                },
+                image_ref: &body.image,
+                image_digest: &image_digest,
+            })
+            .await
+            .map_err(|error| match error {
+                crate::workload_recipe::DecisionError::Database => {
+                    json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
+                }
+                crate::workload_recipe::DecisionError::AppNotFound => {
+                    json_error(StatusCode::NOT_FOUND, "app not found")
+                }
+                crate::workload_recipe::DecisionError::Refused(refusal) => {
+                    crate::workload_recipe::refusal_response(&refusal).unwrap_or_else(|| {
+                        // The signed class is not one this app accepts.
+                        signing_error_response(
+                            crate::signing_service::SigningServiceError::Mismatch(
+                                "expected_runtime_class".into(),
+                            ),
+                            operation_id,
+                        )
+                    })
+                }
+            })?,
+        ),
+    };
+    // Where this deployment's pod shape comes from, for every render below.
+    let render_source = match resolved_recipe.as_deref() {
+        Some((_, resolved)) => crate::deploy::RenderSource::Recorded(&resolved.render),
+        None => crate::deploy::RenderSource::Legacy,
+    };
     let org: crate::models::Organization =
         sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
             .bind(auth.org_id)
@@ -1617,6 +1740,18 @@ async fn deploy_app_candidate(
     crate::entitlements::validate_resource_limits(&candidate_resources, early_limits)
         .map_err(resource_limit_error_response)?;
     validate_vm_cpu_shape(&candidate_resources)?;
+    if let Some((_, resolved)) = resolved_recipe.as_deref() {
+        // The check above judges the class by the memory limit. A resolved
+        // render names its class: hold the CPU shape against that one too,
+        // so a tuned pod on the measured small class is never exempted with
+        // an unmeasured default class.
+        enclava_engine::manifest::shape::check_vm_cpu_shape(
+            &candidate_resources.cpu_limit,
+            &resolved.render.runtime_class,
+            enclava_engine::manifest::containers::legacy_bootstrap_enabled(),
+        )
+        .map_err(vm_cpu_shape_error_response)?;
+    }
     let candidate_container = if let Some(container) = candidate_containers
         .iter_mut()
         .find(|row| row.name == container_name)
@@ -1665,7 +1800,7 @@ async fn deploy_app_candidate(
                 &api_signing_pubkey,
                 &crate::signing_service::descriptor_platform_binding_for(
                     &state,
-                    &crate::deploy::RenderSource::Legacy
+                    &render_source
                         .descriptor_runtime_class(&state, &candidate_resources.memory_limit),
                 )
                 .map_err(|e| signing_error_response(e, operation_id))?,
@@ -1686,7 +1821,7 @@ async fn deploy_app_candidate(
             &state.api_url,
             &candidate_containers,
             &candidate_resources,
-            crate::deploy::RenderSource::Legacy,
+            render_source,
         )
         .map_err(|e| {
             (
@@ -1720,6 +1855,14 @@ async fn deploy_app_candidate(
             operation_id,
         )
         .await?;
+        if let Some((_, resolved)) = resolved_recipe.as_deref()
+            && !crate::workload_recipe::policy_covers_render(
+                &signed.agent_policy_text,
+                &resolved.render,
+            )
+        {
+            return Err(crate::workload_recipe::signing_service_outdated_refusal());
+        }
         app_spec.generated_agent_policy = Some(
             artifacts
                 .generated_agent_policy(&signed)
@@ -2164,6 +2307,21 @@ async fn deploy_app_candidate(
     .await
     .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
 
+    // The recipe was decided before this transaction, on what was stored
+    // then. Under the app deployment lane nothing else can decide it: confirm
+    // it is unchanged and write it if the app has none, before this
+    // deployment's own row exists.
+    if let Some((seen, resolved)) = resolved_recipe.as_deref()
+        && !crate::workload_recipe::confirm_and_record(&mut tx, app.id, seen, resolved)
+            .await
+            .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
+    {
+        return Err(json_error(
+            StatusCode::CONFLICT,
+            "app deployment inputs changed while deployment was validating; retry the deployment",
+        ));
+    }
+
     // Build the immutable worker payload from the rows actually accepted by
     // this transaction. Generic metadata updates advance apps.updated_at; a
     // payload built from the pre-transaction candidate would be rejected by
@@ -2180,6 +2338,9 @@ async fn deploy_app_candidate(
             .map(|artifacts| artifacts.descriptor_core_hash),
         log_encryption,
         app_mutation == AppMutation::Insert,
+        resolved_recipe
+            .as_deref()
+            .map(|(_, resolved)| resolved.render.clone()),
     )
     .await
     .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
@@ -2493,7 +2654,7 @@ pub use rollback::rollback;
 pub(crate) use rollback::rollback_with_operation_id;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2909,6 +3070,1256 @@ mod tests {
                 "one list, then the later stages"
             );
         }
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    // Workload recipes. Every test turns the gate on through its own
+    // `AppState`, never through the environment, and gives the image a size
+    // under a digest of its own, so none of them can be seen by another test.
+
+    pub(crate) const RECIPE_IMAGE_BOUND: u64 = 52_428_800;
+
+    pub(crate) fn recipe_test_digest() -> String {
+        let id = Uuid::new_v4().simple().to_string();
+        format!("sha256:{id}{id}")
+    }
+
+    fn recipe_deploy_request(memory: &str, image_digest: &str) -> DeployRequest {
+        serde_json::from_value(serde_json::json!({
+            "image": format!("ghcr.io/enclava-labs/test@{image_digest}"),
+            "resources": {"cpu": "1", "memory": memory},
+        }))
+        .expect("decode deploy request")
+    }
+
+    /// The fixture app with a resource row, on a state with recipes on.
+    async fn recipe_test_state(pool: &sqlx::PgPool, app: &App) -> crate::state::AppState {
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.require_customer_signed_policy_artifact = false;
+        state.attestation = None;
+        state.tuned_recipe_image_bound = std::num::NonZeroU32::new(RECIPE_IMAGE_BOUND as u32);
+        sqlx::query(
+            "INSERT INTO app_resources (app_id) VALUES ($1) ON CONFLICT (app_id) DO NOTHING",
+        )
+        .bind(app.id)
+        .execute(pool)
+        .await
+        .expect("fixture app_resources row");
+        state
+    }
+
+    async fn stored_recipe_columns(pool: &sqlx::PgPool, app_id: Uuid) -> (Option<String>, String) {
+        sqlx::query_as("SELECT workload_recipe, storage_profile FROM apps WHERE id = $1")
+            .bind(app_id)
+            .fetch_one(pool)
+            .await
+            .expect("read recipe columns")
+    }
+
+    fn kube_paths(seen: &std::sync::Mutex<crate::shape_admission::fake::FakeKube>) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .seen
+            .iter()
+            .map(|(_, path)| path.clone())
+            .collect()
+    }
+
+    /// With the setting unset the API answers what it answered before
+    /// recipes existed: the deployment context has no new key, the preflight
+    /// answer and request have their old shape, and a deploy takes the
+    /// memory-derived admission (the cap#545 tests above run with the gate
+    /// off and are unchanged).
+    #[tokio::test]
+    async fn gate_unset_is_byte_identical() {
+        let state = crate::test_support::lazy_state();
+        assert_eq!(state.tuned_recipe_image_bound, None);
+        let context =
+            serde_json::to_value(crate::routes::platform::deployment_context_response(&state))
+                .expect("context json");
+        let mut keys: Vec<&str> = context
+            .as_object()
+            .expect("context object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "api_signing_pubkey",
+                "cc_init_data_contract_version",
+                "log_spool_state_bind_supported",
+                "pod_supplemental_groups_supported",
+                "tls_certificate_broker_url",
+            ],
+            "no key is added while recipes are off"
+        );
+
+        let mut on = crate::test_support::lazy_state();
+        on.tuned_recipe_image_bound = std::num::NonZeroU32::new(RECIPE_IMAGE_BOUND as u32);
+        let context =
+            serde_json::to_value(crate::routes::platform::deployment_context_response(&on))
+                .expect("context json");
+        assert_eq!(context["runtime_class_resolution_supported"], true);
+
+        // The preflight's policy answer serializes exactly as before.
+        let answer = AgentPolicyResponse {
+            agent_policy_text: Some("package agent_policy".to_string()),
+            agent_policy_sha256: Some("ab".repeat(32)),
+            genpolicy_version_pin: Some("kata-containers/genpolicy@4.3.1".to_string()),
+            log_encryption: None,
+            pod_supplemental_groups: None,
+            expected_runtime_class: None,
+            workload_recipe: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&answer).expect("answer json"),
+            format!(
+                "{{\"agent_policy_text\":\"package agent_policy\",\
+                 \"agent_policy_sha256\":\"{}\",\
+                 \"genpolicy_version_pin\":\"kata-containers/genpolicy@4.3.1\"}}",
+                "ab".repeat(32)
+            )
+        );
+
+        // A released CLI's request, which names neither capability.
+        let app = App {
+            ..crate::deployment_jobs::tests::test_app(Uuid::new_v4(), Uuid::new_v4())
+        };
+        let request: AgentPolicyRequest = serde_json::from_value(serde_json::json!({
+            "descriptor": recipe_test_descriptor(
+                &app,
+                "1Gi",
+                "kata-qemu-snp",
+                &recipe_test_digest()
+            ),
+        }))
+        .expect("legacy preflight request");
+        assert!(!request.supports_runtime_class_resolution);
+        assert!(!request.supports_pod_supplemental_groups);
+    }
+
+    pub(crate) fn recipe_test_descriptor(
+        app: &App,
+        memory_limit: &str,
+        runtime_class: &str,
+        image_digest: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": "v1",
+            "org_id": app.org_id,
+            "org_slug": app.tenant_id,
+            "app_id": app.id,
+            "app_name": app.name,
+            "deploy_id": Uuid::new_v4(),
+            "created_at": chrono::Utc::now(),
+            "nonce": "01".repeat(32),
+            "app_domain": app.domain,
+            "tee_domain": app.tee_domain.as_deref().unwrap_or(&app.domain),
+            "custom_domains": [],
+            "namespace": app.namespace,
+            "service_account": app.service_account,
+            "identity_hash": app.tenant_instance_identity_hash,
+            "image_ref": format!("ghcr.io/enclava-labs/test@{image_digest}"),
+            "image_digest": image_digest,
+            "signer_identity": {"subject": "", "issuer": ""},
+            "oci_runtime_spec": {
+                "command": [enclava_engine::manifest::containers::ENCLAVA_WAIT_EXEC_PATH],
+                "args": ["/usr/local/bin/test"],
+                "env": [],
+                "ports": [{"container_port": 8080, "protocol": "TCP"}],
+                "mounts": [],
+                "capabilities": {"add": [], "drop": ["ALL"]},
+                "security_context": {
+                    "run_as_user": 10001,
+                    "run_as_group": 10001,
+                    "read_only_root_fs": true,
+                    "allow_privilege_escalation": false,
+                    "privileged": false,
+                },
+                "resources": {
+                    "requests": [],
+                    "limits": [{"name": "memory", "value": memory_limit}],
+                },
+            },
+            "sidecars": {
+                "attestation_proxy_digest": format!("sha256:{}", "11".repeat(32)),
+                "caddy_digest": format!("sha256:{}", "22".repeat(32)),
+            },
+            "api_signing_pubkey": "test-api-signing-key",
+            "expected_firmware_measurement": "03".repeat(32),
+            "expected_runtime_class": runtime_class,
+            "kbs_resource_path": format!(
+                "default/{}-{}-owner/seed-encrypted",
+                app.namespace, app.name
+            ),
+            "unlock_mode": "password",
+            "policy_template_id": "enclava-kbs-policy-v1",
+            "policy_template_sha256": "04".repeat(32),
+            "platform_release_version": "cap-test",
+            "expected_agent_policy_hash": "05".repeat(32),
+            "expected_cc_init_data_hash": "06".repeat(32),
+            "expected_kbs_policy_hash": "07".repeat(32),
+        })
+    }
+
+    async fn preflight(
+        state: crate::state::AppState,
+        app: &App,
+        memory_limit: &str,
+        drafted_class: &str,
+        image_digest: &str,
+        supports_runtime_class_resolution: bool,
+    ) -> Result<serde_json::Value, (StatusCode, serde_json::Value)> {
+        let mut body = serde_json::json!({
+            "descriptor": recipe_test_descriptor(app, memory_limit, drafted_class, image_digest),
+        });
+        if supports_runtime_class_resolution {
+            body["supports_runtime_class_resolution"] = serde_json::json!(true);
+        }
+        generate_agent_policy(
+            admission_auth(app, "recipe-preflight-test"),
+            State(state),
+            Path(app.name.clone()),
+            Json(serde_json::from_value(body).expect("preflight request")),
+        )
+        .await
+        .map(|Json(answer)| serde_json::to_value(answer).expect("answer json"))
+        .map_err(|(status, Json(error))| (status, error))
+    }
+
+    /// A signing service that answers every preflight with `policy_text`
+    /// and counts how often it was asked.
+    pub(crate) async fn mock_policy_signer(
+        policy_text: &'static str,
+    ) -> (
+        crate::signing_service::SigningServiceClient,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use sha2::{Digest, Sha256};
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = std::sync::Arc::clone(&calls);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind signing service mock");
+        let address = listener.local_addr().expect("mock signing service address");
+        tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/agent-policy",
+                axum::routing::post(move || {
+                    let served = std::sync::Arc::clone(&served);
+                    async move {
+                        served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "agent_policy_text": policy_text,
+                            "agent_policy_sha256":
+                                hex::encode(Sha256::digest(policy_text.as_bytes())),
+                            "genpolicy_version_pin": "kata-containers/genpolicy@4.3.1",
+                        }))
+                    }
+                }),
+            );
+            axum::serve(listener, app).await.expect("serve mock");
+        });
+        (
+            crate::signing_service::SigningServiceClient::new(format!("http://{address}"), None)
+                .expect("mock signing service client"),
+            calls,
+        )
+    }
+
+    pub(crate) const POLICY_WITH_BASELINE_KEY: &str = "package agent_policy\n\npolicy_data := {\"sandbox\": \
+         {\"annotations\": {\"io.katacontainers.config.hypervisor.default_memory\": \"704\"}}}\n";
+    const POLICY_WITHOUT_BASELINE_KEY: &str =
+        "package agent_policy\n\npolicy_data := {\"sandbox\": {\"annotations\": {}}}\n";
+
+    fn listed_small_class() -> crate::shape_admission::fake::Listed {
+        crate::shape_admission::fake::Listed::Names(vec![
+            "kata-qemu-snp",
+            enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS,
+        ])
+    }
+
+    /// A new app at 1Gi whose image is small: a client that follows the
+    /// answer is told the small class and the recipe, and nothing else, and
+    /// the signing service is not asked. With the class it was told, the
+    /// same client gets its policy, with the class and recipe echoed.
+    #[tokio::test]
+    async fn agent_policy_answers_the_class_without_calling_the_signer() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = recipe_test_state(&pool, &app).await;
+        let (signer, signer_calls) = mock_policy_signer(POLICY_WITH_BASELINE_KEY).await;
+        state.signing_service = Some(signer);
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(vec![
+            listed_small_class(),
+            listed_small_class(),
+        ]);
+        state.kube_client = kube;
+        let digest = recipe_test_digest();
+        crate::image_size::remember_for_test(&digest, 43_264_811);
+
+        let answer = preflight(state.clone(), &app, "1Gi", "kata-qemu-snp", &digest, true)
+            .await
+            .expect("the class answer is a 200");
+        assert_eq!(
+            answer,
+            serde_json::json!({
+                "expected_runtime_class": "kata-qemu-snp-small",
+                "workload_recipe": "tuned",
+            }),
+            "only the class and the recipe"
+        );
+        assert_eq!(
+            signer_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the signing service is not called for a class answer"
+        );
+        assert_eq!(
+            kube_paths(&seen),
+            vec![crate::shape_admission::fake::RUNTIME_CLASSES_PATH]
+        );
+        // A preflight decides nothing: the app is still undecided.
+        assert_eq!(
+            stored_recipe_columns(&pool, app.id).await,
+            (None, "unknown".to_string())
+        );
+
+        let answer = preflight(
+            state,
+            &app,
+            "1Gi",
+            enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS,
+            &digest,
+            true,
+        )
+        .await
+        .expect("the policy answer");
+        assert_eq!(signer_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(answer["agent_policy_text"], POLICY_WITH_BASELINE_KEY);
+        assert_eq!(answer["expected_runtime_class"], "kata-qemu-snp-small");
+        assert_eq!(answer["workload_recipe"], "tuned");
+        assert_eq!(
+            stored_recipe_columns(&pool, app.id).await,
+            (None, "unknown".to_string())
+        );
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    /// A signing service that still decides the baseline annotation from
+    /// the memory limit returns, for a tuned pod at 1Gi, a policy without
+    /// its key. The preflight refuses it: nothing is signed, nothing is
+    /// written, and the running pod is never replaced by one Kata rejects.
+    #[tokio::test]
+    async fn preflight_refuses_a_tuned_policy_without_the_baseline_key() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = recipe_test_state(&pool, &app).await;
+        let (signer, signer_calls) = mock_policy_signer(POLICY_WITHOUT_BASELINE_KEY).await;
+        state.signing_service = Some(signer);
+        let (kube, _seen) = crate::shape_admission::fake::runtime_class_kube(vec![
+            listed_small_class(),
+            listed_small_class(),
+        ]);
+        state.kube_client = kube;
+        let digest = recipe_test_digest();
+        crate::image_size::remember_for_test(&digest, 43_264_811);
+        let before = deploy_row_snapshot(&pool, app.id).await;
+
+        let (status, error) = preflight(
+            state.clone(),
+            &app,
+            "1Gi",
+            enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS,
+            &digest,
+            true,
+        )
+        .await
+        .expect_err("a tuned policy without the baseline key is refused");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error["error"], "deployment_validation_error");
+        assert_eq!(error["reason"], "signing_service_outdated");
+        assert_eq!(signer_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(deploy_row_snapshot(&pool, app.id).await, before);
+
+        // The same signing service is fine for a standard pod, which renders
+        // no baseline annotation: an existing standard app keeps deploying.
+        sqlx::query("UPDATE apps SET workload_recipe = 'standard' WHERE id = $1")
+            .bind(app.id)
+            .execute(&pool)
+            .await
+            .expect("store the standard recipe");
+        let answer = preflight(state, &app, "1Gi", "kata-qemu-snp", &digest, true)
+            .await
+            .expect("a standard policy needs no baseline key");
+        assert_eq!(answer["agent_policy_text"], POLICY_WITHOUT_BASELINE_KEY);
+        assert_eq!(answer["expected_runtime_class"], "kata-qemu-snp");
+        assert_eq!(answer["workload_recipe"], "standard");
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    /// The same new app, with an image over the bound or a writable root:
+    /// the answer is the default class, never a refusal, and a released CLI
+    /// that drafted the default class is taken to the signing service
+    /// without one cluster or registry read.
+    #[tokio::test]
+    async fn agent_policy_keeps_a_new_app_standard_when_it_is_not_eligible() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = recipe_test_state(&pool, &app).await;
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(vec![
+            crate::shape_admission::fake::Listed::Names(vec![
+                "kata-qemu-snp",
+                enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS,
+            ]),
+        ]);
+        state.kube_client = kube;
+        let digest = recipe_test_digest();
+        crate::image_size::remember_for_test(&digest, RECIPE_IMAGE_BOUND + 1);
+
+        // Follows the answer, drafted the default class, image too large:
+        // no class answer, straight on to the (absent) signing service.
+        let (status, error) = preflight(state.clone(), &app, "1Gi", "kata-qemu-snp", &digest, true)
+            .await
+            .expect_err("the fixture has no signing service");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+        assert_eq!(kube_paths(&seen).len(), 1);
+
+        // A released CLI: the default class is always accepted for a new
+        // app at this size, with no read at all.
+        let (status, error) = preflight(state, &app, "1Gi", "kata-qemu-snp", &digest, false)
+            .await
+            .expect_err("the fixture has no signing service");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+        assert_eq!(kube_paths(&seen).len(), 1, "no further cluster read");
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    /// The same new app while the cluster cannot list its RuntimeClasses.
+    /// The recipe decided now is fixed for the life of the app, so it is not
+    /// decided on a read that a retry can cure: a CLI that follows the
+    /// answer is refused, retryably, before the signing service. A released
+    /// CLI is standard without a read and is not affected.
+    #[tokio::test]
+    async fn agent_policy_does_not_decide_a_new_app_while_its_class_is_unreadable() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = recipe_test_state(&pool, &app).await;
+        let (signer, signer_calls) = mock_policy_signer(POLICY_WITH_BASELINE_KEY).await;
+        state.signing_service = Some(signer);
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(vec![
+            crate::shape_admission::fake::Listed::Status(503),
+            crate::shape_admission::fake::Listed::TransportFailure,
+        ]);
+        state.kube_client = kube;
+        let digest = recipe_test_digest();
+        crate::image_size::remember_for_test(&digest, 43_264_811);
+
+        for attempt in 1..=2 {
+            let (status, error) =
+                preflight(state.clone(), &app, "1Gi", "kata-qemu-snp", &digest, true)
+                    .await
+                    .expect_err("an unreadable class list decides nothing");
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+            assert_eq!(error["error"], "deployment_validation_error");
+            assert_eq!(error["reason"], "runtime_class_unreadable");
+            assert_eq!(kube_paths(&seen).len(), attempt);
+        }
+        assert_eq!(signer_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let answer = preflight(state, &app, "1Gi", "kata-qemu-snp", &digest, false)
+            .await
+            .expect("a released CLI gets its policy for the default class");
+        assert_eq!(answer["agent_policy_text"], POLICY_WITH_BASELINE_KEY);
+        assert_eq!(kube_paths(&seen).len(), 2, "no further cluster read");
+        assert_eq!(
+            stored_recipe_columns(&pool, app.id).await,
+            (None, "unknown".to_string())
+        );
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    /// A tuned app at 1Gi and a CLI released before class resolution: it
+    /// drafted the default class and cannot sign another, so the preflight
+    /// tells its user what to do, before the signing service and before any
+    /// read.
+    #[tokio::test]
+    async fn legacy_client_on_a_tuned_app_is_told_to_upgrade_on_the_preflight() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = recipe_test_state(&pool, &app).await;
+        sqlx::query("UPDATE apps SET workload_recipe = 'tuned' WHERE id = $1")
+            .bind(app.id)
+            .execute(&pool)
+            .await
+            .expect("store the tuned recipe");
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(Vec::new());
+        state.kube_client = kube;
+        let digest = recipe_test_digest();
+
+        let (status, error) = preflight(state, &app, "1Gi", "kata-qemu-snp", &digest, false)
+            .await
+            .expect_err("a class the app does not accept is refused");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error["error"], "deployment_validation_error");
+        assert_eq!(error["reason"], "runtime_class_mismatch");
+        assert_eq!(
+            error["detail"],
+            "this app runs on the RuntimeClass kata-qemu-snp-small, which this version of the \
+             enclava CLI cannot sign for; upgrade the CLI and deploy again"
+        );
+        assert!(kube_paths(&seen).is_empty());
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    /// Below 512Mi the tuned recipe is the only one, so an image over the
+    /// bound is refused, naming both sizes, with every row untouched and
+    /// the recipe still undecided. Exactly one cluster call: the class list.
+    #[tokio::test]
+    async fn image_over_bound_is_refused_before_any_write() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = recipe_test_state(&pool, &app).await;
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(vec![
+            crate::shape_admission::fake::Listed::Names(vec![
+                "kata-qemu-snp",
+                enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS,
+            ]),
+        ]);
+        state.kube_client = kube;
+        let digest = recipe_test_digest();
+        crate::image_size::remember_for_test(&digest, 104_857_600);
+        let before = deploy_row_snapshot(&pool, app.id).await;
+
+        let error = deploy_app_candidate(
+            admission_auth(&app, "recipe-image-bound-test"),
+            state,
+            app.clone(),
+            recipe_deploy_request("256Mi", &digest),
+            AppMutation::None,
+            false,
+            None,
+        )
+        .await
+        .expect_err("an image over the bound cannot run on the tuned recipe");
+        assert_eq!(error.0, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", error.1.0);
+        assert_eq!(error.1.0["error"], "deployment_validation_error");
+        assert_eq!(error.1.0["reason"], "image_too_large_for_recipe");
+        assert_eq!(
+            error.1.0["detail"],
+            "the image's linux/amd64 layers are 104857600 bytes compressed (100.0 MiB), above \
+             the 52428800 bytes (50.0 MiB) this app's recipe takes; use a smaller image"
+        );
+        assert_eq!(deploy_row_snapshot(&pool, app.id).await, before);
+        assert_eq!(
+            stored_recipe_columns(&pool, app.id).await,
+            (None, "unknown".to_string())
+        );
+        assert_eq!(
+            kube_paths(&seen),
+            vec![crate::shape_admission::fake::RUNTIME_CLASSES_PATH]
+        );
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    /// A standard app with recipes on deploys as it always did: no cluster
+    /// read and no registry read at 512Mi and up, and below 512Mi the
+    /// existing refusal, decided from the stored recipe alone.
+    #[tokio::test]
+    async fn standard_app_deploy_with_recipes_on_makes_no_call() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = recipe_test_state(&pool, &app).await;
+        sqlx::query("UPDATE apps SET workload_recipe = 'standard' WHERE id = $1")
+            .bind(app.id)
+            .execute(&pool)
+            .await
+            .expect("store the standard recipe");
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(Vec::new());
+        state.kube_client = kube;
+        // No size is known for this digest and the fixture has no egress
+        // proxy: any registry read would fail the request with
+        // `image_size_unreadable`.
+        let digest = recipe_test_digest();
+
+        let before = deploy_row_snapshot(&pool, app.id).await;
+        let error = deploy_app_candidate(
+            admission_auth(&app, "recipe-standard-downsize-test"),
+            state.clone(),
+            app.clone(),
+            recipe_deploy_request("256Mi", &digest),
+            AppMutation::None,
+            false,
+            None,
+        )
+        .await
+        .expect_err("a standard app cannot go below 512Mi");
+        assert_eq!(error.0, StatusCode::CONFLICT, "{:?}", error.1.0);
+        assert_eq!(error.1.0["error"], "deploy_blocked");
+        assert_eq!(error.1.0["reason"], "small_shape_downsize_unsupported");
+        assert_eq!(deploy_row_snapshot(&pool, app.id).await, before);
+
+        match deploy_app_candidate(
+            admission_auth(&app, "recipe-standard-test"),
+            state,
+            app.clone(),
+            recipe_deploy_request("1Gi", &digest),
+            AppMutation::None,
+            false,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("the fixture's later stages must refuse this deploy"),
+            Err((_, Json(error_body))) => {
+                for reason in [
+                    "image_size_unreadable",
+                    "image_too_large_for_recipe",
+                    "small_runtime_class_unavailable",
+                    "runtime_class_unreadable",
+                    "small_shape_downsize_unsupported",
+                ] {
+                    assert_ne!(error_body["reason"], reason, "{error_body}");
+                }
+            }
+        }
+        assert!(kube_paths(&seen).is_empty(), "{:?}", kube_paths(&seen));
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    /// Store `render` as what the fixture's deployment recorded, the way an
+    /// acceptance with recipes on stores it.
+    async fn record_render_on_job(
+        pool: &sqlx::PgPool,
+        deployment_id: Uuid,
+        payload: DeploymentApplyJobPayload,
+        render: enclava_engine::manifest::shape::RenderInputs,
+    ) {
+        let mut tx = pool.begin().await.expect("begin render fixture");
+        sqlx::query("DELETE FROM deployment_apply_jobs WHERE deployment_id = $1")
+            .bind(deployment_id)
+            .execute(&mut *tx)
+            .await
+            .expect("delete the fixture's job");
+        crate::deployment_jobs::insert_setup_job(
+            &mut tx,
+            deployment_id,
+            deployment_id,
+            &payload.with_snapshot_render(Some(render)),
+            false,
+            None,
+        )
+        .await
+        .expect("store a job that recorded its render");
+        tx.commit().await.expect("commit render fixture");
+    }
+
+    /// An unlock-mode transition repeats the running deployment, so its
+    /// preflight names the class that deployment recorded and decides
+    /// nothing: here a tuned deployment at 1Gi, a memory limit at which a
+    /// deployment of a new app would have to qualify first. No cluster,
+    /// registry or signing-service call is made for the class answer.
+    #[tokio::test]
+    async fn conversion_preflight_names_the_class_the_running_deployment_recorded() {
+        use enclava_engine::manifest::shape::{InitMemoryProfile, Recipe, RenderInputs};
+
+        let pool = database_test_pool().await;
+        let (app, deployment_id, _lease, payload) =
+            crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+        assert_eq!(payload.snapshot.resources.memory_limit, "1Gi");
+        record_render_on_job(
+            &pool,
+            deployment_id,
+            payload,
+            RenderInputs::v1(
+                Recipe::Tuned,
+                InitMemoryProfile::Pbkdf2,
+                "1Gi",
+                "kata-qemu-snp",
+            ),
+        )
+        .await;
+        // The app is still in auto-unlock mode; the descriptor asks for
+        // password mode, which only the transition route accepts.
+        sqlx::query("UPDATE apps SET unlock_mode = 'auto'::unlock_enum WHERE id = $1")
+            .bind(app.id)
+            .execute(&pool)
+            .await
+            .expect("put the fixture app in auto-unlock mode");
+
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.tuned_recipe_image_bound = std::num::NonZeroU32::new(RECIPE_IMAGE_BOUND as u32);
+        let (signer, signer_calls) = mock_policy_signer(POLICY_WITH_BASELINE_KEY).await;
+        state.signing_service = Some(signer);
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(Vec::new());
+        state.kube_client = kube;
+        // The image the fixture's deployment runs. Nothing is known about
+        // its size, and nothing asks for it.
+        let digest = format!("sha256:{}", "aa".repeat(32));
+
+        let answer = preflight(state.clone(), &app, "1Gi", "kata-qemu-snp", &digest, true)
+            .await
+            .expect("the class answer is a 200");
+        assert_eq!(
+            answer,
+            serde_json::json!({
+                "expected_runtime_class": "kata-qemu-snp-small",
+                "workload_recipe": "tuned",
+            })
+        );
+        assert_eq!(signer_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // A CLI that cannot follow the class is told to upgrade.
+        let (status, error) =
+            preflight(state.clone(), &app, "1Gi", "kata-qemu-snp", &digest, false)
+                .await
+                .expect_err("the drafted class is not the recorded one");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error["reason"], "runtime_class_mismatch");
+
+        // With the recorded class the policy is generated, for that class.
+        let answer = preflight(
+            state,
+            &app,
+            "1Gi",
+            enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS,
+            &digest,
+            true,
+        )
+        .await
+        .expect("the policy answer");
+        assert_eq!(answer["agent_policy_text"], POLICY_WITH_BASELINE_KEY);
+        assert_eq!(answer["expected_runtime_class"], "kata-qemu-snp-small");
+        assert_eq!(answer["workload_recipe"], "tuned");
+        assert!(kube_paths(&seen).is_empty(), "{:?}", kube_paths(&seen));
+        // Nothing was decided or recorded for the app.
+        assert_eq!(
+            stored_recipe_columns(&pool, app.id).await,
+            (None, "unknown".to_string())
+        );
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(app.org_id)
+            .execute(&pool)
+            .await
+            .expect("delete conversion preflight fixture");
+    }
+
+    /// The request got past the recipe decision: whatever stopped it later
+    /// is not one of the decision's refusals.
+    fn assert_no_recipe_refusal(error: &serde_json::Value) {
+        for reason in [
+            "small_shape_downsize_unsupported",
+            "small_runtime_class_unavailable",
+            "small_runtime_class_overhead_mismatch",
+            "runtime_class_unreadable",
+            "image_too_large_for_recipe",
+            "image_size_unreadable",
+            "image_manifest_unsupported",
+            "recipe_requires_read_only_root",
+        ] {
+            assert_ne!(error["reason"], reason, "{error}");
+        }
+    }
+
+    /// A transition repeats a deployment generation. For an app that has
+    /// none, the preflight answers what the transition route answers, and
+    /// asks nobody for a policy.
+    #[tokio::test]
+    async fn conversion_preflight_needs_a_deployment_generation_to_repeat() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = recipe_test_state(&pool, &app).await;
+        let (signer, signer_calls) = mock_policy_signer(POLICY_WITH_BASELINE_KEY).await;
+        state.signing_service = Some(signer);
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(Vec::new());
+        state.kube_client = kube;
+        // The descriptor asks for password mode while the app is stored in
+        // auto-unlock mode: only the transition takes that.
+        sqlx::query("UPDATE apps SET unlock_mode = 'auto'::unlock_enum WHERE id = $1")
+            .bind(app.id)
+            .execute(&pool)
+            .await
+            .expect("put the fixture app in auto-unlock mode");
+
+        let (status, error) = preflight(
+            state,
+            &app,
+            "1Gi",
+            "kata-qemu-snp",
+            &recipe_test_digest(),
+            true,
+        )
+        .await
+        .expect_err("there is no generation to repeat");
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            error,
+            serde_json::json!({"error": "app has no deployment generation"})
+        );
+        assert_eq!(signer_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(kube_paths(&seen).is_empty());
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    /// An app that has rendered a workload and has a deployment row for it.
+    async fn insert_rendered_app(pool: &sqlx::PgPool, memory_limit: &str) -> App {
+        let app = insert_setup_test_app(pool).await;
+        sqlx::query(
+            "INSERT INTO app_resources (app_id, memory_limit) VALUES ($1, $2)
+             ON CONFLICT (app_id) DO UPDATE SET memory_limit = EXCLUDED.memory_limit",
+        )
+        .bind(app.id)
+        .bind(memory_limit)
+        .execute(pool)
+        .await
+        .expect("fixture app_resources row");
+        sqlx::query(
+            "INSERT INTO deployments (id, org_id, app_id, status, spec_snapshot, manifest_hash)
+             VALUES ($1, $2, $3, 'failed'::deploy_status_enum, '{}'::jsonb, 'sha256:rendered')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(app.org_id)
+        .bind(app.id)
+        .execute(pool)
+        .await
+        .expect("a deployment that rendered");
+        app
+    }
+
+    async fn set_persisted_memory_limit(pool: &sqlx::PgPool, app_id: Uuid, memory_limit: &str) {
+        sqlx::query("UPDATE app_resources SET memory_limit = $2 WHERE app_id = $1")
+            .bind(app_id)
+            .bind(memory_limit)
+            .execute(pool)
+            .await
+            .expect("persist a memory limit");
+    }
+
+    fn recipe_gate_state(pool: &sqlx::PgPool) -> crate::state::AppState {
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.require_customer_signed_policy_artifact = false;
+        state.attestation = None;
+        state.tuned_recipe_image_bound = std::num::NonZeroU32::new(RECIPE_IMAGE_BOUND as u32);
+        state
+    }
+
+    /// An app that existed before recipes were turned on has no recorded
+    /// recipe, and its memory limit may have crossed 512Mi in either
+    /// direction since the migration. At its first deployment with recipes
+    /// on it is held to the shape of the limit it has then, not to anything
+    /// earlier.
+    #[tokio::test]
+    async fn unrecorded_app_is_held_to_its_current_limit_at_its_first_gated_deployment() {
+        use crate::workload_recipe::load_stored_recipe;
+        use enclava_engine::manifest::shape::Recipe;
+
+        let pool = database_test_pool().await;
+
+        // Standard at migration time (1Gi), back below 512Mi while recipes
+        // were off, which the legacy path allows an app first rendered small.
+        let app = insert_rendered_app(&pool, "1Gi").await;
+        set_persisted_memory_limit(&pool, app.id, "256Mi").await;
+        let stored = load_stored_recipe(&pool, app.id).await.unwrap().unwrap();
+        assert_eq!(stored.recorded, None);
+        assert_eq!(stored.recipe(), Some(Recipe::Tuned));
+        let mut state = recipe_gate_state(&pool);
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(vec![
+            listed_small_class(),
+            listed_small_class(),
+        ]);
+        state.kube_client = kube;
+        let digest = recipe_test_digest();
+        crate::image_size::remember_for_test(&digest, 43_264_811);
+        // A redeploy at the limit it runs with is not a downsize: it passes
+        // the decision (one class list) and fails later, where the fixture
+        // stops being a complete deployment.
+        match deploy_app_candidate(
+            admission_auth(&app, "recipe-unrecorded-small-test"),
+            state.clone(),
+            app.clone(),
+            recipe_deploy_request("256Mi", &digest),
+            AppMutation::None,
+            false,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("the fixture's later stages must refuse this deploy"),
+            Err((_, Json(error))) => assert_no_recipe_refusal(&error),
+        }
+        assert_eq!(
+            kube_paths(&seen),
+            vec![crate::shape_admission::fake::RUNTIME_CLASSES_PATH]
+        );
+        delete_setup_test_org(&pool, app.org_id).await;
+
+        // Small at migration time (256Mi), grown to 1Gi while recipes were
+        // off, where it has been rendering the standard shape since.
+        let app = insert_rendered_app(&pool, "256Mi").await;
+        set_persisted_memory_limit(&pool, app.id, "1Gi").await;
+        let stored = load_stored_recipe(&pool, app.id).await.unwrap().unwrap();
+        assert_eq!(stored.recorded, None);
+        assert_eq!(stored.recipe(), Some(Recipe::Standard));
+        let mut state = recipe_gate_state(&pool);
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(Vec::new());
+        state.kube_client = kube;
+        // It stays standard at 1Gi: no class list, no image size, and so no
+        // tuned render that was never checked.
+        match deploy_app_candidate(
+            admission_auth(&app, "recipe-unrecorded-standard-test"),
+            state.clone(),
+            app.clone(),
+            recipe_deploy_request("1Gi", &recipe_test_digest()),
+            AppMutation::None,
+            false,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("the fixture's later stages must refuse this deploy"),
+            Err((_, Json(error))) => assert_no_recipe_refusal(&error),
+        }
+        assert!(kube_paths(&seen).is_empty(), "{:?}", kube_paths(&seen));
+        // And it is refused below 512Mi like any standard app. The limit a
+        // request asks for is not what the decision reads: the persisted one
+        // is, and it only changes inside an accepted deployment.
+        let before = deploy_row_snapshot(&pool, app.id).await;
+        let error = deploy_app_candidate(
+            admission_auth(&app, "recipe-unrecorded-downsize-test"),
+            state,
+            app.clone(),
+            recipe_deploy_request("256Mi", &recipe_test_digest()),
+            AppMutation::None,
+            false,
+            None,
+        )
+        .await
+        .expect_err("a standard app cannot go below 512Mi");
+        assert_eq!(error.0, StatusCode::CONFLICT, "{:?}", error.1.0);
+        assert_eq!(error.1.0["reason"], "small_shape_downsize_unsupported");
+        assert_eq!(deploy_row_snapshot(&pool, app.id).await, before);
+        assert!(kube_paths(&seen).is_empty());
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    /// A recipe recorded by an acceptance with recipes on is final. Turning
+    /// recipes off, letting the limit cross 512Mi on the legacy path, and
+    /// turning them on again changes nothing about it.
+    #[tokio::test]
+    async fn recorded_recipe_survives_the_gate_being_unset_and_set_again() {
+        use crate::workload_recipe::tests::CountingProbes;
+        use crate::workload_recipe::{
+            ClassRequest, RecipeRefusal, RecipeRequest, ResolvedRecipe, confirm_and_record,
+            load_stored_recipe, resolve,
+        };
+        use enclava_engine::manifest::shape::{InitMemoryProfile, Recipe, RenderInputs};
+        use enclava_engine::types::WorkloadSecurityProfile;
+
+        let pool = database_test_pool().await;
+        let request = |stored, memory_limit, class| RecipeRequest {
+            image_bound_bytes: RECIPE_IMAGE_BOUND,
+            stored,
+            memory_limit,
+            profile: WorkloadSecurityProfile::Restricted,
+            default_class: "kata-qemu-snp",
+            class,
+        };
+        let eligible = || {
+            CountingProbes::new(
+                crate::shape_admission::ShapeAdmission::Admitted,
+                Ok(43_264_811),
+            )
+        };
+
+        for (first_limit, recipe, later_limit) in [
+            ("256Mi", Recipe::Tuned, "1Gi"),
+            ("1Gi", Recipe::Standard, "256Mi"),
+        ] {
+            // The first acceptance with recipes on records the shape the
+            // app has then.
+            let app = insert_rendered_app(&pool, first_limit).await;
+            let seen = load_stored_recipe(&pool, app.id).await.unwrap().unwrap();
+            assert_eq!(seen.recipe(), Some(recipe));
+            let mut tx = pool.begin().await.expect("begin first gated acceptance");
+            assert!(
+                confirm_and_record(
+                    &mut tx,
+                    app.id,
+                    &seen,
+                    &ResolvedRecipe {
+                        recipe,
+                        render: RenderInputs::v1(
+                            recipe,
+                            InitMemoryProfile::Unknown,
+                            first_limit,
+                            "kata-qemu-snp"
+                        ),
+                    },
+                )
+                .await
+                .expect("record the recipe")
+            );
+            tx.commit().await.expect("commit first gated acceptance");
+            assert_eq!(
+                stored_recipe_columns(&pool, app.id).await,
+                (Some(recipe.as_str().to_string()), "unknown".to_string())
+            );
+
+            // Recipes off: a deployment follows the memory limit alone. What
+            // an accepted one leaves behind is a new persisted limit, here on
+            // the other side of 512Mi, and no recipe: nothing outside
+            // `confirm_and_record` writes the column.
+            set_persisted_memory_limit(&pool, app.id, later_limit).await;
+            if recipe == Recipe::Tuned {
+                // The tuned app at 1Gi is a standard deployment while
+                // recipes are off: no class is read for it, and its recorded
+                // recipe is left alone.
+                let mut off = recipe_gate_state(&pool);
+                off.tuned_recipe_image_bound = None;
+                let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(Vec::new());
+                off.kube_client = kube;
+                match deploy_app_candidate(
+                    admission_auth(&app, "recipe-gate-unset-test"),
+                    off,
+                    app.clone(),
+                    recipe_deploy_request(later_limit, &recipe_test_digest()),
+                    AppMutation::None,
+                    false,
+                    None,
+                )
+                .await
+                {
+                    Ok(_) => panic!("the fixture's later stages must refuse this deploy"),
+                    Err((_, Json(error))) => assert_no_recipe_refusal(&error),
+                }
+                assert!(kube_paths(&seen).is_empty(), "{:?}", kube_paths(&seen));
+                assert_eq!(
+                    stored_recipe_columns(&pool, app.id).await,
+                    (Some("tuned".to_string()), "unknown".to_string())
+                );
+            }
+
+            // Recipes on again: the recorded recipe stands, whatever the
+            // persisted limit says now.
+            let stored = load_stored_recipe(&pool, app.id).await.unwrap().unwrap();
+            assert_eq!(stored.recorded, Some(recipe));
+            assert_ne!(stored.persisted_shape, recipe);
+            assert_eq!(
+                stored.recipe(),
+                Some(recipe),
+                "{first_limit} -> {later_limit}"
+            );
+            let probes = eligible();
+            let resolved = resolve(
+                &request(stored, later_limit, ClassRequest::Negotiable),
+                &probes,
+            )
+            .await;
+            match recipe {
+                // A tuned app stays tuned at 1Gi, checked like any tuned app.
+                Recipe::Tuned => {
+                    let resolved = resolved.expect("a tuned app resolves tuned at any size");
+                    assert_eq!(resolved.recipe, Recipe::Tuned);
+                    assert_eq!(
+                        resolved.render.runtime_class,
+                        enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS
+                    );
+                }
+                // A standard app is refused below 512Mi until its limit is
+                // raised again: the recipe does not follow the limit back.
+                Recipe::Standard => {
+                    assert_eq!(resolved, Err(RecipeRefusal::DownsizeUnsupported))
+                }
+            }
+            // A later acceptance confirms it and never rewrites it.
+            let mut tx = pool.begin().await.expect("begin later acceptance");
+            let other = match recipe {
+                Recipe::Tuned => Recipe::Standard,
+                Recipe::Standard => Recipe::Tuned,
+            };
+            assert!(
+                confirm_and_record(
+                    &mut tx,
+                    app.id,
+                    &stored,
+                    &ResolvedRecipe {
+                        recipe: other,
+                        render: RenderInputs::v1(
+                            other,
+                            InitMemoryProfile::Unknown,
+                            later_limit,
+                            "kata-qemu-snp"
+                        ),
+                    },
+                )
+                .await
+                .expect("confirm the recorded recipe")
+            );
+            tx.commit().await.expect("commit later acceptance");
+            assert_eq!(
+                stored_recipe_columns(&pool, app.id).await,
+                (Some(recipe.as_str().to_string()), "unknown".to_string())
+            );
+            delete_setup_test_org(&pool, app.org_id).await;
+        }
+    }
+
+    /// The recipe is written once, in the acceptance transaction, and the
+    /// payload built there carries the render the decision produced.
+    #[tokio::test]
+    async fn first_accepted_deployment_records_the_recipe_once() {
+        use crate::workload_recipe::{ResolvedRecipe, confirm_and_record, load_stored_recipe};
+        use enclava_engine::manifest::shape::{InitMemoryProfile, Recipe, RenderInputs};
+
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let _state = recipe_test_state(&pool, &app).await;
+        let resolved = |recipe, profile| ResolvedRecipe {
+            recipe,
+            render: RenderInputs::v1(recipe, profile, "1Gi", "kata-qemu-snp"),
+        };
+
+        // Decided before the transaction, on an app that never rendered.
+        let seen = load_stored_recipe(&pool, app.id)
+            .await
+            .expect("read stored recipe")
+            .expect("app exists");
+        assert_eq!(seen.recipe(), None);
+        assert_eq!(seen.render_storage_profile(), InitMemoryProfile::Pbkdf2);
+        let tuned = resolved(Recipe::Tuned, seen.render_storage_profile());
+
+        let mut tx = pool.begin().await.expect("begin acceptance");
+        assert!(
+            confirm_and_record(&mut tx, app.id, &seen, &tuned)
+                .await
+                .expect("record the first decision")
+        );
+        // The payload accepted in the same transaction carries the render
+        // and is therefore version 2.
+        sqlx::query(
+            "INSERT INTO app_containers (id, app_id, name, image_ref, image_digest, is_primary)
+             VALUES ($1, $2, 'web', 'ghcr.io/enclava-labs/test', $3, true)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(app.id)
+        .bind(format!("sha256:{}", "aa".repeat(32)))
+        .execute(&mut *tx)
+        .await
+        .expect("fixture container row");
+        let payload = build_accepted_apply_payload(
+            &mut tx,
+            app.id,
+            None,
+            "test-api-key".to_string(),
+            "https://api.example.test".to_string(),
+            None,
+            None,
+            None,
+            false,
+            Some(tuned.render.clone()),
+        )
+        .await
+        .expect("build payload from accepted rows");
+        let stored = serde_json::to_value(&payload).expect("payload json");
+        assert_eq!(stored["version"], 2);
+        assert_eq!(
+            stored["snapshot"]["render"],
+            serde_json::to_value(&tuned.render).expect("render json")
+        );
+        tx.commit().await.expect("commit acceptance");
+        assert_eq!(
+            stored_recipe_columns(&pool, app.id).await,
+            (Some("tuned".to_string()), "pbkdf2".to_string())
+        );
+
+        // A second deployment that decided on the old state is told to
+        // retry, and writes nothing.
+        let mut tx = pool.begin().await.expect("begin stale acceptance");
+        assert!(
+            !confirm_and_record(
+                &mut tx,
+                app.id,
+                &seen,
+                &resolved(Recipe::Standard, InitMemoryProfile::Pbkdf2)
+            )
+            .await
+            .expect("stale decision")
+        );
+        tx.commit().await.expect("commit stale acceptance");
+
+        // One that decided on the recorded state is confirmed, and the
+        // recorded recipe is never rewritten, whatever it resolved.
+        let current = load_stored_recipe(&pool, app.id)
+            .await
+            .expect("read stored recipe")
+            .expect("app exists");
+        assert_eq!(current.recipe(), Some(Recipe::Tuned));
+        let mut tx = pool.begin().await.expect("begin later acceptance");
+        assert!(
+            confirm_and_record(
+                &mut tx,
+                app.id,
+                &current,
+                &resolved(Recipe::Standard, InitMemoryProfile::Unknown)
+            )
+            .await
+            .expect("later decision")
+        );
+        tx.commit().await.expect("commit later acceptance");
+        assert_eq!(
+            stored_recipe_columns(&pool, app.id).await,
+            (Some("tuned".to_string()), "pbkdf2".to_string())
+        );
+        delete_setup_test_org(&pool, app.org_id).await;
+
+        // An app from before recipes were turned on, which has rendered a
+        // workload: its first accepted deployment with recipes on records
+        // the shape of its persisted limit, and its storage profile stays
+        // `unknown`.
+        let app = insert_setup_test_app(&pool).await;
+        let _state = recipe_test_state(&pool, &app).await;
+        sqlx::query("UPDATE app_resources SET memory_limit = '256Mi' WHERE app_id = $1")
+            .bind(app.id)
+            .execute(&pool)
+            .await
+            .expect("persisted small limit");
+        sqlx::query(
+            "INSERT INTO deployments (id, org_id, app_id, status, spec_snapshot, manifest_hash)
+             VALUES ($1, $2, $3, 'failed'::deploy_status_enum, '{}'::jsonb, 'sha256:rendered')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(app.org_id)
+        .bind(app.id)
+        .execute(&pool)
+        .await
+        .expect("a deployment that rendered");
+        let seen = load_stored_recipe(&pool, app.id)
+            .await
+            .expect("read stored recipe")
+            .expect("app exists");
+        assert_eq!(seen.recorded, None);
+        assert_eq!(seen.recipe(), Some(Recipe::Tuned));
+        assert_eq!(seen.render_storage_profile(), InitMemoryProfile::Unknown);
+        let mut tx = pool.begin().await.expect("begin straggler acceptance");
+        assert!(
+            confirm_and_record(
+                &mut tx,
+                app.id,
+                &seen,
+                &resolved(Recipe::Tuned, InitMemoryProfile::Unknown)
+            )
+            .await
+            .expect("straggler decision")
+        );
+        tx.commit().await.expect("commit straggler acceptance");
+        assert_eq!(
+            stored_recipe_columns(&pool, app.id).await,
+            (Some("tuned".to_string()), "unknown".to_string())
+        );
         delete_setup_test_org(&pool, app.org_id).await;
     }
 
@@ -3929,6 +5340,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .expect("build payload from accepted rows");

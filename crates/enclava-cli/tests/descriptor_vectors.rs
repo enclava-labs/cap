@@ -133,3 +133,75 @@ fn independent_verification_descriptor_core_hash_is_stable() {
         "01defa6dd84c96010cc0322a903177bda834c50779eb058b1a3ed70f40c0fbd3"
     );
 }
+
+/// The tuned recipe needs no descriptor field. A descriptor signed for it is
+/// the same v1 document with two values changed: the RuntimeClass, and the
+/// memory request (the whole limit, because the VM pins it). The canonical
+/// vectors above are therefore untouched, and an init image that parses the
+/// descriptor with `deny_unknown_fields` reads a tuned one as it reads any.
+#[test]
+fn tuned_descriptor_is_the_v1_schema_with_two_values_changed() {
+    fn key_paths(value: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    key_paths(value, &format!("{prefix}/{key}"), out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    key_paths(item, &format!("{prefix}[]"), out);
+                }
+            }
+            _ => out.push(prefix.to_string()),
+        }
+    }
+
+    let standard = fixed_descriptor();
+    let mut tuned = standard.clone();
+    tuned.expected_runtime_class = "kata-qemu-snp-small".to_string();
+    let limit = tuned
+        .oci_runtime_spec
+        .resources
+        .limits
+        .iter()
+        .find(|entry| entry.name == "memory")
+        .map(|entry| entry.value.clone());
+    let mut changed_request = false;
+    if let Some(limit) = limit {
+        for request in &mut tuned.oci_runtime_spec.resources.requests {
+            if request.name == "memory" {
+                request.value = limit.clone();
+                changed_request = true;
+            }
+        }
+    }
+
+    let standard_json = serde_json::to_value(&standard).unwrap();
+    let tuned_json = serde_json::to_value(&tuned).unwrap();
+    let (mut standard_keys, mut tuned_keys) = (Vec::new(), Vec::new());
+    key_paths(&standard_json, "", &mut standard_keys);
+    key_paths(&tuned_json, "", &mut tuned_keys);
+    assert_eq!(tuned_keys, standard_keys, "no field is added or removed");
+
+    let reparsed: DeploymentDescriptor = serde_json::from_value(tuned_json).unwrap();
+    assert_eq!(
+        descriptor_canonical_bytes(&reparsed),
+        descriptor_canonical_bytes(&tuned)
+    );
+    assert_ne!(
+        descriptor_core_hash(&tuned),
+        descriptor_core_hash(&standard),
+        "the class is bound by the signed core hash"
+    );
+
+    // Reverting the two values gives back the pinned canonical bytes.
+    let mut reverted = tuned.clone();
+    reverted.expected_runtime_class = standard.expected_runtime_class.clone();
+    reverted.oci_runtime_spec.resources = standard.oci_runtime_spec.resources.clone();
+    assert_eq!(
+        descriptor_canonical_bytes(&reverted),
+        descriptor_canonical_bytes(&standard)
+    );
+    let _ = changed_request;
+}

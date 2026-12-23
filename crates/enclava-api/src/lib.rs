@@ -12,6 +12,7 @@ pub mod edge;
 pub mod egress_proxy;
 pub mod entitlements;
 pub mod env_gates;
+mod image_size;
 pub mod kbs;
 pub mod models;
 pub mod mutation_leases;
@@ -25,6 +26,7 @@ pub mod signing_service;
 pub mod source_provider;
 pub mod state;
 mod tee_attestation;
+mod workload_recipe;
 mod workload_tls_timing;
 
 use axum::{
@@ -2008,6 +2010,7 @@ pub(crate) mod test_support {
             trustee_attestation_verify_bearer_token: None,
             signing_service: None,
             require_customer_signed_policy_artifact: true,
+            tuned_recipe_image_bound: None,
             deployment_apply_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             side_effect_admission,
             internal_auth: None,

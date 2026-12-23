@@ -17,6 +17,12 @@ pub struct ApiClient {
     http: reqwest::Client,
     auth_token: Option<String>,
     org_hint: Option<String>,
+    /// Whether this platform reported `runtime_class_resolution_supported`
+    /// in its deployment context. Shared by clones of the client. It only
+    /// changes which hint a runtime-class refusal is printed with: where the
+    /// platform decides the class, advice to change the memory limit is not
+    /// advice.
+    resolves_runtime_class: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -98,6 +104,7 @@ impl ApiClient {
             http,
             auth_token,
             org_hint: None,
+            resolves_runtime_class: Default::default(),
         }
     }
 
@@ -163,8 +170,15 @@ impl ApiClient {
         if resp.status().is_success() {
             Ok(resp)
         } else {
-            Err(response_error(resp).await.0)
+            Err(response_error(resp, self.platform_resolves_runtime_class())
+                .await
+                .0)
         }
+    }
+
+    fn platform_resolves_runtime_class(&self) -> bool {
+        self.resolves_runtime_class
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     // --- Auth ---
@@ -332,7 +346,8 @@ impl ApiClient {
             if resp.status().is_success() {
                 return read_bounded_json(resp).await;
             }
-            let (error, retry_after) = response_error(resp).await;
+            let (error, retry_after) =
+                response_error(resp, self.platform_resolves_runtime_class()).await;
             if !is_deferred_idempotency_in_progress(&error)
                 || deferred_retries >= SIGNER_DEFERRED_MAX_RETRIES
             {
@@ -573,7 +588,12 @@ impl ApiClient {
             .send()
             .await?;
         let resp = self.check_response(resp).await?;
-        read_bounded_json(resp).await
+        let context: DeploymentContextResponse = read_bounded_json(resp).await?;
+        self.resolves_runtime_class.store(
+            context.runtime_class_resolution_supported,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Ok(context)
     }
 
     // --- Hosted Templates ---
@@ -1246,7 +1266,10 @@ pub fn is_deferred_idempotency_in_progress(error: &ApiError) -> bool {
 /// into the composed message; it is surfaced on its own so callers that
 /// ACT on the server's lease hint (the deferred-409 same-key retry) do not
 /// parse prose back out of the display string.
-async fn response_error(resp: reqwest::Response) -> (ApiError, Option<i64>) {
+async fn response_error(
+    resp: reqwest::Response,
+    platform_resolves_runtime_class: bool,
+) -> (ApiError, Option<i64>) {
     let status_code = resp.status().as_u16();
     // Bound the error-body read too: a hostile API must not be able
     // to stream an unbounded "error" body into CLI memory either.
@@ -1254,7 +1277,10 @@ async fn response_error(resp: reqwest::Response) -> (ApiError, Option<i64>) {
         Ok(bytes) => match serde_json::from_slice::<ApiErrorBody>(&bytes) {
             Ok(body) => {
                 let retry_after = body.retry_after;
-                (compose_api_error(status_code, body), retry_after)
+                (
+                    compose_api_error_for(status_code, body, platform_resolves_runtime_class),
+                    retry_after,
+                )
             }
             Err(_) => (ComposedApiError::plain(format!("HTTP {status_code}")), None),
         },
@@ -1408,22 +1434,82 @@ fn accepted_idempotency_disposition(value: Option<String>) -> Option<String> {
 
 /// The one actionable line for the small-shape admission refusals, or
 /// `None` for every other `reason` (and for a body without one).
-fn small_shape_refusal_hint(reason: Option<&str>) -> Option<&'static str> {
-    match reason {
-        Some("small_runtime_class_unavailable") => Some(
+///
+/// Where the platform decides each app's runtime class
+/// (`platform_resolves_runtime_class`), the class is not a function of the
+/// memory limit: an app on the small class stays on it at any size, so the
+/// line does not suggest a memory change. Against every other platform the
+/// lines are the ones this CLI has always printed.
+fn small_shape_refusal_hint(
+    reason: Option<&str>,
+    platform_resolves_runtime_class: bool,
+) -> Option<&'static str> {
+    match (reason, platform_resolves_runtime_class) {
+        (Some("small_runtime_class_unavailable"), false) => Some(
             "memory below 512Mi needs the runtime class kata-qemu-snp-small, which this \
              installation does not have: raise memory to 512Mi or above, or ask the \
              installation operator for the class",
         ),
-        Some("runtime_class_unreadable") => Some(
+        (Some("runtime_class_unreadable"), false) => Some(
             "memory below 512Mi needs the runtime class kata-qemu-snp-small, which could not \
              be read from the cluster; retry or raise memory to 512Mi or above",
+        ),
+        (Some("small_runtime_class_unavailable"), true) => Some(
+            "this deployment needs the runtime class kata-qemu-snp-small, which this \
+             installation does not have: ask the installation operator for the class",
+        ),
+        (Some("runtime_class_unreadable"), true) => Some(
+            "the runtime class kata-qemu-snp-small could not be read from the cluster; retry \
+             the deployment",
         ),
         _ => None,
     }
 }
 
+/// The one actionable line for the refusals of an app's workload recipe,
+/// or `None` for every other `reason`. The server's own sentence says what
+/// happened; this says what to do.
+fn recipe_refusal_hint(reason: Option<&str>) -> Option<&'static str> {
+    match reason {
+        Some("image_too_large_for_recipe") => Some(
+            "this app only takes small images: deploy a smaller image, or create a new app \
+             with memory 512Mi or above, which takes any image",
+        ),
+        Some("image_size_unreadable") => Some(
+            "the platform could not read the image's size from its registry: retry if the \
+             registry was unreachable or busy; an image the platform is refused cannot be used \
+             by this app",
+        ),
+        Some("image_manifest_unsupported") => {
+            Some("publish the image with a linux/amd64 image manifest and deploy that digest")
+        }
+        Some("recipe_requires_read_only_root") => Some(
+            "the rootful-sudo profile needs memory 512Mi or above on an app created for it: \
+             create a new app with that memory, or use a profile with a read-only root",
+        ),
+        Some("runtime_class_mismatch") => {
+            Some("upgrade the enclava CLI to the current release and deploy again")
+        }
+        Some("signing_service_outdated") => Some(
+            "the platform's policy signing service is older than its API; nothing was \
+             deployed. Report this to the installation operator",
+        ),
+        _ => None,
+    }
+}
+
+/// [`compose_api_error_for`] against a platform that does not decide runtime
+/// classes: the composition this CLI has always produced.
+#[cfg(test)]
 fn compose_api_error(status_code: u16, body: ApiErrorBody) -> ComposedApiError {
+    compose_api_error_for(status_code, body, false)
+}
+
+fn compose_api_error_for(
+    status_code: u16,
+    body: ApiErrorBody,
+    platform_resolves_runtime_class: bool,
+) -> ComposedApiError {
     let idempotency_disposition = accepted_idempotency_disposition(body.idempotency_disposition);
     let code = body.code.or_else(|| body.error.clone());
     let label = code
@@ -1435,7 +1521,9 @@ fn compose_api_error(status_code: u16, body: ApiErrorBody) -> ComposedApiError {
         .unwrap_or_else(|| label.clone());
     let prefixed = message != label;
     // Read before the generic append below moves the field.
-    let small_shape_hint = small_shape_refusal_hint(body.reason.as_deref());
+    let small_shape_hint =
+        small_shape_refusal_hint(body.reason.as_deref(), platform_resolves_runtime_class)
+            .or_else(|| recipe_refusal_hint(body.reason.as_deref()));
     if let Some(reason) = body.reason {
         message = format!("{message} ({reason})");
     }
@@ -1854,6 +1942,96 @@ mod tests {
              runtime class kata-qemu-snp-small, which could not be read from the cluster; retry or \
              raise memory to 512Mi or above"
         );
+        // The workload-recipe refusals each carry one line saying what to
+        // do, matched on the FIELD value like the two above.
+        for (reason, hint) in [
+            (
+                "image_too_large_for_recipe",
+                "this app only takes small images: deploy a smaller image, or create a new app \
+                 with memory 512Mi or above, which takes any image",
+            ),
+            (
+                "image_size_unreadable",
+                "the platform could not read the image's size from its registry: retry if the \
+                 registry was unreachable or busy; an image the platform is refused cannot be \
+                 used by this app",
+            ),
+            (
+                "image_manifest_unsupported",
+                "publish the image with a linux/amd64 image manifest and deploy that digest",
+            ),
+            (
+                "recipe_requires_read_only_root",
+                "the rootful-sudo profile needs memory 512Mi or above on an app created for it: \
+                 create a new app with that memory, or use a profile with a read-only root",
+            ),
+            (
+                "runtime_class_mismatch",
+                "upgrade the enclava CLI to the current release and deploy again",
+            ),
+            (
+                "signing_service_outdated",
+                "the platform's policy signing service is older than its API; nothing was \
+                 deployed. Report this to the installation operator",
+            ),
+        ] {
+            assert_eq!(
+                compose(Some(reason)).message,
+                format!(
+                    "deployment_validation_error: memory limits below 512Mi render with the \
+                     RuntimeClass kata-qemu-snp-small ({reason})\nhint: {hint}"
+                ),
+                "{reason}"
+            );
+        }
+        // Against a platform that decides the runtime class itself, the two
+        // class refusals keep their text and lose the memory advice: there
+        // an app on the small class stays on it at any size. Everything
+        // else is composed identically.
+        let compose_resolving = |reason: &str| {
+            compose_api_error_for(
+                422,
+                serde_json::from_value(serde_json::json!({
+                    "error": "deployment_validation_error",
+                    "detail": "this deployment renders with the RuntimeClass kata-qemu-snp-small",
+                    "reason": reason,
+                }))
+                .unwrap(),
+                true,
+            )
+            .message
+        };
+        assert_eq!(
+            compose_resolving("small_runtime_class_unavailable"),
+            "deployment_validation_error: this deployment renders with the RuntimeClass \
+             kata-qemu-snp-small (small_runtime_class_unavailable)\nhint: this deployment needs \
+             the runtime class kata-qemu-snp-small, which this installation does not have: ask \
+             the installation operator for the class"
+        );
+        assert_eq!(
+            compose_resolving("runtime_class_unreadable"),
+            "deployment_validation_error: this deployment renders with the RuntimeClass \
+             kata-qemu-snp-small (runtime_class_unreadable)\nhint: the runtime class \
+             kata-qemu-snp-small could not be read from the cluster; retry the deployment"
+        );
+        for reason in [
+            "small_runtime_class_unavailable",
+            "runtime_class_unreadable",
+        ] {
+            assert!(!compose_resolving(reason).contains("512Mi"), "{reason}");
+        }
+        assert_eq!(
+            compose_resolving("image_size_unreadable"),
+            "deployment_validation_error: this deployment renders with the RuntimeClass \
+             kata-qemu-snp-small (image_size_unreadable)\nhint: the platform could not read \
+             the image's size from its registry: retry if the registry was unreachable or \
+             busy; an image the platform is refused cannot be used by this app"
+        );
+        assert_eq!(
+            compose_resolving("something_else"),
+            "deployment_validation_error: this deployment renders with the RuntimeClass \
+             kata-qemu-snp-small (something_else)"
+        );
         // Every other reason, and no reason at all, render exactly as today.
         assert_eq!(
             compose(Some("something_else")).message,
@@ -1868,6 +2046,83 @@ mod tests {
         // The line is matched on the field, never on text: the same words in
         // the detail without the field print no hint.
         assert!(!compose(None).message.contains("hint:"));
+    }
+
+    /// The hint follows what the platform said about itself: a client that
+    /// read a deployment context reporting class resolution prints the
+    /// class refusals without memory advice, and a client that read one
+    /// without the flag prints them as before.
+    #[tokio::test]
+    async fn class_refusal_hint_follows_the_platforms_deployment_context() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn platform(resolves_runtime_class: bool) -> ApiClient {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let mut context = serde_json::json!({
+                    "api_signing_pubkey": "pubkey",
+                    "tls_certificate_broker_url": null,
+                    "log_spool_state_bind_supported": false,
+                    "cc_init_data_contract_version": 1,
+                    "pod_supplemental_groups_supported": false,
+                });
+                if resolves_runtime_class {
+                    context["runtime_class_resolution_supported"] = serde_json::json!(true);
+                }
+                let refusal = serde_json::json!({
+                    "error": "deployment_validation_error",
+                    "detail": "the RuntimeClass could not be read from the cluster",
+                    "reason": "runtime_class_unreadable",
+                });
+                for (status, body) in [("200 OK", context), ("422 Unprocessable Entity", refusal)] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut head = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let read = stream.read(&mut chunk).await.unwrap();
+                        if read == 0 {
+                            break;
+                        }
+                        head.extend_from_slice(&chunk[..read]);
+                    }
+                    let body = body.to_string();
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            ApiClient::new(&format!("http://{addr}"), Some("test-token".to_string()))
+        }
+
+        let refusal_after_context = |resolves_runtime_class: bool| async move {
+            let api = platform(resolves_runtime_class).await;
+            let context = api.deployment_context().await.expect("deployment context");
+            assert_eq!(
+                context.runtime_class_resolution_supported,
+                resolves_runtime_class
+            );
+            match api.list_templates().await {
+                Err(ApiError::Api { message, .. }) => message,
+                other => panic!("expected the refusal, got {other:?}"),
+            }
+        };
+
+        assert_eq!(
+            refusal_after_context(true).await,
+            "deployment_validation_error: the RuntimeClass could not be read from the cluster \
+             (runtime_class_unreadable)\nhint: the runtime class kata-qemu-snp-small could not \
+             be read from the cluster; retry the deployment"
+        );
+        assert_eq!(
+            refusal_after_context(false).await,
+            "deployment_validation_error: the RuntimeClass could not be read from the cluster \
+             (runtime_class_unreadable)\nhint: memory below 512Mi needs the runtime class \
+             kata-qemu-snp-small, which could not be read from the cluster; retry or raise \
+             memory to 512Mi or above"
+        );
     }
 
     #[test]

@@ -263,7 +263,10 @@ enclava partner config-set --keys-dir D --org-id ORG --app NAME --deployment unl
   optional `deploy_id`, and `agent_policy_request` with `agent_policy`.
   Unknown fields are rejected. With no agent policy it writes
   `{"agent_policy_request"}`: send that to the agent-policy route and run the
-  command again with the request and the answer. It then writes
+  command again with the request and the answer. When the answer changes
+  what has to be signed (the runtime class the platform decided for the
+  app, or discovered pod supplemental groups), it writes a new
+  `{"agent_policy_request"}` to relay the same way. Otherwise it writes
   `customer_descriptor_blob`, `org_keyring_blob`, `signed_policy_artifact`
   and `bootstrap_pubkey_hash`. Each first round starts a new deployment id,
   so keep the final output if the deploy request may be retried.

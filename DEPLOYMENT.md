@@ -417,6 +417,76 @@ flag `supports_pod_supplemental_groups` and the typed 4xx relay
 PaaS, hosted signers stay on the legacy flow and typed signing errors
 surface as the generic 502.
 
+### Enabling workload recipes (the tuned recipe at any memory limit)
+
+An app's pod shape is a stored property of the app, its recipe: `standard`
+(the deployment-default RuntimeClass) or `tuned` (the `kata-qemu-snp-small`
+class with its 704Mi baseline, every container requesting what it pins).
+Migration 0097 adds the columns and records nothing. The recipe only decides
+anything once the API is told to use it:
+
+`ENCLAVA_TUNED_RECIPE_IMAGE_MAX_COMPRESSED_BYTES` on enclava-api, read at
+startup. Unset (or anything but a byte count from 1 to 4294967295), the API
+derives the shape from the memory limit exactly as before, writes version 1
+job payloads, records nothing and reads no registry. Set, its value is the
+largest summed compressed layer size of a linux/amd64 image the tuned recipe
+takes, and:
+
+- a new app with a read-only root (the `restricted` or
+  `platform-managed-ssh-relay` profile) and an image within the bound gets
+  the tuned recipe at its first accepted deployment, at any memory limit;
+  every other new app at 512Mi and up stays standard;
+- a recipe never changes afterwards: a standard app is refused below 512Mi,
+  a tuned app is refused an image over the bound;
+- deployment-context reports `runtime_class_resolution_supported: true`, and
+  the agent-policy preflight answers the class a CLI must sign for.
+
+Set it only when all of these hold, in this order:
+
+1. The policy signing service decides the `default_memory` annotation from
+   the descriptor's signed RuntimeClass, not from its memory limit. Kata
+   requires every pod annotation key in the policy, so an older signing
+   service produces policies a tuned pod at 512Mi and up cannot start
+   under. The API refuses those with `signing_service_outdated` before
+   anything is replaced, so a wrong order is loud rather than harmful.
+2. `ENCLAVA_INIT_IMAGE` is an enclava-init that formats every fresh volume
+   with the PBKDF2 key slot (cap#565 or later), and that digest is the one
+   running in a live workload (`imageID`). A tuned app created from now on
+   gets a 128Mi enclava-init, which cannot open an Argon2id key slot.
+3. The cluster lists the `kata-qemu-snp-small` RuntimeClass with the
+   704Mi/500m overhead.
+4. Every enclava-api replica runs a build that reads version 2 job payloads,
+   and migration 0097 is applied. A replica that only knows version 1 never
+   claims a version 2 job, so jobs wait rather than render wrongly, but they
+   wait until such a replica is gone.
+5. For hosted deployments, the enclava-paas relay allowlists the new
+   `reason` values and `expected_runtime_class`. An older relay still works;
+   deploy-route refusals then lose their reason (preflight refusals do not).
+
+An existing app has no recorded recipe. At its first deployment after the
+setting is on it is held to the shape of the memory limit it has then
+(below 512Mi the tuned recipe on the small class, otherwise standard),
+whatever the limit was earlier, and that is recorded with the deployment. So
+existing apps keep their class. One below 512Mi gets a 768Mi enclava-init
+from then on, because its volumes may carry an Argon2id key slot, and is
+held to the image bound like any tuned app: with an image over the bound it
+cannot deploy again until the image is smaller.
+
+A deployment that repeats an earlier one decides nothing: a rollback and an
+unlock-mode transition (with the agent-policy preflight the CLI runs before
+it) render with what the repeated deployment recorded, and are not held to
+the image bound.
+
+For a new app at 512Mi and up, a CLI that follows the platform's class is
+refused with `runtime_class_unreadable` or `image_size_unreadable` while the
+class list or the registry cannot be read in a way a retry can cure (no
+answer, or HTTP 408, 429 or 5xx), rather than the app being fixed as
+standard for good.
+
+Unsetting the setting later is an emergency switch, not a migration: a
+tuned app at 512Mi and up renders standard again at its next deployment,
+and the stored recipes stay as they are.
+
 ### Rotating the production root
 
 The committed profile bundle uses a well-known public fixture root. Publishing

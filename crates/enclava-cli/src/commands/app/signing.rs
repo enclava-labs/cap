@@ -477,54 +477,168 @@ fn tls_certificate_broker_url_for_cc_hash(
     Ok(Some(url.to_string()))
 }
 
-async fn fetch_generated_agent_policy(
+/// What the two preflight capabilities of a deployment context allow this
+/// CLI to announce. Both false is the legacy single-call flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PreflightCapabilities {
+    pub(crate) pod_supplemental_groups: bool,
+    pub(crate) runtime_class_resolution: bool,
+}
+
+impl PreflightCapabilities {
+    pub(crate) fn of(context: &DeploymentContextResponse) -> Self {
+        Self {
+            pod_supplemental_groups: context.pod_supplemental_groups_supported,
+            runtime_class_resolution: context.runtime_class_resolution_supported,
+        }
+    }
+
+    pub(crate) fn request(
+        self,
+        descriptor: enclava_cli::descriptor::DeploymentDescriptor,
+    ) -> AgentPolicyRequest {
+        AgentPolicyRequest {
+            descriptor,
+            supports_pod_supplemental_groups: self.pod_supplemental_groups,
+            supports_runtime_class_resolution: self.runtime_class_resolution,
+        }
+    }
+}
+
+async fn fetch_agent_policy_answer(
     api: &ApiClient,
     release: &PlatformRelease,
     descriptor: &enclava_cli::descriptor::DeploymentDescriptor,
-    supports_pod_supplemental_groups: bool,
-) -> Result<GeneratedAgentPolicyFetch, Box<dyn std::error::Error>> {
+    capabilities: PreflightCapabilities,
+) -> Result<AgentPolicyAnswer, Box<dyn std::error::Error>> {
     let response = api
         .generate_agent_policy(
             &descriptor.app_name,
-            &AgentPolicyRequest {
-                descriptor: descriptor.clone(),
-                supports_pod_supplemental_groups,
-            },
+            &capabilities.request(descriptor.clone()),
         )
         .await?;
-    verified_agent_policy(response, release)
+    verified_agent_policy_answer(response, release)
+}
+
+/// One verified /agent-policy answer.
+pub(crate) enum AgentPolicyAnswer {
+    Policy(GeneratedAgentPolicyFetch),
+    /// The API decided another RuntimeClass than the descriptor names. No
+    /// policy was generated: set the class and ask again.
+    RuntimeClass(String),
 }
 
 /// Check one /agent-policy answer against the verified release.
-pub(crate) fn verified_agent_policy(
+pub(crate) fn verified_agent_policy_answer(
     response: AgentPolicyResponse,
     release: &PlatformRelease,
-) -> Result<GeneratedAgentPolicyFetch, Box<dyn std::error::Error>> {
-    if response.genpolicy_version_pin != release.genpolicy_version {
+) -> Result<AgentPolicyAnswer, Box<dyn std::error::Error>> {
+    let (agent_policy_text, agent_policy_sha256, genpolicy_version_pin) = match (
+        response.agent_policy_text,
+        response.agent_policy_sha256,
+        response.genpolicy_version_pin,
+    ) {
+        (Some(text), Some(sha256), Some(pin)) => (text, sha256, pin),
+        (None, None, None) => {
+            return match response.expected_runtime_class {
+                Some(class) => Ok(AgentPolicyAnswer::RuntimeClass(class)),
+                None => Err(
+                    "the agent-policy answer carries neither a policy nor a runtime class".into(),
+                ),
+            };
+        }
+        _ => return Err("the agent-policy answer carries an incomplete policy".into()),
+    };
+    if genpolicy_version_pin != release.genpolicy_version {
         return Err(format!(
             "policy signing service genpolicy version {} does not match signed platform release {}",
-            response.genpolicy_version_pin, release.genpolicy_version
+            genpolicy_version_pin, release.genpolicy_version
         )
         .into());
     }
-    let policy_sha256: [u8; 32] = hex::decode(&response.agent_policy_sha256)?
-        .try_into()
-        .map_err(|bytes: Vec<u8>| {
-            format!("agent_policy_sha256 must be 32 bytes, got {}", bytes.len())
-        })?;
-    let actual: [u8; 32] = Sha256::digest(response.agent_policy_text.as_bytes()).into();
+    let policy_sha256: [u8; 32] =
+        hex::decode(&agent_policy_sha256)?
+            .try_into()
+            .map_err(|bytes: Vec<u8>| {
+                format!("agent_policy_sha256 must be 32 bytes, got {}", bytes.len())
+            })?;
+    let actual: [u8; 32] = Sha256::digest(agent_policy_text.as_bytes()).into();
     if actual != policy_sha256 {
         return Err("policy signing service returned agent_policy_sha256 that does not match agent_policy_text".into());
     }
-    Ok(GeneratedAgentPolicyFetch {
+    Ok(AgentPolicyAnswer::Policy(GeneratedAgentPolicyFetch {
         policy: GeneratedAgentPolicy {
-            policy_text: response.agent_policy_text,
+            policy_text: agent_policy_text,
             policy_sha256,
-            genpolicy_version_pin: response.genpolicy_version_pin,
+            genpolicy_version_pin,
         },
         log_encryption: response.log_encryption,
         pod_supplemental_groups: response.pod_supplemental_groups,
-    })
+        runtime_class: response.expected_runtime_class,
+    }))
+}
+
+/// The class written into the signed init-data. Where the API resolves the
+/// class, it is the one on the descriptor: the API renders the pod with
+/// exactly that class, so both producers hash the same bytes. Every other
+/// API re-derives the class from the memory limit, and so does this CLI,
+/// exactly as before.
+pub(crate) fn init_data_runtime_class(
+    api_resolves_runtime_class: bool,
+    descriptor: &enclava_cli::descriptor::DeploymentDescriptor,
+    memory_limit: &str,
+) -> String {
+    if api_resolves_runtime_class {
+        descriptor.expected_runtime_class.clone()
+    } else {
+        enclava_engine::manifest::shape::runtime_class_for(
+            memory_limit,
+            &cc_init_data::runtime_class(),
+        )
+    }
+}
+
+/// Set the RuntimeClass the API decided for the app on the descriptor, so
+/// everything signed afterwards binds it. Only the two classes a platform
+/// release can run are taken: the release's own, and the small class. On the
+/// small class the pod requests its whole memory limit (the VM pins it), so
+/// the signed memory request becomes the limit; on the release class it is
+/// what it always was.
+pub(crate) fn apply_resolved_runtime_class(
+    descriptor: &mut enclava_cli::descriptor::DeploymentDescriptor,
+    release: &PlatformRelease,
+    runtime_class: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let small = enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS;
+    if runtime_class != release.expected_runtime_class && runtime_class != small {
+        return Err(format!(
+            "the platform answered the runtime class {runtime_class:?}, which the signed \
+             platform release does not run; refusing to sign for it"
+        )
+        .into());
+    }
+    let resources = &mut descriptor.oci_runtime_spec.resources;
+    let memory_limit = resources
+        .limits
+        .iter()
+        .find(|limit| limit.name == "memory")
+        .map(|limit| limit.value.clone())
+        .ok_or("the descriptor declares no memory limit")?;
+    let memory_request = if runtime_class == small {
+        memory_limit
+    } else {
+        enclava_engine::manifest::shape::app_memory_request(&memory_limit)
+    };
+    match resources
+        .requests
+        .iter_mut()
+        .find(|request| request.name == "memory")
+    {
+        Some(request) => request.value = memory_request,
+        None => return Err("the descriptor declares no memory request".into()),
+    }
+    descriptor.expected_runtime_class = runtime_class.to_string();
+    Ok(())
 }
 
 /// One /agent-policy call's verified outcome.
@@ -534,31 +648,88 @@ pub(crate) struct GeneratedAgentPolicyFetch {
     /// Contract v1 (policy-templates#23): Some ONLY when the signing
     /// service ran the guest-pull group discovery for this call.
     pub(crate) pod_supplemental_groups: Option<Vec<i64>>,
+    /// The RuntimeClass the API says this policy was generated for, when it
+    /// echoes one.
+    pub(crate) runtime_class: Option<String>,
 }
 
-/// Contract v1 (policy-templates#23): fetch the generated agent policy,
-/// and when the signing service reports discovered guest-pull groups,
-/// canonicalize + validate them, set them on the descriptor, and RE-CALL.
-/// Only the re-call's policy is returned (its agent_policy_sha256 is
-/// verified inside `fetch_generated_agent_policy`); the caller computes
-/// every hash AFTER this function so the signed artifacts bind the final
-/// descriptor. `supports_pod_supplemental_groups = false` keeps the legacy
-/// single-call flow and never sends the field.
+impl GeneratedAgentPolicyFetch {
+    /// A policy generated for another class than the descriptor names would
+    /// be signed over a pod it does not describe: refuse it.
+    pub(crate) fn for_descriptor(
+        self,
+        descriptor: &enclava_cli::descriptor::DeploymentDescriptor,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        match self.runtime_class.as_deref() {
+            Some(class) if class != descriptor.expected_runtime_class => Err(format!(
+                "the platform generated the policy for the runtime class {class:?}, not the \
+                 {:?} the descriptor names",
+                descriptor.expected_runtime_class
+            )
+            .into()),
+            _ => Ok(self),
+        }
+    }
+}
+
+/// One preflight call that must answer a policy for the descriptor as it
+/// stands.
+async fn fetch_generated_agent_policy(
+    api: &ApiClient,
+    release: &PlatformRelease,
+    descriptor: &enclava_cli::descriptor::DeploymentDescriptor,
+    capabilities: PreflightCapabilities,
+) -> Result<GeneratedAgentPolicyFetch, Box<dyn std::error::Error>> {
+    match fetch_agent_policy_answer(api, release, descriptor, capabilities).await? {
+        AgentPolicyAnswer::Policy(fetched) => fetched.for_descriptor(descriptor),
+        AgentPolicyAnswer::RuntimeClass(_) => {
+            Err("the platform answered a runtime class where a policy was expected".into())
+        }
+    }
+}
+
+/// Fetch the generated agent policy for the FINAL descriptor, following the
+/// platform's two preflight answers that change it first:
+///
+/// - Class resolution: when the platform decided another RuntimeClass than
+///   the descriptor names, it answers only that class. The CLI sets it
+///   ([`apply_resolved_runtime_class`]) and RE-CALLS.
+/// - Contract v1 (policy-templates#23): when the signing service reports
+///   discovered guest-pull groups, canonicalize + validate them, set them on
+///   the descriptor, and RE-CALL.
+///
+/// Only the last call's policy is returned (its agent_policy_sha256 is
+/// verified on the way in); the caller computes every hash AFTER this
+/// function so the signed artifacts bind the final descriptor. With both
+/// capabilities false this is the legacy single call and neither field is
+/// ever sent.
 pub(crate) async fn fetch_policy_with_group_discovery(
     api: &ApiClient,
     release: &PlatformRelease,
     descriptor: &mut enclava_cli::descriptor::DeploymentDescriptor,
-    supports_pod_supplemental_groups: bool,
+    capabilities: PreflightCapabilities,
 ) -> Result<(GeneratedAgentPolicy, Option<LogEncryptionConfig>), Box<dyn std::error::Error>> {
-    let first =
-        fetch_generated_agent_policy(api, release, descriptor, supports_pod_supplemental_groups)
-            .await?;
+    let first = match fetch_agent_policy_answer(api, release, descriptor, capabilities).await? {
+        AgentPolicyAnswer::Policy(fetched) => fetched.for_descriptor(descriptor)?,
+        AgentPolicyAnswer::RuntimeClass(runtime_class) => {
+            if !capabilities.runtime_class_resolution {
+                return Err(
+                    "the platform answered a runtime class this CLI did not ask it to resolve"
+                        .into(),
+                );
+            }
+            apply_resolved_runtime_class(descriptor, release, &runtime_class)?;
+            // The re-call NAMES the class, so the platform must answer a
+            // policy; anything else fails closed.
+            fetch_generated_agent_policy(api, release, descriptor, capabilities).await?
+        }
+    };
     // Legacy capability: a single call, and any stray groups field on the
     // response is ignored — the descriptor bytes (and their core hash)
     // stay exactly legacy.
     let Some(discovered) = first
         .pod_supplemental_groups
-        .filter(|_| supports_pod_supplemental_groups)
+        .filter(|_| capabilities.pod_supplemental_groups)
     else {
         return Ok((first.policy, first.log_encryption));
     };
@@ -571,9 +742,7 @@ pub(crate) async fn fetch_policy_with_group_discovery(
     apply_discovered_pod_groups(descriptor, discovered)?;
     // The re-call DECLARES the groups, so the service must generate without
     // further discovery; anything else fails closed.
-    let second =
-        fetch_generated_agent_policy(api, release, descriptor, supports_pod_supplemental_groups)
-            .await?;
+    let second = fetch_generated_agent_policy(api, release, descriptor, capabilities).await?;
     if second.pod_supplemental_groups.is_some() {
         return Err(
             "signing service still reports pod_supplemental_groups after the descriptor declares them"
@@ -766,13 +935,15 @@ pub(crate) async fn build_signed_deploy_blobs(
     // re-calling, so the core hash, cc-init-data and signatures bind the
     // FINAL descriptor (groups included). Only the re-call's policy is
     // used. Capability false = legacy single call, byte-for-byte.
-    let context = &unsigned.deployment_context;
-    let pod_supplemental_groups_supported = context.pod_supplemental_groups_supported;
+    //
+    // Class resolution rides the same call: where the API declares it, the
+    // API decides the RuntimeClass and this CLI signs the one it is told.
+    let capabilities = PreflightCapabilities::of(&unsigned.deployment_context);
     let (generated_agent_policy, log_encryption) = fetch_policy_with_group_discovery(
         api,
         &unsigned.release,
         &mut unsigned.descriptor,
-        pod_supplemental_groups_supported,
+        capabilities,
     )
     .await?;
     sign_deploy(unsigned, generated_agent_policy, log_encryption, Utc::now())
@@ -1074,6 +1245,11 @@ pub(crate) fn sign_deploy(
         org_id,
     } = unsigned;
     let descriptor_core_hash = enclava_cli::descriptor::descriptor_core_hash(&descriptor);
+    let init_data_runtime_class = init_data_runtime_class(
+        deployment_context.runtime_class_resolution_supported,
+        &descriptor,
+        &app_config.resources.memory,
+    );
     // cap#244 review (version-skew): when the VERIFIED release predates the
     // `luks2_header_seal` field (empty), the still-pre-change API this CLI
     // may deploy against can only render claim-less cc_init_data TOML. Pin
@@ -1119,10 +1295,7 @@ pub(crate) fn sign_deploy(
         kbs_url: release.trustee_kbs_url.clone(),
         kbs_ca_cert_pem: (!release.trustee_kbs_ca_cert_pem.trim().is_empty())
             .then(|| release.trustee_kbs_ca_cert_pem.clone()),
-        runtime_class: enclava_engine::manifest::shape::runtime_class_for(
-            &app_config.resources.memory,
-            &cc_init_data::runtime_class(),
-        ),
+        runtime_class: init_data_runtime_class,
         // Sourced from the VERIFIED release (cap#244 review), never from
         // this process's environment: the API re-renders from the same
         // signed value, so the signed expected_cc_init_data_hash can only
