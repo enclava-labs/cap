@@ -551,32 +551,37 @@ impl ClaimedJob {
 /// `None` for a deployment that recorded none (payload version 1): it
 /// rendered formula 0. A deployment that repeats another one, such as an
 /// unlock-mode transition, copies this instead of resolving again.
-pub(crate) async fn load_stored_render(
+pub(crate) fn load_stored_render(
     pool: &PgPool,
     deployment_id: Uuid,
     app_id: Uuid,
     org_id: Uuid,
-) -> Result<Option<enclava_engine::manifest::shape::RenderInputs>, DeploymentJobError> {
-    let job = sqlx::query_as::<_, ClaimedJob>(
-        "SELECT deployment_id, app_id, org_id, source_deployment_id,
-                payload_version,
-                COALESCE(lock_token, '00000000-0000-0000-0000-000000000000'::uuid)
-                    AS lock_token,
-                payload, payload_sha256, cleanup_app_on_setup_failure,
-                signed_required, artifact_deployment_id,
-                artifact_descriptor_core_hash, log_encryption
-           FROM deployment_apply_jobs
-          WHERE deployment_id = $1
-            AND app_id = $2
-            AND org_id = $3",
-    )
-    .bind(deployment_id)
-    .bind(app_id)
-    .bind(org_id)
-    .fetch_optional(pool)
-    .await?
-    .ok_or(DeploymentJobError::InvalidPayload)?;
-    Ok(job.decode_payload()?.snapshot.render)
+) -> crate::workload_recipe::Boxed<
+    '_,
+    Result<Option<enclava_engine::manifest::shape::RenderInputs>, DeploymentJobError>,
+> {
+    Box::pin(async move {
+        let job = sqlx::query_as::<_, ClaimedJob>(
+            "SELECT deployment_id, app_id, org_id, source_deployment_id,
+                    payload_version,
+                    COALESCE(lock_token, '00000000-0000-0000-0000-000000000000'::uuid)
+                        AS lock_token,
+                    payload, payload_sha256, cleanup_app_on_setup_failure,
+                    signed_required, artifact_deployment_id,
+                    artifact_descriptor_core_hash, log_encryption
+               FROM deployment_apply_jobs
+              WHERE deployment_id = $1
+                AND app_id = $2
+                AND org_id = $3",
+        )
+        .bind(deployment_id)
+        .bind(app_id)
+        .bind(org_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(DeploymentJobError::InvalidPayload)?;
+        Ok(job.decode_payload()?.snapshot.render)
+    })
 }
 
 #[derive(Debug, Clone)]

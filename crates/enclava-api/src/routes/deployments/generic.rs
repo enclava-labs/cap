@@ -209,8 +209,39 @@ pub(super) fn json_error(
     (status, Json(serde_json::json!({"error": message.into()})))
 }
 
+/// The app's persisted memory limit, boxed like every other read the
+/// preflight gained (see [`crate::workload_recipe::Boxed`]).
+fn persisted_memory_limit(
+    db: &sqlx::PgPool,
+    app_id: Uuid,
+) -> crate::workload_recipe::Boxed<'_, super::RouteResult<String>> {
+    Box::pin(async move {
+        Ok(
+            sqlx::query_scalar("SELECT memory_limit FROM app_resources WHERE app_id = $1")
+                .bind(app_id)
+                .fetch_optional(db)
+                .await
+                .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
+                .unwrap_or_else(|| "1Gi".to_string()),
+        )
+    })
+}
+
 /// POST /apps/{name}/agent-policy -- authenticated genpolicy preflight broker.
-pub async fn generate_agent_policy(
+///
+/// The future is built and boxed here, so the router and the internal relay
+/// hold a pointer to it rather than the future itself (see
+/// [`crate::workload_recipe::Boxed`]).
+pub fn generate_agent_policy(
+    auth: AuthContext,
+    state: State<AppState>,
+    app_name: Path<String>,
+    body: Json<AgentPolicyRequest>,
+) -> crate::workload_recipe::Boxed<'static, super::RouteResult<Json<AgentPolicyResponse>>> {
+    Box::pin(generate_agent_policy_unboxed(auth, state, app_name, body))
+}
+
+async fn generate_agent_policy_unboxed(
     auth: AuthContext,
     State(state): State<AppState>,
     Path(app_name): Path<String>,
@@ -289,68 +320,58 @@ pub async fn generate_agent_policy(
     let class_resolution = match state.tuned_recipe_image_bound {
         None => None,
         Some(image_bound_bytes) => {
-            let stored = crate::workload_recipe::load_stored_recipe(&state.db, app.id)
-                .await
-                .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
-                .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "app not found"))?;
             // The limit this deployment would run with: the descriptor's
             // own, or the app's persisted one when the draft names none.
-            let memory_limit =
-                match descriptor
-                    .oci_runtime_spec
-                    .resources
-                    .limits
-                    .iter()
-                    .find(|limit| limit.name == "memory")
-                {
-                    Some(limit) => limit.value.clone(),
-                    None => sqlx::query_scalar(
-                        "SELECT memory_limit FROM app_resources WHERE app_id = $1",
-                    )
-                    .bind(app.id)
-                    .fetch_optional(&state.db)
-                    .await
-                    .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
-                    .unwrap_or_else(|| "1Gi".to_string()),
-                };
-            let default_class = enclava_engine::manifest::cc_init_data::runtime_class();
-            let resolved = crate::workload_recipe::resolve(
-                &crate::workload_recipe::RecipeRequest {
-                    image_bound_bytes,
-                    stored,
-                    memory_limit: &memory_limit,
-                    // A security context that matches no profile is not a
-                    // read-only root; the signing service judges it next.
-                    profile: super::signed_descriptor_profile(&descriptor)
-                        .unwrap_or(enclava_engine::types::WorkloadSecurityProfile::RootfulSudo),
-                    default_class: &default_class,
-                    class: if body.supports_runtime_class_resolution {
-                        crate::workload_recipe::ClassRequest::Negotiable
-                    } else {
-                        crate::workload_recipe::ClassRequest::Fixed(
-                            &descriptor.expected_runtime_class,
-                        )
-                    },
+            let memory_limit = match descriptor
+                .oci_runtime_spec
+                .resources
+                .limits
+                .iter()
+                .find(|limit| limit.name == "memory")
+            {
+                Some(limit) => limit.value.clone(),
+                None => persisted_memory_limit(&state.db, app.id).await?,
+            };
+            let decided = crate::workload_recipe::decide(crate::workload_recipe::LiveDecision {
+                state: &state,
+                org_id: auth.org_id,
+                app_id: Some(app.id),
+                image_bound_bytes: u64::from(image_bound_bytes.get()),
+                memory_limit: &memory_limit,
+                // A security context that matches no profile is not a
+                // read-only root; the signing service judges it next.
+                profile: super::signed_descriptor_profile(&descriptor)
+                    .unwrap_or(enclava_engine::types::WorkloadSecurityProfile::RootfulSudo),
+                class: if body.supports_runtime_class_resolution {
+                    crate::workload_recipe::ClassRequest::Negotiable
+                } else {
+                    crate::workload_recipe::ClassRequest::Fixed(&descriptor.expected_runtime_class)
                 },
-                &crate::workload_recipe::LiveProbes {
-                    state: &state,
-                    org_id: auth.org_id,
-                    image_ref: &descriptor.image_ref,
-                    image_digest: &descriptor.image_digest,
-                },
-            )
+                image_ref: &descriptor.image_ref,
+                image_digest: &descriptor.image_digest,
+            })
             .await
-            .map_err(|refusal| match &refusal {
-                crate::workload_recipe::RecipeRefusal::ClassNotAccepted { expected } => {
-                    crate::workload_recipe::legacy_client_class_refusal(expected)
+            .map_err(|error| match error {
+                crate::workload_recipe::DecisionError::Database => {
+                    json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
                 }
-                other => crate::workload_recipe::refusal_response(other)
-                    .expect("every other refusal has a response"),
+                crate::workload_recipe::DecisionError::AppNotFound => {
+                    json_error(StatusCode::NOT_FOUND, "app not found")
+                }
+                crate::workload_recipe::DecisionError::Refused(
+                    crate::workload_recipe::RecipeRefusal::ClassNotAccepted { expected },
+                ) => crate::workload_recipe::legacy_client_class_refusal(&expected),
+                crate::workload_recipe::DecisionError::Refused(refusal) => {
+                    crate::workload_recipe::refusal_response(&refusal)
+                        .expect("every other refusal has a response")
+                }
             })?;
-            Some(resolved)
+            Some(decided)
         }
     };
-    if let Some(resolved) = class_resolution.as_ref()
+    // A preflight records nothing: only the decision is read.
+    let class_resolution = class_resolution.as_deref().map(|(_, resolved)| resolved);
+    if let Some(resolved) = class_resolution
         && body.supports_runtime_class_resolution
         && descriptor.expected_runtime_class != resolved.render.runtime_class
     {
@@ -386,7 +407,7 @@ pub async fn generate_agent_policy(
     // A signing service that still follows the memory limit returns, for a
     // tuned pod at 512Mi and up, a policy Kata would refuse the pod under.
     // Say so here, while nothing is signed and the running pod is untouched.
-    if let Some(resolved) = class_resolution.as_ref()
+    if let Some(resolved) = class_resolution
         && !crate::workload_recipe::policy_covers_render(
             &response.agent_policy_text,
             &resolved.render,
@@ -396,9 +417,7 @@ pub async fn generate_agent_policy(
     }
     // Only a caller that announced class resolution reads the echo; every
     // other caller gets the answer it always got.
-    let echo = class_resolution
-        .as_ref()
-        .filter(|_| body.supports_runtime_class_resolution);
+    let echo = class_resolution.filter(|_| body.supports_runtime_class_resolution);
 
     Ok(Json(AgentPolicyResponse {
         agent_policy_text: Some(response.agent_policy_text),

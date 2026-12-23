@@ -2224,7 +2224,7 @@ mod exact_snapshot_tests {
             crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
         let mut state = crate::test_support::lazy_state();
         state.db = pool.clone();
-        state.tuned_recipe_image_bound = Some(52_428_800);
+        state.tuned_recipe_image_bound = std::num::NonZeroU32::new(52_428_800);
         payload.api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
         payload.api_url = state.api_url.clone();
         mark_group_bearing_signed_healthy_target(&pool, source_id, payload, &mut state).await;

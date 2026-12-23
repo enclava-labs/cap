@@ -308,7 +308,12 @@ pub struct AppState {
     /// recipes existed. `Some(bytes)`: an app's stored recipe decides its
     /// RuntimeClass, and the tuned recipe takes images whose linux/amd64
     /// layers sum to at most this many compressed bytes.
-    pub tuned_recipe_image_bound: Option<u64>,
+    ///
+    /// Four bytes on purpose, so `AppState` does not grow: the route tests
+    /// hold several hundred copies of it in one debug-build stack frame, and
+    /// the largest of them runs within a few kilobytes of the default 2 MiB
+    /// thread stack.
+    pub tuned_recipe_image_bound: Option<std::num::NonZeroU32>,
     /// Cluster-wide apply backpressure for this API instance. Applying a CAP
     /// deployment starts a Kata VM and attaches Longhorn volumes; bursts can
     /// overwhelm a single worker node before Kubernetes has useful feedback.
@@ -361,19 +366,19 @@ impl AppState {
     }
 }
 
-/// The workload-recipe gate as the environment sets it. Anything but a
-/// positive byte count leaves recipes off; a value that is present and not
-/// one is reported, because the operator meant to turn something on.
-pub fn tuned_recipe_image_bound_from_env() -> Option<u64> {
+/// The workload-recipe gate as the environment sets it. Anything but a byte
+/// count from 1 to `u32::MAX` leaves recipes off; a value that is present and
+/// not one is reported, because the operator meant to turn something on.
+pub fn tuned_recipe_image_bound_from_env() -> Option<std::num::NonZeroU32> {
     let raw = std::env::var(crate::workload_recipe::TUNED_RECIPE_IMAGE_BOUND_ENV).ok();
     let bound = crate::workload_recipe::tuned_recipe_image_bound_from(raw.as_deref());
     match (raw.as_deref().map(str::trim), bound) {
         (Some(raw), None) if !raw.is_empty() => tracing::warn!(
             setting = crate::workload_recipe::TUNED_RECIPE_IMAGE_BOUND_ENV,
-            "the setting is not a positive byte count; workload recipes stay off"
+            "the setting is not a byte count from 1 to 4294967295; workload recipes stay off"
         ),
         (_, Some(bound)) => tracing::info!(
-            image_bound_bytes = bound,
+            image_bound_bytes = bound.get(),
             "workload recipes are on: an app's stored recipe decides its RuntimeClass"
         ),
         _ => {}

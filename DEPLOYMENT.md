@@ -426,9 +426,9 @@ Migration 0097 backfills the recipe each existing app renders today. The
 recipe only decides anything once the API is told to use it:
 
 `ENCLAVA_TUNED_RECIPE_IMAGE_MAX_COMPRESSED_BYTES` on enclava-api, read at
-startup. Unset (or anything but a positive byte count), the API derives the
-shape from the memory limit exactly as before, writes version 1 job
-payloads, records nothing and reads no registry. Set, its value is the
+startup. Unset (or anything but a byte count from 1 to 4294967295), the API
+derives the shape from the memory limit exactly as before, writes version 1
+job payloads, records nothing and reads no registry. Set, its value is the
 largest summed compressed layer size of a linux/amd64 image the tuned recipe
 takes, and:
 

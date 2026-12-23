@@ -817,7 +817,17 @@ struct CommittedUnlockModeTransition {
 /// authoritative row as one unit.  The external signing work deliberately
 /// happens before this helper so no network request holds the application row
 /// lock; everything that can make the transition visible happens here.
-async fn commit_unlock_mode_transition(
+///
+/// The future is built and boxed here, so callers hold a pointer to it
+/// rather than the future itself (see [`crate::workload_recipe::Boxed`]).
+fn commit_unlock_mode_transition<'a>(
+    pool: &'a sqlx::PgPool,
+    request: UnlockModeCommitRequest<'a>,
+) -> crate::workload_recipe::Boxed<'a, Result<CommittedUnlockModeTransition, UnlockModeError>> {
+    Box::pin(commit_unlock_mode_transition_unboxed(pool, request))
+}
+
+async fn commit_unlock_mode_transition_unboxed(
     pool: &sqlx::PgPool,
     request: UnlockModeCommitRequest<'_>,
 ) -> Result<CommittedUnlockModeTransition, UnlockModeError> {

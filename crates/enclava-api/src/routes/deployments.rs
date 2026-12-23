@@ -1262,7 +1262,39 @@ pub(crate) async fn deploy_with_operation_id(
     .await
 }
 
-async fn deploy_app_candidate(
+/// What a route in this module answers: its response, or a status with a
+/// JSON error body.
+type RouteResult<T> = Result<T, (StatusCode, Json<serde_json::Value>)>;
+
+/// Validate and accept one deployment of `app`.
+///
+/// The work is [`deploy_app_candidate_unboxed`]. Its future is by far the
+/// largest in the API, and every caller used to carry it by value: on the
+/// caller's stack while it was built, and inside the caller's own future
+/// afterwards. In a debug build that left the route tests a few kilobytes
+/// short of the default 2 MiB thread stack. Building and boxing it here
+/// hands every caller a pointer instead.
+fn deploy_app_candidate<'a>(
+    auth: AuthContext,
+    state: AppState,
+    app: App,
+    body: DeployRequest,
+    app_mutation: AppMutation,
+    honor_customer_config_roll_hold: bool,
+    operation_id: Option<&'a str>,
+) -> crate::workload_recipe::Boxed<'a, RouteResult<(StatusCode, Json<DeploymentResponse>)>> {
+    Box::pin(deploy_app_candidate_unboxed(
+        auth,
+        state,
+        app,
+        body,
+        app_mutation,
+        honor_customer_config_roll_hold,
+        operation_id,
+    ))
+}
+
+async fn deploy_app_candidate_unboxed(
     auth: AuthContext,
     state: AppState,
     app: App,
@@ -1632,54 +1664,47 @@ async fn deploy_app_candidate(
             }
             None
         }
-        Some(image_bound_bytes) => {
-            let stored = if app_mutation == AppMutation::Insert {
-                crate::workload_recipe::StoredRecipe::NEW_APP
-            } else {
-                crate::workload_recipe::load_stored_recipe(&state.db, app.id)
-                    .await
-                    .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
-                    .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "app not found"))?
-            };
-            let default_class = enclava_engine::manifest::cc_init_data::runtime_class();
-            let resolved = crate::workload_recipe::resolve(
-                &crate::workload_recipe::RecipeRequest {
-                    image_bound_bytes,
-                    stored,
-                    memory_limit: &candidate_resources.memory_limit,
-                    profile: workload_security_profile,
-                    default_class: &default_class,
-                    class: match signing_artifacts.as_ref() {
-                        Some(artifacts) => crate::workload_recipe::ClassRequest::Fixed(
-                            &artifacts.descriptor.expected_runtime_class,
-                        ),
-                        None => crate::workload_recipe::ClassRequest::Unsigned,
-                    },
+        Some(image_bound_bytes) => Some(
+            crate::workload_recipe::decide(crate::workload_recipe::LiveDecision {
+                state: &state,
+                org_id: auth.org_id,
+                app_id: (app_mutation != AppMutation::Insert).then_some(app.id),
+                image_bound_bytes: u64::from(image_bound_bytes.get()),
+                memory_limit: &candidate_resources.memory_limit,
+                profile: workload_security_profile,
+                class: match signing_artifacts.as_ref() {
+                    Some(artifacts) => crate::workload_recipe::ClassRequest::Fixed(
+                        &artifacts.descriptor.expected_runtime_class,
+                    ),
+                    None => crate::workload_recipe::ClassRequest::Unsigned,
                 },
-                &crate::workload_recipe::LiveProbes {
-                    state: &state,
-                    org_id: auth.org_id,
-                    image_ref: &body.image,
-                    image_digest: &image_digest,
-                },
-            )
+                image_ref: &body.image,
+                image_digest: &image_digest,
+            })
             .await
-            .map_err(|refusal| {
-                crate::workload_recipe::refusal_response(&refusal).unwrap_or_else(|| {
-                    // The signed class is not one this app accepts.
-                    signing_error_response(
-                        crate::signing_service::SigningServiceError::Mismatch(
-                            "expected_runtime_class".into(),
-                        ),
-                        operation_id,
-                    )
-                })
-            })?;
-            Some((stored, resolved))
-        }
+            .map_err(|error| match error {
+                crate::workload_recipe::DecisionError::Database => {
+                    json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
+                }
+                crate::workload_recipe::DecisionError::AppNotFound => {
+                    json_error(StatusCode::NOT_FOUND, "app not found")
+                }
+                crate::workload_recipe::DecisionError::Refused(refusal) => {
+                    crate::workload_recipe::refusal_response(&refusal).unwrap_or_else(|| {
+                        // The signed class is not one this app accepts.
+                        signing_error_response(
+                            crate::signing_service::SigningServiceError::Mismatch(
+                                "expected_runtime_class".into(),
+                            ),
+                            operation_id,
+                        )
+                    })
+                }
+            })?,
+        ),
     };
     // Where this deployment's pod shape comes from, for every render below.
-    let render_source = match resolved_recipe.as_ref() {
+    let render_source = match resolved_recipe.as_deref() {
         Some((_, resolved)) => crate::deploy::RenderSource::Recorded(&resolved.render),
         None => crate::deploy::RenderSource::Legacy,
     };
@@ -1715,7 +1740,7 @@ async fn deploy_app_candidate(
     crate::entitlements::validate_resource_limits(&candidate_resources, early_limits)
         .map_err(resource_limit_error_response)?;
     validate_vm_cpu_shape(&candidate_resources)?;
-    if let Some((_, resolved)) = resolved_recipe.as_ref() {
+    if let Some((_, resolved)) = resolved_recipe.as_deref() {
         // The check above judges the class by the memory limit. A resolved
         // render names its class: hold the CPU shape against that one too,
         // so a tuned pod on the measured small class is never exempted with
@@ -1830,7 +1855,7 @@ async fn deploy_app_candidate(
             operation_id,
         )
         .await?;
-        if let Some((_, resolved)) = resolved_recipe.as_ref()
+        if let Some((_, resolved)) = resolved_recipe.as_deref()
             && !crate::workload_recipe::policy_covers_render(
                 &signed.agent_policy_text,
                 &resolved.render,
@@ -2286,7 +2311,7 @@ async fn deploy_app_candidate(
     // then. Under the app deployment lane nothing else can decide it: confirm
     // it is unchanged and write it if the app has none, before this
     // deployment's own row exists.
-    if let Some((seen, resolved)) = resolved_recipe.as_ref()
+    if let Some((seen, resolved)) = resolved_recipe.as_deref()
         && !crate::workload_recipe::confirm_and_record(&mut tx, app.id, seen, resolved)
             .await
             .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
@@ -2314,7 +2339,7 @@ async fn deploy_app_candidate(
         log_encryption,
         app_mutation == AppMutation::Insert,
         resolved_recipe
-            .as_ref()
+            .as_deref()
             .map(|(_, resolved)| resolved.render.clone()),
     )
     .await
@@ -3073,7 +3098,7 @@ mod tests {
         state.db = pool.clone();
         state.require_customer_signed_policy_artifact = false;
         state.attestation = None;
-        state.tuned_recipe_image_bound = Some(RECIPE_IMAGE_BOUND);
+        state.tuned_recipe_image_bound = std::num::NonZeroU32::new(RECIPE_IMAGE_BOUND as u32);
         sqlx::query(
             "INSERT INTO app_resources (app_id) VALUES ($1) ON CONFLICT (app_id) DO NOTHING",
         )
@@ -3133,7 +3158,7 @@ mod tests {
         );
 
         let mut on = crate::test_support::lazy_state();
-        on.tuned_recipe_image_bound = Some(RECIPE_IMAGE_BOUND);
+        on.tuned_recipe_image_bound = std::num::NonZeroU32::new(RECIPE_IMAGE_BOUND as u32);
         let context =
             serde_json::to_value(crate::routes::platform::deployment_context_response(&on))
                 .expect("context json");

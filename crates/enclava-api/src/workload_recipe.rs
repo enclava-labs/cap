@@ -74,8 +74,11 @@ pub(crate) const SMALL_SHAPE_DOWNSIZE_UNSUPPORTED: &str = "small_shape_downsize_
 /// the gate's truth table is testable without env mutation. Anything but a
 /// positive byte count leaves recipes off, which is today's behaviour; the
 /// deployment-context flag shows whether it took effect.
-pub(crate) fn tuned_recipe_image_bound_from(value: Option<&str>) -> Option<u64> {
-    value?.trim().parse::<u64>().ok().filter(|bound| *bound > 0)
+///
+/// The bound is at most `u32::MAX` bytes: the recipe is for small images,
+/// and the value is kept in four bytes (see `AppState`).
+pub(crate) fn tuned_recipe_image_bound_from(value: Option<&str>) -> Option<std::num::NonZeroU32> {
+    value?.trim().parse::<std::num::NonZeroU32>().ok()
 }
 
 /// What is stored about an app's recipe, as one deployment saw it.
@@ -374,6 +377,73 @@ pub(crate) async fn resolve<P: RecipeProbes>(
     }
 }
 
+/// A future built and boxed inside the function that returns it. The route
+/// handlers that decide a recipe are among the largest futures in the API,
+/// and in a debug build each nesting level keeps a by-value copy of what it
+/// awaits on the stack. Handing them a pointer keeps a decision, with its
+/// cluster and registry reads, out of every one of those frames.
+pub(crate) type Boxed<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Why a deployment's recipe could not be decided.
+#[derive(Debug)]
+pub(crate) enum DecisionError {
+    Database,
+    AppNotFound,
+    Refused(RecipeRefusal),
+}
+
+/// What one deployment asks to have decided, against the live cluster and
+/// registry.
+pub(crate) struct LiveDecision<'a> {
+    pub state: &'a crate::state::AppState,
+    pub org_id: Uuid,
+    /// `None` for an app whose row this deployment creates.
+    pub app_id: Option<Uuid>,
+    pub image_bound_bytes: u64,
+    pub memory_limit: &'a str,
+    pub profile: WorkloadSecurityProfile,
+    pub class: ClassRequest<'a>,
+    pub image_ref: &'a str,
+    pub image_digest: &'a str,
+}
+
+/// Read the app's stored recipe and decide ([`resolve`]) for one deployment.
+/// Returns what was stored when the decision was made, for
+/// [`confirm_and_record`], next to the decision.
+pub(crate) fn decide<'a>(
+    decision: LiveDecision<'a>,
+) -> Boxed<'a, Result<Box<(StoredRecipe, ResolvedRecipe)>, DecisionError>> {
+    Box::pin(async move {
+        let stored = match decision.app_id {
+            None => StoredRecipe::NEW_APP,
+            Some(app_id) => load_stored_recipe(&decision.state.db, app_id)
+                .await
+                .map_err(|_| DecisionError::Database)?
+                .ok_or(DecisionError::AppNotFound)?,
+        };
+        let default_class = enclava_engine::manifest::cc_init_data::runtime_class();
+        let resolved = resolve(
+            &RecipeRequest {
+                image_bound_bytes: decision.image_bound_bytes,
+                stored,
+                memory_limit: decision.memory_limit,
+                profile: decision.profile,
+                default_class: &default_class,
+                class: decision.class,
+            },
+            &LiveProbes {
+                state: decision.state,
+                org_id: decision.org_id,
+                image_ref: decision.image_ref,
+                image_digest: decision.image_digest,
+            },
+        )
+        .await
+        .map_err(DecisionError::Refused)?;
+        Ok(Box::new((stored, resolved)))
+    })
+}
+
 /// The deployment's own image and cluster, read live.
 pub(crate) struct LiveProbes<'a> {
     pub state: &'a crate::state::AppState,
@@ -560,36 +630,38 @@ pub(crate) fn signing_service_outdated_refusal() -> (StatusCode, Json<serde_json
 ///
 /// The storage profile becomes `pbkdf2` only for an app that has never
 /// rendered a workload: its volumes do not exist yet.
-pub(crate) async fn confirm_and_record(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+pub(crate) fn confirm_and_record<'a>(
+    tx: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
     app_id: Uuid,
-    seen: &StoredRecipe,
-    resolved: &ResolvedRecipe,
-) -> Result<bool, sqlx::Error> {
-    let Some(current) = load_stored_recipe(&mut **tx, app_id).await? else {
-        return Ok(false);
-    };
-    if current.recorded != seen.recorded
-        || current.storage_profile != seen.storage_profile
-        || current.has_rendered != seen.has_rendered
-    {
-        return Ok(false);
-    }
-    if current.recorded.is_none() {
-        sqlx::query(
-            "UPDATE apps
-                SET workload_recipe = $2,
-                    storage_profile = $3
-              WHERE id = $1
-                AND workload_recipe IS NULL",
-        )
-        .bind(app_id)
-        .bind(resolved.recipe.as_str())
-        .bind(current.render_storage_profile().as_str())
-        .execute(&mut **tx)
-        .await?;
-    }
-    Ok(true)
+    seen: &'a StoredRecipe,
+    resolved: &'a ResolvedRecipe,
+) -> Boxed<'a, Result<bool, sqlx::Error>> {
+    Box::pin(async move {
+        let Some(current) = load_stored_recipe(&mut **tx, app_id).await? else {
+            return Ok(false);
+        };
+        if current.recorded != seen.recorded
+            || current.storage_profile != seen.storage_profile
+            || current.has_rendered != seen.has_rendered
+        {
+            return Ok(false);
+        }
+        if current.recorded.is_none() {
+            sqlx::query(
+                "UPDATE apps
+                    SET workload_recipe = $2,
+                        storage_profile = $3
+                  WHERE id = $1
+                    AND workload_recipe IS NULL",
+            )
+            .bind(app_id)
+            .bind(resolved.recipe.as_str())
+            .bind(current.render_storage_profile().as_str())
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(true)
+    })
 }
 
 #[cfg(test)]
@@ -680,20 +752,19 @@ pub(crate) mod tests {
 
     #[test]
     fn the_gate_is_off_unless_it_carries_a_positive_byte_count() {
-        assert_eq!(tuned_recipe_image_bound_from(None), None);
-        assert_eq!(tuned_recipe_image_bound_from(Some("")), None);
-        assert_eq!(tuned_recipe_image_bound_from(Some("0")), None);
-        assert_eq!(tuned_recipe_image_bound_from(Some("true")), None);
-        assert_eq!(tuned_recipe_image_bound_from(Some("50Mi")), None);
-        assert_eq!(tuned_recipe_image_bound_from(Some("-1")), None);
-        assert_eq!(
-            tuned_recipe_image_bound_from(Some("52428800")),
-            Some(52_428_800)
-        );
-        assert_eq!(
-            tuned_recipe_image_bound_from(Some(" 52428800\n")),
-            Some(52_428_800)
-        );
+        let bytes = |value| tuned_recipe_image_bound_from(value).map(std::num::NonZeroU32::get);
+        assert_eq!(bytes(None), None);
+        assert_eq!(bytes(Some("")), None);
+        assert_eq!(bytes(Some("0")), None);
+        assert_eq!(bytes(Some("true")), None);
+        assert_eq!(bytes(Some("50Mi")), None);
+        assert_eq!(bytes(Some("-1")), None);
+        assert_eq!(bytes(Some("52428800")), Some(52_428_800));
+        assert_eq!(bytes(Some(" 52428800\n")), Some(52_428_800));
+        // The largest bound the setting takes; anything above leaves
+        // recipes off rather than silently meaning something else.
+        assert_eq!(bytes(Some("4294967295")), Some(u32::MAX));
+        assert_eq!(bytes(Some("4294967296")), None);
     }
 
     /// Row 1 and row 2: a standard app.
