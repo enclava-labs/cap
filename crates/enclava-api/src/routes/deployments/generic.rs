@@ -227,6 +227,134 @@ fn persisted_memory_limit(
     })
 }
 
+/// The pod shape a preflighted descriptor is held to, with recipes on.
+struct PreflightShape {
+    /// The RuntimeClass the descriptor must name.
+    runtime_class: String,
+    recipe: enclava_engine::manifest::shape::Recipe,
+    /// The recorded render inputs the deployment will carry: this
+    /// preflight's decision, or the ones of the deployment it repeats.
+    /// `None` when it will render formula 0, like the deployment it repeats.
+    recorded: Option<enclava_engine::manifest::shape::RenderInputs>,
+}
+
+/// Decide what one preflighted descriptor is held to.
+///
+/// A descriptor whose unlock mode differs from the app's stored one can only
+/// be meant for the unlock-mode transition: a deploy refuses it. That route
+/// repeats the app's newest deployment generation, same image and same
+/// resources, with the render inputs that generation recorded, and resolves
+/// nothing. The preflight does the same for it: no recipe is decided, the
+/// image is not sized, and neither the cluster nor the registry is read.
+///
+/// Every other descriptor is for a deployment, which decides
+/// ([`crate::workload_recipe::decide`]).
+///
+/// Boxed in the callee (see [`crate::workload_recipe::Boxed`]).
+fn preflight_shape<'a>(
+    state: &'a AppState,
+    app: &'a App,
+    descriptor: &'a enclava_common::descriptor::DeploymentDescriptor,
+    follows_class_answer: bool,
+    image_bound: std::num::NonZeroU32,
+) -> crate::workload_recipe::Boxed<'a, super::RouteResult<Box<PreflightShape>>> {
+    Box::pin(async move {
+        if descriptor.unlock_mode != crate::signing_service::app_unlock_mode(app.unlock_mode) {
+            let carried = crate::deployment_jobs::load_current_generation_render(
+                &state.db, app.id, app.org_id,
+            )
+            .await
+            .map_err(|error| match error {
+                crate::deployment_jobs::DeploymentJobError::Db(_) => {
+                    json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
+                }
+                _ => json_error(
+                    StatusCode::CONFLICT,
+                    "current deployment generation has no readable apply payload",
+                ),
+            })?;
+            return Ok(Box::new(match carried {
+                Some(render) => PreflightShape {
+                    runtime_class: render.runtime_class.clone(),
+                    recipe: render.recipe,
+                    recorded: Some(render),
+                },
+                // The generation recorded nothing: the transition renders
+                // formula 0 from the persisted limit, as that generation
+                // did, and holds its descriptor to that class.
+                None => {
+                    let limit = persisted_memory_limit(&state.db, app.id).await?;
+                    let runtime_class =
+                        crate::deploy::RenderSource::Legacy.descriptor_runtime_class(state, &limit);
+                    PreflightShape {
+                        recipe: enclava_engine::manifest::shape::RenderInputs::legacy(
+                            &limit,
+                            &runtime_class,
+                        )
+                        .recipe,
+                        runtime_class,
+                        recorded: None,
+                    }
+                }
+            }));
+        }
+
+        // The limit this deployment would run with: the descriptor's own,
+        // or the app's persisted one when the draft names none.
+        let memory_limit = match descriptor
+            .oci_runtime_spec
+            .resources
+            .limits
+            .iter()
+            .find(|limit| limit.name == "memory")
+        {
+            Some(limit) => limit.value.clone(),
+            None => persisted_memory_limit(&state.db, app.id).await?,
+        };
+        let decided = crate::workload_recipe::decide(crate::workload_recipe::LiveDecision {
+            state,
+            org_id: app.org_id,
+            app_id: Some(app.id),
+            image_bound_bytes: u64::from(image_bound.get()),
+            memory_limit: &memory_limit,
+            // A security context that matches no profile is not a read-only
+            // root; the signing service judges it next.
+            profile: super::signed_descriptor_profile(descriptor)
+                .unwrap_or(enclava_engine::types::WorkloadSecurityProfile::RootfulSudo),
+            class: if follows_class_answer {
+                crate::workload_recipe::ClassRequest::Negotiable
+            } else {
+                crate::workload_recipe::ClassRequest::Fixed(&descriptor.expected_runtime_class)
+            },
+            image_ref: &descriptor.image_ref,
+            image_digest: &descriptor.image_digest,
+        })
+        .await
+        .map_err(|error| match error {
+            crate::workload_recipe::DecisionError::Database => {
+                json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
+            }
+            crate::workload_recipe::DecisionError::AppNotFound => {
+                json_error(StatusCode::NOT_FOUND, "app not found")
+            }
+            crate::workload_recipe::DecisionError::Refused(
+                crate::workload_recipe::RecipeRefusal::ClassNotAccepted { expected },
+            ) => crate::workload_recipe::legacy_client_class_refusal(&expected),
+            crate::workload_recipe::DecisionError::Refused(refusal) => {
+                crate::workload_recipe::refusal_response(&refusal)
+                    .expect("every other refusal has a response")
+            }
+        })?;
+        // A preflight records nothing: only the decision is read.
+        let (_, resolved) = *decided;
+        Ok(Box::new(PreflightShape {
+            runtime_class: resolved.render.runtime_class.clone(),
+            recipe: resolved.recipe,
+            recorded: Some(resolved.render),
+        }))
+    })
+}
+
 /// POST /apps/{name}/agent-policy -- authenticated genpolicy preflight broker.
 ///
 /// The future is built and boxed here, so the router and the internal relay
@@ -312,77 +440,41 @@ async fn generate_agent_policy_unboxed(
         ));
     }
 
-    // With recipes on, the app's stored recipe decides which RuntimeClass
-    // this descriptor may name. A caller that follows the answer is told the
-    // class when it drafted another one, before the signing service is
-    // called; a caller that does not is held to its draft. With recipes off
-    // nothing here runs and the preflight is what it always was.
-    let class_resolution = match state.tuned_recipe_image_bound {
+    // With recipes on, the descriptor is held to the pod shape its
+    // deployment will render with ([`preflight_shape`]). A caller that
+    // follows the answer is told the class when it drafted another one,
+    // before the signing service is called; a caller that does not is held
+    // to its draft. With recipes off nothing here runs and the preflight is
+    // what it always was.
+    let shape = match state.tuned_recipe_image_bound {
         None => None,
-        Some(image_bound_bytes) => {
-            // The limit this deployment would run with: the descriptor's
-            // own, or the app's persisted one when the draft names none.
-            let memory_limit = match descriptor
-                .oci_runtime_spec
-                .resources
-                .limits
-                .iter()
-                .find(|limit| limit.name == "memory")
-            {
-                Some(limit) => limit.value.clone(),
-                None => persisted_memory_limit(&state.db, app.id).await?,
-            };
-            let decided = crate::workload_recipe::decide(crate::workload_recipe::LiveDecision {
-                state: &state,
-                org_id: auth.org_id,
-                app_id: Some(app.id),
-                image_bound_bytes: u64::from(image_bound_bytes.get()),
-                memory_limit: &memory_limit,
-                // A security context that matches no profile is not a
-                // read-only root; the signing service judges it next.
-                profile: super::signed_descriptor_profile(&descriptor)
-                    .unwrap_or(enclava_engine::types::WorkloadSecurityProfile::RootfulSudo),
-                class: if body.supports_runtime_class_resolution {
-                    crate::workload_recipe::ClassRequest::Negotiable
-                } else {
-                    crate::workload_recipe::ClassRequest::Fixed(&descriptor.expected_runtime_class)
-                },
-                image_ref: &descriptor.image_ref,
-                image_digest: &descriptor.image_digest,
-            })
-            .await
-            .map_err(|error| match error {
-                crate::workload_recipe::DecisionError::Database => {
-                    json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
-                }
-                crate::workload_recipe::DecisionError::AppNotFound => {
-                    json_error(StatusCode::NOT_FOUND, "app not found")
-                }
-                crate::workload_recipe::DecisionError::Refused(
-                    crate::workload_recipe::RecipeRefusal::ClassNotAccepted { expected },
-                ) => crate::workload_recipe::legacy_client_class_refusal(&expected),
-                crate::workload_recipe::DecisionError::Refused(refusal) => {
-                    crate::workload_recipe::refusal_response(&refusal)
-                        .expect("every other refusal has a response")
-                }
-            })?;
-            Some(decided)
-        }
+        Some(image_bound) => Some(
+            preflight_shape(
+                &state,
+                &app,
+                &descriptor,
+                body.supports_runtime_class_resolution,
+                image_bound,
+            )
+            .await?,
+        ),
     };
-    // A preflight records nothing: only the decision is read.
-    let class_resolution = class_resolution.as_deref().map(|(_, resolved)| resolved);
-    if let Some(resolved) = class_resolution
-        && body.supports_runtime_class_resolution
-        && descriptor.expected_runtime_class != resolved.render.runtime_class
+    if let Some(shape) = shape.as_deref()
+        && descriptor.expected_runtime_class != shape.runtime_class
     {
+        if !body.supports_runtime_class_resolution {
+            return Err(crate::workload_recipe::legacy_client_class_refusal(
+                &shape.runtime_class,
+            ));
+        }
         return Ok(Json(AgentPolicyResponse {
             agent_policy_text: None,
             agent_policy_sha256: None,
             genpolicy_version_pin: None,
             log_encryption: None,
             pod_supplemental_groups: None,
-            expected_runtime_class: Some(resolved.render.runtime_class.clone()),
-            workload_recipe: Some(resolved.recipe.as_str().to_string()),
+            expected_runtime_class: Some(shape.runtime_class.clone()),
+            workload_recipe: Some(shape.recipe.as_str().to_string()),
         }));
     }
 
@@ -407,17 +499,16 @@ async fn generate_agent_policy_unboxed(
     // A signing service that still follows the memory limit returns, for a
     // tuned pod at 512Mi and up, a policy Kata would refuse the pod under.
     // Say so here, while nothing is signed and the running pod is untouched.
-    if let Some(resolved) = class_resolution
-        && !crate::workload_recipe::policy_covers_render(
-            &response.agent_policy_text,
-            &resolved.render,
-        )
+    if let Some(render) = shape.as_deref().and_then(|shape| shape.recorded.as_ref())
+        && !crate::workload_recipe::policy_covers_render(&response.agent_policy_text, render)
     {
         return Err(crate::workload_recipe::signing_service_outdated_refusal());
     }
     // Only a caller that announced class resolution reads the echo; every
     // other caller gets the answer it always got.
-    let echo = class_resolution.filter(|_| body.supports_runtime_class_resolution);
+    let echo = shape
+        .as_deref()
+        .filter(|_| body.supports_runtime_class_resolution);
 
     Ok(Json(AgentPolicyResponse {
         agent_policy_text: Some(response.agent_policy_text),
@@ -425,8 +516,8 @@ async fn generate_agent_policy_unboxed(
         genpolicy_version_pin: Some(response.genpolicy_version_pin),
         log_encryption,
         pod_supplemental_groups: response.pod_supplemental_groups,
-        expected_runtime_class: echo.map(|resolved| resolved.render.runtime_class.clone()),
-        workload_recipe: echo.map(|resolved| resolved.recipe.as_str().to_string()),
+        expected_runtime_class: echo.map(|shape| shape.runtime_class.clone()),
+        workload_recipe: echo.map(|shape| shape.recipe.as_str().to_string()),
     }))
 }
 

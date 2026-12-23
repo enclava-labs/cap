@@ -1113,7 +1113,7 @@ impl DeploymentSigningArtifacts {
     }
 }
 
-fn app_unlock_mode(mode: crate::models::UnlockMode) -> &'static str {
+pub(crate) fn app_unlock_mode(mode: crate::models::UnlockMode) -> &'static str {
     match mode {
         crate::models::UnlockMode::Auto => "auto",
         crate::models::UnlockMode::Password => "password",

@@ -422,8 +422,8 @@ surface as the generic 502.
 An app's pod shape is a stored property of the app, its recipe: `standard`
 (the deployment-default RuntimeClass) or `tuned` (the `kata-qemu-snp-small`
 class with its 704Mi baseline, every container requesting what it pins).
-Migration 0097 backfills the recipe each existing app renders today. The
-recipe only decides anything once the API is told to use it:
+Migration 0097 adds the columns and records nothing. The recipe only decides
+anything once the API is told to use it:
 
 `ENCLAVA_TUNED_RECIPE_IMAGE_MAX_COMPRESSED_BYTES` on enclava-api, read at
 startup. Unset (or anything but a byte count from 1 to 4294967295), the API
@@ -463,9 +463,25 @@ Set it only when all of these hold, in this order:
    `reason` values and `expected_runtime_class`. An older relay still works;
    deploy-route refusals then lose their reason (preflight refusals do not).
 
-Existing apps keep their class. An existing app below 512Mi keeps the small
-class and gets a 768Mi enclava-init at its next deployment, because its
-volumes may carry an Argon2id key slot.
+An existing app has no recorded recipe. At its first deployment after the
+setting is on it is held to the shape of the memory limit it has then
+(below 512Mi the tuned recipe on the small class, otherwise standard),
+whatever the limit was earlier, and that is recorded with the deployment. So
+existing apps keep their class. One below 512Mi gets a 768Mi enclava-init
+from then on, because its volumes may carry an Argon2id key slot, and is
+held to the image bound like any tuned app: with an image over the bound it
+cannot deploy again until the image is smaller.
+
+A deployment that repeats an earlier one decides nothing: a rollback and an
+unlock-mode transition (with the agent-policy preflight the CLI runs before
+it) render with what the repeated deployment recorded, and are not held to
+the image bound.
+
+For a new app at 512Mi and up, a CLI that follows the platform's class is
+refused with `runtime_class_unreadable` or `image_size_unreadable` while the
+class list or the registry cannot be read in a way a retry can cure (no
+answer, or HTTP 408, 429 or 5xx), rather than the app being fixed as
+standard for good.
 
 Unsetting the setting later is an emergency switch, not a migration: a
 tuned app at 512Mi and up renders standard again at its next deployment,

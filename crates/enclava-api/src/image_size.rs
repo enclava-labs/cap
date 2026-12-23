@@ -9,8 +9,11 @@
 //! What is read: manifests of the image the tenant asked to deploy, by
 //! digest, over the guarded registry transport `cosign` builds (egress
 //! allowlist and proxy, the org's connection budget, the token-realm
-//! policy). No layer and no config blob is fetched, and nothing read here is
-//! stored beyond the byte total.
+//! policy). Every body is bounded while it is read: at most
+//! [`MAX_MANIFEST_BYTES`] per manifest and 64 KiB for a registry's token
+//! response, within one deadline for the whole size check. No layer and no
+//! config blob is fetched, and nothing read here is stored beyond the byte
+//! total.
 //!
 //! What can leave: a fixed sentence and an HTTP status. Registry text never
 //! reaches a response or a log line.
@@ -25,9 +28,11 @@ use sha2::{Digest, Sha256};
 
 use crate::clients::EgressGuard;
 
-/// Largest manifest body that is parsed. The OCI distribution spec lets a
-/// registry refuse larger manifests; an image whose manifest exceeds it is
-/// not one the tuned recipe is for.
+/// Largest manifest body that is read. The registry read stops there
+/// (`cosign::BoundedManifestReader`): a response that declares more is
+/// refused unread, and one that declares nothing is read no further.
+/// The OCI distribution spec lets a registry refuse larger manifests; an
+/// image whose manifest exceeds it is not one the tuned recipe is for.
 pub(crate) const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
 /// One deadline for the whole read: transport setup, the manifest, and the
@@ -202,6 +207,15 @@ pub(crate) fn remember_for_test(image_digest: &str, total: u64) {
     CACHE.put(image_digest, total);
 }
 
+fn read_error(error: crate::cosign::ManifestReadError) -> ImageSizeError {
+    match error {
+        crate::cosign::ManifestReadError::TooLarge => ImageSizeError::Unsupported,
+        crate::cosign::ManifestReadError::Registry { status } => {
+            ImageSizeError::Unreadable { status }
+        }
+    }
+}
+
 /// Summed compressed layer bytes of `image_ref@image_digest` for
 /// linux/amd64, read from the registry under `principal`'s egress budget.
 pub(crate) async fn compressed_layer_bytes(
@@ -214,15 +228,17 @@ pub(crate) async fn compressed_layer_bytes(
         return Ok(total);
     }
     let read = async {
-        let transport = crate::cosign::guarded_oci_transport(egress, principal, image_ref)
+        let reader = crate::cosign::guarded_oci_transport(egress, principal, image_ref)
             .await
-            .map_err(|_| ImageSizeError::Unreadable { status: None })?;
-        let transport = &transport;
+            .map_err(|_| ImageSizeError::Unreadable { status: None })?
+            .bounded_manifest_reader()
+            .map_err(read_error)?;
+        let reader = &reader;
         compressed_layer_bytes_from(image_digest, |digest: String| async move {
-            transport
-                .manifest_by_digest(&digest)
+            reader
+                .manifest(&digest, MAX_MANIFEST_BYTES)
                 .await
-                .map_err(|status| ImageSizeError::Unreadable { status })
+                .map_err(read_error)
         })
         .await
     };

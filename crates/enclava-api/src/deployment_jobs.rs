@@ -584,6 +584,38 @@ pub(crate) fn load_stored_render(
     })
 }
 
+/// The render inputs of the app's newest deployment generation: the one an
+/// unlock-mode transition repeats, selected as that route selects it.
+/// `None` when that generation recorded none, and for an app that has no
+/// generation yet.
+pub(crate) fn load_current_generation_render(
+    pool: &PgPool,
+    app_id: Uuid,
+    org_id: Uuid,
+) -> crate::workload_recipe::Boxed<
+    '_,
+    Result<Option<enclava_engine::manifest::shape::RenderInputs>, DeploymentJobError>,
+> {
+    Box::pin(async move {
+        let newest: Option<Uuid> = sqlx::query_scalar(
+            "SELECT deployment.id
+               FROM deployments AS deployment
+               JOIN deployment_apply_jobs AS apply_job
+                 ON apply_job.deployment_id = deployment.id
+              WHERE deployment.app_id = $1
+              ORDER BY apply_job.generation DESC
+              LIMIT 1",
+        )
+        .bind(app_id)
+        .fetch_optional(pool)
+        .await?;
+        match newest {
+            Some(deployment_id) => load_stored_render(pool, deployment_id, app_id, org_id).await,
+            None => Ok(None),
+        }
+    })
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct StoredDeploymentApplyAuthority {
     pub payload: DeploymentApplyJobPayload,

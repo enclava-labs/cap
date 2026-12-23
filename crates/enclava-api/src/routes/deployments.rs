@@ -2654,7 +2654,7 @@ pub use rollback::rollback;
 pub(crate) use rollback::rollback_with_operation_id;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3077,9 +3077,9 @@ mod tests {
     // `AppState`, never through the environment, and gives the image a size
     // under a digest of its own, so none of them can be seen by another test.
 
-    const RECIPE_IMAGE_BOUND: u64 = 52_428_800;
+    pub(crate) const RECIPE_IMAGE_BOUND: u64 = 52_428_800;
 
-    fn recipe_test_digest() -> String {
+    pub(crate) fn recipe_test_digest() -> String {
         let id = Uuid::new_v4().simple().to_string();
         format!("sha256:{id}{id}")
     }
@@ -3201,7 +3201,7 @@ mod tests {
         assert!(!request.supports_pod_supplemental_groups);
     }
 
-    fn recipe_test_descriptor(
+    pub(crate) fn recipe_test_descriptor(
         app: &App,
         memory_limit: &str,
         runtime_class: &str,
@@ -3292,7 +3292,7 @@ mod tests {
 
     /// A signing service that answers every preflight with `policy_text`
     /// and counts how often it was asked.
-    async fn mock_policy_signer(
+    pub(crate) async fn mock_policy_signer(
         policy_text: &'static str,
     ) -> (
         crate::signing_service::SigningServiceClient,
@@ -3330,7 +3330,7 @@ mod tests {
         )
     }
 
-    const POLICY_WITH_BASELINE_KEY: &str = "package agent_policy\n\npolicy_data := {\"sandbox\": \
+    pub(crate) const POLICY_WITH_BASELINE_KEY: &str = "package agent_policy\n\npolicy_data := {\"sandbox\": \
          {\"annotations\": {\"io.katacontainers.config.hypervisor.default_memory\": \"704\"}}}\n";
     const POLICY_WITHOUT_BASELINE_KEY: &str =
         "package agent_policy\n\npolicy_data := {\"sandbox\": {\"annotations\": {}}}\n";
@@ -3497,6 +3497,50 @@ mod tests {
         delete_setup_test_org(&pool, app.org_id).await;
     }
 
+    /// The same new app while the cluster cannot list its RuntimeClasses.
+    /// The recipe decided now is fixed for the life of the app, so it is not
+    /// decided on a read that a retry can cure: a CLI that follows the
+    /// answer is refused, retryably, before the signing service. A released
+    /// CLI is standard without a read and is not affected.
+    #[tokio::test]
+    async fn agent_policy_does_not_decide_a_new_app_while_its_class_is_unreadable() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = recipe_test_state(&pool, &app).await;
+        let (signer, signer_calls) = mock_policy_signer(POLICY_WITH_BASELINE_KEY).await;
+        state.signing_service = Some(signer);
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(vec![
+            crate::shape_admission::fake::Listed::Status(503),
+            crate::shape_admission::fake::Listed::TransportFailure,
+        ]);
+        state.kube_client = kube;
+        let digest = recipe_test_digest();
+        crate::image_size::remember_for_test(&digest, 43_264_811);
+
+        for attempt in 1..=2 {
+            let (status, error) =
+                preflight(state.clone(), &app, "1Gi", "kata-qemu-snp", &digest, true)
+                    .await
+                    .expect_err("an unreadable class list decides nothing");
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+            assert_eq!(error["error"], "deployment_validation_error");
+            assert_eq!(error["reason"], "runtime_class_unreadable");
+            assert_eq!(kube_paths(&seen).len(), attempt);
+        }
+        assert_eq!(signer_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let answer = preflight(state, &app, "1Gi", "kata-qemu-snp", &digest, false)
+            .await
+            .expect("a released CLI gets its policy for the default class");
+        assert_eq!(answer["agent_policy_text"], POLICY_WITH_BASELINE_KEY);
+        assert_eq!(kube_paths(&seen).len(), 2, "no further cluster read");
+        assert_eq!(
+            stored_recipe_columns(&pool, app.id).await,
+            (None, "unknown".to_string())
+        );
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
     /// A tuned app at 1Gi and a CLI released before class resolution: it
     /// drafted the default class and cannot sign another, so the preflight
     /// tells its user what to do, before the signing service and before any
@@ -3645,6 +3689,444 @@ mod tests {
         delete_setup_test_org(&pool, app.org_id).await;
     }
 
+    /// Store `render` as what the fixture's deployment recorded, the way an
+    /// acceptance with recipes on stores it.
+    async fn record_render_on_job(
+        pool: &sqlx::PgPool,
+        deployment_id: Uuid,
+        payload: DeploymentApplyJobPayload,
+        render: enclava_engine::manifest::shape::RenderInputs,
+    ) {
+        let mut tx = pool.begin().await.expect("begin render fixture");
+        sqlx::query("DELETE FROM deployment_apply_jobs WHERE deployment_id = $1")
+            .bind(deployment_id)
+            .execute(&mut *tx)
+            .await
+            .expect("delete the fixture's job");
+        crate::deployment_jobs::insert_setup_job(
+            &mut tx,
+            deployment_id,
+            deployment_id,
+            &payload.with_snapshot_render(Some(render)),
+            false,
+            None,
+        )
+        .await
+        .expect("store a job that recorded its render");
+        tx.commit().await.expect("commit render fixture");
+    }
+
+    /// An unlock-mode transition repeats the running deployment, so its
+    /// preflight names the class that deployment recorded and decides
+    /// nothing: here a tuned deployment at 1Gi, a memory limit at which a
+    /// deployment of a new app would have to qualify first. No cluster,
+    /// registry or signing-service call is made for the class answer.
+    #[tokio::test]
+    async fn conversion_preflight_names_the_class_the_running_deployment_recorded() {
+        use enclava_engine::manifest::shape::{InitMemoryProfile, Recipe, RenderInputs};
+
+        let pool = database_test_pool().await;
+        let (app, deployment_id, _lease, payload) =
+            crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+        assert_eq!(payload.snapshot.resources.memory_limit, "1Gi");
+        record_render_on_job(
+            &pool,
+            deployment_id,
+            payload,
+            RenderInputs::v1(
+                Recipe::Tuned,
+                InitMemoryProfile::Pbkdf2,
+                "1Gi",
+                "kata-qemu-snp",
+            ),
+        )
+        .await;
+        // The app is still in auto-unlock mode; the descriptor asks for
+        // password mode, which only the transition route accepts.
+        sqlx::query("UPDATE apps SET unlock_mode = 'auto'::unlock_enum WHERE id = $1")
+            .bind(app.id)
+            .execute(&pool)
+            .await
+            .expect("put the fixture app in auto-unlock mode");
+
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.tuned_recipe_image_bound = std::num::NonZeroU32::new(RECIPE_IMAGE_BOUND as u32);
+        let (signer, signer_calls) = mock_policy_signer(POLICY_WITH_BASELINE_KEY).await;
+        state.signing_service = Some(signer);
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(Vec::new());
+        state.kube_client = kube;
+        // Nothing is known about this image's size, and nothing asks for it.
+        let digest = recipe_test_digest();
+
+        let answer = preflight(state.clone(), &app, "1Gi", "kata-qemu-snp", &digest, true)
+            .await
+            .expect("the class answer is a 200");
+        assert_eq!(
+            answer,
+            serde_json::json!({
+                "expected_runtime_class": "kata-qemu-snp-small",
+                "workload_recipe": "tuned",
+            })
+        );
+        assert_eq!(signer_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // A CLI that cannot follow the class is told to upgrade.
+        let (status, error) =
+            preflight(state.clone(), &app, "1Gi", "kata-qemu-snp", &digest, false)
+                .await
+                .expect_err("the drafted class is not the recorded one");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error["reason"], "runtime_class_mismatch");
+
+        // With the recorded class the policy is generated, for that class.
+        let answer = preflight(
+            state,
+            &app,
+            "1Gi",
+            enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS,
+            &digest,
+            true,
+        )
+        .await
+        .expect("the policy answer");
+        assert_eq!(answer["agent_policy_text"], POLICY_WITH_BASELINE_KEY);
+        assert_eq!(answer["expected_runtime_class"], "kata-qemu-snp-small");
+        assert_eq!(answer["workload_recipe"], "tuned");
+        assert!(kube_paths(&seen).is_empty(), "{:?}", kube_paths(&seen));
+        // Nothing was decided or recorded for the app.
+        assert_eq!(
+            stored_recipe_columns(&pool, app.id).await,
+            (None, "unknown".to_string())
+        );
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(app.org_id)
+            .execute(&pool)
+            .await
+            .expect("delete conversion preflight fixture");
+    }
+
+    /// The request got past the recipe decision: whatever stopped it later
+    /// is not one of the decision's refusals.
+    fn assert_no_recipe_refusal(error: &serde_json::Value) {
+        for reason in [
+            "small_shape_downsize_unsupported",
+            "small_runtime_class_unavailable",
+            "small_runtime_class_overhead_mismatch",
+            "runtime_class_unreadable",
+            "image_too_large_for_recipe",
+            "image_size_unreadable",
+            "image_manifest_unsupported",
+            "recipe_requires_read_only_root",
+        ] {
+            assert_ne!(error["reason"], reason, "{error}");
+        }
+    }
+
+    /// An app that has rendered a workload and has a deployment row for it.
+    async fn insert_rendered_app(pool: &sqlx::PgPool, memory_limit: &str) -> App {
+        let app = insert_setup_test_app(pool).await;
+        sqlx::query(
+            "INSERT INTO app_resources (app_id, memory_limit) VALUES ($1, $2)
+             ON CONFLICT (app_id) DO UPDATE SET memory_limit = EXCLUDED.memory_limit",
+        )
+        .bind(app.id)
+        .bind(memory_limit)
+        .execute(pool)
+        .await
+        .expect("fixture app_resources row");
+        sqlx::query(
+            "INSERT INTO deployments (id, org_id, app_id, status, spec_snapshot, manifest_hash)
+             VALUES ($1, $2, $3, 'failed'::deploy_status_enum, '{}'::jsonb, 'sha256:rendered')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(app.org_id)
+        .bind(app.id)
+        .execute(pool)
+        .await
+        .expect("a deployment that rendered");
+        app
+    }
+
+    async fn set_persisted_memory_limit(pool: &sqlx::PgPool, app_id: Uuid, memory_limit: &str) {
+        sqlx::query("UPDATE app_resources SET memory_limit = $2 WHERE app_id = $1")
+            .bind(app_id)
+            .bind(memory_limit)
+            .execute(pool)
+            .await
+            .expect("persist a memory limit");
+    }
+
+    fn recipe_gate_state(pool: &sqlx::PgPool) -> crate::state::AppState {
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.require_customer_signed_policy_artifact = false;
+        state.attestation = None;
+        state.tuned_recipe_image_bound = std::num::NonZeroU32::new(RECIPE_IMAGE_BOUND as u32);
+        state
+    }
+
+    /// An app that existed before recipes were turned on has no recorded
+    /// recipe, and its memory limit may have crossed 512Mi in either
+    /// direction since the migration. At its first deployment with recipes
+    /// on it is held to the shape of the limit it has then, not to anything
+    /// earlier.
+    #[tokio::test]
+    async fn unrecorded_app_is_held_to_its_current_limit_at_its_first_gated_deployment() {
+        use crate::workload_recipe::load_stored_recipe;
+        use enclava_engine::manifest::shape::Recipe;
+
+        let pool = database_test_pool().await;
+
+        // Standard at migration time (1Gi), back below 512Mi while recipes
+        // were off, which the legacy path allows an app first rendered small.
+        let app = insert_rendered_app(&pool, "1Gi").await;
+        set_persisted_memory_limit(&pool, app.id, "256Mi").await;
+        let stored = load_stored_recipe(&pool, app.id).await.unwrap().unwrap();
+        assert_eq!(stored.recorded, None);
+        assert_eq!(stored.recipe(), Some(Recipe::Tuned));
+        let mut state = recipe_gate_state(&pool);
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(vec![
+            listed_small_class(),
+            listed_small_class(),
+        ]);
+        state.kube_client = kube;
+        let digest = recipe_test_digest();
+        crate::image_size::remember_for_test(&digest, 43_264_811);
+        // A redeploy at the limit it runs with is not a downsize: it passes
+        // the decision (one class list) and fails later, where the fixture
+        // stops being a complete deployment.
+        match deploy_app_candidate(
+            admission_auth(&app, "recipe-unrecorded-small-test"),
+            state.clone(),
+            app.clone(),
+            recipe_deploy_request("256Mi", &digest),
+            AppMutation::None,
+            false,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("the fixture's later stages must refuse this deploy"),
+            Err((_, Json(error))) => assert_no_recipe_refusal(&error),
+        }
+        assert_eq!(
+            kube_paths(&seen),
+            vec![crate::shape_admission::fake::RUNTIME_CLASSES_PATH]
+        );
+        delete_setup_test_org(&pool, app.org_id).await;
+
+        // Small at migration time (256Mi), grown to 1Gi while recipes were
+        // off, where it has been rendering the standard shape since.
+        let app = insert_rendered_app(&pool, "256Mi").await;
+        set_persisted_memory_limit(&pool, app.id, "1Gi").await;
+        let stored = load_stored_recipe(&pool, app.id).await.unwrap().unwrap();
+        assert_eq!(stored.recorded, None);
+        assert_eq!(stored.recipe(), Some(Recipe::Standard));
+        let mut state = recipe_gate_state(&pool);
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(Vec::new());
+        state.kube_client = kube;
+        // It stays standard at 1Gi: no class list, no image size, and so no
+        // tuned render that was never checked.
+        match deploy_app_candidate(
+            admission_auth(&app, "recipe-unrecorded-standard-test"),
+            state.clone(),
+            app.clone(),
+            recipe_deploy_request("1Gi", &recipe_test_digest()),
+            AppMutation::None,
+            false,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("the fixture's later stages must refuse this deploy"),
+            Err((_, Json(error))) => assert_no_recipe_refusal(&error),
+        }
+        assert!(kube_paths(&seen).is_empty(), "{:?}", kube_paths(&seen));
+        // And it is refused below 512Mi like any standard app. The limit a
+        // request asks for is not what the decision reads: the persisted one
+        // is, and it only changes inside an accepted deployment.
+        let before = deploy_row_snapshot(&pool, app.id).await;
+        let error = deploy_app_candidate(
+            admission_auth(&app, "recipe-unrecorded-downsize-test"),
+            state,
+            app.clone(),
+            recipe_deploy_request("256Mi", &recipe_test_digest()),
+            AppMutation::None,
+            false,
+            None,
+        )
+        .await
+        .expect_err("a standard app cannot go below 512Mi");
+        assert_eq!(error.0, StatusCode::CONFLICT, "{:?}", error.1.0);
+        assert_eq!(error.1.0["reason"], "small_shape_downsize_unsupported");
+        assert_eq!(deploy_row_snapshot(&pool, app.id).await, before);
+        assert!(kube_paths(&seen).is_empty());
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    /// A recipe recorded by an acceptance with recipes on is final. Turning
+    /// recipes off, letting the limit cross 512Mi on the legacy path, and
+    /// turning them on again changes nothing about it.
+    #[tokio::test]
+    async fn recorded_recipe_survives_the_gate_being_unset_and_set_again() {
+        use crate::workload_recipe::tests::CountingProbes;
+        use crate::workload_recipe::{
+            ClassRequest, RecipeRefusal, RecipeRequest, ResolvedRecipe, confirm_and_record,
+            load_stored_recipe, resolve,
+        };
+        use enclava_engine::manifest::shape::{InitMemoryProfile, Recipe, RenderInputs};
+        use enclava_engine::types::WorkloadSecurityProfile;
+
+        let pool = database_test_pool().await;
+        let request = |stored, memory_limit, class| RecipeRequest {
+            image_bound_bytes: RECIPE_IMAGE_BOUND,
+            stored,
+            memory_limit,
+            profile: WorkloadSecurityProfile::Restricted,
+            default_class: "kata-qemu-snp",
+            class,
+        };
+        let eligible = || {
+            CountingProbes::new(
+                crate::shape_admission::ShapeAdmission::Admitted,
+                Ok(43_264_811),
+            )
+        };
+
+        for (first_limit, recipe, later_limit) in [
+            ("256Mi", Recipe::Tuned, "1Gi"),
+            ("1Gi", Recipe::Standard, "256Mi"),
+        ] {
+            // The first acceptance with recipes on records the shape the
+            // app has then.
+            let app = insert_rendered_app(&pool, first_limit).await;
+            let seen = load_stored_recipe(&pool, app.id).await.unwrap().unwrap();
+            assert_eq!(seen.recipe(), Some(recipe));
+            let mut tx = pool.begin().await.expect("begin first gated acceptance");
+            assert!(
+                confirm_and_record(
+                    &mut tx,
+                    app.id,
+                    &seen,
+                    &ResolvedRecipe {
+                        recipe,
+                        render: RenderInputs::v1(
+                            recipe,
+                            InitMemoryProfile::Unknown,
+                            first_limit,
+                            "kata-qemu-snp"
+                        ),
+                    },
+                )
+                .await
+                .expect("record the recipe")
+            );
+            tx.commit().await.expect("commit first gated acceptance");
+            assert_eq!(
+                stored_recipe_columns(&pool, app.id).await,
+                (Some(recipe.as_str().to_string()), "unknown".to_string())
+            );
+
+            // Recipes off: a deployment follows the memory limit alone. What
+            // an accepted one leaves behind is a new persisted limit, here on
+            // the other side of 512Mi, and no recipe: nothing outside
+            // `confirm_and_record` writes the column.
+            set_persisted_memory_limit(&pool, app.id, later_limit).await;
+            if recipe == Recipe::Tuned {
+                // The tuned app at 1Gi is a standard deployment while
+                // recipes are off: no class is read for it, and its recorded
+                // recipe is left alone.
+                let mut off = recipe_gate_state(&pool);
+                off.tuned_recipe_image_bound = None;
+                let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(Vec::new());
+                off.kube_client = kube;
+                match deploy_app_candidate(
+                    admission_auth(&app, "recipe-gate-unset-test"),
+                    off,
+                    app.clone(),
+                    recipe_deploy_request(later_limit, &recipe_test_digest()),
+                    AppMutation::None,
+                    false,
+                    None,
+                )
+                .await
+                {
+                    Ok(_) => panic!("the fixture's later stages must refuse this deploy"),
+                    Err((_, Json(error))) => assert_no_recipe_refusal(&error),
+                }
+                assert!(kube_paths(&seen).is_empty(), "{:?}", kube_paths(&seen));
+                assert_eq!(
+                    stored_recipe_columns(&pool, app.id).await,
+                    (Some("tuned".to_string()), "unknown".to_string())
+                );
+            }
+
+            // Recipes on again: the recorded recipe stands, whatever the
+            // persisted limit says now.
+            let stored = load_stored_recipe(&pool, app.id).await.unwrap().unwrap();
+            assert_eq!(stored.recorded, Some(recipe));
+            assert_ne!(stored.persisted_shape, recipe);
+            assert_eq!(
+                stored.recipe(),
+                Some(recipe),
+                "{first_limit} -> {later_limit}"
+            );
+            let probes = eligible();
+            let resolved = resolve(
+                &request(stored, later_limit, ClassRequest::Negotiable),
+                &probes,
+            )
+            .await;
+            match recipe {
+                // A tuned app stays tuned at 1Gi, checked like any tuned app.
+                Recipe::Tuned => {
+                    let resolved = resolved.expect("a tuned app resolves tuned at any size");
+                    assert_eq!(resolved.recipe, Recipe::Tuned);
+                    assert_eq!(
+                        resolved.render.runtime_class,
+                        enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS
+                    );
+                }
+                // A standard app is refused below 512Mi until its limit is
+                // raised again: the recipe does not follow the limit back.
+                Recipe::Standard => {
+                    assert_eq!(resolved, Err(RecipeRefusal::DownsizeUnsupported))
+                }
+            }
+            // A later acceptance confirms it and never rewrites it.
+            let mut tx = pool.begin().await.expect("begin later acceptance");
+            let other = match recipe {
+                Recipe::Tuned => Recipe::Standard,
+                Recipe::Standard => Recipe::Tuned,
+            };
+            assert!(
+                confirm_and_record(
+                    &mut tx,
+                    app.id,
+                    &stored,
+                    &ResolvedRecipe {
+                        recipe: other,
+                        render: RenderInputs::v1(
+                            other,
+                            InitMemoryProfile::Unknown,
+                            later_limit,
+                            "kata-qemu-snp"
+                        ),
+                    },
+                )
+                .await
+                .expect("confirm the recorded recipe")
+            );
+            tx.commit().await.expect("commit later acceptance");
+            assert_eq!(
+                stored_recipe_columns(&pool, app.id).await,
+                (Some(recipe.as_str().to_string()), "unknown".to_string())
+            );
+            delete_setup_test_org(&pool, app.org_id).await;
+        }
+    }
+
     /// The recipe is written once, in the acceptance transaction, and the
     /// payload built there carries the render the decision produced.
     #[tokio::test]
@@ -3753,9 +4235,10 @@ mod tests {
         );
         delete_setup_test_org(&pool, app.org_id).await;
 
-        // An app that rendered before recipes were stored and was missed by
-        // the backfill: its next accepted deployment writes today's shape of
-        // its persisted limit, and its storage profile stays `unknown`.
+        // An app from before recipes were turned on, which has rendered a
+        // workload: its first accepted deployment with recipes on records
+        // the shape of its persisted limit, and its storage profile stays
+        // `unknown`.
         let app = insert_setup_test_app(&pool).await;
         let _state = recipe_test_state(&pool, &app).await;
         sqlx::query("UPDATE app_resources SET memory_limit = '256Mi' WHERE app_id = $1")

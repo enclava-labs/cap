@@ -29,10 +29,30 @@
 //! |               |                |                                                           | was signed                  |
 //!
 //! "Eligible" is: a read-only root, the small class listed with the overhead
-//! this build counts, and the image within the bound. A cluster or registry
-//! read that fails leaves an undecided app at 512Mi and up standard when the
-//! caller follows CAP's answer, and is a retryable refusal when the small
-//! class is already signed.
+//! this build counts, and the image within the bound.
+//!
+//! "Stored recipe" is the recorded one. An app that has rendered a workload
+//! and has none recorded, which is every app that existed before recipes were
+//! turned on, is held to the shape of its persisted memory limit at the
+//! moment of the decision, and that is recorded when the deployment is
+//! accepted. "none" is an app that has never rendered a workload.
+//!
+//! For the last row, an undecided app at 512Mi and up, the answer depends on
+//! what the two reads return:
+//!
+//! | Outcome of the reads                                  | Caller follows CAP's class | Small class already signed |
+//! | ----------------------------------------------------- | -------------------------- | -------------------------- |
+//! | eligible                                              | tuned                      | tuned                      |
+//! | class missing or with another overhead                | standard                   | told the default class     |
+//! | image over the bound, or no sizeable manifest         | standard                   | told the default class     |
+//! | registry answered another status (private or missing) | standard                   | told the default class     |
+//! | class list unreadable                                 | retryable refusal          | retryable refusal          |
+//! | registry gave no status, or 408, 429 or 5xx           | retryable refusal          | retryable refusal          |
+//!
+//! A recipe is fixed for the life of the app, so it is never decided on a
+//! read that a retry can cure. The cluster and the registry are already
+//! hard dependencies of the deployment itself, so refusing adds no new way
+//! to fail.
 
 use std::future::Future;
 
@@ -91,9 +111,9 @@ pub(crate) struct StoredRecipe {
     /// Whether the app has rendered a workload: a deployment that did not
     /// fail, or one that failed after its manifest was rendered.
     pub has_rendered: bool,
-    /// Today's shape of the persisted memory limit, for an app that rendered
-    /// before recipes were stored and was not reached by the backfill (one
-    /// accepted by an older replica during a roll).
+    /// The shape of the app's persisted memory limit: what formula 0 renders
+    /// it as. An app that has rendered a workload and has no recorded recipe
+    /// (every app that existed before recipes were turned on) is held to it.
     pub persisted_shape: Recipe,
 }
 
@@ -107,6 +127,14 @@ impl StoredRecipe {
     };
 
     /// The recipe this app is held to, or `None` while it is undecided.
+    ///
+    /// A recorded recipe is final. Without one, an app that has rendered a
+    /// workload is held to the shape of its persisted memory limit, read at
+    /// the moment of the decision: nothing about the app's shape is taken
+    /// from an earlier point in time, so a limit that crossed 512Mi while
+    /// recipes were off is judged as it stands now. The limit a request asks
+    /// for is persisted only inside the transaction that also records the
+    /// recipe, so the decision never reads its own request.
     pub(crate) fn recipe(&self) -> Option<Recipe> {
         self.recorded
             .or_else(|| self.has_rendered.then_some(self.persisted_shape))
@@ -233,6 +261,23 @@ pub(crate) enum RecipeRefusal {
     },
 }
 
+impl RecipeRefusal {
+    /// Whether this is a cluster or registry read that failed in a way a
+    /// retry can cure: the RuntimeClass list could not be read, or the
+    /// registry did not answer (no HTTP status), timed out (408), throttled
+    /// (429) or failed (5xx). Any other registry status is an answer: a
+    /// repository that is private or missing cannot be sized, now or later.
+    pub(crate) fn is_retryable_read(&self) -> bool {
+        match self {
+            Self::SmallClass(ShapeAdmission::RuntimeClassUnreadable { .. }) => true,
+            Self::ImageSizeUnreadable { status } => {
+                matches!(status, None | Some(408 | 429 | 500..=599))
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The two external reads a decision may need. Each is made at most once,
 /// and only when a row of the table asks for it.
 pub(crate) trait RecipeProbes {
@@ -347,20 +392,18 @@ pub(crate) async fn resolve<P: RecipeProbes>(
                 // The small class was signed for an app that may also be
                 // standard: it is accepted only while the app is eligible.
                 // An app that is not eligible is told the class it does
-                // accept. A read that failed says nothing about eligibility,
-                // so it stays the retryable refusal it is: the same signed
-                // deployment can be sent again.
-                tuned(request, probes)
-                    .await
-                    .map_err(|refusal| match refusal {
-                        RecipeRefusal::SmallClass(ShapeAdmission::RuntimeClassUnreadable {
-                            ..
-                        })
-                        | RecipeRefusal::ImageSizeUnreadable { .. } => refusal,
-                        _ => RecipeRefusal::ClassNotAccepted {
+                // accept. A read that a retry can cure says nothing about
+                // eligibility, so it stays the retryable refusal it is: the
+                // same signed deployment can be sent again.
+                tuned(request, probes).await.map_err(|refusal| {
+                    if refusal.is_retryable_read() {
+                        refusal
+                    } else {
+                        RecipeRefusal::ClassNotAccepted {
                             expected: request.default_class.to_string(),
-                        },
-                    })
+                        }
+                    }
+                })
             }
             ClassRequest::Fixed(_) => Err(RecipeRefusal::ClassNotAccepted {
                 expected: request.default_class.to_string(),
@@ -369,9 +412,16 @@ pub(crate) async fn resolve<P: RecipeProbes>(
                 if !read_only_root {
                     return Ok(standard(request));
                 }
-                Ok(tuned(request, probes)
-                    .await
-                    .unwrap_or_else(|_| standard(request)))
+                // The recipe decided here is fixed for the life of the app,
+                // so it is not decided on a read that a retry can cure: the
+                // caller is told to retry. Every outcome that is an answer
+                // (the class is missing, the image is too large or cannot be
+                // sized) leaves the app standard, which always works.
+                match tuned(request, probes).await {
+                    Ok(resolved) => Ok(resolved),
+                    Err(refusal) if refusal.is_retryable_read() => Err(refusal),
+                    Err(_) => Ok(standard(request)),
+                }
             }
         },
     }
@@ -571,11 +621,21 @@ pub(crate) fn refusal_response(
         ),
         RecipeRefusal::ImageSizeUnreadable { status } => validation_refusal(
             IMAGE_SIZE_UNREADABLE,
-            format!(
-                "the image's registry manifest could not be read to check its size{}; retry the \
-                 deployment",
-                http_status_suffix(*status)
-            ),
+            if refusal.is_retryable_read() {
+                format!(
+                    "the image's registry manifest could not be read to check its size{}; \
+                     retry the deployment",
+                    http_status_suffix(*status)
+                )
+            } else {
+                // The registry answered, and a retry gets the same answer.
+                format!(
+                    "the image's registry refused the read of its manifest{}, so its size \
+                     cannot be checked; this app's recipe takes only an image the platform can \
+                     size",
+                    http_status_suffix(*status)
+                )
+            },
         ),
         RecipeRefusal::ImageManifestUnsupported => validation_refusal(
             IMAGE_MANIFEST_UNSUPPORTED,
@@ -1064,43 +1124,72 @@ pub(crate) mod tests {
         assert_eq!(resolved.recipe, Recipe::Standard);
         assert_eq!(probes.calls(), (0, 0));
 
-        for (admission, image) in [
-            (ShapeAdmission::SmallRuntimeClassUnavailable, Ok(1)),
-            (ShapeAdmission::SmallRuntimeClassOverheadMismatch, Ok(1)),
+        // What the two reads return decides the rest. An outcome that is an
+        // answer leaves the app standard (and a signed small class is told
+        // the default one). A read that a retry can cure is a retryable
+        // refusal either way: the recipe is fixed for the life of the app,
+        // so it is not decided on a failure that may be gone in a minute.
+        let class_unreadable = |status| ShapeAdmission::RuntimeClassUnreadable { status };
+        let registry = |status| Err(ImageSizeError::Unreadable { status });
+        for (admission, image, retryable) in [
+            (ShapeAdmission::SmallRuntimeClassUnavailable, Ok(1), false),
             (
-                ShapeAdmission::RuntimeClassUnreadable { status: None },
+                ShapeAdmission::SmallRuntimeClassOverheadMismatch,
                 Ok(1),
+                false,
             ),
-            (ShapeAdmission::Admitted, Ok(BOUND + 1)),
+            (ShapeAdmission::Admitted, Ok(BOUND + 1), false),
             (
                 ShapeAdmission::Admitted,
-                Err(ImageSizeError::Unreadable { status: None }),
+                Err(ImageSizeError::Unsupported),
+                false,
             ),
-            (ShapeAdmission::Admitted, Err(ImageSizeError::Unsupported)),
+            // A registry that answered: the repository is private or
+            // missing, and cannot be sized now or later.
+            (ShapeAdmission::Admitted, registry(Some(400)), false),
+            (ShapeAdmission::Admitted, registry(Some(401)), false),
+            (ShapeAdmission::Admitted, registry(Some(403)), false),
+            (ShapeAdmission::Admitted, registry(Some(404)), false),
+            (ShapeAdmission::Admitted, registry(Some(307)), false),
+            // Reads a retry can cure.
+            (class_unreadable(None), Ok(1), true),
+            (class_unreadable(Some(503)), Ok(1), true),
+            (class_unreadable(Some(403)), Ok(1), true),
+            (ShapeAdmission::Admitted, registry(None), true),
+            (ShapeAdmission::Admitted, registry(Some(408)), true),
+            (ShapeAdmission::Admitted, registry(Some(429)), true),
+            (ShapeAdmission::Admitted, registry(Some(500)), true),
+            (ShapeAdmission::Admitted, registry(Some(503)), true),
+            (ShapeAdmission::Admitted, registry(Some(599)), true),
         ] {
+            let case = format!("{admission:?} {image:?}");
+            let refusal = match (admission, image) {
+                (ShapeAdmission::RuntimeClassUnreadable { .. }, _) => {
+                    RecipeRefusal::SmallClass(admission)
+                }
+                (_, Err(ImageSizeError::Unreadable { status })) => {
+                    RecipeRefusal::ImageSizeUnreadable { status }
+                }
+                _ => mismatch(DEFAULT),
+            };
+            assert_eq!(refusal.is_retryable_read(), retryable, "{case}");
+
+            // A client that follows the answer.
             let probes = CountingProbes::new(admission, image);
             let resolved = resolve(
                 &request(app, "1Gi", RESTRICTED, ClassRequest::Negotiable),
                 &probes,
             )
-            .await
-            .unwrap();
-            assert_eq!(resolved.recipe, Recipe::Standard, "{admission:?} {image:?}");
-            assert_eq!(resolved.render.runtime_class, DEFAULT);
+            .await;
+            if retryable {
+                assert_eq!(resolved, Err(refusal.clone()), "{case}");
+            } else {
+                let resolved = resolved.expect("an answer leaves the app standard");
+                assert_eq!(resolved.recipe, Recipe::Standard, "{case}");
+                assert_eq!(resolved.render.runtime_class, DEFAULT, "{case}");
+            }
 
-            // The same app, with the small class already signed. Where the
-            // app is known not to be eligible the answer names the class it
-            // does accept. Where a read failed, nothing is known: the
-            // refusal stays the retryable one.
-            let expected = match (admission, image) {
-                (ShapeAdmission::RuntimeClassUnreadable { status }, _) => {
-                    RecipeRefusal::SmallClass(ShapeAdmission::RuntimeClassUnreadable { status })
-                }
-                (ShapeAdmission::Admitted, Err(ImageSizeError::Unreadable { status })) => {
-                    RecipeRefusal::ImageSizeUnreadable { status }
-                }
-                _ => mismatch(DEFAULT),
-            };
+            // The same app, with the small class already signed.
             let probes = CountingProbes::new(admission, image);
             assert_eq!(
                 resolve(
@@ -1108,8 +1197,27 @@ pub(crate) mod tests {
                     &probes
                 )
                 .await,
-                Err(expected),
-                "{admission:?} {image:?}"
+                Err(if retryable {
+                    refusal
+                } else {
+                    mismatch(DEFAULT)
+                }),
+                "{case}"
+            );
+        }
+
+        // The retry rule is for the app whose recipe is being decided. Where
+        // the tuned recipe is the only one (a tuned app, or a new app below
+        // 512Mi), every failed read is a refusal, as before.
+        for stored_app in [stored(Some(Recipe::Tuned)), StoredRecipe::NEW_APP] {
+            let probes = CountingProbes::new(ShapeAdmission::Admitted, registry(Some(404)));
+            assert_eq!(
+                resolve(
+                    &request(stored_app, "256Mi", RESTRICTED, ClassRequest::Negotiable),
+                    &probes
+                )
+                .await,
+                Err(RecipeRefusal::ImageSizeUnreadable { status: Some(404) })
             );
         }
 
@@ -1140,9 +1248,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// An app that rendered before recipes were stored, and that the
-    /// backfill did not reach, is held to today's shape of its persisted
-    /// limit, and keeps the conservative storage profile.
+    /// An app that has rendered a workload and has no recorded recipe (any
+    /// app from before recipes were turned on) is held to the shape of its
+    /// persisted limit, and keeps the conservative storage profile.
     #[tokio::test]
     async fn rendered_app_without_a_recorded_recipe_follows_its_persisted_limit() {
         let straggler = |persisted_shape| StoredRecipe {
@@ -1276,6 +1384,18 @@ pub(crate) mod tests {
             unreadable["detail"],
             "the image's registry manifest could not be read to check its size (HTTP 429); \
              retry the deployment"
+        );
+        // Where the registry answered and a retry gets the same answer, the
+        // sentence does not ask for one.
+        let (status, refused) = body(
+            refusal_response(&RecipeRefusal::ImageSizeUnreadable { status: Some(401) }).unwrap(),
+        );
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(refused["reason"], "image_size_unreadable");
+        assert_eq!(
+            refused["detail"],
+            "the image's registry refused the read of its manifest (HTTP 401), so its size \
+             cannot be checked; this app's recipe takes only an image the platform can size"
         );
     }
 
