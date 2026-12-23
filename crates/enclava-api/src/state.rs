@@ -301,6 +301,14 @@ pub struct AppState {
     /// When true, CAP requires callers to submit signed descriptor/keyring
     /// blobs even if no platform signing-service URL is configured.
     pub require_customer_signed_policy_artifact: bool,
+    /// The workload-recipe gate, read once at startup from
+    /// `ENCLAVA_TUNED_RECIPE_IMAGE_MAX_COMPRESSED_BYTES`
+    /// ([`tuned_recipe_image_bound_from_env`]). `None`: recipes are off and
+    /// every deployment derives its shape from its memory limit, as before
+    /// recipes existed. `Some(bytes)`: an app's stored recipe decides its
+    /// RuntimeClass, and the tuned recipe takes images whose linux/amd64
+    /// layers sum to at most this many compressed bytes.
+    pub tuned_recipe_image_bound: Option<u64>,
     /// Cluster-wide apply backpressure for this API instance. Applying a CAP
     /// deployment starts a Kata VM and attaches Longhorn volumes; bursts can
     /// overwhelm a single worker node before Kubernetes has useful feedback.
@@ -351,6 +359,26 @@ impl AppState {
     pub fn device_login_base_url(&self) -> &str {
         self.dashboard_url().unwrap_or(&self.api_url)
     }
+}
+
+/// The workload-recipe gate as the environment sets it. Anything but a
+/// positive byte count leaves recipes off; a value that is present and not
+/// one is reported, because the operator meant to turn something on.
+pub fn tuned_recipe_image_bound_from_env() -> Option<u64> {
+    let raw = std::env::var(crate::workload_recipe::TUNED_RECIPE_IMAGE_BOUND_ENV).ok();
+    let bound = crate::workload_recipe::tuned_recipe_image_bound_from(raw.as_deref());
+    match (raw.as_deref().map(str::trim), bound) {
+        (Some(raw), None) if !raw.is_empty() => tracing::warn!(
+            setting = crate::workload_recipe::TUNED_RECIPE_IMAGE_BOUND_ENV,
+            "the setting is not a positive byte count; workload recipes stay off"
+        ),
+        (_, Some(bound)) => tracing::info!(
+            image_bound_bytes = bound,
+            "workload recipes are on: an app's stored recipe decides its RuntimeClass"
+        ),
+        _ => {}
+    }
+    bound
 }
 
 #[cfg(test)]

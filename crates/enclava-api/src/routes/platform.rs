@@ -36,6 +36,15 @@ pub struct DeploymentContextResponse {
     /// false: signers keep the legacy single-call flow and admission
     /// rejects group-bearing descriptors.
     pub pod_supplemental_groups_supported: bool,
+    /// This API deployment decides each app's RuntimeClass from its stored
+    /// recipe and answers it on the agent-policy preflight. A CLI that sees
+    /// the flag announces `supports_runtime_class_resolution` there and
+    /// signs the class it is told. An API DEPLOYMENT capability like the two
+    /// above: on only where `ENCLAVA_TUNED_RECIPE_IMAGE_MAX_COMPRESSED_BYTES`
+    /// was set at startup. Omitted when off, so the document is unchanged for every
+    /// deployment that has not enabled it; older CLIs ignore it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub runtime_class_resolution_supported: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_platform_release_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -153,6 +162,7 @@ pub(crate) fn deployment_context_response(state: &AppState) -> DeploymentContext
         cc_init_data_contract_version:
             enclava_engine::manifest::cc_init_data::CC_INIT_DATA_CONTRACT_VERSION,
         pod_supplemental_groups_supported: pod_supplemental_groups_supported(),
+        runtime_class_resolution_supported: state.tuned_recipe_image_bound.is_some(),
         current_platform_release_id: state
             .platform_release_envelope
             .as_ref()

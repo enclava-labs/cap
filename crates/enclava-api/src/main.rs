@@ -999,6 +999,7 @@ async fn main() {
     });
     let require_customer_signed_policy_artifact =
         env_flag("REQUIRE_CUSTOMER_SIGNED_POLICY_ARTIFACT");
+    let tuned_recipe_image_bound = enclava_api::state::tuned_recipe_image_bound_from_env();
     let max_concurrent_applies = std::env::var("CAP_MAX_CONCURRENT_APPLIES")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
@@ -1107,6 +1108,7 @@ async fn main() {
         trustee_attestation_verify_bearer_token,
         signing_service,
         require_customer_signed_policy_artifact,
+        tuned_recipe_image_bound,
         deployment_apply_permits: Arc::new(tokio::sync::Semaphore::new(max_concurrent_applies)),
         side_effect_admission,
         internal_auth,

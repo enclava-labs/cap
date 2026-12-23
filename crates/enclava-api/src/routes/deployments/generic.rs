@@ -281,6 +281,90 @@ pub async fn generate_agent_policy(
         ));
     }
 
+    // With recipes on, the app's stored recipe decides which RuntimeClass
+    // this descriptor may name. A caller that follows the answer is told the
+    // class when it drafted another one, before the signing service is
+    // called; a caller that does not is held to its draft. With recipes off
+    // nothing here runs and the preflight is what it always was.
+    let class_resolution = match state.tuned_recipe_image_bound {
+        None => None,
+        Some(image_bound_bytes) => {
+            let stored = crate::workload_recipe::load_stored_recipe(&state.db, app.id)
+                .await
+                .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
+                .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "app not found"))?;
+            // The limit this deployment would run with: the descriptor's
+            // own, or the app's persisted one when the draft names none.
+            let memory_limit =
+                match descriptor
+                    .oci_runtime_spec
+                    .resources
+                    .limits
+                    .iter()
+                    .find(|limit| limit.name == "memory")
+                {
+                    Some(limit) => limit.value.clone(),
+                    None => sqlx::query_scalar(
+                        "SELECT memory_limit FROM app_resources WHERE app_id = $1",
+                    )
+                    .bind(app.id)
+                    .fetch_optional(&state.db)
+                    .await
+                    .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
+                    .unwrap_or_else(|| "1Gi".to_string()),
+                };
+            let default_class = enclava_engine::manifest::cc_init_data::runtime_class();
+            let resolved = crate::workload_recipe::resolve(
+                &crate::workload_recipe::RecipeRequest {
+                    image_bound_bytes,
+                    stored,
+                    memory_limit: &memory_limit,
+                    // A security context that matches no profile is not a
+                    // read-only root; the signing service judges it next.
+                    profile: super::signed_descriptor_profile(&descriptor)
+                        .unwrap_or(enclava_engine::types::WorkloadSecurityProfile::RootfulSudo),
+                    default_class: &default_class,
+                    class: if body.supports_runtime_class_resolution {
+                        crate::workload_recipe::ClassRequest::Negotiable
+                    } else {
+                        crate::workload_recipe::ClassRequest::Fixed(
+                            &descriptor.expected_runtime_class,
+                        )
+                    },
+                },
+                &crate::workload_recipe::LiveProbes {
+                    state: &state,
+                    org_id: auth.org_id,
+                    image_ref: &descriptor.image_ref,
+                    image_digest: &descriptor.image_digest,
+                },
+            )
+            .await
+            .map_err(|refusal| match &refusal {
+                crate::workload_recipe::RecipeRefusal::ClassNotAccepted { expected } => {
+                    crate::workload_recipe::legacy_client_class_refusal(expected)
+                }
+                other => crate::workload_recipe::refusal_response(other)
+                    .expect("every other refusal has a response"),
+            })?;
+            Some(resolved)
+        }
+    };
+    if let Some(resolved) = class_resolution.as_ref()
+        && body.supports_runtime_class_resolution
+        && descriptor.expected_runtime_class != resolved.render.runtime_class
+    {
+        return Ok(Json(AgentPolicyResponse {
+            agent_policy_text: None,
+            agent_policy_sha256: None,
+            genpolicy_version_pin: None,
+            log_encryption: None,
+            pod_supplemental_groups: None,
+            expected_runtime_class: Some(resolved.render.runtime_class.clone()),
+            workload_recipe: Some(resolved.recipe.as_str().to_string()),
+        }));
+    }
+
     let signing_service = state.signing_service.as_ref().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         Json(serde_json::json!({"error": "platform signing service is not configured"})),
@@ -299,12 +383,31 @@ pub async fn generate_agent_policy(
         .await
         .map_err(|e| signing_error_response(e, None))?;
 
+    // A signing service that still follows the memory limit returns, for a
+    // tuned pod at 512Mi and up, a policy Kata would refuse the pod under.
+    // Say so here, while nothing is signed and the running pod is untouched.
+    if let Some(resolved) = class_resolution.as_ref()
+        && !crate::workload_recipe::policy_covers_render(
+            &response.agent_policy_text,
+            &resolved.render,
+        )
+    {
+        return Err(crate::workload_recipe::signing_service_outdated_refusal());
+    }
+    // Only a caller that announced class resolution reads the echo; every
+    // other caller gets the answer it always got.
+    let echo = class_resolution
+        .as_ref()
+        .filter(|_| body.supports_runtime_class_resolution);
+
     Ok(Json(AgentPolicyResponse {
-        agent_policy_text: response.agent_policy_text,
-        agent_policy_sha256: response.agent_policy_sha256,
-        genpolicy_version_pin: response.genpolicy_version_pin,
+        agent_policy_text: Some(response.agent_policy_text),
+        agent_policy_sha256: Some(response.agent_policy_sha256),
+        genpolicy_version_pin: Some(response.genpolicy_version_pin),
         log_encryption,
         pod_supplemental_groups: response.pod_supplemental_groups,
+        expected_runtime_class: echo.map(|resolved| resolved.render.runtime_class.clone()),
+        workload_recipe: echo.map(|resolved| resolved.recipe.as_str().to_string()),
     }))
 }
 

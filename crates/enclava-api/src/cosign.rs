@@ -1507,28 +1507,69 @@ pub async fn fetch_attestations(
     Ok((None, None))
 }
 
-/// Preserve the exact OCI manifests and signed layers needed for offline replay.
-///
-/// `policy` is the app's pinned signer policy. Portable `.sig` tag and referrer
-/// blobs are packaged only when those exact bytes verify under it. A mutable
-/// tag rewrite between `verify_image` and this fetch is not stored unless the
-/// replacement itself verifies (cap#227).
-///
-/// `egress` guards the oci-client transport the same way `verify_image`
-/// guards the sigstore one (issue #224): `oci_client::client::Client`
-/// builds its own reqwest stack with the default (follow) redirect policy
-/// and no custom resolver, so the tenant-chosen registry host is validated
-/// before any manifest, blob, or referrers request is issued.
-///
-/// `principal` is the same egress-budget partition key as
-/// [`verify_image`] (cap#266).
-pub async fn fetch_portable_verification_material(
+/// The OCI client, credentials and repository coordinates for one image,
+/// built the guarded way: the registry host is checked against the allowlist,
+/// the literal-IP blocklist and DNS before anything is dialed, the transport
+/// runs through the loopback egress proxy under `principal`, and credentials
+/// are only resolved under the token-realm policy.
+pub(crate) struct GuardedOciTransport {
+    client: oci_client::client::Client,
+    auth: oci_client::secrets::RegistryAuth,
+    registry: String,
+    repository: String,
+}
+
+impl GuardedOciTransport {
+    /// The raw manifest stored under `digest` in this image's repository.
+    /// On failure only the registry's HTTP status survives, when it answered
+    /// one: registry text never leaves this function.
+    pub(crate) async fn manifest_by_digest(&self, digest: &str) -> Result<Vec<u8>, Option<u16>> {
+        let reference = oci_client::Reference::with_digest(
+            self.registry.clone(),
+            self.repository.clone(),
+            digest.to_string(),
+        );
+        match self
+            .client
+            .pull_manifest_raw(&reference, &self.auth, MANIFEST_TYPES)
+            .await
+        {
+            Ok((raw, _)) => Ok(raw.to_vec()),
+            Err(error) => Err(oci_error_http_status(&error)),
+        }
+    }
+}
+
+/// The HTTP status behind a registry failure, where one is known.
+fn oci_error_http_status(error: &oci_client::errors::OciDistributionError) -> Option<u16> {
+    use oci_client::errors::{OciDistributionError, OciErrorCode};
+    match error {
+        OciDistributionError::ServerError { code, .. } => Some(*code),
+        OciDistributionError::UnauthorizedError { .. } => Some(401),
+        OciDistributionError::ImageManifestNotFoundError(_) => Some(404),
+        OciDistributionError::RegistryError { envelope, .. } => {
+            envelope.errors.first().and_then(|error| match error.code {
+                OciErrorCode::Unauthorized => Some(401),
+                OciErrorCode::Denied => Some(403),
+                OciErrorCode::ManifestUnknown
+                | OciErrorCode::NameUnknown
+                | OciErrorCode::NotFound
+                | OciErrorCode::BlobUnknown => Some(404),
+                OciErrorCode::Toomanyrequests => Some(429),
+                _ => None,
+            })
+        }
+        OciDistributionError::RequestError(error) => error.status().map(|status| status.as_u16()),
+        _ => None,
+    }
+}
+
+/// Build the guarded transport for `image_ref`. See [`GuardedOciTransport`].
+pub(crate) async fn guarded_oci_transport(
     egress: &EgressGuard,
     principal: &str,
     image_ref: &str,
-    image_digest: &str,
-    policy: &VerificationPolicy,
-) -> Result<PortableVerificationMaterial, CosignError> {
+) -> Result<GuardedOciTransport, CosignError> {
     use oci_client::client::{Client, ClientConfig};
 
     // Parse with the same OCI reference grammar the client dials with (not
@@ -1573,6 +1614,42 @@ pub async fn fetch_portable_verification_material(
         &image,
     )
     .await?;
+    Ok(GuardedOciTransport {
+        client,
+        auth,
+        registry,
+        repository,
+    })
+}
+
+/// Preserve the exact OCI manifests and signed layers needed for offline replay.
+///
+/// `policy` is the app's pinned signer policy. Portable `.sig` tag and referrer
+/// blobs are packaged only when those exact bytes verify under it. A mutable
+/// tag rewrite between `verify_image` and this fetch is not stored unless the
+/// replacement itself verifies (cap#227).
+///
+/// `egress` guards the oci-client transport the same way `verify_image`
+/// guards the sigstore one (issue #224): `oci_client::client::Client`
+/// builds its own reqwest stack with the default (follow) redirect policy
+/// and no custom resolver, so the tenant-chosen registry host is validated
+/// before any manifest, blob, or referrers request is issued.
+///
+/// `principal` is the same egress-budget partition key as
+/// [`verify_image`] (cap#266).
+pub async fn fetch_portable_verification_material(
+    egress: &EgressGuard,
+    principal: &str,
+    image_ref: &str,
+    image_digest: &str,
+    policy: &VerificationPolicy,
+) -> Result<PortableVerificationMaterial, CosignError> {
+    let GuardedOciTransport {
+        client,
+        auth,
+        registry,
+        repository,
+    } = guarded_oci_transport(egress, principal, image_ref).await?;
     let source = oci_client::Reference::with_digest(
         registry.clone(),
         repository.clone(),

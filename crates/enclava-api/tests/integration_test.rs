@@ -337,6 +337,7 @@ async fn setup_test_state_with_mode(management_mode: CapManagementMode) -> (AppS
         trustee_attestation_verify_bearer_token: None,
         signing_service: None,
         require_customer_signed_policy_artifact: false,
+        tuned_recipe_image_bound: None,
         deployment_apply_permits: Arc::new(tokio::sync::Semaphore::new(1)),
         side_effect_admission,
         internal_auth: Some(InternalAuthConfig::from_plaintext_tokens_with_proxy_secret(

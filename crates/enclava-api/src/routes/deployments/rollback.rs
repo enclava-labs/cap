@@ -697,6 +697,10 @@ pub(crate) async fn rollback_with_operation_id(
     // Capture the exact rows restored above while this transaction still owns
     // the app lane. The new operation ID is distinct, while its immutable
     // signed source/artifact binding remains the target job's historical one.
+    // The pod shape is the target's too: its recorded render inputs are
+    // copied, never re-resolved, so the signed class and init-data hash of
+    // the target keep matching what is rendered. A target that recorded none
+    // renders formula 0, as it did.
     let apply_payload = super::build_accepted_apply_payload(
         &mut tx,
         app.id,
@@ -707,6 +711,7 @@ pub(crate) async fn rollback_with_operation_id(
         target_authority.artifact_descriptor_core_hash,
         rollback_log_encryption.clone(),
         false,
+        target_authority.payload.snapshot.render.clone(),
     )
     .await
     .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
@@ -736,6 +741,14 @@ pub(crate) async fn rollback_with_operation_id(
         app_spec.workload_artifact_binding = Some(artifacts.binding.clone());
         app_spec.log_encryption = rollback_log_encryption.clone();
         super::select_local_signed_artifact_delivery(&mut app_spec.attestation);
+        if let Some(render) = apply_payload.snapshot.render.as_ref()
+            && !crate::workload_recipe::policy_covers_render(
+                &artifacts.signed_policy_artifact.agent_policy_text,
+                render,
+            )
+        {
+            return Err(crate::workload_recipe::signing_service_outdated_refusal());
+        }
         let policy_sha256: [u8; 32] =
             hex::decode(&artifacts.signed_policy_artifact.agent_policy_sha256)
                 .map_err(|_| {
@@ -1180,8 +1193,16 @@ mod exact_snapshot_tests {
             .image_digest
             .clone()
             .expect("cap424 fixture image digest");
-        let agent_policy_text =
-            "package agent_policy\n\ndefault CreateContainerRequest := true\n".to_string();
+        // A target that recorded a render on the small class was signed
+        // with a policy that carries the baseline annotation key.
+        let agent_policy_text = match payload.snapshot.render.as_ref() {
+            Some(render) if render.vm_baseline_mib.is_some() => format!(
+                "package agent_policy\n\ndefault CreateContainerRequest := true\n\n\
+                 annotations := {{\"{}\": \"704\"}}\n",
+                crate::workload_recipe::BASELINE_MEMORY_ANNOTATION
+            ),
+            _ => "package agent_policy\n\ndefault CreateContainerRequest := true\n".to_string(),
+        };
         let rego_text = "package policy\n\ndefault allow := false\n".to_string();
         let agent_policy_hash: [u8; 32] = Sha256::digest(agent_policy_text.as_bytes()).into();
         let rego_hash: [u8; 32] = Sha256::digest(rego_text.as_bytes()).into();
@@ -1245,7 +1266,11 @@ mod exact_snapshot_tests {
             api_signing_pubkey: payload.api_signing_pubkey.clone(),
             independent_verification: true,
             expected_firmware_measurement: [3; 32].into(),
-            expected_runtime_class: "kata-qemu-snp".to_string(),
+            expected_runtime_class: payload
+                .snapshot
+                .render
+                .as_ref()
+                .map_or_else(|| "kata-qemu-snp".to_string(), |r| r.runtime_class.clone()),
             kbs_resource_path: format!(
                 "default/{}-{}-owner/seed-encrypted",
                 payload.app.namespace, payload.app.name
@@ -2065,6 +2090,157 @@ mod exact_snapshot_tests {
         .expect("gate on: the group-bearing rollback target is admitted");
         assert_eq!(status, axum::http::StatusCode::CREATED);
         assert_eq!(accepted.rolled_back_to, source_id);
+    }
+
+    /// Run a rollback to `source_id` as an owner of the app's org.
+    async fn rollback_as_owner(
+        pool: &sqlx::PgPool,
+        state: crate::state::AppState,
+        app: &App,
+        source_id: Uuid,
+    ) -> Result<
+        (axum::http::StatusCode, axum::Json<super::RollbackResponse>),
+        (axum::http::StatusCode, axum::Json<serde_json::Value>),
+    > {
+        sqlx::query("UPDATE apps SET status = 'running' WHERE id = $1")
+            .bind(app.id)
+            .execute(pool)
+            .await
+            .expect("mark recipe rollback app running");
+        let auth_user_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, display_name) VALUES ($1, 'recipe rollback caller')")
+            .bind(auth_user_id)
+            .execute(pool)
+            .await
+            .expect("insert recipe rollback caller user");
+        sqlx::query(
+            "INSERT INTO memberships (user_id, org_id, role)
+             VALUES ($1, $2, 'owner'::role_enum)",
+        )
+        .bind(auth_user_id)
+        .bind(app.org_id)
+        .execute(pool)
+        .await
+        .expect("insert recipe rollback caller membership");
+        super::rollback(
+            crate::auth::middleware::AuthContext {
+                user_id: auth_user_id,
+                org_id: app.org_id,
+                org_name: "recipe-rollback-test".to_string(),
+                role: crate::models::Role::Owner,
+                api_key: None,
+                management_origin: crate::auth::middleware::ManagementOrigin::Public,
+            },
+            axum::extract::State(state),
+            axum::extract::Path(app.name.clone()),
+            axum::Json(super::RollbackRequest {
+                deployment_id: Some(source_id),
+            }),
+        )
+        .await
+    }
+
+    async fn stored_job_render(
+        pool: &sqlx::PgPool,
+        deployment_id: Uuid,
+    ) -> (i32, serde_json::Value) {
+        sqlx::query_as(
+            "SELECT payload_version, COALESCE(payload->'snapshot'->'render', 'null'::jsonb)
+               FROM deployment_apply_jobs
+              WHERE deployment_id = $1",
+        )
+        .bind(deployment_id)
+        .fetch_one(pool)
+        .await
+        .expect("read the stored job payload")
+    }
+
+    /// A rollback repeats its target: the deployment it creates carries the
+    /// render inputs the target recorded, copied and never resolved again.
+    /// Here the target is a tuned deployment at 1Gi, a memory limit that
+    /// formula 0 renders on the default class. Its signed init-data hash
+    /// binds the small class, so the rollback is only accepted because the
+    /// render came with it; recipes are off in this API and no cluster or
+    /// registry is read.
+    #[tokio::test]
+    async fn rollback_carries_the_targets_render() {
+        use enclava_engine::manifest::shape::{InitMemoryProfile, Recipe, RenderInputs};
+
+        // The signed fixture is group-bearing.
+        let _gate_lock = crate::test_support::POD_SUPPLEMENTAL_GROUPS_GATE_LOCK
+            .lock()
+            .await;
+        let _gate = crate::test_support::PodSupplementalGroupsGateGuard::enable();
+        let (_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("recipe_rollback_render").await;
+        let (app, source_id, _lease, mut payload) =
+            crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        assert_eq!(state.tuned_recipe_image_bound, None);
+        payload.api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
+        payload.api_url = state.api_url.clone();
+        assert_eq!(payload.snapshot.resources.memory_limit, "1Gi");
+        let mut render = RenderInputs::v1(
+            Recipe::Tuned,
+            InitMemoryProfile::Pbkdf2,
+            "1Gi",
+            &enclava_engine::manifest::cc_init_data::runtime_class(),
+        );
+        render.inputs.image_compressed_bytes = Some(43_264_811);
+        render.inputs.image_bound_bytes = Some(52_428_800);
+        let payload = payload.with_snapshot_render(Some(render.clone()));
+        mark_group_bearing_signed_healthy_target(&pool, source_id, payload, &mut state).await;
+        assert_eq!(
+            stored_job_render(&pool, source_id).await,
+            (2, serde_json::to_value(&render).expect("render json"))
+        );
+
+        let (status, axum::Json(accepted)) = rollback_as_owner(&pool, state, &app, source_id)
+            .await
+            .expect("a tuned target rolls back with its recorded render");
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        assert_eq!(accepted.rolled_back_to, source_id);
+        assert_ne!(accepted.deployment_id, source_id);
+        assert_eq!(
+            stored_job_render(&pool, accepted.deployment_id).await,
+            (2, serde_json::to_value(&render).expect("render json")),
+            "the rollback's own payload is version 2 with the target's render, image facts and all"
+        );
+    }
+
+    /// A target that recorded nothing rolls back to a deployment that
+    /// records nothing: version 1, formula 0, as before recipes existed,
+    /// even on an API where recipes are on.
+    #[tokio::test]
+    async fn rollback_of_a_target_without_a_render_stays_version_1() {
+        let _gate_lock = crate::test_support::POD_SUPPLEMENTAL_GROUPS_GATE_LOCK
+            .lock()
+            .await;
+        let _gate = crate::test_support::PodSupplementalGroupsGateGuard::enable();
+        let (_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("recipe_rollback_legacy").await;
+        let (app, source_id, _lease, mut payload) =
+            crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.tuned_recipe_image_bound = Some(52_428_800);
+        payload.api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
+        payload.api_url = state.api_url.clone();
+        mark_group_bearing_signed_healthy_target(&pool, source_id, payload, &mut state).await;
+        assert_eq!(
+            stored_job_render(&pool, source_id).await,
+            (1, serde_json::Value::Null)
+        );
+
+        let (status, axum::Json(accepted)) = rollback_as_owner(&pool, state, &app, source_id)
+            .await
+            .expect("a version 1 target rolls back as before");
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        assert_eq!(
+            stored_job_render(&pool, accepted.deployment_id).await,
+            (1, serde_json::Value::Null)
+        );
     }
 
     #[tokio::test]

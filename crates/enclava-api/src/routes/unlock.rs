@@ -790,6 +790,11 @@ struct UnlockModeCommitRequest<'a> {
     signing_artifacts: Option<&'a crate::signing_service::DeploymentSigningArtifacts>,
     signed_policy_artifact: Option<&'a crate::signing_service::SignedPolicyArtifact>,
     descriptor_platform_binding: &'a crate::signing_service::DescriptorPlatformBinding,
+    /// The render inputs the source deployment recorded, copied into the
+    /// deployment this transition creates: an unlock-mode change repeats the
+    /// current workload and never re-resolves its shape. `None` when the
+    /// source recorded none; it then renders formula 0, as the source did.
+    render: Option<&'a enclava_engine::manifest::shape::RenderInputs>,
     log_encryption: Option<&'a LogEncryptionConfig>,
     api_signing_pubkey: &'a str,
     api_url: &'a str,
@@ -1189,7 +1194,10 @@ async fn commit_unlock_mode_transition(
             request.api_url,
             &containers,
             &resources,
-            crate::deploy::RenderSource::Legacy,
+            match request.render {
+                Some(render) => crate::deploy::RenderSource::Recorded(render),
+                None => crate::deploy::RenderSource::Legacy,
+            },
         )
         .map_err(|_| unlock_transition_conflict("stored workload runtime is invalid"))?;
         crate::deploy::set_primary_descriptor_runtime(&mut app_spec, &artifacts.descriptor);
@@ -1339,7 +1347,8 @@ async fn commit_unlock_mode_transition(
 
     let apply_payload = crate::deployment_jobs::DeploymentApplyJobPayload::new(
         updated_app.clone(),
-        crate::deploy::DeploymentApplySnapshot::new(containers.clone(), resources.clone()),
+        crate::deploy::DeploymentApplySnapshot::new(containers.clone(), resources.clone())
+            .with_render(request.render.cloned()),
         request.attestation_config.cloned(),
         request.api_signing_pubkey.to_string(),
         request.api_url.to_string(),
@@ -2025,6 +2034,24 @@ pub async fn update_unlock_mode(
     )
     .map_err(|_| unlock_transition_conflict("stored log encryption metadata is invalid"))?;
     let source_deployment_id = source.0;
+    // The transition repeats the source deployment's workload, so it renders
+    // with the inputs that deployment recorded. The commit re-checks under
+    // its locks that this is still the app's newest generation, and a job
+    // payload never changes, so the copy stays the source's.
+    let carried_render = crate::deployment_jobs::load_stored_render(
+        &state.db,
+        source_deployment_id,
+        app.id,
+        app.org_id,
+    )
+    .await
+    .map_err(|_| {
+        unlock_transition_conflict("current deployment generation has no readable apply payload")
+    })?;
+    let render_source = match carried_render.as_ref() {
+        Some(render) => crate::deploy::RenderSource::Recorded(render),
+        None => crate::deploy::RenderSource::Legacy,
+    };
 
     let mut signed_app = app.clone();
     signed_app.unlock_mode = requested.model_value();
@@ -2051,7 +2078,7 @@ pub async fn update_unlock_mode(
                 &api_signing_pubkey,
                 &crate::signing_service::descriptor_platform_binding_for(
                     &state,
-                    &crate::deploy::RenderSource::Legacy
+                    &render_source
                         .descriptor_runtime_class(&state, &observed_resources.memory_limit),
                 )
                 .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?,
@@ -2083,7 +2110,7 @@ pub async fn update_unlock_mode(
             attestation,
             &api_signing_pubkey,
             &state.api_url,
-            crate::deploy::RenderSource::Legacy,
+            render_source,
         )
         .await
         .map_err(|_| {
@@ -2106,6 +2133,11 @@ pub async fn update_unlock_mode(
             None,
         )
         .await?;
+        if let Some(render) = carried_render.as_ref()
+            && !crate::workload_recipe::policy_covers_render(&signed.agent_policy_text, render)
+        {
+            return Err(crate::workload_recipe::signing_service_outdated_refusal());
+        }
         app_spec.generated_agent_policy = Some(
             artifacts
                 .generated_agent_policy(&signed)
@@ -2125,8 +2157,7 @@ pub async fn update_unlock_mode(
 
     let descriptor_platform_binding = crate::signing_service::descriptor_platform_binding_for(
         &state,
-        &crate::deploy::RenderSource::Legacy
-            .descriptor_runtime_class(&state, &observed_resources.memory_limit),
+        &render_source.descriptor_runtime_class(&state, &observed_resources.memory_limit),
     )
     .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
     let receipt_json = serde_json::to_value(receipt).map_err(|_| {
@@ -2176,6 +2207,7 @@ pub async fn update_unlock_mode(
             signing_artifacts: signing_artifacts.as_ref(),
             signed_policy_artifact: signed_policy_artifact.as_ref(),
             descriptor_platform_binding: &descriptor_platform_binding,
+            render: carried_render.as_ref(),
             log_encryption: log_encryption.as_ref(),
             api_signing_pubkey: &api_signing_pubkey,
             api_url: &state.api_url,
@@ -4226,6 +4258,7 @@ mod tests {
                     signing_artifacts: None,
                     signed_policy_artifact: None,
                     descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                    render: None,
                     log_encryption: None,
                     api_signing_pubkey: "unused-without-signing-artifacts",
                     api_url: "https://api.example.test",
@@ -4373,6 +4406,7 @@ mod tests {
                 signing_artifacts: None,
                 signed_policy_artifact: None,
                 descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                render: None,
                 log_encryption: None,
                 api_signing_pubkey: "unused-without-signing-artifacts",
                 api_url: "https://api.example.test",
@@ -4514,6 +4548,7 @@ mod tests {
                 signing_artifacts: None,
                 signed_policy_artifact: None,
                 descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                render: None,
                 log_encryption: None,
                 api_signing_pubkey: "unused-without-signing-artifacts",
                 api_url: "https://api.example.test",
@@ -4637,6 +4672,7 @@ mod tests {
                 signing_artifacts: None,
                 signed_policy_artifact: None,
                 descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                render: None,
                 log_encryption: None,
                 api_signing_pubkey: "unused-without-signing-artifacts",
                 api_url: "https://api.example.test",
@@ -4779,6 +4815,7 @@ mod tests {
                 signing_artifacts: Some(&artifacts),
                 signed_policy_artifact: Some(&signed),
                 descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                render: None,
                 log_encryption: None,
                 api_signing_pubkey,
                 api_url: "https://api.example.test",
@@ -4880,6 +4917,7 @@ mod tests {
                 signing_artifacts: Some(&artifacts),
                 signed_policy_artifact: Some(&signed),
                 descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                render: None,
                 log_encryption: None,
                 api_signing_pubkey,
                 api_url: "https://api.example.test",
@@ -4984,6 +5022,7 @@ mod tests {
                 signing_artifacts: Some(&artifacts),
                 signed_policy_artifact: Some(&signed),
                 descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                render: None,
                 log_encryption: None,
                 api_signing_pubkey,
                 api_url: "https://api.example.test",
@@ -5041,6 +5080,124 @@ mod tests {
         .expect("count audits after artifact failure");
         assert_eq!(audit_count, 0);
 
+        delete_unlock_test_org(&pool, app.org_id).await;
+    }
+
+    /// An unlock-mode transition repeats the current workload, so the
+    /// deployment it creates carries the render inputs the source deployment
+    /// recorded: same class, same memory, nothing resolved again.
+    #[tokio::test]
+    async fn unlock_mode_transition_carries_the_source_deployments_render() {
+        use enclava_engine::manifest::shape::{InitMemoryProfile, Recipe, RenderInputs};
+
+        let pool = database_test_pool().await;
+        let UnlockTestFixture {
+            app,
+            user_id,
+            source_deployment_id,
+            authority,
+        } = insert_unlock_test_app(&pool).await;
+        // The fixture's source deployment recorded nothing.
+        assert_eq!(
+            crate::deployment_jobs::load_stored_render(
+                &pool,
+                source_deployment_id,
+                app.id,
+                app.org_id
+            )
+            .await
+            .expect("read the source deployment's render"),
+            None
+        );
+        let memory_limit: String =
+            sqlx::query_scalar("SELECT memory_limit FROM app_resources WHERE app_id = $1")
+                .bind(app.id)
+                .fetch_one(&pool)
+                .await
+                .expect("load fixture memory limit");
+        let render = RenderInputs::v1(
+            Recipe::Tuned,
+            InitMemoryProfile::Pbkdf2,
+            &memory_limit,
+            "kata-qemu-snp",
+        );
+        let signing_key = SigningKey::from_bytes(&[29; 32]);
+        let quote_hash = "ce".repeat(32);
+        let receipt = signed_transition_receipt_for_app(
+            app.id,
+            "2026-07-17T11:30:00Z",
+            "auto",
+            "password",
+            &quote_hash,
+            &signing_key,
+        );
+        let verified_receipt = verify_transition_receipt(
+            &receipt,
+            &app,
+            RequestedUnlockMode::Auto,
+            RequestedUnlockMode::Password,
+        )
+        .expect("verify render carry receipt");
+        let attestation = transition_attestation_for_domain(
+            app.tee_domain.as_deref().expect("test TEE domain"),
+            &signing_key,
+            &quote_hash,
+        );
+        let receipt_json = serde_json::to_value(&receipt).expect("serialize receipt");
+        let deploy_id = Uuid::new_v4();
+        commit_unlock_mode_transition(
+            &pool,
+            UnlockModeCommitRequest {
+                org_id: app.org_id,
+                user_id,
+                app_name: &app.name,
+                app_namespace: &app.namespace,
+                observed_authority: &authority,
+                source_deployment_id,
+                verified_chip_id: [0x11; 64],
+                requested: RequestedUnlockMode::Password,
+                receipt: &receipt,
+                transition_attestation: &attestation,
+                verified_receipt: &verified_receipt,
+                receipt_json: &receipt_json,
+                deploy_id,
+                image_digest: Some(
+                    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+                signed_workload_command: None,
+                signed_container_port: None,
+                signed_storage_paths: None,
+                signing_artifacts: None,
+                signed_policy_artifact: None,
+                descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                render: Some(&render),
+                log_encryption: None,
+                api_signing_pubkey: "unused-without-signing-artifacts",
+                api_url: "https://api.example.test",
+                attestation_config: None,
+                signing_service_pubkey_hex: None,
+                signed_required: false,
+                fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+                kube_client: None,
+            },
+        )
+        .await
+        .expect("the transition commits");
+
+        let payload_version: i32 = sqlx::query_scalar(
+            "SELECT payload_version FROM deployment_apply_jobs WHERE deployment_id = $1",
+        )
+        .bind(deploy_id)
+        .fetch_one(&pool)
+        .await
+        .expect("load the transition's job");
+        assert_eq!(payload_version, 2);
+        assert_eq!(
+            crate::deployment_jobs::load_stored_render(&pool, deploy_id, app.id, app.org_id)
+                .await
+                .expect("read the transition's render"),
+            Some(render)
+        );
         delete_unlock_test_org(&pool, app.org_id).await;
     }
 
@@ -5103,6 +5260,7 @@ mod tests {
                 signing_artifacts: None,
                 signed_policy_artifact: None,
                 descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                render: None,
                 log_encryption: None,
                 api_signing_pubkey: "unused-without-signing-artifacts",
                 api_url: "https://api.example.test",
@@ -5136,6 +5294,7 @@ mod tests {
                 signing_artifacts: None,
                 signed_policy_artifact: None,
                 descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                render: None,
                 log_encryption: None,
                 api_signing_pubkey: "unused-without-signing-artifacts",
                 api_url: "https://api.example.test",
@@ -5294,6 +5453,7 @@ mod tests {
                 signing_artifacts: None,
                 signed_policy_artifact: None,
                 descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                render: None,
                 log_encryption: None,
                 api_signing_pubkey: "unused-without-signing-artifacts",
                 api_url: "https://api.example.test",
@@ -5345,6 +5505,7 @@ mod tests {
                 signing_artifacts: None,
                 signed_policy_artifact: None,
                 descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                render: None,
                 log_encryption: None,
                 api_signing_pubkey: "unused-without-signing-artifacts",
                 api_url: "https://api.example.test",
@@ -5418,6 +5579,7 @@ mod tests {
                 signing_artifacts: None,
                 signed_policy_artifact: None,
                 descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                render: None,
                 log_encryption: None,
                 api_signing_pubkey: "unused-without-signing-artifacts",
                 api_url: "https://api.example.test",
@@ -5657,6 +5819,7 @@ mod tests {
                 signing_artifacts: None,
                 signed_policy_artifact: None,
                 descriptor_platform_binding: &EMPTY_PLATFORM_BINDING,
+                render: None,
                 log_encryption: None,
                 api_signing_pubkey: "unused-without-signing-artifacts",
                 api_url: "https://api.example.test",
