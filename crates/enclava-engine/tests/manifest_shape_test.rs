@@ -336,7 +336,8 @@ fn vm_vcpu_model_matches_rendered_pod_cpu_limits() {
 
             // Kubernetes charges the RuntimeClass overhead to the quota on top
             // of the containers, so a quota short of that sum refuses the pod.
-            let (rc_cpu, _) = shape::rc_overhead(shape::shape_for_app(&app));
+            let rc_overhead = app.render_inputs().rc_overhead;
+            let rc_cpu = rc_overhead.cpu.as_str();
             let hard = manifests
                 .resource_quota
                 .spec
@@ -518,5 +519,356 @@ fn vcpu_baseline_annotation_matches_mirrored_golden_vectors() {
             expected,
             "cpu_limit={cpu_limit}"
         );
+    }
+}
+
+/// Every manifest of one deployment as a single document, so two renders can
+/// be compared whole.
+fn rendered_bundle(app: &enclava_engine::types::ConfidentialApp) -> serde_json::Value {
+    let m = generate_all_manifests(app);
+    serde_json::json!({
+        "namespace": m.namespace,
+        "service_account": m.service_account,
+        "network_policy": m.network_policy,
+        "resource_quota": m.resource_quota,
+        "service": m.service,
+        "sni_route_configmap": m.sni_route_configmap,
+        "envoy_proxy": m.envoy_proxy,
+        "gateway": m.gateway,
+        "tls_route": m.tls_route,
+        "tee_tls_route": m.tee_tls_route,
+        "bootstrap_configmap": m.bootstrap_configmap,
+        "startup_configmap": m.startup_configmap,
+        "ingress_configmap": m.ingress_configmap,
+        "enclava_init_configmap": m.enclava_init_configmap,
+        "verification_material_configmap": m.verification_material_configmap,
+        "statefulset": m.statefulset,
+        "kbs_owner_binding": [m.kbs_owner_binding.0, m.kbs_owner_binding.1],
+    })
+}
+
+fn app_with_limit(limit: &str) -> enclava_engine::types::ConfidentialApp {
+    let mut app = sample_app();
+    app.resources.memory = limit.to_string();
+    app
+}
+
+fn pair(request: &str, limit: &str) -> (String, String) {
+    (request.to_string(), limit.to_string())
+}
+
+fn quota_of(
+    manifests: &enclava_engine::manifest::GeneratedManifests,
+) -> &std::collections::BTreeMap<String, k8s_openapi::apimachinery::pkg::api::resource::Quantity> {
+    manifests
+        .resource_quota
+        .spec
+        .as_ref()
+        .and_then(|s| s.hard.as_ref())
+        .expect("quota hard limits")
+}
+
+fn annotation<'a>(sts: &'a StatefulSet, key: &str) -> Option<&'a str> {
+    sts.spec
+        .as_ref()
+        .and_then(|s| s.template.metadata.as_ref())
+        .and_then(|m| m.annotations.as_ref())
+        .and_then(|a| a.get(key))
+        .map(String::as_str)
+}
+
+/// Formula 0 is the shape rule that ran before deployments recorded their
+/// inputs. It is pinned value by value here, and an app that recorded nothing
+/// must render the same manifests as one that recorded formula 0.
+#[test]
+fn legacy_render_inputs_reproduce_todays_manifests() {
+    use shape::{InitMemoryProfile, RcOverhead, Recipe, RenderInputFacts, RenderInputs};
+
+    let default_class = cc_init_data::runtime_class();
+    let facts = RenderInputFacts {
+        storage_profile: InitMemoryProfile::Unknown,
+        image_compressed_bytes: None,
+        image_bound_bytes: None,
+    };
+    // (limit, app request when the limit selects the small shape)
+    for (limit, small_request) in [
+        ("128Mi", Some("128Mi")),
+        ("256Mi", Some("256Mi")),
+        ("0.25Gi", Some("256Mi")),
+        ("511Mi", Some("511Mi")),
+        ("511.5Mi", Some("511.5Mi")),
+        ("512Mi", None),
+        ("1Gi", None),
+        ("1.5Gi", None),
+        ("2Gi", None),
+        ("8Gi", None),
+    ] {
+        let expected = match small_request {
+            Some(request) => RenderInputs {
+                formula_version: 0,
+                recipe: Recipe::Tuned,
+                runtime_class: "kata-qemu-snp-small".to_string(),
+                vm_baseline_mib: Some(704),
+                app_memory_request: request.to_string(),
+                sidecar_memory: pair("128Mi", "128Mi"),
+                init_memory: pair("128Mi", "128Mi"),
+                rc_overhead: RcOverhead {
+                    cpu: "500m".to_string(),
+                    memory: "704Mi".to_string(),
+                },
+                inputs: facts.clone(),
+            },
+            None => RenderInputs {
+                formula_version: 0,
+                recipe: Recipe::Standard,
+                runtime_class: default_class.clone(),
+                vm_baseline_mib: None,
+                app_memory_request: "512Mi".to_string(),
+                sidecar_memory: pair("128Mi", "256Mi"),
+                init_memory: pair("64Mi", "768Mi"),
+                rc_overhead: RcOverhead {
+                    cpu: "1".to_string(),
+                    memory: "4Gi".to_string(),
+                },
+                inputs: facts.clone(),
+            },
+        };
+        let legacy = RenderInputs::legacy(limit, &default_class);
+        assert_eq!(legacy, expected, "limit={limit}");
+
+        let mut app = app_with_limit(limit);
+        assert_eq!(app.render_inputs(), expected, "limit={limit}");
+        let implicit = rendered_bundle(&app);
+
+        // The rendered pod carries exactly those values.
+        let manifests = generate_all_manifests(&app);
+        let spec = pod_spec(&manifests.statefulset);
+        assert_eq!(
+            spec.runtime_class_name.as_deref(),
+            Some(expected.runtime_class.as_str()),
+            "limit={limit}"
+        );
+        assert_eq!(
+            annotation(
+                &manifests.statefulset,
+                "io.katacontainers.config.hypervisor.default_memory"
+            ),
+            small_request.map(|_| "704"),
+            "limit={limit}"
+        );
+        assert_eq!(
+            memory_of(container(spec, "web")),
+            pair(&expected.app_memory_request, limit),
+            "limit={limit}"
+        );
+        for sidecar in ["attestation-proxy", "tenant-ingress"] {
+            assert_eq!(
+                memory_of(container(spec, sidecar)),
+                expected.sidecar_memory,
+                "limit={limit} {sidecar}"
+            );
+        }
+        assert_eq!(
+            memory_of(container(spec, "enclava-init")),
+            expected.init_memory,
+            "limit={limit}"
+        );
+
+        app.render = Some(legacy);
+        enclava_engine::validate::validate_app(&app).expect("formula 0 inputs validate");
+        assert_eq!(rendered_bundle(&app), implicit, "limit={limit}");
+    }
+}
+
+/// An app whose recipe is `standard` renders, under formula 1, the manifests
+/// it rendered under formula 0: recording inputs must not re-sign or resize
+/// an existing standard app.
+#[test]
+fn standard_recipe_renders_the_same_manifests_as_formula_0() {
+    use shape::{InitMemoryProfile, Recipe, RenderInputs};
+
+    let default_class = cc_init_data::runtime_class();
+    for limit in ["512Mi", "1Gi", "1.5Gi", "2Gi", "8Gi"] {
+        let mut app = app_with_limit(limit);
+        let legacy = rendered_bundle(&app);
+        for profile in [InitMemoryProfile::Unknown, InitMemoryProfile::Pbkdf2] {
+            app.render = Some(RenderInputs::v1(
+                Recipe::Standard,
+                profile,
+                limit,
+                &default_class,
+            ));
+            enclava_engine::validate::validate_app(&app).expect("standard inputs validate");
+            assert_eq!(rendered_bundle(&app), legacy, "limit={limit}");
+        }
+    }
+}
+
+/// The tuned recipe at any size: the small class, its 704Mi baseline, and
+/// every container requesting exactly what SNP pins for it, so the scheduler
+/// and the quota see the VM's real size.
+#[test]
+fn tuned_render_at_1gi_and_2gi_requests_what_it_pins() {
+    use shape::{InitMemoryProfile, Recipe, RenderInputs};
+
+    let default_class = cc_init_data::runtime_class();
+    for (limit, limit_mib, vm_mib) in [("1Gi", 1024u64, 2112u64), ("2Gi", 2048, 3136)] {
+        let mut app = app_with_limit(limit);
+        app.render = Some(RenderInputs::v1(
+            Recipe::Tuned,
+            InitMemoryProfile::Pbkdf2,
+            limit,
+            &default_class,
+        ));
+        enclava_engine::validate::validate_app(&app).expect("tuned inputs validate");
+        let manifests = generate_all_manifests(&app);
+        let spec = pod_spec(&manifests.statefulset);
+
+        assert_eq!(
+            spec.runtime_class_name.as_deref(),
+            Some(shape::SMALL_RUNTIME_CLASS)
+        );
+        assert_eq!(
+            annotation(&manifests.statefulset, "io.containerd.cri.runtime-handler"),
+            Some(shape::SMALL_RUNTIME_CLASS)
+        );
+        assert_eq!(
+            annotation(
+                &manifests.statefulset,
+                "io.katacontainers.config.hypervisor.default_memory"
+            ),
+            Some("704")
+        );
+        assert_eq!(memory_of(container(spec, "web")), pair(limit, limit));
+        for platform in ["attestation-proxy", "tenant-ingress", "enclava-init"] {
+            assert_eq!(
+                memory_of(container(spec, platform)),
+                pair("128Mi", "128Mi"),
+                "{platform}"
+            );
+        }
+        // VM = baseline + every container limit.
+        assert_eq!(704 + limit_mib + 3 * 128, vm_mib);
+        let hard = quota_of(&manifests);
+        assert_eq!(hard["requests.memory"].0, format!("{vm_mib}Mi"));
+        assert_eq!(hard["limits.memory"].0, format!("{vm_mib}Mi"));
+
+        let toml = decode_cc_init_data(&manifests.statefulset);
+        assert!(toml.contains("runtime_class = \"kata-qemu-snp-small\""));
+        verify_runtime_class_binding(&manifests.statefulset, &app)
+            .expect("the pod binds the recorded class");
+        assert!(!shape::renders_tenant_gateway(&manifests.statefulset));
+    }
+}
+
+/// A tuned app whose volumes may carry an Argon2id key slot keeps the 768Mi
+/// enclava-init, requested in full like everything else on this recipe.
+#[test]
+fn tuned_render_with_unknown_storage_profile_gives_init_768mi() {
+    use shape::{InitMemoryProfile, Recipe, RenderInputs};
+
+    let mut app = app_with_limit("256Mi");
+    app.render = Some(RenderInputs::v1(
+        Recipe::Tuned,
+        InitMemoryProfile::Unknown,
+        "256Mi",
+        &cc_init_data::runtime_class(),
+    ));
+    enclava_engine::validate::validate_app(&app).expect("tuned inputs validate");
+    let manifests = generate_all_manifests(&app);
+    let spec = pod_spec(&manifests.statefulset);
+
+    assert_eq!(
+        spec.runtime_class_name.as_deref(),
+        Some(shape::SMALL_RUNTIME_CLASS)
+    );
+    assert_eq!(
+        memory_of(container(spec, "enclava-init")),
+        pair("768Mi", "768Mi")
+    );
+    assert_eq!(memory_of(container(spec, "web")), pair("256Mi", "256Mi"));
+    // 704 + 256 + 128 + 128 + 768
+    let hard = quota_of(&manifests);
+    assert_eq!(hard["requests.memory"].0, "1984Mi");
+    assert_eq!(hard["limits.memory"].0, "1984Mi");
+}
+
+/// No CPU value depends on the recipe: the same application CPU limit boots
+/// the same vCPU count and carries the same container CPU on either recipe.
+/// Only the class overhead in the quota differs.
+#[test]
+fn cpu_limit_sum_is_recipe_independent() {
+    use shape::{InitMemoryProfile, Recipe, RenderInputs};
+
+    let default_class = cc_init_data::runtime_class();
+    let millis = |quantity: &str| shape::cpu_quantity_millis(quantity).expect("cpu quantity");
+    let container_cpu = |manifests: &enclava_engine::manifest::GeneratedManifests| {
+        pod_spec(&manifests.statefulset)
+            .containers
+            .iter()
+            .map(|c| {
+                let resources = c.resources.as_ref().expect("resources");
+                (
+                    c.name.clone(),
+                    resources.requests.as_ref().expect("requests")["cpu"]
+                        .0
+                        .clone(),
+                    resources.limits.as_ref().expect("limits")["cpu"].0.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    for cpu in ["250m", "0.5", "1", "1.5"] {
+        let mut app = app_with_limit("1Gi");
+        app.resources.cpu = cpu.to_string();
+        let baseline = generate_all_manifests(&app);
+        let expected_containers = container_cpu(&baseline);
+        let expected_vcpus =
+            annotation(&baseline.statefulset, shape::KATA_DEFAULT_VCPUS_ANNOTATION)
+                .map(str::to_string);
+        let expected_limit_sum: u64 = expected_containers
+            .iter()
+            .map(|(_, _, limit)| millis(limit))
+            .sum();
+
+        for render in [
+            RenderInputs::v1(
+                Recipe::Standard,
+                InitMemoryProfile::Unknown,
+                "1Gi",
+                &default_class,
+            ),
+            RenderInputs::v1(
+                Recipe::Tuned,
+                InitMemoryProfile::Pbkdf2,
+                "1Gi",
+                &default_class,
+            ),
+            RenderInputs::v1(
+                Recipe::Tuned,
+                InitMemoryProfile::Unknown,
+                "1Gi",
+                &default_class,
+            ),
+        ] {
+            let case = format!("cpu={cpu} recipe={}", render.recipe.as_str());
+            let overhead_cpu = millis(&render.rc_overhead.cpu);
+            app.render = Some(render);
+            let manifests = generate_all_manifests(&app);
+            assert_eq!(container_cpu(&manifests), expected_containers, "{case}");
+            assert_eq!(
+                annotation(&manifests.statefulset, shape::KATA_DEFAULT_VCPUS_ANNOTATION)
+                    .map(str::to_string),
+                expected_vcpus,
+                "{case}"
+            );
+            assert_eq!(shape::snp_vm_vcpus(cpu, false), Some(4), "{case}");
+            assert_eq!(
+                millis(&quota_of(&manifests)["limits.cpu"].0),
+                expected_limit_sum + overhead_cpu,
+                "{case}"
+            );
+        }
     }
 }

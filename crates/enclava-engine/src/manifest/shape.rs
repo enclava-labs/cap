@@ -20,12 +20,20 @@
 //!   The class is installed per cluster: the API admits this shape, at
 //!   deploy time, only where the cluster lists it (`kata-qemu-snp-small`).
 //!
-//! Everything here is a pure function of `app.resources.memory`, which flows
-//! through the signed descriptor and the deployment record, so the descriptor's
-//! `expected_runtime_class` and `expected_cc_init_data_hash` stay bound to the
-//! rendered shape without any unsigned channel.
+//! Every manifest reads its shape from one place: [`RenderInputs`], reached
+//! through [`ConfidentialApp::render_inputs`]. A deployment that recorded its
+//! inputs renders them verbatim, so a retry or a rollback renders the same pod
+//! after a formula changes. A deployment that recorded none renders formula 0
+//! ([`RenderInputs::legacy`]): the functions below, a pure function of
+//! `app.resources.memory` and the process's default class, exactly as before
+//! inputs were recorded.
+//!
+//! Either way the descriptor's `expected_runtime_class` and
+//! `expected_cc_init_data_hash` stay bound to the rendered class without any
+//! unsigned channel: the class is written into the signed cc_init_data.
 
 use crate::types::ConfidentialApp;
+use serde::{Deserialize, Serialize};
 
 /// RuntimeClass used by small-shape workloads. The class is installed per
 /// cluster by the installation's operator (existing SNP handler, scoped
@@ -146,10 +154,6 @@ pub fn shape_for_memory_limit(memory_limit: &str) -> WorkloadShape {
     }
 }
 
-pub fn shape_for_app(app: &ConfidentialApp) -> WorkloadShape {
-    shape_for_memory_limit(&app.resources.memory)
-}
-
 /// App container memory request: the standard 512Mi, lowered to the limit for
 /// small limits so request never exceeds limit. Always emitted in MiB.
 pub fn app_memory_request(memory_limit: &str) -> String {
@@ -172,13 +176,11 @@ pub fn runtime_class_for(memory_limit: &str, deployment_default: &str) -> String
     }
 }
 
-/// RuntimeClass resolved for this app from its persisted memory limit and the
-/// process's configured default class.
+/// RuntimeClass this app's pod binds: the recorded class when the deployment
+/// recorded its render inputs, otherwise the class formula 0 derives from the
+/// persisted memory limit and the process's configured default class.
 pub fn resolved_runtime_class(app: &ConfidentialApp) -> String {
-    runtime_class_for(
-        &app.resources.memory,
-        &crate::manifest::cc_init_data::runtime_class(),
-    )
+    app.render_inputs().runtime_class
 }
 
 /// Kata `default_memory` annotation value (MiB) for the pod, or `None` when the
@@ -232,15 +234,15 @@ pub fn renders_tenant_gateway(statefulset: &k8s_openapi::api::apps::v1::Stateful
         != Some(SMALL_RUNTIME_CLASS)
 }
 
-/// Per-container request values patched onto the small-shape tenant gateway's
+/// Per-container request values patched onto the tuned-recipe tenant gateway's
 /// envoy Deployment. `None` for standard apps: gateway requests and limits are
 /// left to the platform's existing template.
 pub fn gateway_container_requests(
-    shape: WorkloadShape,
+    recipe: Recipe,
 ) -> Option<[(&'static str, &'static str, &'static str); 2]> {
-    match shape {
-        WorkloadShape::Standard => None,
-        WorkloadShape::Small => Some([
+    match recipe {
+        Recipe::Standard => None,
+        Recipe::Tuned => Some([
             (
                 "envoy",
                 SMALL_GATEWAY_ENVOY_CPU_REQUEST,
@@ -252,6 +254,299 @@ pub fn gateway_container_requests(
                 SMALL_GATEWAY_SHUTDOWN_MEMORY_REQUEST,
             ),
         ]),
+    }
+}
+
+/// How an app's pod is sized. A stored property of the app, decided at its
+/// first accepted deployment and never re-derived from the memory limit.
+///
+/// - `Standard`: the deployment-default class, the runtime's own baseline, a
+///   512Mi app request, 128Mi/256Mi sidecars and a 64Mi/768Mi enclava-init.
+/// - `Tuned`: the dedicated small class with its 704Mi baseline, 128Mi
+///   sidecars, and every container requesting exactly what it pins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recipe {
+    Standard,
+    Tuned,
+}
+
+impl Recipe {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Tuned => "tuned",
+        }
+    }
+}
+
+impl std::str::FromStr for Recipe {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "standard" => Ok(Self::Standard),
+            "tuned" => Ok(Self::Tuned),
+            other => Err(format!(
+                "unsupported workload recipe {other:?}; expected standard or tuned"
+            )),
+        }
+    }
+}
+
+/// How much memory enclava-init needs to open an app's volumes, by what is
+/// known about their key slots.
+///
+/// - `Pbkdf2`: every volume was formatted with the PBKDF2 key slot, which
+///   opens within 128Mi.
+/// - `Unknown`: a volume may carry a 256-MiB Argon2id key slot, and the state
+///   and tls pipelines open in parallel, so enclava-init keeps the 768Mi
+///   ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitMemoryProfile {
+    Unknown,
+    Pbkdf2,
+}
+
+impl InitMemoryProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Pbkdf2 => "pbkdf2",
+        }
+    }
+}
+
+impl std::str::FromStr for InitMemoryProfile {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "unknown" => Ok(Self::Unknown),
+            "pbkdf2" => Ok(Self::Pbkdf2),
+            other => Err(format!(
+                "unsupported storage profile {other:?}; expected unknown or pbkdf2"
+            )),
+        }
+    }
+}
+
+/// Formula 0: the shape derived from the memory limit alone, as rendered
+/// before deployments recorded their inputs. Never written to a deployment.
+pub const RENDER_FORMULA_LEGACY: u32 = 0;
+/// Formula 1: the shape follows the app's stored [`Recipe`] and
+/// [`InitMemoryProfile`].
+pub const RENDER_FORMULA_V1: u32 = 1;
+
+/// Whether this build knows how the values of a formula were computed. The
+/// renderer uses recorded values verbatim, so this only refuses inputs written
+/// by a newer formula than the binary was reviewed against.
+pub fn is_known_render_formula(formula_version: u32) -> bool {
+    matches!(formula_version, RENDER_FORMULA_LEGACY | RENDER_FORMULA_V1)
+}
+
+/// RuntimeClass podFixed overhead counted in the tenant ResourceQuota.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RcOverhead {
+    pub cpu: String,
+    pub memory: String,
+}
+
+/// The facts a formula was given. Recorded so a later reader can tell why a
+/// deployment rendered the way it did; the renderer never reads them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenderInputFacts {
+    pub storage_profile: InitMemoryProfile,
+    /// Summed compressed layer size of the app image's linux/amd64 manifest,
+    /// when the decision read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_compressed_bytes: Option<u64>,
+    /// The bound that size was held against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_bound_bytes: Option<u64>,
+}
+
+/// Everything about a pod's shape that is not the customer's own limit: the
+/// class, the VM baseline, each container's memory and the quota overhead.
+///
+/// Rendered verbatim. CPU values are absent on purpose: no CPU constant
+/// depends on the recipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenderInputs {
+    pub formula_version: u32,
+    pub recipe: Recipe,
+    pub runtime_class: String,
+    /// Kata `default_memory` annotation in MiB. `None` renders no annotation,
+    /// leaving the runtime's own baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_baseline_mib: Option<u32>,
+    pub app_memory_request: String,
+    /// attestation-proxy and tenant-ingress: (request, limit).
+    pub sidecar_memory: (String, String),
+    /// enclava-init: (request, limit).
+    pub init_memory: (String, String),
+    pub rc_overhead: RcOverhead,
+    pub inputs: RenderInputFacts,
+}
+
+impl RenderInputs {
+    /// Formula 0: today's derivation from the memory limit, unchanged. A limit
+    /// below 512Mi renders the small shape, anything else the standard one.
+    pub fn legacy(memory_limit: &str, default_class: &str) -> Self {
+        let shape = shape_for_memory_limit(memory_limit);
+        let (sidecar_request, sidecar_limit) = sidecar_memory(shape);
+        let (init_request, init_limit) = init_memory(shape);
+        let (rc_cpu, rc_memory) = rc_overhead(shape);
+        Self {
+            formula_version: RENDER_FORMULA_LEGACY,
+            recipe: match shape {
+                WorkloadShape::Standard => Recipe::Standard,
+                WorkloadShape::Small => Recipe::Tuned,
+            },
+            runtime_class: runtime_class_for(memory_limit, default_class),
+            vm_baseline_mib: match shape {
+                WorkloadShape::Standard => None,
+                WorkloadShape::Small => Some(SMALL_VM_BASELINE_MIB),
+            },
+            app_memory_request: app_memory_request(memory_limit),
+            sidecar_memory: (sidecar_request.to_string(), sidecar_limit.to_string()),
+            init_memory: (init_request.to_string(), init_limit.to_string()),
+            rc_overhead: RcOverhead {
+                cpu: rc_cpu.to_string(),
+                memory: rc_memory.to_string(),
+            },
+            // Formula 0 never asked what the volumes carry.
+            inputs: RenderInputFacts {
+                storage_profile: InitMemoryProfile::Unknown,
+                image_compressed_bytes: None,
+                image_bound_bytes: None,
+            },
+        }
+    }
+
+    /// Formula 1: the shape follows the stored recipe, at any memory limit.
+    ///
+    /// `Standard` is today's standard shape. `Tuned` is today's small shape
+    /// with the app requesting its whole limit, and with enclava-init sized by
+    /// what is known about the volumes: 128Mi for PBKDF2 key slots, the 768Mi
+    /// ceiling otherwise.
+    pub fn v1(
+        recipe: Recipe,
+        init: InitMemoryProfile,
+        memory_limit: &str,
+        default_class: &str,
+    ) -> Self {
+        let inputs = RenderInputFacts {
+            storage_profile: init,
+            image_compressed_bytes: None,
+            image_bound_bytes: None,
+        };
+        match recipe {
+            Recipe::Standard => Self {
+                formula_version: RENDER_FORMULA_V1,
+                recipe,
+                runtime_class: default_class.to_string(),
+                vm_baseline_mib: None,
+                app_memory_request: STANDARD_APP_MEMORY_REQUEST.to_string(),
+                sidecar_memory: (
+                    STANDARD_SIDECAR_MEMORY_REQUEST.to_string(),
+                    STANDARD_SIDECAR_MEMORY_LIMIT.to_string(),
+                ),
+                init_memory: (
+                    STANDARD_INIT_MEMORY_REQUEST.to_string(),
+                    STANDARD_INIT_MEMORY_LIMIT.to_string(),
+                ),
+                rc_overhead: RcOverhead {
+                    cpu: STANDARD_RC_OVERHEAD_CPU.to_string(),
+                    memory: STANDARD_RC_OVERHEAD_MEMORY.to_string(),
+                },
+                inputs,
+            },
+            Recipe::Tuned => Self {
+                formula_version: RENDER_FORMULA_V1,
+                recipe,
+                runtime_class: SMALL_RUNTIME_CLASS.to_string(),
+                vm_baseline_mib: Some(SMALL_VM_BASELINE_MIB),
+                // SNP pins the whole limit on the host, so the scheduler must
+                // see the same amount.
+                app_memory_request: memory_limit.to_string(),
+                sidecar_memory: (
+                    SMALL_SIDECAR_MEMORY_REQUEST.to_string(),
+                    SMALL_SIDECAR_MEMORY_LIMIT.to_string(),
+                ),
+                init_memory: match init {
+                    InitMemoryProfile::Pbkdf2 => (
+                        SMALL_INIT_MEMORY_REQUEST.to_string(),
+                        SMALL_INIT_MEMORY_LIMIT.to_string(),
+                    ),
+                    InitMemoryProfile::Unknown => (
+                        STANDARD_INIT_MEMORY_LIMIT.to_string(),
+                        STANDARD_INIT_MEMORY_LIMIT.to_string(),
+                    ),
+                },
+                rc_overhead: RcOverhead {
+                    cpu: SMALL_RC_OVERHEAD_CPU.to_string(),
+                    memory: SMALL_RC_OVERHEAD_MEMORY.to_string(),
+                },
+                inputs,
+            },
+        }
+    }
+
+    /// Why these inputs cannot be rendered for `memory_limit`, if they cannot:
+    /// a formula this build does not know, a class that is not a DNS label, or
+    /// a request above its limit (Kubernetes would reject the pod).
+    pub fn check(&self, memory_limit: &str) -> Result<(), String> {
+        if !is_known_render_formula(self.formula_version) {
+            return Err(format!(
+                "render formula version {} is not known to this build",
+                self.formula_version
+            ));
+        }
+        let class = self.runtime_class.as_str();
+        if class.is_empty()
+            || class.len() > 63
+            || class.starts_with('-')
+            || class.ends_with('-')
+            || !class
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err("runtime_class is not a DNS label".to_string());
+        }
+        for (name, request, limit) in [
+            ("app", self.app_memory_request.as_str(), memory_limit),
+            (
+                "sidecar",
+                self.sidecar_memory.0.as_str(),
+                self.sidecar_memory.1.as_str(),
+            ),
+            (
+                "enclava-init",
+                self.init_memory.0.as_str(),
+                self.init_memory.1.as_str(),
+            ),
+        ] {
+            let (Some(request_mib), Some(limit_mib)) =
+                (memory_limit_mib(request), memory_limit_mib(limit))
+            else {
+                return Err(format!(
+                    "{name} memory request {request:?} or limit {limit:?} is not a binary quantity"
+                ));
+            };
+            if request_mib > limit_mib {
+                return Err(format!(
+                    "{name} memory request {request} exceeds its limit {limit}"
+                ));
+            }
+        }
+        if memory_limit_mib(&self.rc_overhead.memory).is_none()
+            || cpu_quantity_millis(&self.rc_overhead.cpu).is_none()
+        {
+            return Err("rc_overhead is not a pair of quantities".to_string());
+        }
+        Ok(())
     }
 }
 
@@ -767,6 +1062,86 @@ mod tests {
         assert_eq!(app_memory_request("128Mi"), "128Mi");
         assert_eq!(app_memory_request("1Gi"), "512Mi");
         assert_eq!(app_memory_request("512Mi"), "512Mi");
+    }
+
+    /// The recorded form of the inputs is part of the immutable deployment
+    /// job payload: a field rename here would orphan every stored payload.
+    #[test]
+    fn render_inputs_serialize_as_recorded() {
+        let mut render = RenderInputs::v1(
+            Recipe::Tuned,
+            InitMemoryProfile::Pbkdf2,
+            "1Gi",
+            "kata-qemu-snp",
+        );
+        render.inputs.image_compressed_bytes = Some(41_234_567);
+        render.inputs.image_bound_bytes = Some(52_428_800);
+        let recorded = serde_json::json!({
+            "formula_version": 1,
+            "recipe": "tuned",
+            "runtime_class": "kata-qemu-snp-small",
+            "vm_baseline_mib": 704,
+            "app_memory_request": "1Gi",
+            "sidecar_memory": ["128Mi", "128Mi"],
+            "init_memory": ["128Mi", "128Mi"],
+            "rc_overhead": {"cpu": "500m", "memory": "704Mi"},
+            "inputs": {
+                "storage_profile": "pbkdf2",
+                "image_compressed_bytes": 41_234_567,
+                "image_bound_bytes": 52_428_800
+            }
+        });
+        assert_eq!(serde_json::to_value(&render).unwrap(), recorded);
+        assert_eq!(
+            serde_json::from_value::<RenderInputs>(recorded).unwrap(),
+            render
+        );
+
+        // A standard render records no baseline and, without an image read,
+        // no image facts.
+        let standard = serde_json::to_value(RenderInputs::v1(
+            Recipe::Standard,
+            InitMemoryProfile::Unknown,
+            "1Gi",
+            "kata-qemu-snp",
+        ))
+        .unwrap();
+        assert_eq!(
+            standard,
+            serde_json::json!({
+                "formula_version": 1,
+                "recipe": "standard",
+                "runtime_class": "kata-qemu-snp",
+                "app_memory_request": "512Mi",
+                "sidecar_memory": ["128Mi", "256Mi"],
+                "init_memory": ["64Mi", "768Mi"],
+                "rc_overhead": {"cpu": "1", "memory": "4Gi"},
+                "inputs": {"storage_profile": "unknown"}
+            })
+        );
+    }
+
+    #[test]
+    fn recipe_and_storage_profile_round_trip_their_stored_text() {
+        for recipe in [Recipe::Standard, Recipe::Tuned] {
+            assert_eq!(recipe.as_str().parse::<Recipe>(), Ok(recipe));
+        }
+        for profile in [InitMemoryProfile::Unknown, InitMemoryProfile::Pbkdf2] {
+            assert_eq!(profile.as_str().parse::<InitMemoryProfile>(), Ok(profile));
+        }
+        assert!("small".parse::<Recipe>().is_err());
+        assert!("argon2id".parse::<InitMemoryProfile>().is_err());
+    }
+
+    /// An app that recorded nothing serializes without the field, so every
+    /// stored or hashed copy of it keeps its bytes.
+    #[test]
+    fn app_without_recorded_render_serializes_no_render_key() {
+        let app = crate::testutil::sample_app();
+        let value = serde_json::to_value(&app).unwrap();
+        assert!(value.get("render").is_none());
+        let back: ConfidentialApp = serde_json::from_value(value).unwrap();
+        assert!(back.render.is_none());
     }
 
     #[test]

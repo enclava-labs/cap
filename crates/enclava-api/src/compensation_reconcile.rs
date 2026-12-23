@@ -1419,11 +1419,13 @@ mod tests {
     #[tokio::test]
     async fn migration_proof_fresh_database() {
         let (_guard, _cleanup, pool) = isolated().await;
-        let max_version: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(max_version, 96, "the fresh database is at 0096");
+        // 0096 is applied; later migrations may follow it.
+        let applied_0096: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE version = 96")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(applied_0096, 1, "the fresh database has applied 0096");
         let index_count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_indexes
               WHERE indexname = 'unresolved_post_create_compensations_due_idx'",
@@ -1485,7 +1487,12 @@ mod tests {
         for entry in std::fs::read_dir(&migrations_dir).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("0096_") {
+            // Leg one stops at 0095: leave out 0096 and everything after it.
+            if name
+                .get(..4)
+                .and_then(|version| version.parse::<i64>().ok())
+                .is_some_and(|version| version >= 96)
+            {
                 continue;
             }
             if name.ends_with(".sql") {
@@ -1535,11 +1542,12 @@ mod tests {
         crate::db::pool::run_migrations(&pool)
             .await
             .expect("append 0096 on the already-migrated database");
-        let appended: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(appended, 96);
+        let appended: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE version = 96")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(appended, 1);
         let table: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM information_schema.tables
               WHERE table_name = 'unresolved_post_create_compensations'",

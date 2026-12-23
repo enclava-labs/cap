@@ -2034,6 +2034,7 @@ async fn paas_internal_create_app_persists_cli_signer_identity() {
         &attestation,
         &api_signing_pubkey,
         &api_url,
+        enclava_api::deploy::RenderSource::Legacy,
     )
     .await
     .expect("confidential app spec");
@@ -5399,4 +5400,299 @@ async fn hosted_plain_deploy_with_declared_pod_groups_reproduces_the_masked_409(
         1,
         "exactly one /sign refusal: the first request, never the replay"
     );
+}
+
+/// Migration 0097 gives every app that has rendered a workload the recipe it
+/// renders today. That is the engine's shape rule, and the rule lives twice
+/// (Rust for rendering, SQL for the backfill), so this test runs both over
+/// the limits the API admits and requires them to agree. An app that never
+/// rendered stays undecided, and every existing app's storage profile is
+/// `unknown`.
+#[tokio::test]
+async fn migration_0097_backfill_matches_the_engine_shape_rule() {
+    use enclava_engine::manifest::shape::{WorkloadShape, shape_for_memory_limit};
+
+    // An own database: migrate to 0096, seed, then apply the rest.
+    let migrations_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let pre_dir = std::env::temp_dir().join(format!(
+        "cap-migrations-pre-0097-{}-{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&pre_dir).expect("create pre-0097 migration dir");
+    for entry in std::fs::read_dir(&migrations_dir).expect("read migrations") {
+        let entry = entry.expect("migration entry");
+        let name = entry.file_name().to_string_lossy().to_string();
+        let version: Option<i64> = name.get(..4).and_then(|version| version.parse().ok());
+        if name.ends_with(".sql") && version.is_some_and(|version| version < 97) {
+            std::fs::copy(entry.path(), pre_dir.join(&name)).expect("copy migration");
+        }
+    }
+    let pre_0097 = sqlx::migrate::Migrator::new(pre_dir.clone())
+        .await
+        .expect("pre-0097 migrator");
+
+    let base_url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgresql://test:test@localhost:5432/test".to_string());
+    let db_name = format!("cap_migration_0097_{}", Uuid::new_v4().simple());
+    let admin = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&base_url)
+        .await
+        .expect("connect admin");
+    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
+        .execute(&admin)
+        .await
+        .expect("create migration database");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(
+            base_url
+                .parse::<sqlx::postgres::PgConnectOptions>()
+                .expect("database url")
+                .database(&db_name),
+        )
+        .await
+        .expect("connect migration database");
+    pre_0097.run(&pool).await.expect("migrate to 0096");
+    let before: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .expect("max version");
+    assert_eq!(before, 96);
+
+    let org_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO organizations (id, name, cust_slug) VALUES ($1, $2, $3)")
+        .bind(org_id)
+        .bind(format!("recipe-{org_id}"))
+        .bind(&org_id.simple().to_string()[..8])
+        .execute(&pool)
+        .await
+        .expect("insert organization");
+
+    // What an app's deployments look like, and whether that counts as
+    // having rendered a workload.
+    #[derive(Clone, Copy, Debug)]
+    enum History {
+        None,
+        FailedBeforeRender,
+        FailedAfterRender,
+        Pending,
+        Healthy,
+        FailedBeforeRenderThenHealthy,
+    }
+    impl History {
+        fn rendered(self) -> bool {
+            !matches!(self, Self::None | Self::FailedBeforeRender)
+        }
+        fn deployments(self) -> &'static [(&'static str, Option<&'static str>)] {
+            match self {
+                Self::None => &[],
+                Self::FailedBeforeRender => &[("failed", None)],
+                Self::FailedAfterRender => &[("failed", Some("sha256:rendered"))],
+                Self::Pending => &[("pending", None)],
+                Self::Healthy => &[("healthy", Some("sha256:rendered"))],
+                Self::FailedBeforeRenderThenHealthy => {
+                    &[("failed", None), ("healthy", Some("sha256:rendered"))]
+                }
+            }
+        }
+    }
+    let limits = [
+        "64Mi",
+        "128Mi",
+        "256Mi",
+        "256MiB",
+        "300.5Mi",
+        "511Mi",
+        "511.999Mi",
+        "512Mi",
+        "512.0Mi",
+        "512MiB",
+        "513Mi",
+        "0.25Gi",
+        "0.4999Gi",
+        "0.5Gi",
+        "0.5GiB",
+        "1Gi",
+        "1.5Gi",
+        "2Gi",
+        "8Gi",
+        "0.0001Ti",
+        "0.00048828125Ti",
+        "1Ti",
+        "1TiB",
+        // Outside the API's grammar: the engine renders these standard.
+        "128M",
+        "lots",
+        "",
+    ];
+    let histories = [
+        History::None,
+        History::FailedBeforeRender,
+        History::FailedAfterRender,
+        History::Pending,
+        History::Healthy,
+        History::FailedBeforeRenderThenHealthy,
+    ];
+    // A nonterminal deployment normally needs its durable apply job (a
+    // trigger enforces it). The backfill reads only deployment rows, so the
+    // seed writes those alone, with that trigger off in this scratch database
+    // and back on before the migration runs.
+    sqlx::query("ALTER TABLE deployments DISABLE TRIGGER USER")
+        .execute(&pool)
+        .await
+        .expect("disable deployment triggers for seeding");
+    let mut seeded = Vec::new();
+    for (index, limit) in limits.iter().enumerate() {
+        for (variant, history) in histories.iter().enumerate() {
+            let app_id = Uuid::new_v4();
+            let slug = format!("r{index}h{variant}");
+            sqlx::query(
+                "INSERT INTO apps (
+                     id, org_id, name, namespace, instance_id, tenant_id,
+                     service_account, bootstrap_owner_pubkey_hash,
+                     tenant_instance_identity_hash, unlock_mode, domain
+                 )
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'password'::unlock_enum, $10)",
+            )
+            .bind(app_id)
+            .bind(org_id)
+            .bind(&slug)
+            .bind(format!("cap-recipe-{slug}"))
+            .bind(format!("recipe-{slug}"))
+            .bind("recipe")
+            .bind(format!("cap-{slug}-sa"))
+            .bind("11".repeat(32))
+            .bind("22".repeat(32))
+            .bind(format!("{slug}.enclava.dev"))
+            .execute(&pool)
+            .await
+            .expect("insert app");
+            sqlx::query("INSERT INTO app_resources (app_id, memory_limit) VALUES ($1, $2)")
+                .bind(app_id)
+                .bind(limit)
+                .execute(&pool)
+                .await
+                .expect("insert app resources");
+            for (status, manifest_hash) in history.deployments() {
+                sqlx::query(
+                    "INSERT INTO deployments (id, org_id, app_id, status, spec_snapshot, manifest_hash)
+                     VALUES ($1, $2, $3, $4::deploy_status_enum, '{}'::jsonb, $5)",
+                )
+                .bind(Uuid::new_v4())
+                .bind(org_id)
+                .bind(app_id)
+                .bind(status)
+                .bind(manifest_hash)
+                .execute(&pool)
+                .await
+                .expect("insert deployment");
+            }
+            seeded.push((app_id, *limit, *history));
+        }
+    }
+    // An app without a resource row cannot have rendered; it stays undecided.
+    let bare_app = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO apps (
+             id, org_id, name, namespace, instance_id, tenant_id, service_account,
+             bootstrap_owner_pubkey_hash, tenant_instance_identity_hash, unlock_mode, domain
+         )
+         VALUES ($1, $2, 'bare', 'cap-recipe-bare', 'recipe-bare', 'recipe', 'cap-bare-sa',
+                 $3, $4, 'password'::unlock_enum, 'bare.enclava.dev')",
+    )
+    .bind(bare_app)
+    .bind(org_id)
+    .bind("11".repeat(32))
+    .bind("22".repeat(32))
+    .execute(&pool)
+    .await
+    .expect("insert bare app");
+
+    sqlx::query("ALTER TABLE deployments ENABLE TRIGGER USER")
+        .execute(&pool)
+        .await
+        .expect("re-enable deployment triggers");
+
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("apply 0097 on the seeded database");
+
+    let mut tuned = 0;
+    let mut standard = 0;
+    for (app_id, limit, history) in seeded {
+        let (recipe, storage_profile): (Option<String>, String) =
+            sqlx::query_as("SELECT workload_recipe, storage_profile FROM apps WHERE id = $1")
+                .bind(app_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read backfilled app");
+        let expected = history
+            .rendered()
+            .then(|| match shape_for_memory_limit(limit) {
+                WorkloadShape::Small => "tuned",
+                WorkloadShape::Standard => "standard",
+            });
+        assert_eq!(
+            recipe.as_deref(),
+            expected,
+            "limit={limit:?} history={history:?}"
+        );
+        assert_eq!(
+            storage_profile, "unknown",
+            "limit={limit:?} history={history:?}"
+        );
+        match recipe.as_deref() {
+            Some("tuned") => tuned += 1,
+            Some("standard") => standard += 1,
+            _ => {}
+        }
+    }
+    // Both arms of the rule were exercised.
+    assert!(
+        tuned > 0 && standard > 0,
+        "tuned={tuned} standard={standard}"
+    );
+    let (recipe, storage_profile): (Option<String>, String) =
+        sqlx::query_as("SELECT workload_recipe, storage_profile FROM apps WHERE id = $1")
+            .bind(bare_app)
+            .fetch_one(&pool)
+            .await
+            .expect("read bare app");
+    assert_eq!(recipe, None);
+    assert_eq!(storage_profile, "unknown");
+
+    // The columns accept only their vocabulary.
+    for statement in [
+        "UPDATE apps SET workload_recipe = 'small'",
+        "UPDATE apps SET storage_profile = 'argon2id'",
+        "UPDATE apps SET storage_profile = NULL",
+    ] {
+        assert!(
+            sqlx::query(statement).execute(&pool).await.is_err(),
+            "{statement} must violate a constraint"
+        );
+    }
+
+    // The `App` row that is serialized into job payloads does not grow.
+    let app: enclava_api::models::App = sqlx::query_as("SELECT * FROM apps WHERE id = $1")
+        .bind(bare_app)
+        .fetch_one(&pool)
+        .await
+        .expect("App decodes from a row with the new columns");
+    let serialized = serde_json::to_value(&app).expect("serialize app");
+    assert!(serialized.get("workload_recipe").is_none());
+    assert!(serialized.get("storage_profile").is_none());
+
+    pool.close().await;
+    sqlx::query(&format!(
+        "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
+    ))
+    .execute(&admin)
+    .await
+    .expect("drop migration database");
+    admin.close().await;
+    std::fs::remove_dir_all(&pre_dir).expect("remove pre-0097 migration dir");
 }

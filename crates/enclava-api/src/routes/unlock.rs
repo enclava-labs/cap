@@ -1189,6 +1189,7 @@ async fn commit_unlock_mode_transition(
             request.api_url,
             &containers,
             &resources,
+            crate::deploy::RenderSource::Legacy,
         )
         .map_err(|_| unlock_transition_conflict("stored workload runtime is invalid"))?;
         crate::deploy::set_primary_descriptor_runtime(&mut app_spec, &artifacts.descriptor);
@@ -2050,7 +2051,8 @@ pub async fn update_unlock_mode(
                 &api_signing_pubkey,
                 &crate::signing_service::descriptor_platform_binding_for(
                     &state,
-                    &observed_resources.memory_limit,
+                    &crate::deploy::RenderSource::Legacy
+                        .descriptor_runtime_class(&state, &observed_resources.memory_limit),
                 )
                 .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?,
             )
@@ -2081,6 +2083,7 @@ pub async fn update_unlock_mode(
             attestation,
             &api_signing_pubkey,
             &state.api_url,
+            crate::deploy::RenderSource::Legacy,
         )
         .await
         .map_err(|_| {
@@ -2122,7 +2125,8 @@ pub async fn update_unlock_mode(
 
     let descriptor_platform_binding = crate::signing_service::descriptor_platform_binding_for(
         &state,
-        &observed_resources.memory_limit,
+        &crate::deploy::RenderSource::Legacy
+            .descriptor_runtime_class(&state, &observed_resources.memory_limit),
     )
     .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
     let receipt_json = serde_json::to_value(receipt).map_err(|_| {

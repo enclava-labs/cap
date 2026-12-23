@@ -622,8 +622,12 @@ fn test_attestation_config() -> AttestationConfig {
 fn from_runtime_resolves_sidecar_and_release_fields() {
     let release = test_platform_release();
     let attestation = test_attestation_config();
-    let binding =
-        DescriptorPlatformBinding::from_runtime(Some(&release), Some(&attestation), "1Gi").unwrap();
+    let binding = DescriptorPlatformBinding::from_runtime(
+        Some(&release),
+        Some(&attestation),
+        &legacy_descriptor_runtime_class(Some(&release), "1Gi"),
+    )
+    .unwrap();
     assert_eq!(
         binding.attestation_proxy_digest.as_deref(),
         Some(attestation.proxy_image.digest())
@@ -650,7 +654,12 @@ fn from_runtime_resolves_sidecar_and_release_fields() {
 #[test]
 fn from_runtime_small_memory_limit_selects_small_runtime_class() {
     let release = test_platform_release();
-    let binding = DescriptorPlatformBinding::from_runtime(Some(&release), None, "256Mi").unwrap();
+    let binding = DescriptorPlatformBinding::from_runtime(
+        Some(&release),
+        None,
+        &legacy_descriptor_runtime_class(Some(&release), "256Mi"),
+    )
+    .unwrap();
     assert_eq!(
         binding.expected_runtime_class.as_deref(),
         Some(enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS)
@@ -661,6 +670,30 @@ fn from_runtime_small_memory_limit_selects_small_runtime_class() {
     assert_eq!(
         binding.platform_release_version.as_deref(),
         Some(release.platform_release_version.as_str())
+    );
+}
+
+/// The binding names the class it is given, whatever any memory limit would
+/// select, and only enforces it when a release is configured.
+#[test]
+fn from_runtime_binds_the_class_it_is_given() {
+    let release = test_platform_release();
+    let small = enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS;
+    let binding = DescriptorPlatformBinding::from_runtime(Some(&release), None, small).unwrap();
+    assert_eq!(binding.expected_runtime_class.as_deref(), Some(small));
+
+    let unbound = DescriptorPlatformBinding::from_runtime(None, None, small).unwrap();
+    assert_eq!(unbound.expected_runtime_class, None);
+
+    // Formula 0 stays total without a release; its value is then unused.
+    assert_eq!(
+        legacy_descriptor_runtime_class(None, "1Gi"),
+        enclava_engine::manifest::cc_init_data::DEFAULT_RUNTIME_CLASS
+    );
+    assert_eq!(legacy_descriptor_runtime_class(None, "256Mi"), small);
+    assert_eq!(
+        legacy_descriptor_runtime_class(Some(&release), "512Mi"),
+        release.expected_runtime_class
     );
 }
 
@@ -1548,6 +1581,7 @@ fn rejects_rendered_cc_init_data_hash_mismatch() {
 fn confidential_app_for_descriptor(descriptor: &DeploymentDescriptor) -> ConfidentialApp {
     let image = format!("ghcr.io/enclava-labs/demo@{}", descriptor.image_digest);
     ConfidentialApp {
+        render: None,
         pod_supplemental_groups: None,
         app_id: descriptor.app_id,
         deployment_id: descriptor.deploy_id,
