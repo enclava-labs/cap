@@ -672,6 +672,35 @@ fn check_pinned_chip(
 
 type UnlockModeError = (StatusCode, Json<serde_json::Value>);
 
+/// A deployment generation as an unlock-mode transition reads it: the
+/// deployment's id, its status, its image digest and its spec snapshot.
+pub(crate) type DeploymentGeneration = (Uuid, String, Option<String>, serde_json::Value);
+
+/// The app's newest deployment generation: the one an unlock-mode transition
+/// repeats. The route, its commit and the agent-policy preflight for a
+/// transition all select it here.
+pub(crate) async fn newest_deployment_generation<'e, E>(
+    executor: E,
+    app_id: Uuid,
+) -> Result<Option<DeploymentGeneration>, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query_as(
+        "SELECT deployment.id, deployment.status::text,
+                deployment.image_digest, deployment.spec_snapshot
+           FROM deployments AS deployment
+           JOIN deployment_apply_jobs AS apply_job
+             ON apply_job.deployment_id = deployment.id
+          WHERE deployment.app_id = $1
+          ORDER BY apply_job.generation DESC
+          LIMIT 1",
+    )
+    .bind(app_id)
+    .fetch_optional(executor)
+    .await
+}
+
 fn unlock_database_error() -> UnlockModeError {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1022,21 +1051,10 @@ async fn commit_unlock_mode_transition_unboxed(
     )
     .await?;
 
-    let source: (Uuid, String, Option<String>, serde_json::Value) = sqlx::query_as(
-        "SELECT deployment.id, deployment.status::text,
-                deployment.image_digest, deployment.spec_snapshot
-           FROM deployments AS deployment
-           JOIN deployment_apply_jobs AS apply_job
-             ON apply_job.deployment_id = deployment.id
-          WHERE deployment.app_id = $1
-          ORDER BY apply_job.generation DESC
-          LIMIT 1",
-    )
-    .bind(locked_app.id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|_| unlock_database_error())?
-    .ok_or_else(|| unlock_transition_conflict("app has no deployment generation"))?;
+    let source = newest_deployment_generation(&mut *tx, locked_app.id)
+        .await
+        .map_err(|_| unlock_database_error())?
+        .ok_or_else(|| unlock_transition_conflict("app has no deployment generation"))?;
     if source.0 != request.source_deployment_id
         || matches!(source.1.as_str(), "pending" | "applying" | "watching")
         || source.2.as_deref() != request.image_digest
@@ -1983,21 +2001,10 @@ pub async fn update_unlock_mode(
         observed_containers,
         observed_resources.clone(),
     );
-    let source: (Uuid, String, Option<String>, serde_json::Value) = sqlx::query_as(
-        "SELECT deployment.id, deployment.status::text,
-                deployment.image_digest, deployment.spec_snapshot
-           FROM deployments AS deployment
-           JOIN deployment_apply_jobs AS apply_job
-             ON apply_job.deployment_id = deployment.id
-          WHERE deployment.app_id = $1
-          ORDER BY apply_job.generation DESC
-          LIMIT 1",
-    )
-    .bind(app.id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|_| unlock_database_error())?
-    .ok_or_else(|| unlock_transition_conflict("app has no deployment generation"))?;
+    let source = newest_deployment_generation(&state.db, app.id)
+        .await
+        .map_err(|_| unlock_database_error())?
+        .ok_or_else(|| unlock_transition_conflict("app has no deployment generation"))?;
     if matches!(source.1.as_str(), "pending" | "applying" | "watching") {
         return Err(unlock_transition_conflict(
             "current deployment generation is still in progress",
@@ -5168,39 +5175,44 @@ mod tests {
             ]),
         ]);
         state.kube_client = kube;
-        let preflight = |unlock_mode: &'static str, follows_class_answer: bool| {
-            let state = state.clone();
-            let mut descriptor = recipe_test_descriptor(
-                &app,
-                "256Mi",
-                enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS,
-                digest,
-            );
-            descriptor["unlock_mode"] = serde_json::json!(unlock_mode);
-            let mut body = serde_json::json!({ "descriptor": descriptor });
-            if follows_class_answer {
-                body["supports_runtime_class_resolution"] = serde_json::json!(true);
-            }
-            let app_name = app.name.clone();
-            let org_id = app.org_id;
-            async move {
-                crate::routes::deployments::generate_agent_policy(
-                    crate::auth::middleware::AuthContext {
-                        user_id,
-                        org_id,
-                        org_name: "recipe-conversion-test".to_string(),
-                        role: crate::models::Role::Owner,
-                        api_key: None,
-                        management_origin: crate::auth::middleware::ManagementOrigin::Public,
-                    },
-                    axum::extract::State(state),
-                    axum::extract::Path(app_name),
-                    Json(serde_json::from_value(body).expect("preflight request")),
-                )
-                .await
-                .map(|Json(answer)| serde_json::to_value(answer).expect("answer json"))
-                .map_err(|(status, Json(error))| (status, error))
-            }
+        let preflight_of =
+            |image_digest: &str, unlock_mode: &'static str, follows_class_answer: bool| {
+                let state = state.clone();
+                let mut descriptor = recipe_test_descriptor(
+                    &app,
+                    "256Mi",
+                    enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS,
+                    image_digest,
+                );
+                descriptor["unlock_mode"] = serde_json::json!(unlock_mode);
+                let mut body = serde_json::json!({ "descriptor": descriptor });
+                if follows_class_answer {
+                    body["supports_runtime_class_resolution"] = serde_json::json!(true);
+                }
+                let app_name = app.name.clone();
+                let org_id = app.org_id;
+                async move {
+                    crate::routes::deployments::generate_agent_policy(
+                        crate::auth::middleware::AuthContext {
+                            user_id,
+                            org_id,
+                            org_name: "recipe-conversion-test".to_string(),
+                            role: crate::models::Role::Owner,
+                            api_key: None,
+                            management_origin: crate::auth::middleware::ManagementOrigin::Public,
+                        },
+                        axum::extract::State(state),
+                        axum::extract::Path(app_name),
+                        Json(serde_json::from_value(body).expect("preflight request")),
+                    )
+                    .await
+                    .map(|Json(answer)| serde_json::to_value(answer).expect("answer json"))
+                    .map_err(|(status, Json(error))| (status, error))
+                }
+            };
+
+        let preflight = |unlock_mode, follows_class_answer| {
+            preflight_of(digest, unlock_mode, follows_class_answer)
         };
 
         // What `enclava auto-unlock disable` sends: the same image, password
@@ -5228,6 +5240,43 @@ mod tests {
             .expect_err("a deployment of this image does not fit the recipe");
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(error["reason"], "image_too_large_for_recipe");
+
+        // The transition repeats the running image. When the tag the owner
+        // passes has moved to another image, the descriptor names a digest
+        // the transition route refuses, so the preflight refuses it with the
+        // same answer, before the caller does anything with a policy for
+        // it: whatever the other image's size, and for either CLI.
+        let larger = recipe_test_digest();
+        crate::image_size::remember_for_test(&larger, 209_715_200);
+        let smaller = recipe_test_digest();
+        crate::image_size::remember_for_test(&smaller, 1_048_576);
+        for (other_image, follows_class_answer) in [
+            (larger.as_str(), true),
+            (larger.as_str(), false),
+            (smaller.as_str(), true),
+        ] {
+            let (status, error) = preflight_of(other_image, "password", follows_class_answer)
+                .await
+                .expect_err("a transition cannot change the image");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+            assert_eq!(
+                error,
+                serde_json::json!({
+                    "error": "signed_artifact_mismatch",
+                    "detail": "image_digest",
+                })
+            );
+        }
+        assert_eq!(
+            signer_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "no policy is generated for a refused transition"
+        );
+        assert_eq!(
+            seen.lock().unwrap().seen.len(),
+            1,
+            "only the deployment preflight above listed the classes"
+        );
 
         // The conversion commits with what its source generation recorded
         // (nothing: formula 0), and the new generation records nothing.

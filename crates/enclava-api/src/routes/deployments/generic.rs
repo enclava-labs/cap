@@ -245,7 +245,9 @@ struct PreflightShape {
 /// repeats the app's newest deployment generation, same image and same
 /// resources, with the render inputs that generation recorded, and resolves
 /// nothing. The preflight does the same for it: no recipe is decided, the
-/// image is not sized, and neither the cluster nor the registry is read.
+/// image is not sized, and neither the cluster nor the registry is read. A
+/// transition descriptor for another image than that generation runs is
+/// refused, as the route refuses it.
 ///
 /// Every other descriptor is for a deployment, which decides
 /// ([`crate::workload_recipe::decide`]).
@@ -260,8 +262,31 @@ fn preflight_shape<'a>(
 ) -> crate::workload_recipe::Boxed<'a, super::RouteResult<Box<PreflightShape>>> {
     Box::pin(async move {
         if descriptor.unlock_mode != crate::signing_service::app_unlock_mode(app.unlock_mode) {
-            let carried = crate::deployment_jobs::load_current_generation_render(
-                &state.db, app.id, app.org_id,
+            let Some((source_deployment_id, _, source_image_digest, _)) =
+                crate::routes::unlock::newest_deployment_generation(&state.db, app.id)
+                    .await
+                    .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?
+            else {
+                return Err(json_error(
+                    StatusCode::CONFLICT,
+                    "app has no deployment generation",
+                ));
+            };
+            // The transition repeats that generation's image. A descriptor
+            // for another digest is one no route accepts, so it gets here
+            // the answer the transition route gives it, before the caller
+            // acts on a policy for it.
+            if source_image_digest.as_deref() != Some(descriptor.image_digest.as_str()) {
+                return Err(signing_error_response(
+                    crate::signing_service::SigningServiceError::Mismatch("image_digest".into()),
+                    None,
+                ));
+            }
+            let carried = crate::deployment_jobs::load_stored_render(
+                &state.db,
+                source_deployment_id,
+                app.id,
+                app.org_id,
             )
             .await
             .map_err(|error| match error {

@@ -3756,8 +3756,9 @@ pub(crate) mod tests {
         state.signing_service = Some(signer);
         let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(Vec::new());
         state.kube_client = kube;
-        // Nothing is known about this image's size, and nothing asks for it.
-        let digest = recipe_test_digest();
+        // The image the fixture's deployment runs. Nothing is known about
+        // its size, and nothing asks for it.
+        let digest = format!("sha256:{}", "aa".repeat(32));
 
         let answer = preflight(state.clone(), &app, "1Gi", "kata-qemu-snp", &digest, true)
             .await
@@ -3821,6 +3822,46 @@ pub(crate) mod tests {
         ] {
             assert_ne!(error["reason"], reason, "{error}");
         }
+    }
+
+    /// A transition repeats a deployment generation. For an app that has
+    /// none, the preflight answers what the transition route answers, and
+    /// asks nobody for a policy.
+    #[tokio::test]
+    async fn conversion_preflight_needs_a_deployment_generation_to_repeat() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = recipe_test_state(&pool, &app).await;
+        let (signer, signer_calls) = mock_policy_signer(POLICY_WITH_BASELINE_KEY).await;
+        state.signing_service = Some(signer);
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(Vec::new());
+        state.kube_client = kube;
+        // The descriptor asks for password mode while the app is stored in
+        // auto-unlock mode: only the transition takes that.
+        sqlx::query("UPDATE apps SET unlock_mode = 'auto'::unlock_enum WHERE id = $1")
+            .bind(app.id)
+            .execute(&pool)
+            .await
+            .expect("put the fixture app in auto-unlock mode");
+
+        let (status, error) = preflight(
+            state,
+            &app,
+            "1Gi",
+            "kata-qemu-snp",
+            &recipe_test_digest(),
+            true,
+        )
+        .await
+        .expect_err("there is no generation to repeat");
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            error,
+            serde_json::json!({"error": "app has no deployment generation"})
+        );
+        assert_eq!(signer_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(kube_paths(&seen).is_empty());
+        delete_setup_test_org(&pool, app.org_id).await;
     }
 
     /// An app that has rendered a workload and has a deployment row for it.
