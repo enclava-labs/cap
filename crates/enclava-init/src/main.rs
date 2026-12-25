@@ -41,6 +41,7 @@ const CADDY_RUNTIME_SYNC_INTERVAL_SECONDS: u64 = 5;
 // (tls_certificate.rs) so both the stay-alive loop here and the
 // coverage re-order backoff horizon derive from ONE definition.
 use enclava_init::tls_certificate::TLS_RENEWAL_CHECK_INTERVAL;
+use enclava_init::tls_certificate::carry_over::LeftoverTlsStore;
 /// Broker-mode readiness cadence for the dedicated served-TLS readiness
 /// watch thread: readiness follows the certificate caddy actually
 /// serves, so it is re-evaluated on a short tick of its own — apart from
@@ -1783,17 +1784,14 @@ fn open_luks_volumes(
     let mut tls = join_volume_open(tls_result)
         .with_context(|| format!("opening tls-state volume {}", cfg.tls_state.device))?;
     // Only the open pipelines run concurrently. The mounts are made here,
-    // parents first: the tls-state mount point lies below the state mount,
-    // so a tls-state volume mounted first is hidden once the state volume
-    // is mounted over it, and that boot keeps its TLS state on the state
-    // volume instead.
-    let mut pending = [(&cfg.state, &mut state), (&cfg.tls_state, &mut tls)];
-    pending.sort_by_key(|(volume, _)| mount_depth(&volume.mount_path));
-    for (volume, outcome) in pending {
-        mount_opened_volume(volume, outcome).with_context(|| {
-            format!("mounting {} volume {}", volume.mapping_name, volume.device)
-        })?;
-    }
+    // in an order that does not depend on which pipeline finished first.
+    mount_opened_volumes(
+        cfg,
+        [(&cfg.state, &mut state), (&cfg.tls_state, &mut tls)],
+        mount_opened_volume,
+        LeftoverTlsStore::open,
+        |leftover, store| leftover.carry_over_into(cfg, store).map(drop),
+    )?;
     stats.state_profile = state.profile;
     stats.tls_profile = tls.profile;
     // Phase starts are back-computed so the recorded durations stay the
@@ -1821,9 +1819,90 @@ struct VolumeOpenOutcome {
 }
 
 /// Mount order key: a mount point is mounted after every mount point above
-/// it. The sort is stable, so equal depths keep state before tls-state.
+/// it. The sort is stable, so volumes at equal depth keep the order they
+/// are passed in: state before tls-state.
 fn mount_depth(mount_path: &str) -> usize {
     Path::new(mount_path).components().count()
+}
+
+/// Mount the opened volumes and carry over a TLS store left on the state
+/// volume. `pending` may list the volumes in either order.
+///
+/// Parents are mounted first: the tls-state mount point lies below the
+/// state mount point, so a tls-state volume mounted first is hidden once
+/// the state volume is mounted over it, and that boot keeps its TLS state
+/// in a directory on the state volume instead. That directory is opened
+/// once the state volume is mounted and before the tls-state volume covers
+/// it. Once the tls-state volume is mounted, the carry-over decides what
+/// its store holds, and reads the leftover through the opened directory
+/// when it has to ([`tls_certificate::carry_over`]).
+///
+/// A failed mount or a failed carry-over ends the sequence with its error:
+/// a boot that went on after a failed carry-over would let the certificate
+/// phase create a new key in place of the one that was not carried over.
+/// Opening the leftover's directory does not fail. What it found is part
+/// of what the carry-over decides on, so the tls-state volume is mounted
+/// either way and the carry-over can look at the store on it.
+///
+/// The mount and the two carry-over steps are parameters so that this
+/// sequence is tested without volumes.
+fn mount_opened_volumes<L>(
+    cfg: &Config,
+    mut pending: [(&VolumeConfig, &mut VolumeOpenOutcome); 2],
+    mut mount: impl FnMut(&VolumeConfig, &mut VolumeOpenOutcome) -> Result<()>,
+    open_leftover_tls_store: impl FnOnce(&Path, &Path) -> L,
+    carry_over_tls_store: impl FnOnce(L, &Path) -> Result<()>,
+) -> Result<()> {
+    pending.sort_by_key(|(volume, _)| mount_depth(&volume.mount_path));
+    let tls_mount = Path::new(&cfg.tls_state.mount_path);
+    let tls_store = caddy_tls_bind_dir(tls_mount);
+    let mut carry_over_steps =
+        tls_carry_over_applies(cfg).then_some((open_leftover_tls_store, carry_over_tls_store));
+    for (volume, opened) in pending {
+        // Where the carry-over applies, the tls-state mount point lies
+        // below the state mount point: the volume mounted at `tls_mount`
+        // is the tls-state volume, and the state volume is mounted by now.
+        let leftover = carry_over_steps
+            .take_if(|_| Path::new(&volume.mount_path) == tls_mount)
+            .map(|(open, carry_over)| (open(tls_mount, &tls_store), carry_over));
+        mount(volume, opened).with_context(|| {
+            format!("mounting {} volume {}", volume.mapping_name, volume.device)
+        })?;
+        if let Some((leftover, carry_over)) = leftover {
+            carry_over(leftover, &tls_store)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a TLS store left on the state volume is looked for: the
+/// tls-state mount point lies below the state mount point, so the state
+/// volume has a directory there that the tls-state volume covers. Derived
+/// from the two configured mount paths.
+///
+/// Not when an app storage directory is at that mount point, contains it or
+/// lies below it: what the state volume holds there is then app data.
+fn tls_carry_over_applies(cfg: &Config) -> bool {
+    let state_mount = Path::new(&cfg.state.mount_path);
+    let tls_mount = Path::new(&cfg.tls_state.mount_path);
+    if tls_mount == state_mount || !tls_mount.starts_with(state_mount) {
+        return false;
+    }
+    let app_storage_overlaps = cfg.app_bind_mounts.iter().any(|bind| {
+        // A subdir that does not resolve cannot be compared. It fails the
+        // boot in `prepare_mount_ownership`, right after the mounts.
+        app_bind_mount_dir(state_mount, &bind.subdir).map_or(true, |dir| {
+            dir.starts_with(tls_mount) || tls_mount.starts_with(&dir)
+        })
+    });
+    if app_storage_overlaps {
+        tracing::warn!(
+            mount = %tls_mount.display(),
+            "an app storage directory overlaps the tls-state mount point; not looking for TLS state left on the state volume"
+        );
+        return false;
+    }
+    true
 }
 
 /// Mount an opened volume and add the mount to its recorded wall time.
@@ -1933,6 +2012,10 @@ fn prepare_mount_ownership(cfg: &Config) -> Result<()> {
 
     chown::chown(state_root, app_identity)
         .with_context(|| format!("chown {}", state_root.display()))?;
+    // The TLS store is re-owned at every boot, whoever owns it already.
+    // The status-change time this leaves on its certificate and key is how
+    // the TLS carry-over tells which store was used last
+    // (`tls_certificate::carry_over`).
     chown::chown_recursive(tls_state_root, caddy_identity)
         .with_context(|| format!("chown {}", tls_state_root.display()))?;
     prepare_managed_config_dir(
@@ -2073,6 +2156,8 @@ fn provision_static_tls_certificate_with(
         tls_certificate::key_path(&persistent),
     ] {
         if path.exists() {
+            // Re-owned after every run, whoever owns it already: see
+            // `prepare_mount_ownership`.
             chown::chown(&path, caddy_identity)
                 .with_context(|| format!("chown {}", path.display()))
                 .context(InitStepError(InitFailedStep::TlsWriteFailed))?;

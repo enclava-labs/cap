@@ -34,6 +34,14 @@
 //! certificate-less retained key is reused for the new CSR so an
 //! interrupted first issuance retries with the same key.
 //!
+//! A certificate and key that a boot left in a directory on the state
+//! volume are carried over into the store on the tls-state volume before
+//! this step runs: when this policy keeps the pair and that store has no
+//! certificate or one this policy fails closed on, or when the pair can
+//! serve as it is and that store's certificate cannot, or was used earlier
+//! while the pair is not due for renewal. This step runs only when nothing
+//! was left there or the carry-over is settled ([`carry_over`]).
+//!
 //! Renewal: a retained certificate that is still valid but whose remaining
 //! lifetime is under one third of its total validity — or that is expired
 //! but validates against its own validity window — is due for renewal. A
@@ -74,6 +82,8 @@ use crate::config::Config;
 use crate::safe_diagnostics::{InitFailedStep, InitStepError};
 use crate::safe_diagnostics::{SafeBootstrapDiagnostic, SafeDiagnosticCode};
 use crate::{trustee_verify, writes};
+
+pub mod carry_over;
 
 pub const CERT_RELATIVE_PATH: &str = "certificates/tls.crt";
 pub const KEY_RELATIVE_PATH: &str = "certificates/tls.key";
@@ -676,81 +686,24 @@ fn provision_with_policy(
             .with_context(|| format!("parsing retained TLS private key {}", key_path.display()))
             .context(InitStepError(InitFailedStep::TlsDecodeFailed))?;
 
-        let validity = leaf_validity_secs(&chain_pem);
-        let expired = validity
-            .as_ref()
-            .is_ok_and(|(_, not_after)| (wait.now)().timestamp() > *not_after);
-        // Captured before the `due` match consumes `validity`: the D7 arm
-        // gate below reads the retained leaf's own expiry.
-        let retained_not_after = validity.as_ref().ok().map(|(_, not_after)| *not_after);
-        let at = if expired {
-            // The certificate is expired, but renewal applies only when the
-            // chain was otherwise trustworthy: re-run the full anchored
-            // validation at the start of the leaf's own window. Any other
-            // defect — malformed, untrusted, hostname- or key-mismatched —
-            // fails here exactly like the current-time check does.
-            let not_before = validity
-                .as_ref()
-                .map(|(not_before, _)| *not_before)
-                .unwrap_or_default();
-            UnixTime::since_unix_epoch(Duration::from_secs((not_before + 1).max(0) as u64))
-        } else {
-            UnixTime::now()
-        };
-        let validated = validate_certificate_chain(
+        let RetainedPair {
+            expired,
+            not_after: retained_not_after,
+            due,
+            coverage_reissue,
+        } = classify_retained_pair(
             &chain_pem,
             &key_pair,
             &cfg.tls_certificate_hostnames,
             trust_anchors,
-            at,
-        );
-        let mut coverage_reissue = false;
-        let due = match (validated, validity) {
-            (Ok(()), Ok((not_before, not_after))) => {
-                let now_secs = (wait.now)().timestamp();
-                renewal_due(now_secs, not_before, not_after)
-            }
-            (Ok(()), Err(_)) => {
-                return Err(anyhow!(
-                    "validated TLS certificate leaf validity could not be re-parsed"
-                ));
-            }
-            (Err(err), Ok(_)) => {
-                // A retained chain that is otherwise trustworthy — PEM
-                // shape, key binding, anchored path at the same instant —
-                // but does not cover the configured hostname set is a
-                // legitimate re-order with the retained key: the set can
-                // legitimately change after the first deploy (a custom
-                // domain verified on an already-deployed app rides the
-                // next redeploy's descriptor). Re-validate with the
-                // hostname check removed: only a pure coverage miss
-                // re-orders; any other defect keeps the original error
-                // and fails closed.
-                let hostnames_parse = cfg
-                    .tls_certificate_hostnames
-                    .iter()
-                    .all(|hostname| ServerName::try_from(hostname.as_str()).is_ok());
-                let coverage_only_miss = hostnames_parse
-                    && validate_certificate_chain(&chain_pem, &key_pair, &[], trust_anchors, at)
-                        .is_ok();
-                if !coverage_only_miss {
-                    return Err(err
-                        .context(InitStepError(InitFailedStep::TlsValidateFailed))
-                        .context("validating retained static TLS certificate"));
-                }
-                tracing::info!(
-                    cert = %cert_path.display(),
-                    "retained static TLS certificate does not cover the configured hostname set; re-ordering with the retained key"
-                );
-                coverage_reissue = true;
-                true
-            }
-            (Err(err), Err(_)) => {
-                return Err(err
-                    .context(InitStepError(InitFailedStep::TlsValidateFailed))
-                    .context("validating retained static TLS certificate"));
-            }
-        };
+            &*wait.now,
+        )?;
+        if coverage_reissue {
+            tracing::info!(
+                cert = %cert_path.display(),
+                "retained static TLS certificate does not cover the configured hostname set; re-ordering with the retained key"
+            );
+        }
         if !due {
             tracing::info!(
                 cert = %cert_path.display(),
@@ -830,6 +783,195 @@ fn provision_with_policy(
         false,
         None,
     )
+}
+
+/// How the provisioning step proceeds with a retained certificate chain
+/// and private key it does not fail closed on.
+struct RetainedPair {
+    /// The leaf's `notAfter` has passed and the chain validated at the
+    /// start of the leaf's own window.
+    expired: bool,
+    /// The leaf's `notAfter` in unix seconds, when it could be parsed.
+    not_after: Option<i64>,
+    /// A renewal, or a re-order for the configured hostname set, is due.
+    due: bool,
+    /// The chain is otherwise valid but does not cover the configured
+    /// hostname set.
+    coverage_reissue: bool,
+}
+
+/// Classify a retained certificate chain and private key: `Ok` when the
+/// provisioning step reuses the pair, renews it, or re-orders with the
+/// same key; `Err` when it fails closed on it.
+///
+/// One decision for the provisioning step and for the carry-over of a
+/// store left on the state volume ([`carry_over`]), so both keep exactly
+/// the same state. `now` is the clock the caller's wait policy uses.
+fn classify_retained_pair(
+    chain_pem: &str,
+    key_pair: &KeyPair,
+    hostnames: &[String],
+    trust_anchors: &[TrustAnchor<'_>],
+    now: &dyn Fn() -> DateTime<Utc>,
+) -> Result<RetainedPair> {
+    let validity = leaf_validity_secs(chain_pem);
+    let expired = validity
+        .as_ref()
+        .is_ok_and(|(_, not_after)| now().timestamp() > *not_after);
+    // Captured before the `due` match consumes `validity`: the caller's D7
+    // arm gate reads the retained leaf's own expiry.
+    let not_after = validity.as_ref().ok().map(|(_, not_after)| *not_after);
+    let at = if expired {
+        // The certificate is expired, but renewal applies only when the
+        // chain was otherwise trustworthy: re-run the full anchored
+        // validation at the start of the leaf's own window. Any other
+        // defect — malformed, untrusted, hostname- or key-mismatched —
+        // fails here exactly like the current-time check does.
+        let not_before = validity
+            .as_ref()
+            .map(|(not_before, _)| *not_before)
+            .unwrap_or_default();
+        UnixTime::since_unix_epoch(Duration::from_secs((not_before + 1).max(0) as u64))
+    } else {
+        UnixTime::now()
+    };
+    let validated = validate_certificate_chain(chain_pem, key_pair, hostnames, trust_anchors, at);
+    let mut coverage_reissue = false;
+    let due = match (validated, validity) {
+        (Ok(()), Ok((not_before, not_after))) => {
+            let now_secs = now().timestamp();
+            renewal_due(now_secs, not_before, not_after)
+        }
+        (Ok(()), Err(_)) => {
+            return Err(anyhow!(
+                "validated TLS certificate leaf validity could not be re-parsed"
+            ));
+        }
+        (Err(err), Ok(_)) => {
+            // A retained chain that is otherwise trustworthy — PEM
+            // shape, key binding, anchored path at the same instant —
+            // but does not cover the configured hostname set is a
+            // legitimate re-order with the retained key: the set can
+            // legitimately change after the first deploy (a custom
+            // domain verified on an already-deployed app rides the
+            // next redeploy's descriptor). Re-validate with the
+            // hostname check removed: only a pure coverage miss
+            // re-orders; any other defect keeps the original error
+            // and fails closed.
+            let hostnames_parse = hostnames
+                .iter()
+                .all(|hostname| ServerName::try_from(hostname.as_str()).is_ok());
+            let coverage_only_miss = hostnames_parse
+                && validate_certificate_chain(chain_pem, key_pair, &[], trust_anchors, at).is_ok();
+            if !coverage_only_miss {
+                return Err(err
+                    .context(InitStepError(InitFailedStep::TlsValidateFailed))
+                    .context("validating retained static TLS certificate"));
+            }
+            coverage_reissue = true;
+            true
+        }
+        (Err(err), Err(_)) => {
+            return Err(err
+                .context(InitStepError(InitFailedStep::TlsValidateFailed))
+                .context("validating retained static TLS certificate"));
+        }
+    };
+    Ok(RetainedPair {
+        expired,
+        not_after,
+        due,
+        coverage_reissue,
+    })
+}
+
+/// How the provisioning step would treat `chain_pem` and `key_pem` as
+/// retained state: `Ok` with its classification when it would reuse the
+/// pair, renew it, or re-order with the same key; `Err` when it would fail
+/// closed on it, or does not provision a certificate for this
+/// configuration.
+///
+/// Applies the trust anchors, clock and checks of
+/// [`provision_static_tls_certificate`] to bytes already in memory:
+/// nothing is read or written and the broker is not contacted.
+fn retained_pair_would_be_kept(
+    cfg: &Config,
+    chain_pem: &str,
+    key_pem: &str,
+) -> Result<RetainedPair> {
+    if cfg.tls_certificate_broker_url.is_none() || cfg.tls_certificate_hostnames.is_empty() {
+        return Err(anyhow!(
+            "static TLS certificate provisioning is not configured"
+        ));
+    }
+    let key_pair = KeyPair::from_pem(key_pem).context("parsing TLS private key")?;
+    let hostnames = &cfg.tls_certificate_hostnames;
+    match configured_trust_anchor_ders(cfg.tls_certificate_trust_anchors_pem.as_deref())? {
+        Some(ders) => classify_retained_pair(
+            chain_pem,
+            &key_pair,
+            hostnames,
+            &trust_anchors_from_ders(&ders)?,
+            &Utc::now,
+        ),
+        None => {
+            classify_retained_pair(chain_pem, &key_pair, hostnames, TLS_SERVER_ROOTS, &Utc::now)
+        }
+    }
+}
+
+/// Whether the anchored path of `chain_pem` validates at this moment for
+/// the trust anchors the provisioning step uses: every certificate on the
+/// path is inside its validity now, without the `notBefore` tolerance of
+/// [`verify_anchored_path`]. Nothing else is checked; the caller has
+/// classified the pair with [`retained_pair_would_be_kept`].
+fn retained_chain_is_valid_now(cfg: &Config, chain_pem: &str) -> bool {
+    let Ok(blocks) = pem::parse_many(chain_pem) else {
+        return false;
+    };
+    let certs: Vec<CertificateDer<'static>> = blocks
+        .iter()
+        .map(|block| CertificateDer::from(block.contents().to_vec()))
+        .collect();
+    let Some((leaf, intermediates)) = certs.split_first() else {
+        return false;
+    };
+    let Ok(end_entity) = EndEntityCert::try_from(leaf) else {
+        return false;
+    };
+    let valid_now = |trust_anchors: &[TrustAnchor<'_>]| {
+        end_entity
+            .verify_for_usage(
+                SUPPORTED_SIG_ALGS,
+                trust_anchors,
+                intermediates,
+                UnixTime::now(),
+                KeyUsage::server_auth(),
+                None,
+                None,
+            )
+            .is_ok()
+    };
+    match configured_trust_anchor_ders(cfg.tls_certificate_trust_anchors_pem.as_deref()) {
+        Ok(Some(ders)) => trust_anchors_from_ders(&ders).is_ok_and(|anchors| valid_now(&anchors)),
+        Ok(None) => valid_now(TLS_SERVER_ROOTS),
+        Err(_) => false,
+    }
+}
+
+/// Whether the provisioning step would use `key_pem` when it finds it
+/// without a certificate: `Ok` when it would build the first order's CSR
+/// from it and could accept the answer for it; `Err` when it could not
+/// parse it, could not check a certificate against it, or does not
+/// provision a certificate for this configuration.
+fn retained_key_would_be_reused(cfg: &Config, key_pem: &str) -> Result<()> {
+    if cfg.tls_certificate_broker_url.is_none() || cfg.tls_certificate_hostnames.is_empty() {
+        return Err(anyhow!(
+            "static TLS certificate provisioning is not configured"
+        ));
+    }
+    let key_pair = KeyPair::from_pem(key_pem).context("parsing TLS private key")?;
+    verification_algorithm_for_key(&key_pair).map(|_| ())
 }
 
 /// Order a certificate chain from the broker for `key_pair`, honoring the
@@ -1441,7 +1583,7 @@ mod tests {
     use std::net::TcpListener;
     use tempfile::tempdir;
 
-    const TEST_HOSTNAMES: &[&str] = &["app.example.test", "www.example.test"];
+    pub(super) const TEST_HOSTNAMES: &[&str] = &["app.example.test", "www.example.test"];
     /// RSA-PSS fixture root (openssl-minted 2026-11; rcgen cannot sign PSS).
     const PSS_ROOT_PEM: &str = concat!(
         "-----BEGIN CERTIFICATE-----\n",
@@ -1522,10 +1664,10 @@ mod tests {
     /// must never reach any error chain, log field, or written file.
     const SYNTHETIC_PROVIDER_SENTINEL: &str = "SYNTHETIC-PROVIDER-SECRET";
 
-    struct TestRoot {
-        params: CertificateParams,
-        key: KeyPair,
-        cert: rcgen::Certificate,
+    pub(super) struct TestRoot {
+        pub(super) params: CertificateParams,
+        pub(super) key: KeyPair,
+        pub(super) cert: rcgen::Certificate,
         der: CertificateDer<'static>,
     }
 
@@ -1553,12 +1695,12 @@ mod tests {
         }
     }
 
-    struct TestChain {
-        chain_pem: String,
-        leaf_key_pem: String,
+    pub(super) struct TestChain {
+        pub(super) chain_pem: String,
+        pub(super) leaf_key_pem: String,
     }
 
-    fn mint_leaf(
+    pub(super) fn mint_leaf(
         issuer_params: &CertificateParams,
         issuer_key: &KeyPair,
         hostnames: &[&str],
@@ -1578,7 +1720,7 @@ mod tests {
         }
     }
 
-    fn mint_test_chain(
+    pub(super) fn mint_test_chain(
         hostnames: &[&str],
         tweak_leaf: impl FnOnce(&mut CertificateParams),
     ) -> (TestRoot, TestChain) {
@@ -1587,7 +1729,7 @@ mod tests {
         (root, chain)
     }
 
-    fn broker_config(dir: &Path, hostnames: &[&str]) -> Config {
+    pub(super) fn broker_config(dir: &Path, hostnames: &[&str]) -> Config {
         broker_config_with_endpoints(
             dir,
             hostnames,
@@ -1695,7 +1837,7 @@ hkdf-info = "tls-state-luks-key"
         (base, handle)
     }
 
-    fn write_retained_state(dir: &Path, chain_pem: &str, key_pem: &str) -> PathBuf {
+    pub(super) fn write_retained_state(dir: &Path, chain_pem: &str, key_pem: &str) -> PathBuf {
         let persistent = dir.join("persistent");
         writes::atomic_write(&cert_path(&persistent), chain_pem.as_bytes(), 0o644).unwrap();
         writes::atomic_write(&key_path(&persistent), key_pem.as_bytes(), 0o600).unwrap();
@@ -1704,7 +1846,7 @@ hkdf-info = "tls-state-luks-key"
 
     /// Full leaf -> (optional intermediate) -> root chain PEM, including the
     /// root itself, exactly like ACME providers deliver chains.
-    fn full_chain_pem(parts: &[&str]) -> String {
+    pub(super) fn full_chain_pem(parts: &[&str]) -> String {
         parts.concat()
     }
 
@@ -3156,7 +3298,7 @@ hkdf-info = "tls-state-luks-key"
     /// `(status_line, body)` response, repeating the last one when the
     /// script is exhausted. `events` records `"post"` for each broker POST
     /// so tests can assert ordering against waits.
-    fn spawn_scripted_broker(
+    pub(super) fn spawn_scripted_broker(
         broker_script: Vec<(String, String)>,
         events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) -> (String, std::thread::JoinHandle<()>) {
