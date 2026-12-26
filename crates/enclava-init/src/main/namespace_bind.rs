@@ -1484,7 +1484,7 @@ pub(super) fn led_onto_a_later_bind(target: &Path, later: &[Option<u64>]) -> std
 /// ([`led_onto_a_later_bind`]). A path that is neither, or cannot be looked
 /// at, fails the pass.
 pub(super) fn run_bind_pass_in_ns(args: &[String]) -> Result<String> {
-    if args.len() < 4 || (args.len() - 2) % 2 != 0 {
+    if args.len() < 4 || !(args.len() - 2).is_multiple_of(2) {
         return Err(anyhow!(
             "{BIND_STORAGE_FLAG} requires <pid> <state-root> and <subdir> <target> pairs"
         ));
