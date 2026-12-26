@@ -548,11 +548,11 @@ fn verify_stacked_integrity_mapper(
     // JSON payload offset actually lives for the stacked layout.
     let dif = sysfs_dm_by_name(&dif_name)?;
     let dif_uuid = read_sysfs_trim(&format!("{}/uuid", dif.display()))?;
-    let expected_dif = format!("CRYPT-INTEGRITY-{expected_uuid}-{dif_name}");
-    if dif_uuid != expected_dif {
+    if !integrity_subdevice_uuid_matches(&dif_uuid, &expected_uuid, &dif_name) {
         return Err(InitError::Luks(format!(
-            "integrity sub-mapper {dif_name} dm UUID {dif_uuid:?} != expected \
-             {expected_dif:?}; refusing to reuse the mapper"
+            "integrity sub-mapper {dif_name} dm UUID {dif_uuid:?} is not \
+             CRYPT-INTEGRITY-{expected_uuid}-{dif_name} or \
+             CRYPT-SUBDEV-{expected_uuid}-{dif_name}; refusing to reuse the mapper"
         )));
     }
     let dif_slaves = read_sysfs_dir(&format!("{}/../slaves", dif.display()))?;
@@ -583,6 +583,22 @@ fn verify_stacked_integrity_mapper(
         "existing stacked integrity mapper bound to authenticated header via kernel dm state"
     );
     Ok(())
+}
+
+/// dm UUID types cryptsetup has given the integrity sub-device of a LUKS2
+/// volume: `INTEGRITY` in older releases, `SUBDEV` (its marker for private
+/// sub-devices) in newer ones. A guest can meet either, depending on the
+/// cryptsetup that activated the mapper.
+const INTEGRITY_SUBDEVICE_UUID_TYPES: [&str; 2] = ["INTEGRITY", "SUBDEV"];
+
+/// Whether `dif_uuid` is the kernel dm UUID cryptsetup assigns to the
+/// `<name>_dif` sub-device of the LUKS2 header `luks_uuid_hex` (the header
+/// UUID without hyphens). The match is exact apart from the type: the UUID
+/// still binds the sub-device to the MAC-verified header and to its name.
+fn integrity_subdevice_uuid_matches(dif_uuid: &str, luks_uuid_hex: &str, dif_name: &str) -> bool {
+    INTEGRITY_SUBDEVICE_UUID_TYPES
+        .iter()
+        .any(|kind| dif_uuid == format!("CRYPT-{kind}-{luks_uuid_hex}-{dif_name}"))
 }
 
 /// Resolve the sysfs `/sys/block/dm-N` directory of an active mapper by its
@@ -1581,6 +1597,30 @@ fn truncate_output(value: &str) -> String {
     }
 }
 
+/// True when `mount_point` already shows the filesystem on `mapper_path`.
+pub fn mounted_from(mapper_path: &Path, mount_point: &Path) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let (Ok(mapper), Ok(mount)) = (
+        std::fs::metadata(mapper_path),
+        std::fs::metadata(mount_point),
+    ) else {
+        return false;
+    };
+    mapper.file_type().is_block_device() && mapper.rdev() == mount.dev()
+}
+
+/// [`mount`], unless `mount_point` already shows that filesystem. A
+/// restarted enclava-init worker finds its volumes mounted; mounting again
+/// would stack one more copy in every container on each restart. Returns
+/// whether a mount was made.
+pub fn mount_once(mapper_path: &Path, mount_point: &Path) -> Result<bool> {
+    if mounted_from(mapper_path, mount_point) {
+        return Ok(false);
+    }
+    mount(mapper_path, mount_point)?;
+    Ok(true)
+}
+
 /// Mount `mapper_path` (a filesystem) at `mount_point`.
 pub fn mount(mapper_path: &Path, mount_point: &Path) -> Result<()> {
     use nix::mount::{MsFlags, mount as nix_mount};
@@ -1605,6 +1645,46 @@ pub fn mount(mapper_path: &Path, mount_point: &Path) -> Result<()> {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn integrity_subdevice_uuid_accepts_both_cryptsetup_types() {
+        let uuid = "0123456789abcdef0123456789abcdef";
+        for kind in ["INTEGRITY", "SUBDEV"] {
+            assert!(
+                integrity_subdevice_uuid_matches(
+                    &format!("CRYPT-{kind}-{uuid}-cap-state_dif"),
+                    uuid,
+                    "cap-state_dif"
+                ),
+                "{kind}"
+            );
+        }
+        for other in [
+            // Another header, another name, another type, a prefix match.
+            "CRYPT-SUBDEV-ffffffffffffffffffffffffffffffff-cap-state_dif".to_string(),
+            format!("CRYPT-SUBDEV-{uuid}-cap-tls-state_dif"),
+            format!("CRYPT-INTEGRITY-{uuid}-cap-state"),
+            format!("CRYPT-LUKS2-{uuid}-cap-state_dif"),
+            format!("CRYPT-SUBDEV-{uuid}-cap-state_dif-extra"),
+            format!("SUBDEV-{uuid}-cap-state_dif"),
+            String::new(),
+        ] {
+            assert!(
+                !integrity_subdevice_uuid_matches(&other, uuid, "cap-state_dif"),
+                "{other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mounted_from_needs_a_block_device_backing_the_mount_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_device = dir.path().join("mapper");
+        std::fs::write(&not_a_device, b"").unwrap();
+        assert!(!mounted_from(&not_a_device, dir.path()));
+        assert!(!mounted_from(&dir.path().join("absent"), dir.path()));
+        assert!(!mounted_from(&not_a_device, &dir.path().join("absent")));
+    }
 
     struct WipeAbort {
         profile: VolumeProfile,

@@ -604,16 +604,224 @@ fn sentinel_matching_owner_gid_and_read_only_mode_is_accepted() {
     assert_eq!(pid, 789);
 }
 
+/// The mount id the kernel's mount table gives for the mount at `at`.
+fn mount_id_in_the_mount_table(at: &str) -> Option<u64> {
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let id = fields.next()?.parse::<u64>().ok()?;
+            (fields.nth(3)? == at).then_some(id)
+        })
+        .next_back()
+}
+
 #[test]
-fn same_object_check_detects_identical_and_distinct_dirs() {
+fn a_look_at_a_path_tells_the_object_and_the_mount_it_is_on() {
+    use namespace_bind::look_at;
     let dir = tempdir().unwrap();
     let one = dir.path().join("one");
     let two = dir.path().join("two");
     std::fs::create_dir_all(&one).unwrap();
     std::fs::create_dir_all(&two).unwrap();
+    let identity = |path: &Path| {
+        let meta = std::fs::metadata(path).unwrap();
+        (meta.dev(), meta.ino())
+    };
 
-    assert!(paths_resolve_to_same_object(&one, &one).unwrap());
-    assert!(!paths_resolve_to_same_object(&one, &two).unwrap());
+    // The same object as an ordinary stat names, and a different one for
+    // another directory.
+    let seen = look_at(&one).unwrap().expect("the directory is there");
+    assert_eq!(seen.identity, identity(&one));
+    assert_ne!(seen.identity, identity(&two));
+    assert!(!seen.mount_root, "a plain directory is no mount");
+    // Through a symlink it is the object the link leads to.
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&one, &link).unwrap();
+    assert_eq!(look_at(&link).unwrap().unwrap().identity, identity(&one));
+
+    // A path that leads nowhere shows nothing.
+    assert_eq!(look_at(&dir.path().join("absent")).unwrap(), None);
+    assert_eq!(look_at(&one.join("absent/below")).unwrap(), None);
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    assert_eq!(look_at(&file.join("below")).unwrap(), None);
+    // A path that cannot be looked at is an error, not "another object".
+    let unreadable = dir.path().join("loop");
+    std::os::unix::fs::symlink("loop", &unreadable).unwrap();
+    assert!(look_at(&unreadable.join("data")).is_err());
+
+    // The mount is the one the kernel's own table names, and its root is
+    // told from what lies inside it.
+    let proc = look_at(Path::new("/proc")).unwrap().unwrap();
+    assert!(proc.mount_root);
+    assert_eq!(proc.mount, mount_id_in_the_mount_table("/proc"));
+    let inside = look_at(Path::new("/proc/self/status")).unwrap().unwrap();
+    assert_eq!(inside.mount, proc.mount);
+    assert!(!inside.mount_root);
+    assert_ne!(seen.mount, proc.mount);
+}
+
+#[test]
+fn where_a_path_ends_up_is_followed_as_far_as_it_exists() {
+    use namespace_bind::{look_at, reached_mount};
+    let dir = tempdir().unwrap();
+    let here = look_at(dir.path()).unwrap().unwrap().mount;
+    let proc = look_at(Path::new("/proc")).unwrap().unwrap().mount;
+    assert!(here.is_some() && proc.is_some() && here != proc);
+
+    // What is there, and what is not there below something that is.
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    assert_eq!(reached_mount(&dir.path().join("data")).unwrap(), here);
+    assert_eq!(reached_mount(&dir.path().join("data/a/b/c")).unwrap(), here);
+    // A link on the way that leads nowhere is followed to where its way
+    // ends: here, onto another mount.
+    std::os::unix::fs::symlink("/proc/no-such-entry/below", dir.path().join("away")).unwrap();
+    assert_eq!(reached_mount(&dir.path().join("away")).unwrap(), proc);
+    assert_eq!(
+        reached_mount(&dir.path().join("away/further")).unwrap(),
+        proc
+    );
+    // A relative one is taken from the directory it stands in.
+    std::os::unix::fs::symlink("data/not-there", dir.path().join("near")).unwrap();
+    assert_eq!(reached_mount(&dir.path().join("near")).unwrap(), here);
+    // Links that lead in a circle cannot be looked at: an error, as for
+    // any path that cannot be.
+    std::os::unix::fs::symlink("loop", dir.path().join("loop")).unwrap();
+    assert!(reached_mount(&dir.path().join("loop/data")).is_err());
+}
+
+#[test]
+fn a_path_is_covered_only_by_the_mount_of_a_later_bind() {
+    use namespace_bind::{led_onto_a_later_bind, look_at};
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let proc = look_at(Path::new("/proc")).unwrap().unwrap().mount;
+    // Another mount that neither path has anything to do with.
+    let elsewhere = look_at(Path::new("/sys")).unwrap().unwrap().mount;
+    assert!(proc.is_some() && elsewhere.is_some() && proc != elsewhere);
+
+    // No later bind is in place: nothing covers the path, wherever it
+    // leads. That another bind follows in the list is not enough.
+    assert!(!led_onto_a_later_bind(&data, &[]).unwrap());
+    assert!(!led_onto_a_later_bind(&data, &[None, None]).unwrap());
+    assert!(!led_onto_a_later_bind(&dir.path().join("absent"), &[None]).unwrap());
+    // A later bind has a mount, and the path has nothing to do with it.
+    assert!(!led_onto_a_later_bind(&data, &[proc]).unwrap());
+
+    // With `/proc` standing in for a later bind's mount: a path below
+    // where it is mounted, there or not, leads onto it.
+    for below in ["/proc", "/proc/self", "/proc/no-such-entry/below"] {
+        assert!(
+            led_onto_a_later_bind(Path::new(below), &[None, proc]).unwrap(),
+            "{below}"
+        );
+        assert!(
+            !led_onto_a_later_bind(Path::new(below), &[elsewhere]).unwrap(),
+            "{below}"
+        );
+    }
+    // So does a path that a link sends there.
+    std::os::unix::fs::symlink("/proc/no-such-entry", dir.path().join("away")).unwrap();
+    assert!(led_onto_a_later_bind(&dir.path().join("away"), &[proc]).unwrap());
+}
+
+#[test]
+fn storage_directories_are_opened_beneath_the_state_root_without_following_links() {
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(state.join("app-data/nested")).unwrap();
+    std::fs::create_dir(dir.path().join("outside")).unwrap();
+    std::fs::write(state.join("a-file"), b"").unwrap();
+    std::os::unix::fs::symlink("app-data", state.join("linked")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("outside"), state.join("abroad")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("outside"), state.join("app-data/out")).unwrap();
+    let root = namespace_bind::open_state_root(&state).unwrap();
+    let opened = |subdir: &str| namespace_bind::open_dir_beneath(&root, subdir);
+    let identity = |path: &Path| {
+        let meta = std::fs::metadata(path).unwrap();
+        (meta.dev(), meta.ino())
+    };
+
+    // A real directory, at any depth: the descriptor is that directory.
+    for subdir in ["app-data", "app-data/nested"] {
+        assert_eq!(
+            namespace_bind::identity_of(&opened(subdir).unwrap()).unwrap(),
+            identity(&state.join(subdir)),
+            "{subdir}"
+        );
+    }
+    // A name that is a symlink is refused, wherever it leads and wherever
+    // in the path it stands.
+    for subdir in ["linked", "abroad", "app-data/out", "linked/nested"] {
+        assert!(opened(subdir).is_err(), "{subdir} was followed");
+    }
+    // So is anything that would leave the state root, or is no directory.
+    for subdir in ["../outside", "app-data/../../outside", "a-file", "absent"] {
+        assert!(opened(subdir).is_err(), "{subdir} was opened");
+    }
+    // The state root itself must be a directory, not a link to one.
+    let alias = dir.path().join("state-alias");
+    std::os::unix::fs::symlink(&state, &alias).unwrap();
+    assert!(namespace_bind::open_state_root(&alias).is_err());
+}
+
+#[test]
+fn a_storage_directory_is_created_and_owned_through_what_was_opened() {
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("kept"), b"").unwrap();
+    let root = namespace_bind::open_state_root(&state).unwrap();
+    let (uid, gid) = own_ids();
+    let app = numeric_identity(uid, gid);
+
+    // A missing directory is created, with what is above it.
+    prepare_app_bind_source(&root, "app-data/nested", app).unwrap();
+    assert!(state.join("app-data/nested").is_dir());
+    // One that exists is kept, with what it holds.
+    std::fs::write(state.join("app-data/nested/file"), b"data").unwrap();
+    prepare_app_bind_source(&root, "app-data/nested", app).unwrap();
+    assert_eq!(
+        std::fs::read(state.join("app-data/nested/file")).unwrap(),
+        b"data"
+    );
+
+    // A name that is a symlink is refused: nothing is created behind it
+    // and nothing there changes hands.
+    std::os::unix::fs::symlink(&outside, state.join("linked")).unwrap();
+    assert!(prepare_app_bind_source(&root, "linked", app).is_err());
+    assert!(prepare_app_bind_source(&root, "linked/below", app).is_err());
+    // Also when the link stays below the state root.
+    std::os::unix::fs::symlink("app-data", state.join("alias")).unwrap();
+    assert!(prepare_app_bind_source(&root, "alias", app).is_err());
+    assert!(prepare_app_bind_source(&root, "alias/new", app).is_err());
+    assert!(!state.join("app-data/new").exists());
+
+    // A first boot reports it as the step a bind pass reports.
+    let mut cfg = config_owned_by_this_process();
+    cfg.state.mount_path = state.to_string_lossy().to_string();
+    cfg.state_root = cfg.state.mount_path.clone();
+    cfg.tls_state.mount_path = state.join("tls-state").to_string_lossy().to_string();
+    cfg.app_bind_mounts = vec![AppBindMountConfig {
+        subdir: "alias".to_string(),
+        mount_path: "/app/data".to_string(),
+    }];
+    let refused = prepare_app_bind_sources(&cfg, Path::new(&cfg.state.mount_path)).unwrap_err();
+    assert_eq!(
+        enclava_init::safe_diagnostics::SafeBootstrapDiagnostic::diagnose(&refused).step(),
+        Some(InitFailedStep::BindSourceFailed)
+    );
+    assert!(!outside.join("below").exists());
+    assert_eq!(
+        std::fs::read_dir(&outside).unwrap().count(),
+        1,
+        "something was created behind the link"
+    );
 }
 
 #[test]
@@ -624,28 +832,12 @@ fn namespace_bind_chroots_to_workload_proc_root() {
 }
 
 #[test]
-fn namespace_bind_uses_init_proc_source_and_chrooted_workload_target() {
-    assert_eq!(
-        namespace_source(11, "/state/app-logs"),
-        PathBuf::from("/proc/11/root/state/app-logs")
-    );
+fn namespace_bind_targets_are_absolute_paths_in_the_workload_root() {
     assert_eq!(
         workload_target_path(42, Path::new("/app/logs")).unwrap(),
         PathBuf::from("/app/logs")
     );
     assert!(workload_target_path(42, Path::new("relative/path")).is_err());
-}
-
-#[test]
-fn namespace_bind_detaches_proc_source_before_setns() {
-    assert_eq!(
-        mount_source_strategy(&namespace_source(11, "/state/app-logs")),
-        MountSourceStrategy::DetachedTreeFd
-    );
-    assert_eq!(
-        mount_source_strategy(Path::new("/state/app-logs")),
-        MountSourceStrategy::Path
-    );
 }
 
 #[test]
@@ -823,7 +1015,7 @@ fn tenant_ingress_bind_plan_uses_shared_tls_mount_not_namespace_bind() {
         pid: 1234,
     };
 
-    let mounts = bind_mount_plan_for_workload(&cfg, 42, &workload).unwrap();
+    let mounts = bind_mount_plan_for_workload(&cfg, &workload).unwrap();
 
     assert!(mounts.is_empty());
 }
@@ -842,7 +1034,7 @@ fn attestation_proxy_bind_plan_is_empty_even_with_app_data_binds() {
         pid: 1234,
     };
     assert!(
-        bind_mount_plan_for_workload(&cfg, 42, &proxy)
+        bind_mount_plan_for_workload(&cfg, &proxy)
             .unwrap()
             .is_empty()
     );
@@ -852,9 +1044,7 @@ fn attestation_proxy_bind_plan_is_empty_even_with_app_data_binds() {
         pid: 1234,
     };
     assert_eq!(
-        bind_mount_plan_for_workload(&cfg, 42, &primary)
-            .unwrap()
-            .len(),
+        bind_mount_plan_for_workload(&cfg, &primary).unwrap().len(),
         1
     );
 }
@@ -2834,3 +3024,511 @@ fn caddy_runtime_handoff_gets_nothing_of_the_tls_carry_over() {
         leaf_key.serialize_pem().as_bytes()
     );
 }
+
+// --- cap#576: storage paths follow workload container restarts ---
+
+fn own_ids() -> (u32, u32) {
+    (
+        nix::unistd::Uid::effective().as_raw(),
+        nix::unistd::Gid::effective().as_raw(),
+    )
+}
+
+/// A start sentinel as enclava-wait-exec writes it, owned by this process.
+fn write_sentinel(dir: &Path, name: &str, pid: u32, start_time: u64) {
+    use std::os::unix::fs::PermissionsExt;
+    let (uid, gid) = own_ids();
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(
+        &path,
+        format!(
+            "version=1\ncontainer={name}\npid={pid}\nstart_time_ticks={start_time}\nuid={uid}\ngid={gid}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// A config whose app and ingress identities are this process's, so
+/// sentinels written by the test validate like a real workload's.
+fn config_owned_by_this_process() -> Config {
+    let (uid, gid) = own_ids();
+    let mut cfg = unsigned_config();
+    cfg.app_uid = uid;
+    cfg.app_gid = gid;
+    cfg.caddy_uid = uid;
+    cfg.caddy_gid = gid;
+    cfg
+}
+
+fn waited() -> Vec<String> {
+    ["web", "tenant-ingress", "attestation-proxy"]
+        .map(String::from)
+        .to_vec()
+}
+
+#[test]
+fn storage_plan_path_matches_the_launchers_derivation() {
+    // enclava-wait-exec derives the same sibling of the ready file.
+    assert_eq!(
+        storage_plan_path(Path::new("/run/enclava/init-ready")),
+        PathBuf::from("/run/enclava/storage-plan")
+    );
+}
+
+fn plan_bind(mount_path: &str, ino: u64) -> namespace_bind::PlanBind {
+    namespace_bind::PlanBind {
+        mount_path: mount_path.to_string(),
+        dev: 64769,
+        ino,
+    }
+}
+
+/// A plan entry for a container that takes no storage paths.
+fn named_without_storage(container: &str) -> serde_json::Value {
+    json!({"container": container, "takes_storage_paths": false,
+           "pid": 0, "start_time_ticks": 0, "binds": []})
+}
+
+#[test]
+fn the_storage_plan_names_every_container_and_holds_each_until_a_start_is_bound() {
+    let mut cfg = unsigned_config();
+    cfg.app_bind_mounts = vec![bind("/app/data")];
+    let rendered = |plan: &namespace_bind::StoragePlan| {
+        serde_json::from_str::<serde_json::Value>(&plan.render()).unwrap()
+    };
+
+    // Before any bind pass the app is held: no launcher has pid 0. The
+    // ingress and the attestation proxy take no storage paths, and are
+    // named as that.
+    let plan = namespace_bind::StoragePlan::unbound(&cfg, &waited());
+    assert_eq!(plan.bound_start("web"), None);
+    assert_eq!(
+        rendered(&plan),
+        json!({"version": 1, "containers": [
+            {"container": "web", "takes_storage_paths": true,
+             "pid": 0, "start_time_ticks": 0, "binds": []},
+            named_without_storage("tenant-ingress"),
+            named_without_storage("attestation-proxy"),
+        ]})
+    );
+
+    // A bind pass completed for one start of it.
+    let bound = plan.with_bound("web", (4242, 77), vec![plan_bind("/app/data", 12)]);
+    assert_eq!(bound.bound_start("web"), Some((4242, 77)));
+    assert_eq!(
+        rendered(&bound)["containers"][0],
+        json!({
+            "container": "web", "takes_storage_paths": true,
+            "pid": 4242, "start_time_ticks": 77,
+            "binds": [{"mount_path": "/app/data", "dev": 64769, "ino": 12}],
+        })
+    );
+    // The next start takes its place; the plan never names two.
+    let next = bound.with_bound("web", (4300, 150), vec![plan_bind("/app/data", 13)]);
+    assert_eq!(next.bound_start("web"), Some((4300, 150)));
+    assert_eq!(rendered(&next)["containers"].as_array().unwrap().len(), 3);
+    // A container named without storage paths is never one with a bound
+    // start, whatever start it has.
+    assert_eq!(next.bound_start("tenant-ingress"), None);
+
+    // Without storage paths the app is named like the others: as a
+    // container that takes none. It is not left out.
+    cfg.app_bind_mounts.clear();
+    assert_eq!(
+        rendered(&namespace_bind::StoragePlan::unbound(&cfg, &waited())),
+        json!({"version": 1, "containers": [
+            named_without_storage("web"),
+            named_without_storage("tenant-ingress"),
+            named_without_storage("attestation-proxy"),
+        ]})
+    );
+    // As in a dev run without encrypted volumes, which binds nothing.
+    cfg.app_bind_mounts = vec![bind("/app/data")];
+    assert_eq!(
+        namespace_bind::StoragePlan::without_storage(&waited()),
+        namespace_bind::StoragePlan::unbound(&unsigned_config(), &waited())
+    );
+}
+
+#[test]
+fn storage_paths_need_a_workload_container_to_wait_for() {
+    let names = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
+    };
+    let mut cfg = unsigned_config();
+    cfg.app_bind_mounts = vec![bind("/app/data")];
+
+    // The list as the pod is rendered.
+    namespace_bind::workload_named_for_storage_paths(&cfg, &waited()).unwrap();
+    // No list, or one that names only containers which take no storage
+    // paths: nothing would be bound, and nobody held.
+    for waited in [names(&[]), names(&["tenant-ingress", "attestation-proxy"])] {
+        let refused = namespace_bind::workload_named_for_storage_paths(&cfg, &waited).unwrap_err();
+        assert_eq!(
+            SafeBootstrapDiagnostic::diagnose(&refused).step(),
+            Some(InitFailedStep::BindSentinelFailed),
+            "{waited:?}"
+        );
+        // Whoever starts under a launcher all the same finds a plan that
+        // does not name it.
+        let plan = namespace_bind::StoragePlan::unbound(&cfg, &waited).render();
+        assert!(!plan.contains("\"web\""), "{plan}");
+    }
+    // Without storage paths there is nothing to bind into anybody.
+    cfg.app_bind_mounts.clear();
+    namespace_bind::workload_named_for_storage_paths(&cfg, &names(&[])).unwrap();
+}
+
+#[test]
+fn a_restarted_workload_container_is_a_new_generation() {
+    let dir = tempdir().unwrap();
+    let (uid, gid) = own_ids();
+    let cfg = config_owned_by_this_process();
+    let started = dir.path().join("containers");
+    let proc_root = dir.path().join("proc");
+
+    write_fake_proc(&proc_root, 4242, "web", uid, gid, 77);
+    write_sentinel(&started, "web", 4242, 77);
+    write_fake_proc(&proc_root, 5000, "tenant-ingress", uid, gid, 80);
+    write_sentinel(&started, "tenant-ingress", 5000, 80);
+    // The ingress takes no storage paths, so it is never a rebind target.
+    assert_eq!(
+        namespace_bind::current_generations(&cfg, &started, &proc_root, &waited()),
+        vec![("web".to_string(), (4242, 77))]
+    );
+
+    // The kubelet restarted the app container: the old process is gone and
+    // the new launcher rewrote the sentinel.
+    std::fs::remove_dir_all(proc_root.join("4242")).unwrap();
+    assert!(
+        namespace_bind::current_generations(&cfg, &started, &proc_root, &waited()).is_empty(),
+        "a sentinel naming a dead process is no workload"
+    );
+    write_fake_proc(&proc_root, 4343, "web", uid, gid, 99);
+    write_sentinel(&started, "web", 4343, 99);
+    assert_eq!(
+        namespace_bind::current_generations(&cfg, &started, &proc_root, &waited()),
+        vec![("web".to_string(), (4343, 99))]
+    );
+}
+
+#[test]
+fn an_oversized_sentinel_is_refused_without_being_read_whole() {
+    let dir = tempdir().unwrap();
+    let (uid, gid) = own_ids();
+    let started = dir.path().join("containers");
+    let proc_root = dir.path().join("proc");
+    write_fake_proc(&proc_root, 4242, "web", uid, gid, 77);
+    write_sentinel(&started, "web", 4242, 77);
+    let expected = ExpectedIdentity { uid, gid };
+    assert_eq!(
+        read_sentinel_pid(&started.join("web"), &proc_root, "web", expected).unwrap(),
+        4242
+    );
+    // The same valid record followed by padding the workload could grow
+    // without bound.
+    let record = std::fs::read(started.join("web")).unwrap();
+    let mut body = record.clone();
+    body.resize(guest_flush::SENTINEL_READ_LIMIT + 1, b'\n');
+    std::fs::write(started.join("web"), body).unwrap();
+    let refused = read_sentinel_pid(&started.join("web"), &proc_root, "web", expected);
+    assert!(
+        refused.is_err_and(|err| err.to_string().contains("larger than a start record")),
+        "an oversized sentinel must not name a workload"
+    );
+
+    // However much there is behind the record, no more is taken from the
+    // file than a record can be, plus the one byte that shows it is more.
+    struct Endless(usize);
+    impl std::io::Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            buf.fill(b'\n');
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+    }
+    let mut endless = Endless(0);
+    assert!(namespace_bind::read_start_record_text(&mut endless).is_err());
+    assert_eq!(
+        endless.0,
+        guest_flush::SENTINEL_READ_LIMIT + 1,
+        "more of the sentinel was read than decides that it is too large"
+    );
+}
+
+#[test]
+fn storage_is_only_bound_into_the_identity_the_configuration_names() {
+    let dir = tempdir().unwrap();
+    let (uid, gid) = own_ids();
+    let cfg = config_owned_by_this_process();
+    let started = dir.path().join("containers");
+    let proc_root = dir.path().join("proc");
+    let named = || -> Vec<String> {
+        namespace_bind::sentinel_workloads_at(&cfg, &started, &proc_root, &waited())
+            .into_iter()
+            .map(|workload| workload.name)
+            .collect()
+    };
+    write_sentinel(&started, "web", 4242, 77);
+    write_fake_proc(&proc_root, 4242, "web", uid, gid, 77);
+    assert_eq!(named(), vec!["web".to_string()]);
+
+    // The launcher wrote the sentinel as the container user; the app then
+    // replaced it in place and switched to another uid and gid.
+    write_fake_proc(&proc_root, 4242, "web", uid + 1, gid + 1, 77);
+    assert!(named().is_empty());
+    // Another container's process is not this workload, whatever its uid.
+    write_fake_proc(&proc_root, 4242, "other", uid, gid, 77);
+    assert!(named().is_empty());
+    // Nor is a later process that reused the pid.
+    write_fake_proc(&proc_root, 4242, "web", uid, gid, 78);
+    assert!(named().is_empty());
+}
+
+#[test]
+fn a_fifo_swapped_in_for_a_sentinel_does_not_block_the_reader() {
+    let dir = tempdir().unwrap();
+    let fifo = dir.path().join("web");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    // A plain open of a FIFO with no writer never returns.
+    let refused = namespace_bind::open_sentinel(&fifo);
+    assert!(refused.is_err_and(|err| err.to_string().contains("regular file")));
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&fifo, &link).unwrap();
+    assert!(namespace_bind::open_sentinel(&link).is_err());
+}
+
+fn bind(mount_path: &str) -> AppBindMountConfig {
+    AppBindMountConfig {
+        subdir: mount_path.trim_start_matches('/').replace('/', "-"),
+        mount_path: mount_path.to_string(),
+    }
+}
+
+fn seen(shown: bool, ino: u64) -> namespace_bind::SeenBind {
+    namespace_bind::SeenBind {
+        shown,
+        dev: 64769,
+        ino,
+    }
+}
+
+fn mounts_for(paths: &[&str]) -> Vec<namespace_bind::NamespaceBindMount> {
+    let mut cfg = unsigned_config();
+    cfg.app_bind_mounts = paths.iter().map(|path| bind(path)).collect();
+    let workload = WorkloadNamespace {
+        name: "web".to_string(),
+        pid: 1234,
+    };
+    bind_mount_plan_for_workload(&cfg, &workload).unwrap()
+}
+
+#[test]
+fn the_launcher_is_promised_what_its_container_shows_after_the_binds() {
+    // A child listed before its parent. Every bind is made, in the
+    // configured order: nothing is left out because of how the paths read.
+    let mounts = mounts_for(&["/app/data/cache", "/app/data"]);
+    assert_eq!(
+        mounts
+            .iter()
+            .map(|mount| (mount.subdir.as_str(), mount.target.to_str().unwrap()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("app-data-cache", "/app/data/cache"),
+            ("app-data", "/app/data")
+        ]
+    );
+
+    // The usual outcome of a whole pass: the parent bind covers the child,
+    // and the pass says so. Promising the child would hold the app forever.
+    let promised =
+        namespace_bind::promised_binds(&mounts, &[seen(false, 10), seen(true, 11)]).unwrap();
+    assert_eq!(promised, vec![plan_bind("/app/data", 11)]);
+    // A symlink in the app sent the child outside its parent: it is still
+    // there, and the app must not start without it.
+    let promised =
+        namespace_bind::promised_binds(&mounts, &[seen(true, 10), seen(true, 11)]).unwrap();
+    assert_eq!(
+        promised,
+        vec![plan_bind("/app/data/cache", 10), plan_bind("/app/data", 11)]
+    );
+}
+
+#[test]
+fn a_report_of_a_covered_path_with_nothing_shown_after_it_fails_the_pass() {
+    let refused = |mounts: &[namespace_bind::NamespaceBindMount],
+                   seen: &[namespace_bind::SeenBind]| {
+        let error = namespace_bind::promised_binds(mounts, seen).unwrap_err();
+        enclava_init::safe_diagnostics::SafeBootstrapDiagnostic::diagnose(&error).step()
+    };
+    let step = Some(InitFailedStep::BindMountFailed);
+
+    // Nothing is bound after the last bind, so nothing can cover it.
+    let both = mounts_for(&["/app/uploads", "/app/data"]);
+    assert_eq!(refused(&both, &[seen(true, 10), seen(false, 11)]), step);
+    let one = mounts_for(&["/app/data"]);
+    assert_eq!(refused(&one, &[seen(false, 10)]), step);
+    // An empty promise would let the launcher start the app on ready alone.
+    assert_eq!(refused(&both, &[seen(false, 10), seen(false, 11)]), step);
+}
+
+#[test]
+fn the_binders_report_must_cover_every_bind() {
+    assert_eq!(
+        namespace_bind::parse_pass_report("shown 64769 12\ncovered 64769 13\n", 2).unwrap(),
+        vec![seen(true, 12), seen(false, 13)]
+    );
+    for (report, expected) in [
+        ("shown 1 2\n", 2),
+        ("shown 1 2\nshown 1 3\nshown 1 4\n", 2),
+        ("1 1 2\n", 1),
+        ("visible 1 2\n", 1),
+        // A path is shown or covered. The pass has no word for one that is
+        // neither: it fails instead.
+        ("hidden 1 2\n", 1),
+        ("shown 1\n", 1),
+        ("shown 1 2 3\n", 1),
+        ("shown x 2\n", 1),
+        ("", 1),
+    ] {
+        let refused = namespace_bind::parse_pass_report(report, expected).unwrap_err();
+        let diagnostic =
+            enclava_init::safe_diagnostics::SafeBootstrapDiagnostic::diagnose(&refused);
+        assert_eq!(
+            diagnostic.step(),
+            Some(InitFailedStep::BindMountFailed),
+            "{report:?}"
+        );
+    }
+}
+
+fn caddy_identity_for_tests() -> chown::ExecIdentity {
+    let (uid, gid) = own_ids();
+    numeric_identity(uid, gid)
+}
+
+#[test]
+fn a_first_boot_seeds_the_ingress_runtime_from_the_stored_tree() {
+    let dir = tempdir().unwrap();
+    let persistent = dir.path().join("persistent");
+    let runtime = dir.path().join("runtime");
+    std::fs::create_dir_all(persistent.join("certificates")).unwrap();
+    std::fs::write(persistent.join("certificates/site.crt"), "stored").unwrap();
+
+    let mut chowned = false;
+    hand_tls_state_to_ingress_at(
+        &persistent,
+        &runtime,
+        caddy_identity_for_tests(),
+        false,
+        |_, _| {
+            chowned = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(runtime.join("certificates/site.crt")).unwrap(),
+        "stored"
+    );
+    assert!(chowned);
+}
+
+#[test]
+fn a_restarted_worker_does_not_seed_over_a_running_ingress() {
+    let dir = tempdir().unwrap();
+    let persistent = dir.path().join("persistent");
+    let runtime = dir.path().join("runtime");
+    std::fs::create_dir_all(persistent.join("certificates")).unwrap();
+    std::fs::create_dir_all(runtime.join("certificates")).unwrap();
+    // caddy renewed its certificate after the last back-sync, and is in
+    // the middle of writing another file.
+    std::fs::write(persistent.join("certificates/site.crt"), "stored").unwrap();
+    std::fs::write(runtime.join("certificates/site.crt"), "renewed by caddy").unwrap();
+    std::fs::write(persistent.join("certificates/site.key"), "stored key").unwrap();
+
+    hand_tls_state_to_ingress_at(
+        &persistent,
+        &runtime,
+        caddy_identity_for_tests(),
+        true,
+        |_, _| panic!("the running ingress's files must not be re-owned"),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(runtime.join("certificates/site.crt")).unwrap(),
+        "renewed by caddy",
+        "the stored copy went back over what caddy holds"
+    );
+    assert!(
+        !runtime.join("certificates/site.key").exists(),
+        "nothing is copied into a running ingress's directory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(persistent.join("certificates/site.crt")).unwrap(),
+        "stored",
+        "saving caddy's side is the stay-alive loop's job, not the boot's"
+    );
+}
+
+#[test]
+fn a_restarted_worker_hands_no_certificate_to_a_running_ingress_at_boot() {
+    let dir = tempdir().unwrap();
+    let persistent = dir.path().join("persistent");
+    let runtime = dir.path().join("runtime");
+    let stored = persistent.join(tls_certificate::CERT_RELATIVE_PATH);
+    let served = runtime.join(tls_certificate::CERT_RELATIVE_PATH);
+    std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(served.parent().unwrap()).unwrap();
+    // The stored certificate differs from the one the ingress serves, and
+    // this boot has not checked it.
+    std::fs::write(&stored, "not checked by this boot").unwrap();
+    std::fs::write(&served, "what the ingress serves").unwrap();
+
+    hand_tls_state_to_ingress_at(
+        &persistent,
+        &runtime,
+        caddy_identity_for_tests(),
+        true,
+        |_, _| panic!("the running ingress's files must not be re-owned"),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&served).unwrap(),
+        "what the ingress serves",
+        "a certificate no check had passed went to the running ingress"
+    );
+}
+
+#[test]
+fn a_plan_the_launcher_could_not_read_is_refused_at_boot() {
+    let entry = |index: usize| namespace_bind::PlanBind {
+        mount_path: format!("/app/{index}/{}", "p".repeat(4000)),
+        dev: 1,
+        ino: index as u64,
+    };
+    let plan = |binds: usize| {
+        namespace_bind::StoragePlan::default().with_bound(
+            "web",
+            (4242, 77),
+            (0..binds).map(entry).collect(),
+        )
+    };
+    let rendered = publishable_storage_plan(&plan(8)).unwrap();
+    assert!(rendered.len() <= namespace_bind::STORAGE_PLAN_MAX_BYTES);
+
+    let refused = publishable_storage_plan(&plan(80)).unwrap_err();
+    assert!(refused.to_string().contains("more than the launcher reads"));
+    // The limit enclava-wait-exec enforces on its side.
+    assert_eq!(namespace_bind::STORAGE_PLAN_MAX_BYTES, 262_144);
+}
+
+mod rebind_watch;
+mod retried_failures;
+mod seed_custody;
+mod tls_resume;

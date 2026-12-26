@@ -1,5 +1,6 @@
 use super::*;
 use std::ffi::CString;
+use std::io::Read as _;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -8,6 +9,197 @@ use std::thread;
 use std::time::Instant;
 
 const DEFAULT_WAIT_FOR_CONTAINERS_TIMEOUT_SECONDS: u64 = 120;
+/// How often the stay-alive watcher looks for a restarted workload container.
+const REBIND_POLL: Duration = Duration::from_millis(500);
+/// Consecutive failed rebind passes before the failure is reported.
+const REBIND_FAILURES_TO_LATCH: u32 = 2;
+/// Retry cadence while a rebind keeps failing.
+const REBIND_RETRY: Duration = Duration::from_secs(5);
+/// Version of the storage plan layout enclava-wait-exec understands.
+const STORAGE_PLAN_VERSION: u32 = 1;
+/// The most enclava-wait-exec reads of a plan: its `MAX_STORAGE_PLAN_BYTES`.
+/// Keep the two equal.
+pub(super) const STORAGE_PLAN_MAX_BYTES: usize = 256 * 1024;
+
+/// A workload process as one container start: its pid and kernel start
+/// time. A restarted container has a new one, and a new mount namespace.
+pub(super) type Generation = (u32, u64);
+
+/// First argument of the child that makes the storage binds in a workload's
+/// mount namespace. Not part of the rendered pod: this binary is the only
+/// caller.
+pub(super) const BIND_STORAGE_FLAG: &str = "--bind-storage-into-ns";
+
+/// One storage path as the launcher will find it once bound: the device
+/// and inode of the directory bound there.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct PlanBind {
+    pub(super) mount_path: String,
+    pub(super) dev: u64,
+    pub(super) ino: u64,
+}
+
+/// What the launcher of one workload container is told.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct ContainerPlan {
+    pub(super) container: String,
+    /// Whether this container takes storage paths. One that takes none is
+    /// named all the same, with this set to false: a launcher starts
+    /// nothing the plan does not name, so a container that is missing from
+    /// the plan is held, never taken for one without storage.
+    pub(super) takes_storage_paths: bool,
+    /// The container start the binds were made for: its launcher's pid and
+    /// kernel start time. Zero until a bind pass has completed for a start;
+    /// no launcher has that pid, so the container is held.
+    pub(super) pid: u32,
+    pub(super) start_time_ticks: u64,
+    /// The storage paths that start shows, in configured order.
+    pub(super) binds: Vec<PlanBind>,
+}
+
+/// The storage plan: every container this init waits for, by name. For one
+/// that takes storage paths, the start they are bound for and what that
+/// start shows at each of them; for one that takes none, that it takes
+/// none.
+///
+/// A launcher starts its workload only when the plan names its container,
+/// and, where that takes storage paths, names its own start with every
+/// path listed there being the listed object (cap#576). A new start of the
+/// same container therefore waits, whatever the plan said for the one
+/// before it, until a bind pass has completed for it; and a container the
+/// plan does not name at all waits for as long as that stays so.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct StoragePlan {
+    containers: Vec<ContainerPlan>,
+}
+
+impl StoragePlan {
+    /// The plan before any bind pass, naming every one of `containers`. One
+    /// that takes storage paths is held: none of its starts is bound yet.
+    /// The ingress and the attestation proxy take none, and no container
+    /// does when no storage path is configured; each is named as that.
+    pub(super) fn unbound(cfg: &Config, containers: &[String]) -> Self {
+        let storage_paths = !cfg.app_bind_mounts.is_empty();
+        Self {
+            containers: containers
+                .iter()
+                .map(|name| ContainerPlan {
+                    container: name.clone(),
+                    takes_storage_paths: storage_paths && takes_app_binds(name),
+                    pid: 0,
+                    start_time_ticks: 0,
+                    binds: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    /// A plan that names every one of `containers` as taking no storage
+    /// paths: a dev run without encrypted volumes binds nothing.
+    pub(super) fn without_storage(containers: &[String]) -> Self {
+        Self {
+            containers: containers
+                .iter()
+                .map(|name| ContainerPlan {
+                    container: name.clone(),
+                    takes_storage_paths: false,
+                    pid: 0,
+                    start_time_ticks: 0,
+                    binds: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The start `container`'s storage paths are bound for, if any.
+    pub(super) fn bound_start(&self, container: &str) -> Option<Generation> {
+        self.containers
+            .iter()
+            .find(|entry| {
+                entry.container == container && entry.takes_storage_paths && entry.pid != 0
+            })
+            .map(|entry| (entry.pid, entry.start_time_ticks))
+    }
+
+    /// This plan with `container` bound for `start`, showing `binds`.
+    pub(super) fn with_bound(
+        &self,
+        container: &str,
+        start: Generation,
+        binds: Vec<PlanBind>,
+    ) -> Self {
+        let bound = ContainerPlan {
+            container: container.to_string(),
+            takes_storage_paths: true,
+            pid: start.0,
+            start_time_ticks: start.1,
+            binds,
+        };
+        let mut next = self.clone();
+        match next
+            .containers
+            .iter_mut()
+            .find(|entry| entry.container == container)
+        {
+            Some(entry) => *entry = bound,
+            None => next.containers.push(bound),
+        }
+        next
+    }
+
+    /// The plan as enclava-wait-exec reads it.
+    pub(super) fn render(&self) -> String {
+        serde_json::json!({ "version": STORAGE_PLAN_VERSION, "containers": self.containers })
+            .to_string()
+    }
+
+    /// A rendered plan read back: the one the supervisor kept for a worker
+    /// that replaces the one which published it.
+    pub(super) fn parse(rendered: &[u8]) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct Rendered {
+            version: u32,
+            containers: Vec<ContainerPlan>,
+        }
+        let rendered: Rendered = serde_json::from_slice(rendered).ok()?;
+        (rendered.version == STORAGE_PLAN_VERSION).then_some(Self {
+            containers: rendered.containers,
+        })
+    }
+
+    /// The plan a worker starts from: `self` (nothing bound yet), with every
+    /// start an earlier worker of this container had bound, according to
+    /// the plan it left with the supervisor.
+    ///
+    /// Such a start had its ordered bind pass, and its workload may be
+    /// running on it. It is left exactly as it is: no bind is made in its
+    /// namespace again, and its source directories are not looked at again
+    /// under whatever names they have by now (cap#582).
+    ///
+    /// Its entry is taken over whether or not the start can be seen right
+    /// now. A start record that cannot be read, or does not validate at
+    /// this moment, says nothing about the workload behind it; were the
+    /// entry dropped for that, the same running start would look new the
+    /// next time its record reads. An entry gives way only to another
+    /// start of its container that has been identified
+    /// ([`plan_for_boot`], [`rebind_changed`]).
+    pub(super) fn carrying_over(mut self, kept: Option<&Self>) -> Self {
+        let Some(kept) = kept else {
+            return self;
+        };
+        for entry in &mut self.containers {
+            if !entry.takes_storage_paths {
+                continue;
+            }
+            if let Some(bound) = kept.containers.iter().find(|bound| {
+                bound.container == entry.container && bound.takes_storage_paths && bound.pid != 0
+            }) {
+                *entry = bound.clone();
+            }
+        }
+        self
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct WorkloadNamespace {
@@ -30,16 +222,23 @@ pub(super) struct SentinelRecord {
     pub(super) start_time_ticks: Option<u64>,
 }
 
+/// One storage bind for a workload: a directory of the state volume, by
+/// its name below the state root, and where the workload expects it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct NamespaceBindMount {
-    pub(super) source: PathBuf,
+    pub(super) subdir: String,
     pub(super) target: PathBuf,
 }
 
+/// What a workload start shows at one storage path when a bind pass is
+/// over, with the identity of the directory bound for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MountSourceStrategy {
-    Path,
-    DetachedTreeFd,
+pub(super) struct SeenBind {
+    /// The path is that directory. Otherwise the pass found the path
+    /// covered by a later bind.
+    pub(super) shown: bool,
+    pub(super) dev: u64,
+    pub(super) ino: u64,
 }
 
 pub(super) fn wait_for_container_start_sentinels(cfg: &Config) -> Result<Vec<WorkloadNamespace>> {
@@ -143,6 +342,22 @@ pub(super) fn expected_identity(cfg: &Config, name: &str) -> ExpectedIdentity {
     }
 }
 
+/// Open a sentinel for reading without following a link and without
+/// blocking, and confirm on the open descriptor that it is a regular file.
+/// The workload owns the path and could swap in a FIFO between a check by
+/// name and the open, which would park this process in `open(2)`.
+pub(super) fn open_sentinel(path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(anyhow!("sentinel must be a regular file"));
+    }
+    Ok(file)
+}
+
 pub(super) fn read_sentinel_pid(
     path: &Path,
     proc_root: &Path,
@@ -177,10 +392,29 @@ pub(super) fn read_sentinel_pid(
             mode & 0o777
         ));
     }
-    let text = std::fs::read_to_string(path)?;
-    let record = parse_sentinel_record(&text)?;
+    // The checks above name the path; the read must be of that same file.
+    let file = open_sentinel(path)?;
+    let opened = file.metadata()?;
+    if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
+        return Err(anyhow!("sentinel changed while it was being read"));
+    }
+    let record = parse_sentinel_record(&read_start_record_text(file)?)?;
     validate_sentinel_record(proc_root, expected_name, expected, &record)?;
     Ok(record.pid)
+}
+
+/// The text of a start record. The workload owns its sentinel, and the
+/// rebind watcher reads it for the life of the pod: never more is read
+/// than a record can be, whatever the file holds.
+pub(super) fn read_start_record_text(sentinel: impl std::io::Read) -> Result<String> {
+    let mut text = String::new();
+    sentinel
+        .take(guest_flush::SENTINEL_READ_LIMIT as u64 + 1)
+        .read_to_string(&mut text)?;
+    if text.len() > guest_flush::SENTINEL_READ_LIMIT {
+        return Err(anyhow!("sentinel is larger than a start record"));
+    }
+    Ok(text)
 }
 
 pub(super) fn parse_sentinel_record(text: &str) -> Result<SentinelRecord> {
@@ -391,56 +625,142 @@ pub(super) fn validate_sentinel_name(name: &str) -> Result<String> {
     }
 }
 
+/// Bind the storage paths into every workload start that is at its
+/// launcher now, and return the plan that says so. A start that `kept`
+/// (the plan an earlier worker of this container left with the supervisor)
+/// already names is bound, and is not touched.
 pub(super) fn bind_mounts_into_workload_namespaces(
     cfg: &Config,
     workloads: &[WorkloadNamespace],
-) -> Result<()> {
+    kept: Option<&StoragePlan>,
+) -> Result<StoragePlan> {
     if dev_no_luks_override() {
         tracing::warn!("ENCLAVA_INIT_DEV_NO_LUKS=true — skipping workload namespace bind mounts");
-        return Ok(());
+        return Ok(StoragePlan::without_storage(&waited_container_names()));
     }
 
-    let self_pid = std::process::id();
+    let mut live = Vec::new();
     for workload in workloads {
-        bind_for_workload(cfg, self_pid, workload)?;
+        if !takes_app_binds(&workload.name) || cfg.app_bind_mounts.is_empty() {
+            continue;
+        }
+        let start_time_ticks = pid_start_time_ticks(Path::new("/proc"), workload.pid)
+            .context(InitStepError(InitFailedStep::BindSentinelFailed))?;
+        live.push((workload.name.clone(), (workload.pid, start_time_ticks)));
     }
-    Ok(())
+    plan_for_boot(cfg, &waited_container_names(), &live, kept, |workload| {
+        bind_for_workload(cfg, workload)
+    })
 }
 
-fn bind_for_workload(cfg: &Config, self_pid: u32, workload: &WorkloadNamespace) -> Result<()> {
-    let mounts = bind_mount_plan_for_workload(cfg, self_pid, workload)
-        .context(InitStepError(InitFailedStep::BindSourceFailed))?;
-
-    for mount in mounts {
-        bind_mount_into_namespace(workload.pid, &mount.source, &mount.target).with_context(
-            || {
-                format!(
-                    "binding {} to {} in {} pid {}",
-                    mount.source.display(),
-                    mount.target.display(),
-                    workload.name,
-                    workload.pid
-                )
-            },
-        )?;
+/// The plan a boot ends with: every container in `waited` named, the
+/// starts in `kept` taken over, and each start in `live` that is not the
+/// one its container is bound for given its bind pass by `bind`.
+///
+/// `live` holds the starts that were identified just now, each by its
+/// validated start record. Only such a start takes the place of one the
+/// kept plan names. A container that is not in `live` keeps the entry it
+/// has: it may be between two starts, or its record may not have been
+/// readable at this moment.
+pub(super) fn plan_for_boot(
+    cfg: &Config,
+    waited: &[String],
+    live: &[(String, Generation)],
+    kept: Option<&StoragePlan>,
+    mut bind: impl FnMut(&WorkloadNamespace) -> Result<Vec<PlanBind>>,
+) -> Result<StoragePlan> {
+    let mut plan = StoragePlan::unbound(cfg, waited).carrying_over(kept);
+    for (name, start) in live {
+        if plan.bound_start(name) == Some(*start) {
+            tracing::info!(
+                container = %name,
+                "storage paths were bound for this start by an earlier worker; left as they are"
+            );
+            continue;
+        }
+        let binds = bind(&WorkloadNamespace {
+            name: name.clone(),
+            pid: start.0,
+        })?;
+        plan = plan.with_bound(name, *start, binds);
     }
-    Ok(())
+    Ok(plan)
+}
+
+/// Make the storage binds for one workload start, in one ordered pass, and
+/// return the storage paths its namespace shows afterwards.
+///
+/// The pass runs in a child that enters the workload's namespace
+/// ([`run_bind_pass_in_ns`]). It makes each configured bind that is not in
+/// place there yet, in the configured order, and looks at the result. What
+/// the workload then sees is whatever that order produces: a bind onto a
+/// path hides earlier binds below it, and a symlink in the workload can
+/// send a path somewhere else entirely. None of that is guessed from the
+/// paths, and nothing is taken from a mount table: the child reads it off
+/// the namespace, path by path, and that is what the launcher is told to
+/// wait for.
+fn bind_for_workload(cfg: &Config, workload: &WorkloadNamespace) -> Result<Vec<PlanBind>> {
+    let mounts = bind_mount_plan_for_workload(cfg, workload)
+        .context(InitStepError(InitFailedStep::BindSourceFailed))?;
+    if mounts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let seen = bind_pass_in_namespace(cfg, workload.pid, &mounts).with_context(|| {
+        format!(
+            "binding storage paths into {} pid {}",
+            workload.name, workload.pid
+        )
+    })?;
+    promised_binds(&mounts, &seen)
+        .with_context(|| format!("checking the binds in {}", workload.name))
+}
+
+/// The storage paths a workload start is promised after a bind pass.
+///
+/// A path that shows its directory is promised. One that does not is left
+/// out only when the pass found a later bind covering it: the child
+/// reports that for a path, and fails where it finds no such thing. Here
+/// the report is held against the list once more. Only a later bind can
+/// cover a path, and one that covers it is itself shown or covered in
+/// turn, so a path reported as covered with no shown path after it is a
+/// report that cannot be right, and fails the pass.
+pub(super) fn promised_binds(
+    mounts: &[NamespaceBindMount],
+    seen: &[SeenBind],
+) -> Result<Vec<PlanBind>> {
+    let mut promised = Vec::new();
+    for (index, (mount, seen_here)) in mounts.iter().zip(seen).enumerate() {
+        if seen_here.shown {
+            promised.push(PlanBind {
+                mount_path: mount.target.to_string_lossy().into_owned(),
+                dev: seen_here.dev,
+                ino: seen_here.ino,
+            });
+            continue;
+        }
+        if !seen.iter().skip(index + 1).any(|later| later.shown) {
+            return Err(anyhow!(
+                "{} does not show its storage after the bind pass, and no later bind is there to cover it",
+                mount.target.display()
+            ))
+            .context(InitStepError(InitFailedStep::BindMountFailed));
+        }
+    }
+    Ok(promised)
 }
 
 pub(super) fn bind_mount_plan_for_workload(
     cfg: &Config,
-    self_pid: u32,
     workload: &WorkloadNamespace,
 ) -> Result<Vec<NamespaceBindMount>> {
     let mut mounts = Vec::new();
-    if workload.name != "tenant-ingress" && workload.name != "attestation-proxy" {
+    if takes_app_binds(&workload.name) {
         for bind in &cfg.app_bind_mounts {
+            // A name that is no plain path below the state root is refused
+            // before any bind is made.
+            app_bind_mount_dir(Path::new(&cfg.state.mount_path), &bind.subdir)?;
             mounts.push(NamespaceBindMount {
-                source: namespace_source(
-                    self_pid,
-                    &app_bind_mount_dir(Path::new(&cfg.state.mount_path), &bind.subdir)?
-                        .to_string_lossy(),
-                ),
+                subdir: bind.subdir.clone(),
                 target: PathBuf::from(&bind.mount_path),
             });
         }
@@ -448,32 +768,344 @@ pub(super) fn bind_mount_plan_for_workload(
     Ok(mounts)
 }
 
-pub(super) fn namespace_source(pid: u32, mount_path: &str) -> PathBuf {
-    let rel = mount_path.trim_start_matches('/');
-    PathBuf::from(format!("/proc/{pid}/root/{rel}"))
+/// The ingress and the attestation proxy take no storage paths; every
+/// other waited-for container is a workload that does.
+fn takes_app_binds(name: &str) -> bool {
+    name != "tenant-ingress" && name != "attestation-proxy"
 }
 
-fn bind_mount_into_namespace(pid: u32, source: &Path, target: &Path) -> Result<()> {
-    let output = std::process::Command::new(std::env::current_exe()?)
-        .arg("--bind-mount-into-ns")
+/// Refuse a boot whose storage paths have no workload container to go to.
+///
+/// The containers this init binds storage into, publishes a plan for and
+/// watches are the ones it is told to wait for. With storage paths
+/// configured and no workload container among them, there would be a plan
+/// that holds nobody and no watcher, under a sidecar that reports ready.
+/// The launcher of a container that is missing from the plan holds it in
+/// any case; this is where the same condition is reported.
+pub(super) fn require_a_workload_for_storage_paths(cfg: &Config) -> Result<()> {
+    if dev_no_luks_override() {
+        return Ok(());
+    }
+    workload_named_for_storage_paths(cfg, &waited_container_names())
+}
+
+pub(super) fn workload_named_for_storage_paths(cfg: &Config, waited: &[String]) -> Result<()> {
+    if cfg.app_bind_mounts.is_empty() || waited.iter().any(|name| takes_app_binds(name)) {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "storage paths are configured, but ENCLAVA_INIT_WAIT_FOR_CONTAINERS names no workload container to bind them into"
+    ))
+    .context(InitStepError(InitFailedStep::BindSentinelFailed))
+}
+
+/// Container names from `ENCLAVA_INIT_WAIT_FOR_CONTAINERS`, validated.
+fn waited_container_names() -> Vec<String> {
+    std::env::var("ENCLAVA_INIT_WAIT_FOR_CONTAINERS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .filter_map(|name| validate_sentinel_name(name).ok())
+        .collect()
+}
+
+/// The app and ingress processes this init can name by their own start
+/// sentinels, validated exactly as before a bind. The attestation proxy is
+/// never listed.
+pub(super) fn sentinel_workloads(cfg: &Config) -> Vec<WorkloadNamespace> {
+    sentinel_workloads_at(
+        cfg,
+        &started_dir_path(),
+        Path::new("/proc"),
+        &waited_container_names(),
+    )
+}
+
+pub(super) fn sentinel_workloads_at(
+    cfg: &Config,
+    dir: &Path,
+    proc_root: &Path,
+    containers: &[String],
+) -> Vec<WorkloadNamespace> {
+    containers
+        .iter()
+        .filter(|name| name.as_str() != "attestation-proxy")
+        .filter_map(|name| {
+            let pid = read_sentinel_pid(
+                &dir.join(name),
+                proc_root,
+                name,
+                expected_identity(cfg, name),
+            )
+            .ok()?;
+            Some(WorkloadNamespace {
+                name: name.clone(),
+                pid,
+            })
+        })
+        .collect()
+}
+
+/// Current start of every workload container that takes storage paths,
+/// from its validated sentinel. A container between two starts is absent.
+pub(super) fn current_generations(
+    cfg: &Config,
+    dir: &Path,
+    proc_root: &Path,
+    containers: &[String],
+) -> Vec<(String, Generation)> {
+    sentinel_workloads_at(cfg, dir, proc_root, containers)
+        .into_iter()
+        .filter(|workload| takes_app_binds(&workload.name))
+        .filter_map(|workload| {
+            let ticks = pid_start_time_ticks(proc_root, workload.pid).ok()?;
+            Some((workload.name, (workload.pid, ticks)))
+        })
+        .collect()
+}
+
+/// What the rebind watcher does outside its own state. The worker's own
+/// are the real binder and the real files ([`WorkerRebind`]).
+pub(super) trait RebindActions {
+    /// One bind pass for a workload start; the storage paths it then shows.
+    fn bind(&mut self, workload: &WorkloadNamespace) -> Result<Vec<PlanBind>>;
+    /// Publish the plan the launchers wait for.
+    fn publish(&mut self, plan: &StoragePlan) -> Result<()>;
+    /// Say on the failure surfaces that a rebind keeps failing.
+    fn report(&mut self, error: &anyhow::Error);
+    fn withdraw_readiness(&mut self) -> Result<()>;
+    /// Set ready again and take the reported failure back, in that order.
+    fn restore_readiness(&mut self) -> Result<()>;
+}
+
+/// Bind the storage paths into every workload start the plan is not bound
+/// for, and publish the plan for it. A restarted container shows a new
+/// start, because its mount namespace is new and nothing in it is bound.
+///
+/// A start counts as bound only once the plan that names it is published:
+/// its launcher waits for exactly that, so a bind without the publication
+/// would leave it waiting with nothing left to retry. Returns how many
+/// starts were bound; stops at the first failure, leaving that start out
+/// of the plan so it is tried again.
+pub(super) fn rebind_changed(
+    plan: &mut StoragePlan,
+    current: Vec<(String, Generation)>,
+    actions: &mut impl RebindActions,
+) -> Result<usize> {
+    let mut rebound = 0;
+    for (name, start) in current {
+        if plan.bound_start(&name) == Some(start) {
+            continue;
+        }
+        let binds = actions.bind(&WorkloadNamespace {
+            name: name.clone(),
+            pid: start.0,
+        })?;
+        let next = plan.with_bound(&name, start, binds);
+        actions.publish(&next)?;
+        *plan = next;
+        rebound += 1;
+    }
+    Ok(rebound)
+}
+
+/// The rebind watcher between two looks at the workload containers.
+pub(super) struct RebindWatch {
+    plan: StoragePlan,
+    /// Consecutive failed passes. One alone is not reported: a workload
+    /// that exits between its validation and the bind fails once and is
+    /// simply gone on the next pass.
+    failures: u32,
+    /// A failure was reported and readiness withdrawn. Both stay to be
+    /// taken back until that has succeeded, however many passes it takes.
+    withdrawn: bool,
+}
+
+impl RebindWatch {
+    pub(super) fn new(plan: StoragePlan) -> Self {
+        Self {
+            plan,
+            failures: 0,
+            withdrawn: false,
+        }
+    }
+
+    /// One look at the workload starts that are live now. Returns how long
+    /// to wait before the next.
+    ///
+    /// A bind that fails on two passes in a row is reported and readiness
+    /// is withdrawn; the bind is retried. Once every live start is bound,
+    /// readiness is set again. That is tried on every later pass until the
+    /// ready file is written, also when no start has changed since: the
+    /// starts are bound by then, and nothing else would come back to it.
+    pub(super) fn pass(
+        &mut self,
+        current: Vec<(String, Generation)>,
+        actions: &mut impl RebindActions,
+    ) -> Duration {
+        match rebind_changed(&mut self.plan, current, actions) {
+            Ok(rebound) => {
+                if rebound > 0 {
+                    tracing::info!(rebound, "bound storage paths into restarted workload");
+                }
+                self.failures = 0;
+                if self.withdrawn {
+                    match actions.restore_readiness() {
+                        Ok(()) => self.withdrawn = false,
+                        Err(err) => tracing::warn!(
+                            error = %format!("{err:#}"),
+                            "restoring readiness after a rebind failed; it is tried again"
+                        ),
+                    }
+                }
+            }
+            Err(err) => {
+                self.failures = self.failures.saturating_add(1);
+                if self.failures >= REBIND_FAILURES_TO_LATCH {
+                    if !self.withdrawn {
+                        actions.report(&err);
+                        self.withdrawn = true;
+                    }
+                    // Again on every failed pass: an earlier attempt may
+                    // not have got the file written.
+                    if let Err(err) = actions.withdraw_readiness() {
+                        tracing::warn!(
+                            error = %format!("{err:#}"),
+                            "withdrawing readiness after a failed rebind failed"
+                        );
+                    }
+                }
+            }
+        }
+        if self.withdrawn || self.failures >= REBIND_FAILURES_TO_LATCH {
+            REBIND_RETRY
+        } else {
+            REBIND_POLL
+        }
+    }
+}
+
+/// The worker's own rebind actions: the real plan and failure files, the
+/// supervisor that keeps each published plan, and `bind` for the bind pass.
+pub(super) struct WorkerRebind<B> {
+    pub(super) bind: B,
+    pub(super) link: Option<supervisor::WorkerLink>,
+}
+
+impl<B> RebindActions for WorkerRebind<B>
+where
+    B: FnMut(&WorkloadNamespace) -> Result<Vec<PlanBind>>,
+{
+    fn bind(&mut self, workload: &WorkloadNamespace) -> Result<Vec<PlanBind>> {
+        (self.bind)(workload)
+    }
+
+    fn publish(&mut self, plan: &StoragePlan) -> Result<()> {
+        publish_storage_plan(self.link.as_mut(), &ready_file_path(), plan)
+            .context("publishing the storage plan")
+            .context(InitStepError(InitFailedStep::BindMountFailed))
+    }
+
+    fn report(&mut self, error: &anyhow::Error) {
+        report_rebind_failure(error);
+    }
+
+    fn withdraw_readiness(&mut self) -> Result<()> {
+        clear_ready_file(&ready_file_path())
+    }
+
+    fn restore_readiness(&mut self) -> Result<()> {
+        restore_readiness_after_rebind()
+    }
+}
+
+/// Ends the worker if the rebind watcher's thread ever ends, which only a
+/// panic can do. Without the watcher a restarted workload would wait
+/// unbound while this init still reported ready; ending the worker lets
+/// the supervisor withdraw readiness and start one with a new watcher.
+struct EndWorkerWithWatcher;
+
+impl Drop for EndWorkerWithWatcher {
+    fn drop(&mut self) {
+        eprintln!("enclava-init: the storage rebind watcher stopped; ending the worker");
+        std::process::exit(1);
+    }
+}
+
+/// Keep storage paths bound across workload container restarts (cap#576).
+///
+/// The boot path binds once, into the mount namespaces that exist then. A
+/// container the kubelet restarts later starts in a new namespace with its
+/// storage paths unbound, and the launcher holds it there until this
+/// watcher has bound them. Runs on its own thread: the stay-alive loop can
+/// sit in a certificate request for minutes.
+///
+/// A failed bind is latched on the ordinary failure surfaces (not ready,
+/// the typed bind step) and retried; readiness returns once every live
+/// workload start is bound again.
+pub(super) fn spawn_rebind_watcher(
+    cfg: Config,
+    plan: StoragePlan,
+    link: Option<supervisor::WorkerLink>,
+) -> std::io::Result<Option<thread::JoinHandle<()>>> {
+    let containers: Vec<String> = waited_container_names()
+        .into_iter()
+        .filter(|name| takes_app_binds(name))
+        .collect();
+    if dev_no_luks_override() || cfg.app_bind_mounts.is_empty() || containers.is_empty() {
+        return Ok(None);
+    }
+    let proc_root = Path::new("/proc");
+    thread::Builder::new()
+        .name("storage-rebind".to_string())
+        .spawn(move || {
+            let _ends_worker = EndWorkerWithWatcher;
+            let dir = started_dir_path();
+            let mut watch = RebindWatch::new(plan);
+            let mut actions = WorkerRebind {
+                bind: |workload: &WorkloadNamespace| bind_for_workload(&cfg, workload),
+                link,
+            };
+            let mut wait = REBIND_POLL;
+            loop {
+                thread::sleep(wait);
+                let current = current_generations(&cfg, &dir, proc_root, &containers);
+                wait = watch.pass(current, &mut actions);
+            }
+        })
+        .map(Some)
+}
+
+/// Run one bind pass for the workload `pid` in a child of its own, which
+/// can then leave this process's mount namespace for the workload's.
+fn bind_pass_in_namespace(
+    cfg: &Config,
+    pid: u32,
+    mounts: &[NamespaceBindMount],
+) -> Result<Vec<SeenBind>> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command
+        .arg(BIND_STORAGE_FLAG)
         .arg(pid.to_string())
-        .arg(source)
-        .arg(target)
+        .arg(&cfg.state.mount_path);
+    for mount in mounts {
+        command.arg(&mount.subdir).arg(&mount.target);
+    }
+    let output = command
         .output()
         .with_context(|| format!("spawning namespace binder for pid {pid}"))
         .context(InitStepError(InitFailedStep::BindMountFailed))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = [stderr.trim(), stdout.trim()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("; ");
-        let failure = if detail.is_empty() {
+        let failure = if stderr.trim().is_empty() {
             anyhow!("namespace binder exited with {}", output.status)
         } else {
-            anyhow!("namespace binder exited with {}: {}", output.status, detail)
+            anyhow!(
+                "namespace binder exited with {}: {}",
+                output.status,
+                stderr.trim()
+            )
         };
         // The receiving half of the child exit-code table: a mapped code
         // attaches the typed step, None / 1 / any unmapped code stays the
@@ -483,7 +1115,39 @@ fn bind_mount_into_namespace(pid: u32, source: &Path, target: &Path) -> Result<(
             None => Err(failure),
         };
     }
-    Ok(())
+    parse_pass_report(&String::from_utf8_lossy(&output.stdout), mounts.len())
+}
+
+/// The child's report: one line per bind, `shown` or `covered`, then the
+/// device and inode of the directory bound for it. A report that does not
+/// cover every bind is a failed pass, never a shorter promise.
+pub(super) fn parse_pass_report(report: &str, expected: usize) -> Result<Vec<SeenBind>> {
+    let unusable = || {
+        anyhow!("the namespace binder gave an unusable report")
+            .context(InitStepError(InitFailedStep::BindMountFailed))
+    };
+    let seen = report
+        .lines()
+        .map(|line| {
+            let mut fields = line.split(' ');
+            let shown = match fields.next()? {
+                "shown" => true,
+                "covered" => false,
+                _ => return None,
+            };
+            let dev = fields.next()?.parse().ok()?;
+            let ino = fields.next()?.parse().ok()?;
+            fields
+                .next()
+                .is_none()
+                .then_some(SeenBind { shown, dev, ino })
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(unusable)?;
+    if seen.len() != expected {
+        return Err(unusable());
+    }
+    Ok(seen)
 }
 
 /// Create the bind target inside the workload namespace (cap#428's
@@ -500,35 +1164,19 @@ fn create_bind_target(pid: u32, target: &Path) -> Result<PathBuf> {
     Ok(target_mount_path)
 }
 
-pub(super) fn run_bind_mount_into_ns(args: &[String]) -> Result<()> {
-    if args.len() != 3 {
-        return Err(anyhow!(
-            "--bind-mount-into-ns requires <pid> <source> <target>"
-        ));
-    }
-    let pid = args[0]
-        .parse::<u32>()
-        .map_err(|_| anyhow!("invalid pid {}", args[0]))?;
-    let source = PathBuf::from(&args[1]);
-    let target = PathBuf::from(&args[2]);
-    let _source_dir = std::fs::File::open(&source)
-        .with_context(|| format!("open source {}", source.display()))
-        .context(InitStepError(InitFailedStep::BindSourceFailed))?;
-    std::fs::metadata(&source)
-        .with_context(|| format!("stat source {}", source.display()))
-        .context(InitStepError(InitFailedStep::BindSourceFailed))?;
-    let detached_source = match mount_source_strategy(&source) {
-        MountSourceStrategy::Path => None,
-        MountSourceStrategy::DetachedTreeFd => Some(
-            open_detached_mount_tree(&source)
-                .with_context(|| format!("open detached mount tree {}", source.display()))
-                .context(InitStepError(InitFailedStep::BindSourceFailed))?,
-        ),
-    };
-    let ns = std::fs::File::open(format!("/proc/{pid}/ns/mnt"))
+/// Open the workload's mount namespace. Done before anything is taken
+/// from this process's own namespace, so a workload that is gone fails the
+/// pass as the mount step it is.
+fn open_workload_namespace(pid: u32) -> Result<std::fs::File> {
+    std::fs::File::open(format!("/proc/{pid}/ns/mnt"))
         .with_context(|| format!("opening mount namespace for pid {pid}"))
-        .context(InitStepError(InitFailedStep::BindMountFailed))?;
-    nix::sched::setns(&ns, nix::sched::CloneFlags::CLONE_NEWNS)
+        .context(InitStepError(InitFailedStep::BindMountFailed))
+}
+
+/// Move this (single-purpose child) process into the workload's mount
+/// namespace and root, so paths resolve as the workload resolves them.
+fn enter_workload_namespace(pid: u32, namespace: &std::fs::File) -> Result<()> {
+    nix::sched::setns(namespace, nix::sched::CloneFlags::CLONE_NEWNS)
         .with_context(|| format!("setns to pid {pid} mount namespace"))
         .context(InitStepError(InitFailedStep::BindMountFailed))?;
     let workload_root = workload_proc_root_path(pid);
@@ -540,84 +1188,423 @@ pub(super) fn run_bind_mount_into_ns(args: &[String]) -> Result<()> {
         .context(InitStepError(InitFailedStep::BindMountFailed))?;
     std::env::set_current_dir("/")
         .context("entering chroot /")
-        .context(InitStepError(InitFailedStep::BindMountFailed))?;
-    let source_mount_path = source.clone();
-    let target_mount_path = create_bind_target(pid, &target)?;
-    if paths_resolve_to_same_object(&source_mount_path, &target_mount_path)
-        .with_context(|| {
-            format!(
-                "checking whether {} is already mounted at {}",
-                source.display(),
-                target_mount_path.display()
-            )
-        })
-        .context(InitStepError(InitFailedStep::BindMountFailed))?
-    {
-        return Ok(());
+        .context(InitStepError(InitFailedStep::BindMountFailed))
+}
+
+/// `openat2(2)`: resolve beneath the directory given, and follow no
+/// symlink at any component.
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+const RESOLVE_BENEATH: u64 = 0x08;
+
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+/// Open the state root itself: a real directory, not a link to one.
+pub(super) fn open_state_root(state_root: &Path) -> std::io::Result<OwnedFd> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(state_root)
+        .map(OwnedFd::from)
+}
+
+/// Open the directory `subdir` beneath the open directory `root`, without
+/// following a symlink at any component (cap#582).
+///
+/// The directory that is opened is the one that is used: the bind is made
+/// from this descriptor, and the identity the launcher is told is read from
+/// it. Nothing is resolved by name a second time.
+///
+/// This needs `openat2(2)`. Where the kernel does not provide it, the
+/// directory is not opened at all: there is no fallback to a resolution
+/// that follows links.
+pub(super) fn open_dir_beneath(root: &OwnedFd, subdir: &str) -> std::io::Result<OwnedFd> {
+    let path = CString::new(subdir)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let how = OpenHow {
+        flags: (nix::libc::O_RDONLY | nix::libc::O_DIRECTORY | nix::libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
+    };
+    // SAFETY: openat2(2) with a valid directory descriptor, a NUL-terminated
+    // path and an `open_how` of the size passed.
+    let fd = unsafe {
+        nix::libc::syscall(
+            nix::libc::SYS_openat2,
+            root.as_raw_fd(),
+            path.as_ptr(),
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(nix::libc::ENOSYS) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this kernel has no openat2(2); storage directories are not opened any other way",
+            ));
+        }
+        return Err(err);
     }
-    if let Some(detached_source) = detached_source {
-        move_detached_mount_tree(&detached_source, &target_mount_path)
+    // SAFETY: openat2 returned a fresh owned file descriptor on success.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+/// The device and inode of an open directory.
+pub(super) fn identity_of(dir: &OwnedFd) -> std::io::Result<(u64, u64)> {
+    let meta = std::fs::File::from(dir.try_clone()?).metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// A bind's source, taken in this init's own mount namespace: the open
+/// directory, its identity, and a detached copy of its mount for the pass
+/// to attach if this bind turns out to be still to make. All are held
+/// before the switch to the workload's namespace, where the directory's
+/// own path means nothing.
+struct BindSource {
+    /// For messages only.
+    name: PathBuf,
+    dir: OwnedFd,
+    identity: (u64, u64),
+    tree: Option<OwnedFd>,
+}
+
+impl BindSource {
+    fn open(state_root: &Path, root: &OwnedFd, subdir: &str) -> Result<Self> {
+        let name = app_bind_mount_dir(state_root, subdir)
+            .context(InitStepError(InitFailedStep::BindSourceFailed))?;
+        let dir = open_dir_beneath(root, subdir)
+            .with_context(|| format!("open source {}", name.display()))
+            .context(InitStepError(InitFailedStep::BindSourceFailed))?;
+        let identity = identity_of(&dir)
+            .with_context(|| format!("stat source {}", name.display()))
+            .context(InitStepError(InitFailedStep::BindSourceFailed))?;
+        Ok(Self {
+            name,
+            dir,
+            identity,
+            tree: None,
+        })
+    }
+}
+
+/// `statx(2)`, as far as a bind pass reads it.
+#[repr(C)]
+struct Statx {
+    mask: u32,
+    blksize: u32,
+    attributes: u64,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    mode: u16,
+    _spare: u16,
+    ino: u64,
+    size: u64,
+    blocks: u64,
+    attributes_mask: u64,
+    _times: [u64; 8],
+    rdev_major: u32,
+    rdev_minor: u32,
+    dev_major: u32,
+    dev_minor: u32,
+    mount_id: u64,
+    _rest: [u64; 13],
+}
+const _: () = assert!(std::mem::size_of::<Statx>() == 256);
+const STATX_INO: u32 = 0x100;
+const STATX_MNT_ID: u32 = 0x1000;
+const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
+
+/// What a path leads to, as the calling process resolves it now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Looked {
+    /// Device and inode of the object.
+    pub(super) identity: (u64, u64),
+    /// The mount the object is on, where the kernel reports mount ids
+    /// (`STATX_MNT_ID`, Linux 5.8).
+    pub(super) mount: Option<u64>,
+    /// The object is the root of that mount: something is mounted exactly
+    /// where the path leads.
+    pub(super) mount_root: bool,
+}
+
+/// Look at what `path` leads to, following symlinks. A path that leads
+/// nowhere is `None`; any other failure to look is an error, never an
+/// answer.
+pub(super) fn look_at(path: &Path) -> std::io::Result<Option<Looked>> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+    // SAFETY: an all-zero `Statx` is a valid value of plain integers.
+    let mut seen: Statx = unsafe { std::mem::zeroed() };
+    // SAFETY: statx(2) with a NUL-terminated path and a buffer of the size
+    // the kernel fills.
+    let rc = unsafe {
+        nix::libc::syscall(
+            nix::libc::SYS_statx,
+            nix::libc::AT_FDCWD,
+            c_path.as_ptr(),
+            0,
+            STATX_INO | STATX_MNT_ID,
+            &mut seen as *mut Statx,
+        )
+    };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => Ok(None),
+            _ => Err(err),
+        };
+    }
+    let mount = (seen.mask & STATX_MNT_ID != 0).then_some(seen.mount_id);
+    Ok(Some(Looked {
+        identity: (
+            nix::sys::stat::makedev(u64::from(seen.dev_major), u64::from(seen.dev_minor)),
+            seen.ino,
+        ),
+        mount,
+        mount_root: mount.is_some()
+            && seen.attributes_mask & seen.attributes & STATX_ATTR_MOUNT_ROOT != 0,
+    }))
+}
+
+/// The mount a bind has at its own path, where it has one: `target` is the
+/// directory `identity`, and that directory is mounted exactly there.
+///
+/// This is how a pass knows a bind is in place. It is read off the bind's
+/// own path, so a mount of the same directory anywhere else says nothing
+/// about this path. A path that merely leads to its directory, through a
+/// symlink say, shows it but has no mount of its own.
+fn own_mount_at(target: &Path, identity: (u64, u64)) -> std::io::Result<Option<u64>> {
+    Ok(look_at(target)?
+        .filter(|seen| seen.identity == identity && seen.mount_root)
+        .and_then(|seen| seen.mount))
+}
+
+/// How many steps [`reached_mount`] takes at most: a path's components and
+/// the links on its way.
+const REACH_STEPS: usize = 256;
+
+/// The mount on which resolving `path` ends, as far as the path exists: the
+/// mount of what it leads to or, where it leads nowhere, of the last
+/// directory on its way that is there. A link on the way that leads
+/// nowhere is followed by hand.
+pub(super) fn reached_mount(path: &Path) -> std::io::Result<Option<u64>> {
+    let mut path = path.to_path_buf();
+    for _ in 0..REACH_STEPS {
+        if let Some(seen) = look_at(&path)? {
+            return Ok(seen.mount);
+        }
+        let Some(above) = path.parent().map(Path::to_path_buf) else {
+            return Ok(None);
+        };
+        path = match std::fs::read_link(&path) {
+            Ok(link) => above.join(link),
+            Err(_) => above,
+        };
+    }
+    Ok(None)
+}
+
+/// Whether `target` leads onto one of `later`, the mounts that binds after
+/// this one in the list have at their own paths.
+///
+/// A path that does not show its directory is left out of what the
+/// launcher is promised on this evidence only: a later bind is mounted at
+/// the path or at a directory above it, or the path, as far as it exists,
+/// ends up inside a later bind's mount. Either way the workload finds a
+/// later storage path's directory there, which is what binding in the
+/// configured order produces. That another bind follows in the list is no
+/// evidence, and neither is a mount of this path's directory elsewhere.
+pub(super) fn led_onto_a_later_bind(target: &Path, later: &[Option<u64>]) -> std::io::Result<bool> {
+    let later: Vec<u64> = later.iter().flatten().copied().collect();
+    if later.is_empty() {
+        return Ok(false);
+    }
+    for above in target.ancestors() {
+        if look_at(above)?.is_some_and(|seen| {
+            seen.mount_root && seen.mount.is_some_and(|mount| later.contains(&mount))
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(reached_mount(target)?.is_some_and(|mount| later.contains(&mount)))
+}
+
+/// Child entry for
+/// `--bind-storage-into-ns <pid> <state-root> (<subdir> <target>)...`:
+/// one ordered bind pass for the workload start `pid`.
+///
+/// The pass goes through the binds in the configured order, in the
+/// workload's own namespace and root, and makes each one that is not in
+/// place. A bind is left as it is when its path already is its directory,
+/// or when a later bind that is in place covers the path: making it then
+/// would put it on top of the bind that is meant to hide it. Where the
+/// pass stands in a namespace is read from the namespace itself, bind by
+/// bind, each at its own path; a fresh namespace gets all of them, one an
+/// earlier pass left half done gets the rest, and nothing is made twice.
+///
+/// Then every bind is looked at once more and reported on a line of its
+/// own, with the device and inode of its directory: `shown` when the path
+/// is that directory, `covered` when a later bind covers it
+/// ([`led_onto_a_later_bind`]). A path that is neither, or cannot be looked
+/// at, fails the pass.
+pub(super) fn run_bind_pass_in_ns(args: &[String]) -> Result<String> {
+    if args.len() < 4 || (args.len() - 2) % 2 != 0 {
+        return Err(anyhow!(
+            "{BIND_STORAGE_FLAG} requires <pid> <state-root> and <subdir> <target> pairs"
+        ));
+    }
+    let pid = args[0]
+        .parse::<u32>()
+        .map_err(|_| anyhow!("invalid pid {}", args[0]))?;
+    let state_root = Path::new(&args[1]);
+    let binds: Vec<(&str, &Path)> = args[2..]
+        .chunks(2)
+        .map(|pair| (pair[0].as_str(), Path::new(&pair[1])))
+        .collect();
+
+    let root = open_state_root(state_root)
+        .with_context(|| format!("open state root {}", state_root.display()))
+        .context(InitStepError(InitFailedStep::BindSourceFailed))?;
+    let mut sources = Vec::with_capacity(binds.len());
+    for (subdir, _) in &binds {
+        sources.push(BindSource::open(state_root, &root, subdir)?);
+    }
+    let namespace = open_workload_namespace(pid)?;
+    // Which binds are still to make is only known inside the workload's
+    // namespace, and a copy of a source's mount can only be taken in this
+    // one: every source gets one now.
+    for source in &mut sources {
+        source.tree = Some(
+            open_detached_mount_tree(&source.dir)
+                .with_context(|| format!("open detached mount tree {}", source.name.display()))
+                .context(InitStepError(InitFailedStep::BindSourceFailed))?,
+        );
+    }
+    enter_workload_namespace(pid, &namespace)?;
+
+    let mut targets = Vec::with_capacity(binds.len());
+    for (_, target) in &binds {
+        targets.push(
+            workload_target_path(pid, target)
+                .context(InitStepError(InitFailedStep::BindMountFailed))?,
+        );
+    }
+    let looking = |target: &Path, when: &str| {
+        let context = format!("looking at {} {when}", target.display());
+        move |err: std::io::Error| {
+            anyhow::Error::new(err)
+                .context(context)
+                .context(InitStepError(InitFailedStep::BindMountFailed))
+        }
+    };
+
+    // The binds that are in place already, each by the mount at its own
+    // path.
+    let mut own_mounts = Vec::with_capacity(binds.len());
+    for (target, source) in targets.iter().zip(&sources) {
+        own_mounts.push(
+            own_mount_at(target, source.identity)
+                .map_err(looking(target, "before the bind pass"))?,
+        );
+    }
+
+    for (index, (target, source)) in targets.iter().zip(&sources).enumerate() {
+        let dir = &source.name;
+        let shown = |when: &str| {
+            look_at(target)
+                .map(|seen| seen.is_some_and(|seen| seen.identity == source.identity))
+                .map_err(looking(target, when))
+        };
+        // A path that already is the directory needs no mount.
+        if shown("before the bind")? {
+            continue;
+        }
+        // Nor does one a later bind covers: that later bind is in place,
+        // so this one's turn has been, and a mount made now would lie on
+        // top of what is meant to hide it.
+        if led_onto_a_later_bind(target, &own_mounts[index + 1..])
+            .map_err(looking(target, "before the bind"))?
+        {
+            continue;
+        }
+        let target = create_bind_target(pid, target)?;
+        let tree = source
+            .tree
+            .as_ref()
+            .ok_or_else(|| anyhow!("no detached mount tree for {}", dir.display()))
+            .context(InitStepError(InitFailedStep::BindSourceFailed))?;
+        move_detached_mount_tree(tree, &target)
             .with_context(|| {
                 format!(
                     "move mounting detached {} to {}",
-                    source.display(),
-                    target_mount_path.display()
+                    dir.display(),
+                    target.display()
                 )
             })
             .context(InitStepError(InitFailedStep::BindMountFailed))?;
-    } else {
-        nix::mount::mount(
-            Some(source_mount_path.as_path()),
-            target_mount_path.as_path(),
-            None::<&str>,
-            nix::mount::MsFlags::MS_BIND,
-            None::<&str>,
-        )
-        .with_context(|| {
-            format!(
-                "bind mounting {} to {}",
-                source.display(),
-                target_mount_path.display()
-            )
-        })
-        .context(InitStepError(InitFailedStep::BindMountFailed))?;
+        // The launcher starts the workload only once this path is the
+        // source object. If the mount did not make it so, say it here,
+        // where the failure is typed, rather than leave the workload
+        // waiting unreported.
+        if !shown("after the bind")? {
+            return Err(anyhow!(
+                "{} does not show {} after the bind",
+                target.display(),
+                dir.display()
+            ))
+            .context(InitStepError(InitFailedStep::BindMountFailed));
+        }
+        own_mounts[index] =
+            own_mount_at(&target, source.identity).map_err(looking(&target, "after the bind"))?;
     }
-    Ok(())
+
+    let mut report = String::new();
+    for (index, (target, source)) in targets.iter().zip(&sources).enumerate() {
+        let after = looking(target, "after the bind pass");
+        let shown = look_at(target)
+            .map_err(after)?
+            .is_some_and(|seen| seen.identity == source.identity);
+        let state = if shown {
+            "shown"
+        } else if led_onto_a_later_bind(target, &own_mounts[index + 1..])
+            .map_err(looking(target, "after the bind pass"))?
+        {
+            "covered"
+        } else {
+            return Err(anyhow!(
+                "{} does not show {} after the bind pass, and no later bind covers it",
+                target.display(),
+                source.name.display()
+            ))
+            .context(InitStepError(InitFailedStep::BindMountFailed));
+        };
+        report.push_str(&format!(
+            "{state} {} {}\n",
+            source.identity.0, source.identity.1
+        ));
+    }
+    Ok(report)
 }
 
-pub(super) fn mount_source_strategy(source: &Path) -> MountSourceStrategy {
-    if is_proc_root_source(source) {
-        MountSourceStrategy::DetachedTreeFd
-    } else {
-        MountSourceStrategy::Path
-    }
-}
-
-fn is_proc_root_source(source: &Path) -> bool {
-    let mut components = source.components();
-    if !matches!(components.next(), Some(Component::RootDir)) {
-        return false;
-    }
-    if !matches!(components.next(), Some(Component::Normal(part)) if part == "proc") {
-        return false;
-    }
-    let Some(Component::Normal(pid)) = components.next() else {
-        return false;
-    };
-    if !pid.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    matches!(components.next(), Some(Component::Normal(part)) if part == "root")
-}
-
-fn open_detached_mount_tree(source: &Path) -> Result<OwnedFd> {
-    let c_source = path_to_cstring(source)?;
-    let flags = nix::libc::OPEN_TREE_CLONE | (nix::libc::O_CLOEXEC as u32);
+/// A detached copy of the mount of the open directory `source`, to be
+/// attached in another mount namespace. Taken from the descriptor itself.
+fn open_detached_mount_tree(source: &OwnedFd) -> Result<OwnedFd> {
+    const AT_EMPTY_PATH: u32 = 0x1000;
+    let empty = CString::new("").expect("empty CString");
+    let flags = nix::libc::OPEN_TREE_CLONE | (nix::libc::O_CLOEXEC as u32) | AT_EMPTY_PATH;
     let fd = unsafe {
         nix::libc::syscall(
             nix::libc::SYS_open_tree,
-            nix::libc::AT_FDCWD,
-            c_source.as_ptr(),
+            source.as_raw_fd(),
+            empty.as_ptr(),
             flags,
         )
     };
@@ -666,13 +1653,6 @@ pub(super) fn workload_target_path(_pid: u32, target: &Path) -> Result<PathBuf> 
 
 pub(super) fn workload_proc_root_path(pid: u32) -> PathBuf {
     PathBuf::from(format!("/proc/{pid}/root"))
-}
-
-pub(super) fn paths_resolve_to_same_object(a: &Path, b: &Path) -> Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let a_meta = std::fs::metadata(a).with_context(|| format!("stat {}", a.display()))?;
-    let b_meta = std::fs::metadata(b).with_context(|| format!("stat {}", b.display()))?;
-    Ok(a_meta.dev() == b_meta.dev() && a_meta.ino() == b_meta.ino())
 }
 
 pub(super) fn app_bind_mount_dir(state_root: &Path, subdir: &str) -> Result<PathBuf> {
@@ -801,7 +1781,7 @@ mod tests {
             name: "app".to_string(),
             pid: 42,
         };
-        let error = bind_for_workload(&cfg, 7, &workload).unwrap_err();
+        let error = bind_for_workload(&cfg, &workload).unwrap_err();
         let diagnostic = enclava_init::safe_diagnostics::SafeBootstrapDiagnostic::diagnose(&error);
         assert_eq!(
             diagnostic.step(),
@@ -811,9 +1791,11 @@ mod tests {
 
     #[test]
     fn child_missing_source_reports_source_step() {
-        let error = run_bind_mount_into_ns(&[
+        let dir = tempfile::tempdir().unwrap();
+        let error = run_bind_pass_in_ns(&[
             "1".to_string(),
-            "/nonexistent-source-for-cap428".to_string(),
+            dir.path().to_string_lossy().to_string(),
+            "nonexistent-source-for-cap428".to_string(),
             "/data".to_string(),
         ])
         .unwrap_err();
@@ -827,13 +1809,13 @@ mod tests {
     #[test]
     fn child_missing_namespace_reports_mount_step() {
         let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("src");
-        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
         // A pid whose /proc/<pid> entry does not exist: the namespace open
         // fails before any privileged step.
-        let error = run_bind_mount_into_ns(&[
+        let error = run_bind_pass_in_ns(&[
             "999999999".to_string(),
-            source.to_string_lossy().to_string(),
+            dir.path().to_string_lossy().to_string(),
+            "src".to_string(),
             "/data".to_string(),
         ])
         .unwrap_err();
@@ -871,7 +1853,7 @@ mod tests {
         );
     }
 
-    // The REAL child subprocess (current_exe --bind-mount-into-ns) cannot
+    // The REAL child subprocess (current_exe --bind-storage-into-ns) cannot
     // be driven from this unit-test binary: the harness owns its own argv.
     // The child's exit-code half of the contract is driven end-to-end by
     // tests/binder_exit_code.rs against the real binary; this suite pins

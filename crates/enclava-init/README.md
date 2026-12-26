@@ -46,6 +46,77 @@ The generated runtime uses:
 - `/dev/csi1` -> `cap-tls-state` -> `/state/tls-state`
 - `/run/enclava-unlock/unlock.sock` for password unlock handoff
 - `/run/enclava/init-ready` as the readiness handoff for `enclava-wait-exec`
+- `/run/enclava/storage-plan` as the storage handoff for `enclava-wait-exec`
+
+## Restarts
+
+Kata attaches the two encrypted volumes to the VM as devices of the
+`enclava-init` container and detaches them when that container's process
+exits. Storage therefore lives exactly as long as this container does. Two
+kinds of restart are handled inside the pod; the third is not:
+
+- **The sidecar's own work fails** (crash, out-of-memory kill, `exit 1`
+  after unlock). The container's process is a small supervisor; the
+  bootstrap and the stay-alive loop run in a child worker. The first worker
+  hands the owner seed to the supervisor, which keeps it in memory only,
+  and answers the unlock only once the supervisor holds it. If a worker
+  dies after that, the supervisor withdraws readiness, waits until the
+  helper processes that worker left (`cryptsetup`, `mkfs.ext4`, the
+  namespace binder) have finished, starts another worker in the same
+  container and returns the seed once that worker has passed its own
+  verification. The disks stay attached; the new worker re-checks the live
+  mappers against the sealed header, skips mounts that already exist, and
+  sets ready again. If an earlier worker had reached ready (the supervisor
+  remembers), the workloads may be running: the new worker then leaves
+  storage ownership, the component seeds and the ingress runtime directory
+  as they are, and makes no bind for a workload start the earlier worker
+  had bound (the supervisor keeps the storage plan each worker publishes;
+  a bound start keeps its entry, seen or not, until another start of its
+  container has been identified). It does no certificate work before
+  ready: storage is bound, the watcher started and ready set first, and
+  the certificate check follows at once, in the stay-alive loop. A
+  certificate is passed on to a serving ingress only after a check that
+  found it valid. A worker that cannot adopt the link to its supervisor
+  does none of this: it fails, and never runs on its own.
+  Before a seed has been accepted, a failed worker ends the container with
+  the worker's exit code, exactly as the single-process sidecar did.
+  `SIGHUP` to the container replaces the worker the same way.
+- **A workload container restarts.** It starts in a new mount namespace in
+  which no storage path is bound. The worker publishes
+  `/run/enclava/storage-plan`, which names every container it waits for.
+  For one that takes storage paths it gives the start (its launcher's pid
+  and kernel start time) they were bound for, and each storage path that
+  start shows, with the device and inode of the directory bound there; a
+  container that takes none (the ingress, the attestation proxy, the app
+  when no storage path is configured) is named as that.
+  `enclava-wait-exec` starts a workload only when ready is set, the plan
+  names its container and, where that takes storage paths, its own start,
+  and every planned path in its own namespace is that object. Without a
+  plan, or with one that does not name its container, it starts nothing.
+  With storage paths configured and no workload container to wait for, the
+  boot fails as `bind_sentinel_failed`. A watcher thread makes one ordered
+  bind pass for each new workload start and then publishes the plan for
+  it. If a pass fails twice in a row, the worker reports the usual
+  `bind_*` step (as a failure that is being retried), withdraws readiness
+  and retries; readiness comes back when the start is bound. A pass makes
+  each bind that is not in place, in the configured order; a bind is in
+  place when its own path is its directory. A path that a later bind
+  covers (a child listed before its parent) is not in the plan, and is
+  left out only when the pass finds that later bind's mount at or above
+  the path, or where the path ends up; a path that is neither shown nor
+  covered, or cannot be looked at, fails the pass. Each directory is opened
+  once, beneath the state root and without following a symlink at any
+  component (`openat2`), and bound from that descriptor; a directory name
+  that is a symlink is refused as `bind_source_failed`.
+- **The `enclava-init` container itself stops** (its supervisor process
+  ends, or the container is stopped from outside). Not handled here. The
+  disks leave the guest with the container. The app keeps running without
+  its storage, and the next `enclava-init` container starts as a first
+  boot: it sets not-ready and waits for an unlock. The pod has to be
+  replaced.
+
+The state volume is always mounted before the tls-state volume, whose mount
+point lies below it.
 
 ## Modes
 
@@ -142,7 +213,15 @@ site is not instrumented. The step is a sibling of the code, never a
 replacement for it: old readers that ignore unknown keys are unaffected, and
 no paths, errno text, or provider text ever appear.
 
-The bind child (`--bind-mount-into-ns`) runs in a separate process, so its
+A failure that `enclava-init` goes on retrying in the same container
+carries one more sibling, `"retrying": true`: a worker that failed while
+the supervisor holds the owner seed (another worker is started), and a
+storage path that could not be bound into a restarted workload. The record
+is removed when the retry succeeds. A failure that ended the attempt
+carries no such key, and `terminal` stays `true` on every record, so
+readers that match the existing shape see no change.
+
+The bind child (`--bind-storage-into-ns`) runs in a separate process, so its
 typed step crosses the boundary through a fixed exit-code table instead:
 `3` = `bind_source_failed`, `4` = `bind_target_create_failed`,
 `5` = `bind_mount_failed`, and exit `1` for every untyped failure (a signal

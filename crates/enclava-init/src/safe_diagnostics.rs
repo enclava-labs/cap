@@ -43,6 +43,15 @@
 //! ignored, never a parse failure), and the proxy's relay re-renders only
 //! `error`/`terminal`/`retry_after`/`failed_step` — the sibling never
 //! crosses that boundary.
+//! `retrying` is one more sibling, present (as `true`) only on a failure
+//! that enclava-init itself goes on retrying in the same container: a
+//! worker that failed while its supervisor holds the owner seed and starts
+//! another one, and a storage path that could not be bound into a
+//! restarted workload. Such a record is taken back when the retry
+//! succeeds. A failure that ended the attempt carries no such key, and its
+//! payload is byte for byte what it was. `terminal` stays `true` on every
+//! record: readers that require that literal keep recognizing the code and
+//! the step, and one that knows `retrying` can tell the two kinds apart.
 //!
 //! `transport_attempts` and `transport_elapsed_ms` are the same kind of
 //! sibling pair, and are only ever non-`null` for
@@ -254,6 +263,21 @@ impl std::fmt::Display for InitStepError {
 
 impl std::error::Error for InitStepError {}
 
+/// The typed marker that says, as a context frame on a failed run's error,
+/// that this container goes on retrying the failed work by itself.
+/// [`SafeBootstrapDiagnostic::diagnose`] recovers it by typed downcast and
+/// reports the failure as one that is being retried.
+#[derive(Debug)]
+pub struct RetriedInPlace;
+
+impl std::fmt::Display for RetriedInPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "retried in the same container")
+    }
+}
+
+impl std::error::Error for RetriedInPlace {}
+
 /// Safe, bounded diagnostic for one failed bootstrap run.
 ///
 /// Every field is safe for ordinary logs and the init-error/termination
@@ -285,6 +309,9 @@ pub struct SafeBootstrapDiagnostic {
     /// only by [`Self::diagnose`] from the stage tracker `record_stage`
     /// writes — a caller cannot pass a different string (#402).
     stage: Option<&'static str>,
+    /// enclava-init goes on retrying the failed work in this container, and
+    /// takes this record back when a retry succeeds.
+    retrying: bool,
 }
 
 impl SafeBootstrapDiagnostic {
@@ -299,6 +326,7 @@ impl SafeBootstrapDiagnostic {
             code,
             retry_after,
             stage: None,
+            retrying: false,
         }
     }
 
@@ -316,6 +344,7 @@ impl SafeBootstrapDiagnostic {
             code: SafeDiagnosticCode::TlsBrokerTransportFailed,
             retry_after: None,
             stage: None,
+            retrying: false,
         }
     }
 
@@ -342,6 +371,17 @@ impl SafeBootstrapDiagnostic {
         self.transport_elapsed_ms
     }
 
+    /// Whether enclava-init goes on retrying the failed work by itself.
+    pub fn retrying(&self) -> bool {
+        self.retrying
+    }
+
+    /// This failure, reported as one this container goes on retrying.
+    pub fn retried_in_place(mut self) -> Self {
+        self.retrying = true;
+        self
+    }
+
     /// Attach the stage the tracker currently holds. Not a caller-supplied
     /// string: the only production writer is `record_stage`.
     fn with_recorded_stage(mut self) -> Self {
@@ -359,6 +399,7 @@ impl SafeBootstrapDiagnostic {
             code: SafeDiagnosticCode::AcmeCertificateIssuanceFailed,
             retry_after: None,
             stage: None,
+            retrying: false,
         }
     }
 
@@ -371,6 +412,7 @@ impl SafeBootstrapDiagnostic {
             code: SafeDiagnosticCode::EnclavaInitFailed,
             retry_after: None,
             stage: None,
+            retrying: false,
         }
     }
 
@@ -386,7 +428,8 @@ impl SafeBootstrapDiagnostic {
     /// validation failures — degrades to the generic safe failure, keeping
     /// its possibly path-bearing chain out of all output.
     pub fn diagnose(error: &anyhow::Error) -> Self {
-        match error.downcast_ref::<crate::tls_certificate::TlsBrokerFailure>() {
+        let mut diagnostic = match error.downcast_ref::<crate::tls_certificate::TlsBrokerFailure>()
+        {
             // A broker failure keeps its acme code and carries no step —
             // the broker's typed contract already classifies it.
             Some(failure) => failure.diagnostic.clone().with_recorded_stage(),
@@ -397,7 +440,11 @@ impl SafeBootstrapDiagnostic {
                     .map(|wrapper| wrapper.0);
                 diagnostic.with_recorded_stage()
             }
-        }
+        };
+        // The same typed recovery as for the step: a frame the run put on
+        // its error, never text.
+        diagnostic.retrying = error.downcast_ref::<RetriedInPlace>().is_some();
+        diagnostic
     }
 
     /// Parse and validate a broker-supplied `retry_after` value into a
@@ -461,7 +508,7 @@ impl SafeBootstrapDiagnostic {
             SafeDiagnosticCode::HostnameNotAttested => Some("hostname_not_attested"),
             _ => None,
         };
-        serde_json::json!({
+        let mut rendered = serde_json::json!({
             "error": public_code,
             "terminal": true,
             "retry_after": self.retry_after_rfc3339(),
@@ -472,8 +519,13 @@ impl SafeBootstrapDiagnostic {
             "transport_elapsed_ms": serde_json::Value::Null,
             "transport_attempts": self.transport_attempts,
             "transport_elapsed_ms": self.transport_elapsed_ms,
-        })
-        .to_string()
+        });
+        // Only where it applies: every other record stays exactly as its
+        // readers know it.
+        if self.retrying {
+            rendered["retrying"] = serde_json::Value::Bool(true);
+        }
+        rendered.to_string()
     }
 }
 
@@ -514,6 +566,44 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_that_is_retried_in_place_says_so_and_nothing_else_changes() {
+        let _lock = STAGE_LOCK.lock().unwrap();
+        set_last_stage(Some("binding workload mount namespaces"));
+        let failed =
+            || anyhow!("bind failed").context(InitStepError(InitFailedStep::BindMountFailed));
+
+        // A failure that ended the attempt: the payload its readers know.
+        let ended = SafeBootstrapDiagnostic::diagnose(&failed());
+        assert!(!ended.retrying());
+        let ended: serde_json::Value = serde_json::from_str(&ended.render_json()).unwrap();
+        assert!(ended.get("retrying").is_none());
+
+        // The same failure in a run that goes on retrying by itself: the
+        // frame may sit anywhere in the chain.
+        for error in [
+            failed().context(RetriedInPlace),
+            failed().context(RetriedInPlace).context("booting"),
+        ] {
+            let retried = SafeBootstrapDiagnostic::diagnose(&error);
+            assert!(retried.retrying());
+            let mut retried: serde_json::Value =
+                serde_json::from_str(&retried.render_json()).unwrap();
+            assert_eq!(retried["retrying"], true);
+            // Code, step, stage and the fixed `terminal` are untouched.
+            retried.as_object_mut().unwrap().remove("retrying");
+            assert_eq!(retried, ended);
+            assert_eq!(retried["terminal"], true);
+            assert_eq!(retried["failed_step"], "bind_mount_failed");
+        }
+        assert!(
+            SafeBootstrapDiagnostic::diagnose(&failed())
+                .retried_in_place()
+                .retrying()
+        );
+        set_last_stage(None);
+    }
+
+    #[test]
     fn rate_limited_failure_renders_validated_deadline() {
         let deadline = now() + TimeDelta::hours(3);
         let diagnostic = SafeBootstrapDiagnostic {
@@ -523,6 +613,7 @@ mod tests {
             code: SafeDiagnosticCode::AcmeRateLimited,
             retry_after: Some(deadline),
             stage: Some("provisioning static tls certificate"),
+            retrying: false,
         };
         let rendered = diagnostic.render_json();
         assert_eq!(
@@ -793,6 +884,7 @@ mod tests {
             code: SafeDiagnosticCode::AcmeRateLimited,
             retry_after: Some(deadline),
             stage: None,
+            retrying: false,
         };
         let error = anyhow::Error::new(crate::tls_certificate::TlsBrokerFailure { diagnostic })
             .context("provisioning static TLS certificate")
