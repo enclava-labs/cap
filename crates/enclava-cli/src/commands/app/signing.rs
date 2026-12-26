@@ -449,6 +449,7 @@ pub(crate) fn confidential_app_for_cc_hash(
         public_internet_egress_excluded_cidrs: Vec::new(),
         allow_internal_egress: false,
         egress_allowlist: Vec::new(),
+        internal_service_egress_url: None,
         log_encryption,
         workload_artifact_binding: Some(workload_artifact_binding),
         generated_agent_policy: Some(generated_agent_policy),

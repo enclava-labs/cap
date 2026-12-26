@@ -179,6 +179,8 @@ pub fn generate_network_policy(app: &ConfidentialApp) -> Value {
         egress.push(rule);
     }
 
+    egress.extend(internal_service_egress_rules(app));
+
     if app.egress_mode == EgressMode::PublicInternet {
         egress.push(public_internet_egress_rule(app));
     }
@@ -269,6 +271,46 @@ fn amd_kds_relay_egress_rules(app: &ConfidentialApp) -> Vec<Value> {
             }] }]
         }),
     ]
+}
+
+/// Egress to the operator-configured internal cluster Service.
+///
+/// Unlike the relay and broker rules there is no `toFQDNs` fallback and no
+/// `toEndpoints` half: `toServices` is the only rule that survives Cilium's
+/// post-DNAT policy evaluation against the backend pod identity, and a
+/// Service name does not imply the backing pods carry
+/// `app.kubernetes.io/name=<service>`. Anything that is not an explicit
+/// cluster Service host renders no rule at all.
+fn internal_service_egress_rules(app: &ConfidentialApp) -> Vec<Value> {
+    let Some(url) = app.internal_service_egress_url.as_deref() else {
+        return Vec::new();
+    };
+    let Some(authority) = parse_url_authority(url) else {
+        tracing::warn!(
+            url,
+            "internal service egress URL did not parse; rendering no egress rule"
+        );
+        return Vec::new();
+    };
+    let Some((service_name, namespace)) = kubernetes_service_name(authority.host) else {
+        tracing::warn!(
+            url,
+            "internal service egress URL is not a cluster Service host; rendering no egress rule"
+        );
+        return Vec::new();
+    };
+    vec![json!({
+        "toServices": [{
+            "k8sService": {
+                "namespace": namespace,
+                "serviceName": service_name
+            }
+        }],
+        "toPorts": [{ "ports": [{
+            "port": authority.port.to_string(),
+            "protocol": "TCP"
+        }] }]
+    })]
 }
 
 fn public_internet_egress_rule(app: &ConfidentialApp) -> Value {

@@ -89,6 +89,7 @@ pub fn sample_app() -> ConfidentialApp {
         public_internet_egress_excluded_cidrs: Vec::new(),
         allow_internal_egress: false,
         egress_allowlist: Vec::new(),
+        internal_service_egress_url: None,
         log_encryption: None,
         workload_artifact_binding: None,
         generated_agent_policy: None,

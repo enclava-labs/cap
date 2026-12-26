@@ -422,6 +422,144 @@ fn generated_policy_denies_non_public_dns_results_by_default() {
 }
 
 #[test]
+fn internal_service_egress_url_renders_a_kubernetes_service_rule() {
+    let mut app = sample_app();
+    app.internal_service_egress_url =
+        Some("http://postgres-client.enclava-dev.svc.cluster.local:5432".to_string());
+
+    let policy = generate_network_policy(&app);
+    let egress = policy["spec"]["egress"].as_array().unwrap();
+    let rule = egress
+        .iter()
+        .find(|rule| {
+            rule["toServices"][0]["k8sService"]["serviceName"].as_str() == Some("postgres-client")
+        })
+        .expect("internal service egress rule");
+    assert_eq!(
+        rule["toServices"][0]["k8sService"]["namespace"],
+        "enclava-dev"
+    );
+    assert_eq!(rule["toPorts"][0]["ports"][0]["port"], "5432");
+    assert_eq!(rule["toPorts"][0]["ports"][0]["protocol"], "TCP");
+    // toServices is the only half: a Service name does not imply the backing
+    // pods carry app.kubernetes.io/name=<service>.
+    assert!(
+        !egress.iter().any(|rule| {
+            rule["toEndpoints"][0]["matchLabels"]["app.kubernetes.io/name"].as_str()
+                == Some("postgres-client")
+        }),
+        "no toEndpoints rule may assume the pod label matches the service name"
+    );
+}
+
+#[test]
+fn internal_service_egress_url_outside_the_cluster_renders_no_rule() {
+    for url in [
+        "https://database.example.com:5432",
+        "http://10.43.30.63:5432",
+        "postgres://postgres-client.enclava-dev.svc.cluster.local:5432",
+        "not a url",
+        "http://postgres-client.enclava-dev.svc.cluster.local.evil.example:5432",
+    ] {
+        let mut app = sample_app();
+        app.internal_service_egress_url = Some(url.to_string());
+
+        let policy = generate_network_policy(&app);
+        let serialized = serde_json::to_string(&policy["spec"]["egress"]).unwrap();
+        assert!(
+            !serialized.contains("postgres-client") && !serialized.contains("database.example.com"),
+            "non-cluster-Service URL {url} must render no rule: {serialized}"
+        );
+        assert!(
+            !serialized.contains("toCIDRSet"),
+            "no rule may widen to a CIDR for {url}"
+        );
+    }
+}
+
+#[test]
+fn app_without_internal_service_egress_url_is_byte_identical() {
+    let app = sample_app();
+    let policy = generate_network_policy(&app);
+    let rendered = serde_json::to_string(&policy).unwrap();
+    assert!(
+        !rendered.contains("postgres"),
+        "no rule may appear without the field: {rendered}"
+    );
+    // The rule count is the pre-change count for `sample_app()`: DNS,
+    // same-namespace, KBS endpoints, KBS service, 4 platform FQDNs, and the
+    // 2 AMD KDS relay rules. Nothing else.
+    assert_eq!(policy["spec"]["egress"].as_array().unwrap().len(), 10);
+    assert_eq!(
+        policy["spec"]["egress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|rule| rule.get("toServices").is_some())
+            .count(),
+        2,
+        "only the KBS service and the AMD KDS relay may render toServices"
+    );
+}
+
+#[test]
+fn tenant_egress_allowlist_cannot_render_a_kubernetes_service_rule() {
+    let mut app = sample_app();
+    // Even a tenant host that happens to name a cluster Service stays a
+    // toFQDNs rule: only the platform-supplied URL renders toServices.
+    app.egress_allowlist = vec![EgressRule {
+        host: "postgres-client.enclava-dev.svc.cluster.local".to_string(),
+        ports: vec![5432],
+    }];
+
+    let policy = generate_network_policy(&app);
+    let egress = policy["spec"]["egress"].as_array().unwrap();
+    let tenant_rule = egress
+        .iter()
+        .find(|rule| {
+            rule["toFQDNs"][0]["matchName"].as_str()
+                == Some("postgres-client.enclava-dev.svc.cluster.local")
+        })
+        .expect("tenant allowlist rule");
+    assert!(tenant_rule.get("toServices").is_none());
+    assert!(
+        !egress.iter().any(|rule| {
+            rule["toServices"][0]["k8sService"]["serviceName"].as_str() == Some("postgres-client")
+        }),
+        "tenant input must never produce a toServices rule"
+    );
+}
+
+#[test]
+fn internal_service_egress_does_not_weaken_the_deny_posture() {
+    let mut app = sample_app();
+    app.internal_service_egress_url =
+        Some("http://postgres-client.enclava-dev.svc.cluster.local:5432".to_string());
+
+    let policy = generate_network_policy(&app);
+    let cidrs = policy["spec"]["egressDeny"][0]["toCIDR"]
+        .as_array()
+        .expect("toCIDR array");
+    for cidr in ["10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "fe80::/10"] {
+        assert!(cidrs.iter().any(|value| value == cidr), "missing {cidr}");
+    }
+
+    // The internal-egress opt-in path keeps its own deny set untouched.
+    let mut opted_in = app.clone();
+    opted_in.allow_internal_egress = true;
+    let cidrs = generate_network_policy(&opted_in)["spec"]["egressDeny"][0]["toCIDR"]
+        .as_array()
+        .expect("toCIDR array")
+        .clone();
+    for cidr in ["100.100.100.200/32", "169.254.0.0/16", "fd00:ec2::254/128"] {
+        assert!(cidrs.iter().any(|value| value == cidr), "missing {cidr}");
+    }
+    for cidr in ["10.0.0.0/8", "172.16.0.0/12"] {
+        assert!(cidrs.iter().all(|value| value != cidr), "unexpected {cidr}");
+    }
+}
+
+#[test]
 fn internal_egress_opt_in_still_denies_metadata_and_link_local_results() {
     let mut app = sample_app();
     app.allow_internal_egress = true;

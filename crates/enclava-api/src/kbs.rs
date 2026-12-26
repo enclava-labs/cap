@@ -13820,6 +13820,7 @@ resource_bindings := {
                 public_internet_egress_excluded_cidrs: vec![],
                 allow_internal_egress: false,
                 egress_allowlist: vec![],
+                internal_service_egress_url: None,
                 log_encryption: None,
                 workload_artifact_binding: None,
                 generated_agent_policy: None,
