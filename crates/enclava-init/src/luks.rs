@@ -568,7 +568,8 @@ fn verify_stacked_integrity_mapper(
     // container-local bind mount of the same node (e.g. /dev/csi0). Both
     // resolve to the same major:minor in sysfs, which is the identity the
     // kernel actually uses (cap#244 review).
-    if !same_block_device(&dif_slaves[0], device) {
+    let slaves_dir = PathBuf::from(format!("{}/../slaves", dif.display()));
+    if !slave_is_device(&slaves_dir, &dif_slaves[0], dev_number(device)) {
         return Err(InitError::Luks(format!(
             "integrity sub-mapper {dif_name} is backed by kernel device {}, which is not \
              the device opened as {} (major/minor mismatch)",
@@ -1272,17 +1273,19 @@ fn dev_number(path: &Path) -> Option<(u64, u64)> {
     Some((major, minor))
 }
 
-/// Kernel-identity block-device comparison: two paths name the same device
-/// when their `stat` device numbers (major:minor) match — independent of
-/// the path spelling (kernel name vs container-local bind mount).
-fn same_block_device(kernel_name: &str, device: &Path) -> bool {
-    let slave = PathBuf::from("/dev").join(kernel_name);
-    match (dev_number(&slave), dev_number(device)) {
-        (Some(a), Some(b)) => a == b,
-        // If either side cannot be stat'ed as a block device (unexpected),
-        // fall back to path equivalence rather than silently passing.
-        _ => paths_equivalent(&slave, device),
-    }
+/// Whether the block device a dm table lists as `<slaves_dir>/<kernel_name>`
+/// is the one numbered `given`. The slave's number is read from sysfs, never
+/// from `/dev/<kernel_name>`: a confidential guest's container has nodes for
+/// the devices its spec lists, under the spec's names, and none under the
+/// kernel's. A number that cannot be read is no match.
+fn slave_is_device(slaves_dir: &Path, kernel_name: &str, given: Option<(u64, u64)>) -> bool {
+    let slave = std::fs::read_to_string(slaves_dir.join(kernel_name).join("dev"))
+        .ok()
+        .and_then(|numbers| {
+            let (major, minor) = numbers.trim().split_once(':')?;
+            Some((major.parse::<u64>().ok()?, minor.parse::<u64>().ok()?))
+        });
+    slave.is_some() && slave == given
 }
 
 fn paths_equivalent(left: &Path, right: &Path) -> bool {
@@ -1691,6 +1694,20 @@ mod unit_tests {
                 "{other:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_stacked_mapper_slave_is_identified_without_a_dev_node() {
+        let slaves = tempfile::tempdir().unwrap();
+        let slave = slaves.path().join("no-such-node");
+        std::fs::create_dir(&slave).unwrap();
+        std::fs::write(slave.join("dev"), "8:16\n").unwrap();
+        let is = |name, given| slave_is_device(slaves.path(), name, given);
+        assert!(is("no-such-node", Some((8, 16))));
+        assert!(!is("no-such-node", Some((8, 0))));
+        assert!(!is("no-such-node", None));
+        assert!(!is("absent", Some((8, 16))));
+        assert!(!is("absent", None));
     }
 
     #[test]
@@ -2395,6 +2412,48 @@ mod tests {
         detach_loop_device(&device);
         Ok(())
     }
+    /// As in a confidential guest: the container has a node for the device
+    /// its spec lists, under the spec's name, and none under the kernel's.
+    #[test]
+    fn existing_mapper_is_reused_without_a_kernel_named_node() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        if !can_write_run_enclava() {
+            eprintln!("skipping: cannot write /run/enclava (needs root)");
+            return Ok(());
+        }
+        const MAPPER: &str = "enclava-init-test-alias";
+        let (_dir, img) = make_backing_file(64)?;
+        let device = attach_loop_device(&img);
+        let keys = volume_keys();
+        close_mapper(MAPPER);
+        format(&device, &keys, &mut VolumeProfile::default()).expect("format+seal");
+
+        let numbers = std::fs::metadata(&device).expect("stat loop node").rdev();
+        let alias = PathBuf::from("/dev/enclava-init-test-csi0");
+        let mknod = |node: &Path| {
+            let _ = std::fs::remove_file(node);
+            nix::sys::stat::mknod(
+                node,
+                nix::sys::stat::SFlag::S_IFBLK,
+                nix::sys::stat::Mode::from_bits_truncate(0o600),
+                numbers,
+            )
+            .expect("mknod")
+        };
+        mknod(&alias);
+        std::fs::remove_file(&device).expect("remove the kernel-named node");
+        let opened = open(&alias, MAPPER, &keys);
+        let reopened = open(&alias, MAPPER, &keys);
+        // Put the host's node back before judging the result.
+        mknod(&device);
+        close_mapper(MAPPER);
+        detach_loop_device(&device);
+        std::fs::remove_file(&alias).expect("remove the alias node");
+        opened.expect("open through the alias");
+        reopened.expect("the live mapper is reused through the alias");
+        Ok(())
+    }
+
     /// Rollout gate (cap#242 review): with the signed policy requiring the
     /// seal, an unsealed header (host restored a pre-seal header / zeroed
     /// both MAC slots) must be rejected instead of re-adopted.
