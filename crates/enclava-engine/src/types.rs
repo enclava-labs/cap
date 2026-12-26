@@ -444,6 +444,19 @@ pub struct DomainSpec {
     pub tee_domain: String,
     /// Optional custom domain (e.g., "app.example.com").
     pub custom_domain: Option<String>,
+    /// Retiring custom domains (cap#436 follow-up, dual-host window):
+    /// hosts kept serving through a custom-domain swap while a
+    /// `custom_domain_swaps` marker is live. Empty except mid-swap, so
+    /// renders are byte-identical to the pre-change layout whenever no
+    /// swap is in flight. Rendered into the Caddyfile site list and the
+    /// TLS certificate hostname lists (the signed cc_init_data claim and
+    /// the enclava-init CSR list) so the outgoing domain's certificate is
+    /// provisioned for as long as the marker lives; sourced ONLY from the
+    /// marker rows (the CAP side performs the join; this model never reads
+    /// a database) and validated with the same `validate_fqdn` as every
+    /// other host.
+    #[serde(default)]
+    pub retiring_hosts: Vec<String>,
 }
 
 impl ConfidentialApp {
