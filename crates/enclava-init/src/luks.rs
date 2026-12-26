@@ -2279,9 +2279,12 @@ mod tests {
         format(&device, &keys, &mut VolumeProfile::default()).expect("format+seal");
 
         // Flip one byte inside the keyslots area (host-tamper simulation).
-        let mut f = OpenOptions::new().write(true).open(&device)?;
+        // Flip it: a fixed value is what is there already once in 256 runs.
+        let mut f = OpenOptions::new().read(true).write(true).open(&device)?;
+        let mut byte = [0u8; 1];
+        f.read_exact_at(&mut byte, 0x80000)?;
         f.seek(SeekFrom::Start(0x80000))?;
-        f.write_all(&[0xAA])?;
+        f.write_all(&[!byte[0]])?;
         drop(f);
 
         let err = open(&device, "enclava-init-test-tamper", &keys)
@@ -2357,6 +2360,13 @@ mod tests {
         let (_dir, img) = make_backing_file(64)?;
         let device = attach_loop_device(&img);
         let keys = volume_keys();
+        // A desktop storage daemon (udisks) probes a block device each time
+        // a writer closes it. Its header load repairs a copy whose checksum
+        // fails from the other one, which erases that copy's MAC slot: the
+        // state this test sets up on purpose. udev leaves a block device
+        // alone while it is locked, so the device stays locked to the end.
+        let probe_lock = File::open(&device)?;
+        probe_lock.lock()?;
         close_mapper("enclava-init-test-interrupted");
         format(&device, &keys, &mut VolumeProfile::default()).expect("format+seal");
 
