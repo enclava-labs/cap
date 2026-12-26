@@ -792,6 +792,26 @@ impl LeftoverTlsStore {
     }
 }
 
+/// Whether [`LeftoverTlsStore::carry_over_into`] would go to the leftover
+/// for `store` as the tls-state volume is now: a decision is to be taken,
+/// or a change of generation that did not complete comes first, after
+/// which that is looked at again. Nothing is changed.
+///
+/// For a worker that finds the tls-state volume mounted already. The
+/// leftover is under that mount then, and can only be opened once the
+/// volume is unmounted again.
+pub fn leftover_would_be_read(cfg: &Config, store: &Path) -> std::io::Result<bool> {
+    if cfg.tls_certificate_broker_url.is_none() {
+        return Ok(false);
+    }
+    let paths = Paths::of(store)?;
+    let unsettled = paths.unsettled()?;
+    if unsettled.exchanged || unsettled.incoming.is_some() {
+        return Ok(true);
+    }
+    Ok(observe_destination(cfg, &paths)?.observed.undecided())
+}
+
 /// [`LeftoverTlsStore::carry_over_into`], with the reading of the leftover
 /// and the operations on the tls-state volume as parameters. The leftover
 /// is reached through `read_leftover` only, which is called when a decision

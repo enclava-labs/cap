@@ -6,6 +6,10 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// The plan enclava-init publishes for a `web` container that takes no
+/// storage paths. The launcher starts nothing its plan does not name.
+const PLAN_WITHOUT_STORAGE_PATHS: &str = r#"{"version":1,"containers":[{"container":"web","takes_storage_paths":false,"pid":0,"start_time_ticks":0,"binds":[]}]}"#;
+
 // Signal forwarding tests require env overrides to redirect paths to temp dirs.
 // In prod-strict builds, env overrides are compiled out, so these tests
 // cannot run (the binary would look for hardcoded paths that don't exist).
@@ -22,6 +26,9 @@ fn disabled_logging_does_not_block_on_unread_host_pipes() {
     ));
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("ready"), "ready\n").unwrap();
+    // enclava-init publishes the storage plan beside the ready file; a
+    // container with no storage paths starts on an empty plan.
+    fs::write(dir.join("storage-plan"), PLAN_WITHOUT_STORAGE_PATHS).unwrap();
     // Exceed pipe capacity on both streams. Kata denies ReadStreamRequest;
     // leave the read ends open but unread until the payload finishes.
     let script = "i=0; while [ $i -lt 100000 ]; do printf 'test-output-line\\n'; printf 'test-error-line\\n' >&2; i=$((i + 1)); done";
@@ -89,6 +96,9 @@ fn encrypted_log_wrapper_forwards_sigterm_to_child() {
     let child_ready = dir.join("child-ready");
     fs::create_dir_all(&dir).unwrap();
     fs::write(&ready, "ready\n").unwrap();
+    // enclava-init publishes the storage plan beside the ready file; a
+    // container with no storage paths starts on an empty plan.
+    fs::write(dir.join("storage-plan"), PLAN_WITHOUT_STORAGE_PATHS).unwrap();
 
     let keypair =
         enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
@@ -167,6 +177,9 @@ fn encrypted_log_wrapper_flushes_the_guest_cache_after_child_exit() {
     ));
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("ready"), "ready\n").unwrap();
+    // enclava-init publishes the storage plan beside the ready file; a
+    // container with no storage paths starts on an empty plan.
+    fs::write(dir.join("storage-plan"), PLAN_WITHOUT_STORAGE_PATHS).unwrap();
     let flush_proof = dir.join("flush-proof");
 
     let keypair =

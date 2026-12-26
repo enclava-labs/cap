@@ -22,6 +22,14 @@ use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction
 
 const DEFAULT_STARTED_DIR: &str = "/run/enclava/containers";
 const DEFAULT_READY_FILE: &str = "/run/enclava/init-ready";
+/// File name of the storage plan enclava-init publishes next to its ready
+/// file (`/run/enclava/storage-plan` in a deployed pod).
+const STORAGE_PLAN_FILE_NAME: &str = "storage-plan";
+/// The plan is a few paths with two numbers each; anything larger is not
+/// one of ours and is treated as absent.
+const MAX_STORAGE_PLAN_BYTES: u64 = 256 * 1024;
+/// Only this plan layout is understood; any other value holds the workload.
+const STORAGE_PLAN_VERSION: u32 = 1;
 const DEFAULT_STARTUP: &str = "/startup/startup.sh";
 const DEFAULT_CONFIG_DIR: &str = "/state/.enclava/config";
 const DEFAULT_LOG_SPOOL_DIR: &str = "/run/enclava-logs";
@@ -371,7 +379,11 @@ fn run(argv: Vec<OsString>) -> Result<(), String> {
     let ready_file = ready_file_path();
 
     signal_started(&started_dir, &name)?;
-    wait_until_ready(&ready_file);
+    let start = ContainerStart {
+        pid: process::id(),
+        start_time_ticks: current_start_time_ticks()?,
+    };
+    wait_until_ready_and_bound(&ready_file, &storage_plan_path(&ready_file), &name, start);
 
     let (program, args) = command_from_args(argv);
     if let Some(logs) = encrypted_log_config_from_env(&name)? {
@@ -1746,9 +1758,151 @@ fn start_time_ticks_from_stat(stat: &str) -> Result<u64, String> {
         .map_err(|err| format!("invalid process stat start_time: {err}"))
 }
 
-fn wait_until_ready(ready_file: &Path) {
-    while !ready_file_is_ready(ready_file) {
-        thread::sleep(Duration::from_secs(1));
+/// The storage plan sits beside the ready file, so the one (dev-build)
+/// ready-file override moves both and prod-strict pins both.
+fn storage_plan_path(ready_file: &Path) -> PathBuf {
+    ready_file
+        .parent()
+        .unwrap_or_else(|| Path::new("/"))
+        .join(STORAGE_PLAN_FILE_NAME)
+}
+
+/// The storage plan enclava-init publishes: every container it waits for,
+/// by name. For one that takes storage paths, the container start they are
+/// bound for and what that start shows at each of them; for one that takes
+/// none, that it takes none.
+#[derive(Debug, serde::Deserialize)]
+struct StoragePlan {
+    version: u32,
+    containers: Vec<ContainerPlan>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ContainerPlan {
+    container: String,
+    /// Whether the container takes storage paths. When it takes none, the
+    /// rest of the entry says nothing.
+    takes_storage_paths: bool,
+    /// The start the binds were made for: its launcher's pid and kernel
+    /// start time. Zero until a bind pass has completed for a start.
+    pid: u32,
+    start_time_ticks: u64,
+    binds: Vec<StoragePlanBind>,
+}
+
+/// One storage path as enclava-init bound it: the device and inode of the
+/// directory on the decrypted volume.
+#[derive(Debug, serde::Deserialize)]
+struct StoragePlanBind {
+    mount_path: String,
+    dev: u64,
+    ino: u64,
+}
+
+/// This launcher as one container start: its pid and kernel start time,
+/// as it also wrote them into its start record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContainerStart {
+    pid: u32,
+    start_time_ticks: u64,
+}
+
+/// Whether this container may start its workload. `Pending` carries a
+/// fixed reason only: this process's stderr is host-visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StorageGate {
+    Bound,
+    Pending(&'static str),
+}
+
+fn read_storage_plan(plan_path: &Path) -> Result<StoragePlan, &'static str> {
+    let file = File::open(plan_path).map_err(|_| "the storage plan is missing")?;
+    let mut body = Vec::new();
+    file.take(MAX_STORAGE_PLAN_BYTES + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| "the storage plan is unreadable")?;
+    if body.len() as u64 > MAX_STORAGE_PLAN_BYTES {
+        return Err("the storage plan is too large");
+    }
+    let plan: StoragePlan =
+        serde_json::from_slice(&body).map_err(|_| "the storage plan is malformed")?;
+    if plan.version != STORAGE_PLAN_VERSION {
+        return Err("the storage plan version is not supported");
+    }
+    Ok(plan)
+}
+
+/// A container restart gets a new mount namespace, and a storage path is
+/// only backed by the encrypted volume once enclava-init has bound it into
+/// THAT namespace (cap#576). The shared ready flag cannot say so: it stays
+/// `ready` from the first unlock. Nor can a plan made for an earlier start
+/// of this container: enclava-init may be in the middle of its binds for
+/// this one. So the plan has to name this start, which enclava-init writes
+/// only when its bind pass here is complete, and every storage path it
+/// lists has to be the listed object, by device and inode.
+/// No plan, a plan of another version or for another start, or any path
+/// that is not the planned object keeps the workload stopped.
+///
+/// So does a plan that does not name this container. A container without
+/// storage paths is named in the plan as one; being left out says nothing
+/// about what the container needs, only that enclava-init does not know of
+/// it, and is never read as "no storage paths".
+fn storage_gate(plan_path: &Path, container: &str, start: ContainerStart) -> StorageGate {
+    let plan = match read_storage_plan(plan_path) {
+        Ok(plan) => plan,
+        Err(reason) => return StorageGate::Pending(reason),
+    };
+    let mut named = false;
+    for entry in plan
+        .containers
+        .iter()
+        .filter(|entry| entry.container == container)
+    {
+        named = true;
+        if !entry.takes_storage_paths {
+            continue;
+        }
+        if entry.pid != start.pid || entry.start_time_ticks != start.start_time_ticks {
+            return StorageGate::Pending("the storage paths are not bound for this start");
+        }
+        for bind in &entry.binds {
+            match fs::metadata(&bind.mount_path) {
+                Ok(meta) if meta.dev() == bind.dev && meta.ino() == bind.ino => {}
+                Ok(_) => {
+                    return StorageGate::Pending("a storage path is not on the encrypted volume");
+                }
+                Err(_) => return StorageGate::Pending("a storage path is missing"),
+            }
+        }
+    }
+    if !named {
+        return StorageGate::Pending("the storage plan does not name this container");
+    }
+    StorageGate::Bound
+}
+
+fn wait_until_ready_and_bound(
+    ready_file: &Path,
+    plan_path: &Path,
+    container: &str,
+    start: ContainerStart,
+) {
+    let mut announced = None;
+    loop {
+        if !ready_file_is_ready(ready_file) {
+            thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        match storage_gate(plan_path, container, start) {
+            StorageGate::Bound => return,
+            StorageGate::Pending(reason) => {
+                if announced != Some(reason) {
+                    eprintln!("enclava-wait-exec: holding the workload: {reason}");
+                    announced = Some(reason);
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
     }
 }
 
@@ -3573,6 +3727,267 @@ mod round19_tests {
                 .chain(names_after.iter())
                 .any(|n| n == &format!("spool.jsonl.rotate.{}", process::id())),
             "the predictable pid-based temp name must never be used"
+        );
+    }
+}
+
+#[cfg(test)]
+mod storage_gate_tests {
+    use super::*;
+
+    const THIS_START: ContainerStart = ContainerStart {
+        pid: 4242,
+        start_time_ticks: 77,
+    };
+
+    fn plan_dir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    fn write_plan(dir: &Path, containers: serde_json::Value) -> PathBuf {
+        let path = dir.join(STORAGE_PLAN_FILE_NAME);
+        let body = serde_json::json!({"version": 1, "containers": containers});
+        fs::write(&path, body.to_string()).unwrap();
+        path
+    }
+
+    /// A plan entry for `container`, bound for `start`.
+    fn entry(
+        container: &str,
+        start: ContainerStart,
+        binds: &[(&Path, u64, u64)],
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "container": container,
+            "takes_storage_paths": true,
+            "pid": start.pid,
+            "start_time_ticks": start.start_time_ticks,
+            "binds": binds
+                .iter()
+                .map(|(target, dev, ino)| {
+                    serde_json::json!({"mount_path": target, "dev": dev, "ino": ino})
+                })
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    #[test]
+    fn plan_path_sits_beside_the_ready_file() {
+        assert_eq!(
+            storage_plan_path(Path::new(DEFAULT_READY_FILE)),
+            PathBuf::from("/run/enclava/storage-plan")
+        );
+    }
+
+    #[test]
+    fn the_plan_read_limit_is_the_one_enclava_init_publishes_within() {
+        // enclava-init refuses to publish a plan beyond its
+        // STORAGE_PLAN_MAX_BYTES; the two limits are one number.
+        // (crates/enclava-init/src/main/namespace_bind.rs).
+        assert_eq!(MAX_STORAGE_PLAN_BYTES, 256 * 1024);
+    }
+
+    #[test]
+    fn a_missing_plan_holds_the_workload() {
+        let dir = plan_dir();
+        assert_eq!(
+            storage_gate(&dir.path().join(STORAGE_PLAN_FILE_NAME), "web", THIS_START),
+            StorageGate::Pending("the storage plan is missing")
+        );
+    }
+
+    #[test]
+    fn a_malformed_oversized_or_unknown_version_plan_holds_the_workload() {
+        let dir = plan_dir();
+        let path = dir.path().join(STORAGE_PLAN_FILE_NAME);
+        let gate = |body: &str| {
+            fs::write(&path, body).unwrap();
+            storage_gate(&path, "web", THIS_START)
+        };
+        assert_eq!(
+            gate("ready"),
+            StorageGate::Pending("the storage plan is malformed")
+        );
+        // A plan that does not say which containers it covers covers none
+        // of them; it must not read as "no storage paths".
+        assert_eq!(
+            gate(r#"{"version":1}"#),
+            StorageGate::Pending("the storage plan is malformed")
+        );
+        assert_eq!(
+            gate(r#"{"version":1,"binds":[]}"#),
+            StorageGate::Pending("the storage plan is malformed")
+        );
+        assert_eq!(
+            gate(
+                r#"{"version":1,"containers":[{"container":"web","takes_storage_paths":true,"pid":4242,"start_time_ticks":77}]}"#
+            ),
+            StorageGate::Pending("the storage plan is malformed")
+        );
+        // An entry that does not say whether the container takes storage
+        // paths is not one that says it takes none.
+        assert_eq!(
+            gate(
+                r#"{"version":1,"containers":[{"container":"web","pid":4242,"start_time_ticks":77,"binds":[]}]}"#
+            ),
+            StorageGate::Pending("the storage plan is malformed")
+        );
+        assert_eq!(
+            gate(r#"{"version":2,"containers":[]}"#),
+            StorageGate::Pending("the storage plan version is not supported")
+        );
+        let padding = " ".repeat(MAX_STORAGE_PLAN_BYTES as usize);
+        assert_eq!(
+            gate(&format!(r#"{{"version":1,"containers":[]}}{padding}"#)),
+            StorageGate::Pending("the storage plan is too large")
+        );
+    }
+
+    /// A plan entry that names `container` as taking no storage paths.
+    fn without_storage(container: &str) -> serde_json::Value {
+        serde_json::json!({
+            "container": container,
+            "takes_storage_paths": false,
+            "pid": 0,
+            "start_time_ticks": 0,
+            "binds": [],
+        })
+    }
+
+    #[test]
+    fn a_container_the_plan_does_not_name_is_held() {
+        let dir = plan_dir();
+        let missing = StorageGate::Pending("the storage plan does not name this container");
+        // A plan that names nobody, and one that names only other
+        // containers, bound or not.
+        let plan = write_plan(dir.path(), serde_json::json!([]));
+        assert_eq!(storage_gate(&plan, "web", THIS_START), missing);
+        assert_eq!(storage_gate(&plan, "tenant-ingress", THIS_START), missing);
+        let plan = write_plan(
+            dir.path(),
+            serde_json::json!([
+                without_storage("tenant-ingress"),
+                entry("worker", THIS_START, &[])
+            ]),
+        );
+        assert_eq!(storage_gate(&plan, "web", THIS_START), missing);
+    }
+
+    #[test]
+    fn a_container_named_without_storage_paths_starts() {
+        let dir = plan_dir();
+        // Another container's unbound paths do not hold this one, and its
+        // own entry holds no other.
+        let plan = write_plan(
+            dir.path(),
+            serde_json::json!([
+                entry(
+                    "web",
+                    ContainerStart {
+                        pid: 0,
+                        start_time_ticks: 0
+                    },
+                    &[]
+                ),
+                without_storage("tenant-ingress")
+            ]),
+        );
+        assert_eq!(
+            storage_gate(&plan, "tenant-ingress", THIS_START),
+            StorageGate::Bound
+        );
+        assert_eq!(
+            storage_gate(&plan, "web", THIS_START),
+            StorageGate::Pending("the storage paths are not bound for this start")
+        );
+        // Named twice, once with storage paths: those are still required.
+        let plan = write_plan(
+            dir.path(),
+            serde_json::json!([
+                without_storage("web"),
+                entry(
+                    "web",
+                    ContainerStart {
+                        pid: 0,
+                        start_time_ticks: 0
+                    },
+                    &[]
+                )
+            ]),
+        );
+        assert_eq!(
+            storage_gate(&plan, "web", THIS_START),
+            StorageGate::Pending("the storage paths are not bound for this start")
+        );
+    }
+
+    #[test]
+    fn a_plan_for_another_start_of_this_container_holds_the_workload() {
+        let dir = plan_dir();
+        let target = dir.path().join("data");
+        fs::create_dir(&target).unwrap();
+        let meta = fs::metadata(&target).unwrap();
+        let bound_here = [(target.as_path(), meta.dev(), meta.ino())];
+        // Every path the plan lists is the listed object in this container,
+        // but the plan was made for the start before this one (or for a
+        // later process that reused the pid).
+        for other in [
+            ContainerStart {
+                pid: THIS_START.pid + 1,
+                start_time_ticks: THIS_START.start_time_ticks,
+            },
+            ContainerStart {
+                pid: THIS_START.pid,
+                start_time_ticks: THIS_START.start_time_ticks - 1,
+            },
+        ] {
+            let plan = write_plan(
+                dir.path(),
+                serde_json::json!([entry("web", other, &bound_here)]),
+            );
+            assert_eq!(
+                storage_gate(&plan, "web", THIS_START),
+                StorageGate::Pending("the storage paths are not bound for this start")
+            );
+        }
+        let plan = write_plan(
+            dir.path(),
+            serde_json::json!([entry("web", THIS_START, &bound_here)]),
+        );
+        assert_eq!(storage_gate(&plan, "web", THIS_START), StorageGate::Bound);
+    }
+
+    #[test]
+    fn a_storage_path_must_be_the_planned_object() {
+        let dir = plan_dir();
+        let target = dir.path().join("data");
+        fs::create_dir(&target).unwrap();
+        let meta = fs::metadata(&target).unwrap();
+        let plan_for = |dev: u64, ino: u64| {
+            write_plan(
+                dir.path(),
+                serde_json::json!([entry("web", THIS_START, &[(target.as_path(), dev, ino)])]),
+            )
+        };
+
+        // The restarted container's own directory: same path, other object.
+        let plan = plan_for(meta.dev(), meta.ino() + 1);
+        assert_eq!(
+            storage_gate(&plan, "web", THIS_START),
+            StorageGate::Pending("a storage path is not on the encrypted volume")
+        );
+        let plan = plan_for(meta.dev() + 1, meta.ino());
+        assert_eq!(
+            storage_gate(&plan, "web", THIS_START),
+            StorageGate::Pending("a storage path is not on the encrypted volume")
+        );
+        let plan = plan_for(meta.dev(), meta.ino());
+        assert_eq!(storage_gate(&plan, "web", THIS_START), StorageGate::Bound);
+
+        fs::remove_dir(&target).unwrap();
+        assert_eq!(
+            storage_gate(&plan, "web", THIS_START),
+            StorageGate::Pending("a storage path is missing")
         );
     }
 }
