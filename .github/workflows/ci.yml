@@ -202,12 +202,16 @@ jobs:
         # Cargo builds as the runner user and starts the test binary through
         # sudo, so nothing in target/ ends up owned by root. A test that
         # cannot use the kernel or /run prints "skipping" and passes; here
-        # that is a failure, because the step exists to run them.
+        # that is a failure, because the step exists to run them
+        # (--nocapture, or the test harness hides the line).
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
         run: |
           sudo modprobe -a dm-crypt dm-integrity
-          cargo test --locked -p enclava-init --lib --features luks-integration -- --test-threads=1 luks::tests:: 2>&1 | tee "$RUNNER_TEMP/luks-tests.log"
+          # The tests create their private directory below this one; /run is
+          # a tmpfs on the runner, as the tests require.
+          sudo mkdir -p -m 0700 /run/enclava-luks
+          cargo test --locked -p enclava-init --lib --features luks-integration -- --test-threads=1 --nocapture luks::tests:: 2>&1 | tee "$RUNNER_TEMP/luks-tests.log"
           if grep -q 'skipping:' "$RUNNER_TEMP/luks-tests.log"; then
             echo "a LUKS storage test skipped itself"
             exit 1
