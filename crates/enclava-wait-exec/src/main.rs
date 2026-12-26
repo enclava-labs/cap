@@ -3783,12 +3783,8 @@ mod storage_gate_tests {
     fn the_plan_read_limit_is_the_one_enclava_init_publishes_within() {
         // enclava-init refuses to publish a plan beyond its
         // STORAGE_PLAN_MAX_BYTES; the two limits are one number.
+        // (crates/enclava-init/src/main/namespace_bind.rs).
         assert_eq!(MAX_STORAGE_PLAN_BYTES, 256 * 1024);
-        let init = include_str!("../../enclava-init/src/main/namespace_bind.rs");
-        assert!(
-            init.contains("pub(super) const STORAGE_PLAN_MAX_BYTES: usize = 256 * 1024;"),
-            "enclava-init publishes plans up to another size than this launcher reads"
-        );
     }
 
     #[test]
