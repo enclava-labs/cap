@@ -2180,6 +2180,14 @@ fn open_luks_volumes(
         .with_context(|| format!("opening state volume {}", cfg.state.device))?;
     let mut tls = join_volume_open(tls_result)
         .with_context(|| format!("opening tls-state volume {}", cfg.tls_state.device))?;
+    // A worker that replaces one in the same container can find the
+    // tls-state volume mounted with the carry-over still to decide.
+    uncover_leftover_tls_store(
+        cfg,
+        |mount| luks::mounted_from(&tls.mapper_path, mount),
+        |store| enclava_init::tls_certificate::carry_over::leftover_would_be_read(cfg, store),
+        |mount| luks::unmount(mount).map_err(Into::into),
+    )?;
     // Only the open pipelines run concurrently. The mounts are made here,
     // in an order that does not depend on which pipeline finished first.
     mount_opened_volumes(
@@ -2270,6 +2278,52 @@ fn mount_opened_volumes<L>(
         }
     }
     Ok(())
+}
+
+/// Unmount the tls-state volume an earlier worker of this container left
+/// mounted, when the TLS carry-over has yet to decide.
+///
+/// The carry-over reads what the state volume holds at the tls-state mount
+/// point through a directory opened before the tls-state volume is mounted
+/// there ([`mount_opened_volumes`]). A worker that finds the volume mounted
+/// cannot open that directory. While the carry-over would still go to it
+/// (`decision_open`, the carry-over's own reading of its record), the
+/// volume is unmounted here, and the mount sequence that follows runs as
+/// on a first boot: open the directory, mount, decide. With the decision
+/// recorded, or where the carry-over does not apply, nothing is done.
+///
+/// If the store cannot be inspected or the volume cannot be unmounted, the
+/// worker fails here, before the certificate phase, and the next worker
+/// tries again.
+fn uncover_leftover_tls_store(
+    cfg: &Config,
+    tls_state_mounted: impl FnOnce(&Path) -> bool,
+    decision_open: impl FnOnce(&Path) -> std::io::Result<bool>,
+    unmount: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let tls_mount = Path::new(&cfg.tls_state.mount_path);
+    if !tls_state_mounted(tls_mount) || !tls_carry_over_applies(cfg) {
+        return Ok(());
+    }
+    let store = caddy_tls_bind_dir(tls_mount);
+    let open = decision_open(&store)
+        .with_context(|| format!("inspecting the TLS store {}", store.display()))
+        .context(InitStepError(InitFailedStep::TlsDecodeFailed))?;
+    if !open {
+        return Ok(());
+    }
+    tracing::info!(
+        mount = %tls_mount.display(),
+        "the tls-state volume is mounted and the TLS carry-over has not decided; unmounting it to run the mount sequence from the start"
+    );
+    unmount(tls_mount)
+        .with_context(|| {
+            format!(
+                "unmounting {} to reach the TLS state left on the state volume",
+                tls_mount.display()
+            )
+        })
+        .context(InitStepError(InitFailedStep::TlsDecodeFailed))
 }
 
 /// Whether a TLS store left on the state volume is looked for: the

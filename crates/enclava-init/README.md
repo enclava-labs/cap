@@ -78,6 +78,9 @@ kinds of restart are handled inside the pod; the third is not:
   certificate is passed on to a serving ingress only after a check that
   found it valid. A worker that cannot adopt the link to its supervisor
   does none of this: it fails, and never runs on its own.
+  A worker that finds the tls-state volume mounted while the TLS
+  carry-over has not recorded a decision unmounts it and runs the mount
+  sequence from the start; if it cannot, it fails and is retried.
   Before a seed has been accepted, a failed worker ends the container with
   the worker's exit code, exactly as the single-process sidecar did.
   `SIGHUP` to the container replaces the worker the same way.
@@ -114,9 +117,6 @@ kinds of restart are handled inside the pod; the third is not:
   its storage, and the next `enclava-init` container starts as a first
   boot: it sets not-ready and waits for an unlock. The pod has to be
   replaced.
-
-The state volume is always mounted before the tls-state volume, whose mount
-point lies below it.
 
 ## Modes
 

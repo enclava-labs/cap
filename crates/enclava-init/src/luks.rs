@@ -1642,6 +1642,12 @@ pub fn mount(mapper_path: &Path, mount_point: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Unmount the filesystem at `mount_point`. Fails while it is in use.
+pub fn unmount(mount_point: &Path) -> Result<()> {
+    nix::mount::umount(mount_point)
+        .map_err(|e| InitError::Luks(format!("umount {}: {e}", mount_point.display())))
+}
+
 #[cfg(test)]
 mod unit_tests {
     use super::*;

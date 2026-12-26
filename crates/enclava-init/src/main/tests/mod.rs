@@ -3528,6 +3528,7 @@ fn a_plan_the_launcher_could_not_read_is_refused_at_boot() {
     assert_eq!(namespace_bind::STORAGE_PLAN_MAX_BYTES, 262_144);
 }
 
+mod carry_over_resume;
 mod rebind_watch;
 mod retried_failures;
 mod seed_custody;
