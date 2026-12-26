@@ -6287,6 +6287,407 @@ async fn unsafe_legacy_recovery_terminalizes_with_nonretryable_disposition() {
     assert_eq!(persisted, (true, 1, "fail_closed".to_string()));
 }
 
+// ---- cap#551 follow-ups: FU1 (the hosted create's small-shape admission) and
+// FU2 (the unreadable refusal defers); tom-h's ruling on the PR, 2026-12-15 ----
+
+/// A hosted-create fixture on the shared test database: a mapped PaaS org
+/// with the management/entitlement rows the handler reads, and a state whose
+/// kube client is the recording fake scripted with `script`.
+async fn hosted_shape_create_fixture(
+    script: Vec<crate::shape_admission::fake::Listed>,
+) -> (
+    AppState,
+    sqlx::PgPool,
+    Uuid,
+    String,
+    std::sync::Arc<std::sync::Mutex<crate::shape_admission::fake::FakeKube>>,
+) {
+    let pool = database_test_pool().await;
+    let org_id = Uuid::new_v4();
+    let suffix = org_id.simple().to_string();
+    let org_name = format!("shape{}", &suffix[..8]);
+    let paas_org_id = format!("paas-shape-admission-{suffix}");
+    insert_mapped_org(&pool, org_id, &org_name, &paas_org_id).await;
+    sqlx::query(
+        "INSERT INTO organization_management (org_id, mode, paas_org_id, status)
+         VALUES ($1, 'paas_managed', $2, 'active')",
+    )
+    .bind(org_id)
+    .bind(&paas_org_id)
+    .execute(&pool)
+    .await
+    .expect("mark shape-admission org PaaS-managed");
+    sqlx::query(
+        "INSERT INTO organization_entitlements
+                 (org_id, version, deploy_allowed, limits)
+         VALUES ($1, 1, true, $2)",
+    )
+    .bind(org_id)
+    .bind(serde_json::json!({
+        "name": "shape-admission-test",
+        "max_apps": 10,
+        "max_cpu": "10",
+        "max_memory": "10Gi",
+        "max_storage": "100Gi"
+    }))
+    .execute(&pool)
+    .await
+    .expect("insert shape-admission entitlement");
+    let mut state = idempotency_test_state(pool.clone());
+    let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(script);
+    state.kube_client = kube;
+    (state, pool, org_id, paas_org_id, seen)
+}
+
+/// The hosted create body with `name` and, when `memory` is Some, the one
+/// resource override under test.
+fn hosted_create_request(name: &str, memory: Option<&str>) -> InternalCreateAppRequest {
+    InternalCreateAppRequest {
+        name: name.to_string(),
+        unlock_mode: "password".to_string(),
+        bootstrap_pubkey_hash: Some("a".repeat(64)),
+        signer_identity_subject: None,
+        signer_identity_issuer: None,
+        egress_allowlist: Vec::new(),
+        egress_mode: "restricted".to_string(),
+        resources: memory.map(|memory| crate::routes::deployments::DeployResources {
+            cpu: None,
+            memory: Some(memory.to_string()),
+            storage: None,
+            tls_storage: None,
+        }),
+    }
+}
+
+async fn call_hosted_create(
+    state: AppState,
+    paas_org_id: &str,
+    key: &str,
+    body: InternalCreateAppRequest,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    create_paas_app(
+        InternalAuth {
+            client_san: "spiffe://paas.example.test/enclava-paas".to_string(),
+        },
+        State(state),
+        Path(paas_org_id.to_string()),
+        idempotency_headers(key),
+        Json(body),
+    )
+    .await
+}
+
+/// Every table the hosted create can write, one digest each: the org's app
+/// rows and, through the app id, the resource row, the deployments, the
+/// apply jobs and the intents. Equal digests before and after a call are
+/// the "byte-identical" proof (a count alone would miss an edited row).
+async fn hosted_create_row_digests(pool: &sqlx::PgPool, org_id: Uuid) -> Vec<String> {
+    let per_app = "app_id IN (SELECT id FROM apps WHERE org_id = $1)";
+    let mut digests = Vec::new();
+    for (table, filter) in [
+        ("apps", "org_id = $1"),
+        ("app_resources", per_app),
+        ("deployments", per_app),
+        ("deployment_apply_jobs", per_app),
+        ("deployment_intents", per_app),
+    ] {
+        let digest: String = sqlx::query_scalar(&format!(
+            "SELECT md5(COALESCE(string_agg(t::text, E'\\n' ORDER BY t::text), ''))
+               FROM {table} t WHERE {filter}"
+        ))
+        .bind(org_id)
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|error| panic!("{table} digest: {error}"));
+        digests.push(digest);
+    }
+    digests
+}
+
+fn paths_seen(
+    seen: &std::sync::Arc<std::sync::Mutex<crate::shape_admission::fake::FakeKube>>,
+) -> Vec<String> {
+    seen.lock()
+        .unwrap()
+        .seen
+        .iter()
+        .map(|(_, path)| path.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn hosted_create_small_shape_is_refused_before_any_write() {
+    // FU1: the hosted create persists the memory override, so it takes the
+    // live admission before its first write. The fake lists the standard
+    // classes only, so the small shape is refused with the existing 422 and
+    // its reason, stamped completed (FU2 keeps that reason terminal), and
+    // no row changes.
+    let (state, pool, org_id, paas_org_id, seen) = hosted_shape_create_fixture(vec![
+        crate::shape_admission::fake::Listed::Names(vec!["kata-qemu-snp", "runc"]),
+    ])
+    .await;
+    let suffix = org_id.simple().to_string();
+    let key = format!("hosted-shape-refused-{suffix}");
+    let before = hosted_create_row_digests(&pool, org_id).await;
+    let error = call_hosted_create(
+        state,
+        &paas_org_id,
+        &key,
+        hosted_create_request(&format!("app{}", &suffix[..8]), Some("128Mi")),
+    )
+    .await
+    .expect_err("a small-shape hosted create must be refused where the class is absent");
+    assert_eq!(error.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", error.1.0);
+    let body = error.1.0;
+    assert_eq!(
+        body["error"], "deployment_validation_error",
+        "the existing validation code, no new one"
+    );
+    assert_eq!(body["reason"], "small_runtime_class_unavailable");
+    assert_eq!(body["retryable"], false);
+    assert_eq!(body["idempotency_disposition"], "completed");
+    let detail = body["detail"].as_str().expect("detail is a sentence");
+    assert!(
+        detail.contains("kata-qemu-snp-small"),
+        "the detail names the class: {detail}"
+    );
+    assert_eq!(
+        hosted_create_row_digests(&pool, org_id).await,
+        before,
+        "a refused create leaves every row byte-identical"
+    );
+    let apps: i64 = sqlx::query_scalar("SELECT count(*) FROM apps WHERE org_id = $1")
+        .bind(org_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count the org's apps");
+    assert_eq!(apps, 0, "the org holds no app after the refusal");
+    assert_eq!(
+        paths_seen(&seen),
+        vec![crate::shape_admission::fake::RUNTIME_CLASSES_PATH.to_string()],
+        "exactly one cluster call, the list"
+    );
+}
+
+#[tokio::test]
+async fn hosted_create_unreadable_defers_and_same_key_reexecutes_after_recovery() {
+    // FU2: a failed RuntimeClass list is a failed read, not a verdict on the
+    // request, so the refusal defers (row open, lease re-armed, the reason
+    // carried) and the same key re-executes once the lease frees.
+    let (state, pool, org_id, paas_org_id, seen) = hosted_shape_create_fixture(vec![
+        crate::shape_admission::fake::Listed::Status(503),
+        crate::shape_admission::fake::Listed::Names(vec!["kata-qemu-snp-small", "runc"]),
+    ])
+    .await;
+    let suffix = org_id.simple().to_string();
+    let key = format!("hosted-shape-unreadable-{suffix}");
+    let before = hosted_create_row_digests(&pool, org_id).await;
+    let error = call_hosted_create(
+        state.clone(),
+        &paas_org_id,
+        &key,
+        hosted_create_request(&format!("app{}", &suffix[..8]), Some("128Mi")),
+    )
+    .await
+    .expect_err("an unreadable RuntimeClass list defers the small-shape create");
+    assert_eq!(
+        error.0,
+        StatusCode::CONFLICT,
+        "the deferral answers the in-progress 409: {}",
+        error.1.0
+    );
+    let body = error.1.0;
+    assert_eq!(body["error"], "idempotency_request_in_progress");
+    assert_eq!(body["idempotency_disposition"], "deferred");
+    assert_eq!(body["retryable"], true);
+    assert_eq!(body["reason"], "runtime_class_unreadable");
+    assert_eq!(
+        hosted_create_row_digests(&pool, org_id).await,
+        before,
+        "a deferred create writes nothing"
+    );
+    let receipt: (bool, bool) = sqlx::query_as(
+        "SELECT known_not_applied, completed_at IS NOT NULL
+           FROM cap_internal_idempotency
+          WHERE idempotency_key = $1",
+    )
+    .bind(&key)
+    .fetch_one(&pool)
+    .await
+    .expect("the deferred receipt exists");
+    assert_eq!(
+        receipt,
+        (false, false),
+        "no terminal receipt and no known-not-applied marker: the lease is re-armed"
+    );
+    // The deferral re-armed the lease for IDEMPOTENCY_RETRY_DEFER_SECONDS;
+    // expire it with the database clock, as the recovery tests do.
+    expire_idempotency_lease(&pool, &key).await;
+    let created = call_hosted_create(
+        state,
+        &paas_org_id,
+        &key,
+        hosted_create_request(&format!("app{}", &suffix[..8]), Some("128Mi")),
+    )
+    .await
+    .expect("the same key re-executes once the lease frees and the class is listed");
+    assert_eq!(created.0, StatusCode::CREATED, "{}", created.1.0);
+    let app_id = created.1.0["cap_app_id"]
+        .as_str()
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .expect("created app ID");
+    let stored: (i64, String) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM apps WHERE org_id = $1), memory_limit
+           FROM app_resources WHERE app_id = $2",
+    )
+    .bind(org_id)
+    .bind(app_id)
+    .fetch_one(&pool)
+    .await
+    .expect("the persisted rows");
+    assert_eq!(
+        stored,
+        (1, "128Mi".to_string()),
+        "one app row and the resource row carry the override"
+    );
+    assert_eq!(
+        paths_seen(&seen),
+        vec![crate::shape_admission::fake::RUNTIME_CLASSES_PATH.to_string(); 2],
+        "two list requests, one per execution"
+    );
+}
+
+#[tokio::test]
+async fn hosted_create_standard_shape_never_lists_runtime_classes() {
+    // The standard shape makes no call: the fake carries no script, so any
+    // list would be answered 404 and refused as unreadable, never admitted.
+    let (state, pool, org_id, paas_org_id, seen) = hosted_shape_create_fixture(Vec::new()).await;
+    let suffix = org_id.simple().to_string();
+    for (index, memory) in [None, Some("512Mi")].into_iter().enumerate() {
+        let created = call_hosted_create(
+            state.clone(),
+            &paas_org_id,
+            &format!("hosted-standard-{suffix}-{index}"),
+            hosted_create_request(&format!("standard{}{index}", &suffix[..6]), memory),
+        )
+        .await
+        .expect("a standard-shape hosted create is admitted without a cluster call");
+        assert_eq!(created.0, StatusCode::CREATED, "{}", created.1.0);
+    }
+    {
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.seen.is_empty(),
+            "the standard shape makes no call: {:?}",
+            seen.seen
+        );
+    }
+    let apps: i64 = sqlx::query_scalar("SELECT count(*) FROM apps WHERE org_id = $1")
+        .bind(org_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count the org's apps");
+    assert_eq!(apps, 2, "both standard-shape creates persisted");
+}
+
+#[tokio::test]
+async fn hosted_create_replay_of_a_successful_small_create_never_readmits() {
+    // The admission sits after the adopt check: a replayed successful small
+    // create answers the cached 201 without consulting the cluster, even
+    // though the fake would now admit it.
+    let (state, pool, org_id, paas_org_id, seen) = hosted_shape_create_fixture(vec![
+        crate::shape_admission::fake::Listed::Names(vec!["kata-qemu-snp-small", "runc"]),
+    ])
+    .await;
+    let suffix = org_id.simple().to_string();
+    let key = format!("hosted-shape-replay-{suffix}");
+    let first = call_hosted_create(
+        state.clone(),
+        &paas_org_id,
+        &key,
+        hosted_create_request(&format!("app{}", &suffix[..8]), Some("128Mi")),
+    )
+    .await
+    .expect("the small shape is admitted where the class is listed");
+    assert_eq!(first.0, StatusCode::CREATED, "{}", first.1.0);
+    let replay = call_hosted_create(
+        state,
+        &paas_org_id,
+        &key,
+        hosted_create_request(&format!("app{}", &suffix[..8]), Some("128Mi")),
+    )
+    .await
+    .expect("the same key replays the cached success");
+    assert_eq!(replay.0, StatusCode::CREATED);
+    assert_eq!(replay.1.0, first.1.0, "the cached answer is replayed");
+    assert_eq!(
+        paths_seen(&seen).len(),
+        1,
+        "one list for the execution, none for the replay"
+    );
+    let apps: i64 = sqlx::query_scalar("SELECT count(*) FROM apps WHERE org_id = $1")
+        .bind(org_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count the org's apps");
+    assert_eq!(apps, 1);
+}
+
+#[tokio::test]
+async fn small_shape_unavailable_is_stamped_completed_and_cached() {
+    // D2's other half: the unavailable class is a configuration condition,
+    // so its refusal stays completed and durably cached. The fake's second
+    // script entry WOULD admit a re-execution: a replay that never consults
+    // the cluster proves the refusal is replayed from the receipt.
+    let (state, pool, org_id, paas_org_id, seen) = hosted_shape_create_fixture(vec![
+        crate::shape_admission::fake::Listed::Names(vec!["kata-qemu-snp", "runc"]),
+        crate::shape_admission::fake::Listed::Names(vec!["kata-qemu-snp-small", "runc"]),
+    ])
+    .await;
+    let suffix = org_id.simple().to_string();
+    let key = format!("hosted-shape-cached-{suffix}");
+    let first = call_hosted_create(
+        state.clone(),
+        &paas_org_id,
+        &key,
+        hosted_create_request(&format!("app{}", &suffix[..8]), Some("128Mi")),
+    )
+    .await
+    .expect_err("the small shape is refused where the class is absent");
+    assert_eq!(first.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", first.1.0);
+    assert_eq!(first.1.0["reason"], "small_runtime_class_unavailable");
+    assert_eq!(first.1.0["idempotency_disposition"], "completed");
+    let replay = call_hosted_create(
+        state,
+        &paas_org_id,
+        &key,
+        hosted_create_request(&format!("app{}", &suffix[..8]), Some("128Mi")),
+    )
+    .await
+    .expect("a replay comes back through the Replay arm as the stored answer");
+    assert_eq!(
+        replay.0,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "the replayed answer keeps the 422: {}",
+        replay.1.0
+    );
+    assert_eq!(
+        replay.1.0, first.1.0,
+        "the cached refusal is replayed, not re-derived"
+    );
+    assert_eq!(
+        paths_seen(&seen).len(),
+        1,
+        "one list for the execution, none for the replay"
+    );
+    let apps: i64 = sqlx::query_scalar("SELECT count(*) FROM apps WHERE org_id = $1")
+        .bind(org_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count the org's apps");
+    assert_eq!(apps, 0);
+}
+
 #[tokio::test]
 async fn create_app_adopts_only_the_exact_operation_after_response_loss() {
     let pool = database_test_pool().await;
