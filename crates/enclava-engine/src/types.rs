@@ -97,6 +97,13 @@ pub struct ConfidentialApp {
     /// unsigned/dev paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated_agent_policy: Option<GeneratedAgentPolicy>,
+    /// The pod shape this deployment recorded: class, VM baseline, container
+    /// memory and quota overhead, rendered verbatim. Absent for a deployment
+    /// that recorded none; it then renders formula 0, derived from the memory
+    /// limit and the process's default class. Read it through
+    /// [`ConfidentialApp::render_inputs`], never directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render: Option<crate::manifest::shape::RenderInputs>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -447,6 +454,18 @@ pub struct DomainSpec {
 }
 
 impl ConfidentialApp {
+    /// The one place a manifest reads its shape from: the inputs this
+    /// deployment recorded, or formula 0 when it recorded none.
+    pub fn render_inputs(&self) -> crate::manifest::shape::RenderInputs {
+        match &self.render {
+            Some(render) => render.clone(),
+            None => crate::manifest::shape::RenderInputs::legacy(
+                &self.resources.memory,
+                &crate::manifest::cc_init_data::runtime_class(),
+            ),
+        }
+    }
+
     /// Returns the primary container (the one that gets domain routing).
     pub fn primary_container(&self) -> Option<&Container> {
         self.containers.iter().find(|c| c.is_primary)

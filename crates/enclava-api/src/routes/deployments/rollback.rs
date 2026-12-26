@@ -531,7 +531,8 @@ pub(crate) async fn rollback_with_operation_id(
                 signing_service_pubkey_hex,
                 &crate::signing_service::descriptor_platform_binding_for(
                     &state,
-                    &target_resources.memory_limit,
+                    &crate::deploy::RenderSource::from_snapshot(&target_authority.payload.snapshot)
+                        .descriptor_runtime_class(&state, &target_resources.memory_limit),
                 )
                 .map_err(|e| signing_error_response(e, operation_id))?,
             )
@@ -724,6 +725,7 @@ pub(crate) async fn rollback_with_operation_id(
             &state.api_url,
             &apply_payload.snapshot.containers,
             &apply_payload.snapshot.resources,
+            crate::deploy::RenderSource::from_snapshot(&apply_payload.snapshot),
         )
         .map_err(|_| {
             json_error(
@@ -1289,6 +1291,7 @@ mod exact_snapshot_tests {
             &payload.api_url,
             &payload.snapshot.containers,
             &payload.snapshot.resources,
+            crate::deploy::RenderSource::from_snapshot(&payload.snapshot),
         )
         .expect("build cap424 signed fixture runtime");
         app_spec.workload_artifact_binding = Some(WorkloadArtifactBinding {

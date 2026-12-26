@@ -14,12 +14,18 @@ pub fn generate_resource_quota(app: &ConfidentialApp) -> ResourceQuota {
     use crate::manifest::shape;
     let mut hard = BTreeMap::new();
 
-    let ws = shape::shape_for_app(app);
-    let app_mem_req = shape::app_memory_request(&app.resources.memory);
+    let render = app.render_inputs();
+    let app_mem_req = render.app_memory_request.as_str();
     let app_cpu_req = shape::app_cpu_request(&app.resources.cpu);
-    let (sidecar_req, sidecar_lim) = shape::sidecar_memory(ws);
-    let (init_req, init_lim) = shape::init_memory(ws);
-    let (rc_cpu, rc_mem) = shape::rc_overhead(ws);
+    let (sidecar_req, sidecar_lim) = (
+        render.sidecar_memory.0.as_str(),
+        render.sidecar_memory.1.as_str(),
+    );
+    let (init_req, init_lim) = (render.init_memory.0.as_str(), render.init_memory.1.as_str());
+    let (rc_cpu, rc_mem) = (
+        render.rc_overhead.cpu.as_str(),
+        render.rc_overhead.memory.as_str(),
+    );
     let ingress_cpu_lim = shape::tenant_ingress_cpu_limit(
         &app.resources.cpu,
         crate::manifest::containers::legacy_bootstrap_enabled(),
@@ -40,11 +46,11 @@ pub fn generate_resource_quota(app: &ConfidentialApp) -> ResourceQuota {
         rc_cpu,                     // RuntimeClass overhead
     ];
     let request_memory = vec![
-        app_mem_req.as_str(), // workload
-        sidecar_req,          // attestation-proxy
-        sidecar_req,          // tenant-ingress
-        init_req,             // enclava-init sidecar
-        rc_mem,               // RuntimeClass overhead
+        app_mem_req, // workload
+        sidecar_req, // attestation-proxy
+        sidecar_req, // tenant-ingress
+        init_req,    // enclava-init sidecar
+        rc_mem,      // RuntimeClass overhead
     ];
     let limit_memory = vec![
         app.resources.memory.as_str(), // workload

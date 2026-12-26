@@ -60,13 +60,14 @@ impl DescriptorPlatformBinding {
     };
 
     /// Derive the binding from the API runtime: the verified platform release
-    /// (when enabled) plus the attestation sidecar configuration. The expected
-    /// runtime class is resolved from the app's memory limit the same way the
-    /// manifest renderer resolves it for the pod.
+    /// (when enabled) plus the attestation sidecar configuration.
+    /// `runtime_class` is the class the pod is rendered with; the caller
+    /// resolves it the same way the renderer does. Like every release-backed
+    /// field it is only enforced when a release is configured.
     pub fn from_runtime(
         release: Option<&PlatformRelease>,
         attestation: Option<&AttestationConfig>,
-        memory_limit: &str,
+        runtime_class: &str,
     ) -> Result<Self, SigningServiceError> {
         let decode = |field: &'static str, value: Result<[u8; 32], _>| {
             value.map_err(|err| SigningServiceError::Blob(format!("{field}: {err}")))
@@ -89,8 +90,7 @@ impl DescriptorPlatformBinding {
                 )?),
                 None => None,
             },
-            expected_runtime_class: release
-                .map(|release| runtime_class_for(memory_limit, &release.expected_runtime_class)),
+            expected_runtime_class: release.map(|_| runtime_class.to_string()),
             attestation_proxy_digest: attestation
                 .map(|config| config.proxy_image.digest().to_string()),
             caddy_digest: attestation.map(|config| config.caddy_image.digest().to_string()),
@@ -101,12 +101,29 @@ impl DescriptorPlatformBinding {
 const DEFAULT_SIGNING_SERVICE_TIMEOUT_SECONDS: u64 = 120;
 pub(crate) const ORG_SIGNING_AUTHORITY_LANE_DOMAIN: i32 = 0x5349_474e;
 
+/// The class formula 0 expects a signed descriptor to name: the release's
+/// default class, or the small class for a memory limit below 512Mi. With no
+/// release configured the class is not enforced, and the platform default
+/// stands in so the function stays total.
+pub fn legacy_descriptor_runtime_class(
+    release: Option<&PlatformRelease>,
+    memory_limit: &str,
+) -> String {
+    runtime_class_for(
+        memory_limit,
+        release.map_or(
+            enclava_engine::manifest::cc_init_data::DEFAULT_RUNTIME_CLASS,
+            |release| release.expected_runtime_class.as_str(),
+        ),
+    )
+}
+
 /// Build the platform binding for descriptor validation from the API runtime
-/// state and the app's persisted memory limit (which selects the small vs
-/// standard runtime class exactly like the manifest renderer).
+/// state and the RuntimeClass the deployment renders with
+/// ([`crate::deploy::RenderSource::descriptor_runtime_class`]).
 pub fn descriptor_platform_binding_for(
     state: &crate::state::AppState,
-    memory_limit: &str,
+    runtime_class: &str,
 ) -> Result<DescriptorPlatformBinding, SigningServiceError> {
     DescriptorPlatformBinding::from_runtime(
         state
@@ -114,7 +131,7 @@ pub fn descriptor_platform_binding_for(
             .as_ref()
             .map(|envelope| &envelope.payload),
         state.attestation.as_ref(),
-        memory_limit,
+        runtime_class,
     )
 }
 

@@ -491,9 +491,7 @@ pub fn build_app_container(app: &ConfidentialApp) -> Container {
                 let mut m = std::collections::BTreeMap::new();
                 m.insert(
                     "memory".to_string(),
-                    Quantity(crate::manifest::shape::app_memory_request(
-                        &app.resources.memory,
-                    )),
+                    Quantity(app.render_inputs().app_memory_request),
                 );
                 m.insert(
                     "cpu".to_string(),
@@ -546,8 +544,7 @@ pub const ENCLAVA_INIT_CONTAINER_NAME: &str = "enclava-init";
 /// The sidecar needs device-mapper and mount namespace rights. App and caddy
 /// remain unprivileged and only consume the decrypted mountpoints.
 pub fn build_enclava_init_container(app: &ConfidentialApp) -> Container {
-    let init_memory =
-        crate::manifest::shape::init_memory(crate::manifest::shape::shape_for_app(app));
+    let init_memory = app.render_inputs().init_memory;
     let primary = app.primary_container().unwrap();
     let wait_containers = format!("{},tenant-ingress,attestation-proxy", primary.name);
     let mut env_vars = vec![
@@ -659,15 +656,15 @@ pub fn build_enclava_init_container(app: &ConfidentialApp) -> Container {
         resources: Some(k8s_openapi::api::core::v1::ResourceRequirements {
             requests: Some({
                 let mut m = std::collections::BTreeMap::new();
-                m.insert("memory".to_string(), Quantity(init_memory.0.to_string()));
+                m.insert("memory".to_string(), Quantity(init_memory.0));
                 m.insert("cpu".to_string(), Quantity("50m".to_string()));
                 m
             }),
             limits: Some({
                 let mut m = std::collections::BTreeMap::new();
-                // Single definition lives in shape::init_memory: it also
-                // feeds the namespace ResourceQuota sum in resource_quota.rs.
-                m.insert("memory".to_string(), Quantity(init_memory.1.to_string()));
+                // The one value lives in the render inputs: it also feeds
+                // the namespace ResourceQuota sum in resource_quota.rs.
+                m.insert("memory".to_string(), Quantity(init_memory.1));
                 m.insert(
                     "cpu".to_string(),
                     Quantity(crate::manifest::shape::INIT_CPU_LIMIT.to_string()),
@@ -916,12 +913,11 @@ pub fn build_attestation_proxy_container(app: &ConfidentialApp) -> Container {
         volume_mounts: Some(proxy_volume_mounts(app, legacy)),
         security_context: Some(proxy_security_context(legacy)),
         resources: Some({
-            let (mem_req, mem_lim) =
-                crate::manifest::shape::sidecar_memory(crate::manifest::shape::shape_for_app(app));
+            let (mem_req, mem_lim) = app.render_inputs().sidecar_memory;
             k8s_openapi::api::core::v1::ResourceRequirements {
                 requests: Some({
                     let mut m = std::collections::BTreeMap::new();
-                    m.insert("memory".to_string(), Quantity(mem_req.to_string()));
+                    m.insert("memory".to_string(), Quantity(mem_req));
                     m.insert(
                         "cpu".to_string(),
                         Quantity(crate::manifest::shape::SIDECAR_CPU_REQUEST.to_string()),
@@ -930,7 +926,7 @@ pub fn build_attestation_proxy_container(app: &ConfidentialApp) -> Container {
                 }),
                 limits: Some({
                     let mut m = std::collections::BTreeMap::new();
-                    m.insert("memory".to_string(), Quantity(mem_lim.to_string()));
+                    m.insert("memory".to_string(), Quantity(mem_lim));
                     m.insert(
                         "cpu".to_string(),
                         Quantity(crate::manifest::shape::SIDECAR_CPU_LIMIT.to_string()),
@@ -1135,12 +1131,11 @@ pub fn build_caddy_container(app: &ConfidentialApp) -> Container {
         volume_mounts: Some(volume_mounts),
         security_context: Some(security_context),
         resources: Some({
-            let (mem_req, mem_lim) =
-                crate::manifest::shape::sidecar_memory(crate::manifest::shape::shape_for_app(app));
+            let (mem_req, mem_lim) = app.render_inputs().sidecar_memory;
             k8s_openapi::api::core::v1::ResourceRequirements {
                 requests: Some({
                     let mut m = std::collections::BTreeMap::new();
-                    m.insert("memory".to_string(), Quantity(mem_req.to_string()));
+                    m.insert("memory".to_string(), Quantity(mem_req));
                     m.insert(
                         "cpu".to_string(),
                         Quantity(crate::manifest::shape::SIDECAR_CPU_REQUEST.to_string()),
@@ -1149,7 +1144,7 @@ pub fn build_caddy_container(app: &ConfidentialApp) -> Container {
                 }),
                 limits: Some({
                     let mut m = std::collections::BTreeMap::new();
-                    m.insert("memory".to_string(), Quantity(mem_lim.to_string()));
+                    m.insert("memory".to_string(), Quantity(mem_lim));
                     m.insert(
                         "cpu".to_string(),
                         Quantity(

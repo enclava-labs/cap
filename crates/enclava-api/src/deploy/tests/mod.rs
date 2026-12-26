@@ -107,6 +107,7 @@ fn stored_auto_unlock_app_cannot_build_a_workload() {
         "https://api.enclava.dev",
         &snapshot.containers,
         &snapshot.resources,
+        crate::deploy::RenderSource::from_snapshot(&snapshot),
     )
     .expect_err("stored-auto app must not build a workload");
     match error {
@@ -138,6 +139,7 @@ async fn queued_apply_renders_its_captured_rows_after_later_state_changes() {
             "https://api.enclava.dev",
             &first_snapshot.containers,
             &first_snapshot.resources,
+            crate::deploy::RenderSource::from_snapshot(&first_snapshot),
         )
         .expect("captured apply snapshot")
     });
@@ -151,6 +153,7 @@ async fn queued_apply_renders_its_captured_rows_after_later_state_changes() {
         "https://api.enclava.dev",
         &later_snapshot.containers,
         &later_snapshot.resources,
+        crate::deploy::RenderSource::from_snapshot(&later_snapshot),
     )
     .expect("later apply snapshot");
     gate.add_permits(1);
@@ -178,6 +181,7 @@ fn tagged_rows_render_the_digest_pinned_name() {
         "https://api.enclava.dev",
         &snapshot.containers,
         &snapshot.resources,
+        crate::deploy::RenderSource::from_snapshot(&snapshot),
     )
     .expect("render");
     // A stored tag must not leak into the rendered name: the signed
@@ -1147,6 +1151,7 @@ fn signed_descriptor_runtime_fields_match_descriptor_expectations() {
 fn descriptor_runtime_overrides_stale_primary_container_fields() {
     let descriptor = customer_app_descriptor();
     let mut app = ConfidentialApp {
+        render: None,
         pod_supplemental_groups: None,
             app_id: descriptor.app_id,
             deployment_id: descriptor.deploy_id,
@@ -1233,6 +1238,7 @@ fn signed_descriptor_without_subpath_mounts_clears_stale_storage_paths() {
         .mounts
         .retain(|mount| mount.destination == "/state");
     let mut app = ConfidentialApp {
+        render: None,
         pod_supplemental_groups: None,
             app_id: descriptor.app_id,
             deployment_id: descriptor.deploy_id,

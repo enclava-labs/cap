@@ -464,6 +464,48 @@ fn toml_binds_runtime_class() {
     assert!(toml.contains(&format!("runtime_class = \"{DEFAULT_RUNTIME_CLASS}\"")));
 }
 
+/// The class written into the signed init-data is the deployment's recorded
+/// class, whatever the memory limit says. Nothing else in the document moves.
+#[test]
+fn toml_binds_the_recorded_runtime_class() {
+    use enclava_engine::manifest::cc_init_data::verify_runtime_class_binding;
+    use enclava_engine::manifest::shape::{
+        InitMemoryProfile, Recipe, RenderInputs, SMALL_RUNTIME_CLASS,
+    };
+
+    let mut app = sample_app();
+    assert_eq!(app.resources.memory, "1Gi");
+    let legacy = build_toml(&app);
+    assert!(legacy.contains(&format!("runtime_class = \"{DEFAULT_RUNTIME_CLASS}\"")));
+
+    app.render = Some(RenderInputs::v1(
+        Recipe::Tuned,
+        InitMemoryProfile::Pbkdf2,
+        "1Gi",
+        DEFAULT_RUNTIME_CLASS,
+    ));
+    let tuned = build_toml(&app);
+    assert_eq!(
+        tuned,
+        legacy.replace(
+            &format!("runtime_class = \"{DEFAULT_RUNTIME_CLASS}\""),
+            &format!("runtime_class = \"{SMALL_RUNTIME_CLASS}\""),
+        )
+    );
+    let manifests = enclava_engine::manifest::generate_all_manifests(&app);
+    verify_runtime_class_binding(&manifests.statefulset, &app)
+        .expect("the pod binds the recorded class");
+
+    // A recorded standard render hashes exactly like the legacy one.
+    app.render = Some(RenderInputs::v1(
+        Recipe::Standard,
+        InitMemoryProfile::Unknown,
+        "1Gi",
+        DEFAULT_RUNTIME_CLASS,
+    ));
+    assert_eq!(build_toml(&app), legacy);
+}
+
 #[test]
 fn toml_binds_coco_dev_runtime_class_when_explicitly_selected() {
     let app = sample_app();

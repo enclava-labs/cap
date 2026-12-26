@@ -5993,6 +5993,12 @@ pub struct ApplyDeploymentManifestsRequest {
 pub struct DeploymentApplySnapshot {
     pub containers: Vec<AppContainer>,
     pub resources: AppResources,
+    /// The pod shape resolved for this deployment when it was accepted,
+    /// rendered verbatim by every later reader of the snapshot. A snapshot
+    /// without it (job payload version 1) renders formula 0, derived from
+    /// the memory limit; one with it is payload version 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render: Option<enclava_engine::manifest::shape::RenderInputs>,
 }
 
 impl DeploymentApplySnapshot {
@@ -6000,6 +6006,55 @@ impl DeploymentApplySnapshot {
         Self {
             containers,
             resources,
+            render: None,
+        }
+    }
+}
+
+/// Where a rendered app takes its pod shape from. Every caller of the app
+/// builders names one, so no render falls back to deriving the shape from the
+/// memory limit by omission.
+#[derive(Debug, Clone, Copy)]
+pub enum RenderSource<'a> {
+    /// Formula 0: the shape derived from the memory limit and the process's
+    /// default class, as rendered before deployments recorded their inputs.
+    Legacy,
+    /// The inputs a deployment recorded in its job payload.
+    Recorded(&'a enclava_engine::manifest::shape::RenderInputs),
+}
+
+impl<'a> RenderSource<'a> {
+    /// The source a stored snapshot renders from: what it recorded, or
+    /// formula 0 when it recorded nothing.
+    pub fn from_snapshot(snapshot: &'a DeploymentApplySnapshot) -> Self {
+        match snapshot.render.as_ref() {
+            Some(render) => Self::Recorded(render),
+            None => Self::Legacy,
+        }
+    }
+
+    fn recorded(self) -> Option<&'a enclava_engine::manifest::shape::RenderInputs> {
+        match self {
+            Self::Legacy => None,
+            Self::Recorded(render) => Some(render),
+        }
+    }
+
+    /// The RuntimeClass a signed descriptor must name for this render.
+    pub(crate) fn descriptor_runtime_class(
+        self,
+        state: &crate::state::AppState,
+        memory_limit: &str,
+    ) -> String {
+        match self {
+            Self::Recorded(render) => render.runtime_class.clone(),
+            Self::Legacy => crate::signing_service::legacy_descriptor_runtime_class(
+                state
+                    .platform_release_envelope
+                    .as_ref()
+                    .map(|envelope| &envelope.payload),
+                memory_limit,
+            ),
         }
     }
 }
@@ -6357,6 +6412,7 @@ pub async fn build_confidential_app(
     attestation_config: &AttestationConfig,
     api_signing_pubkey: &str,
     api_url: &str,
+    render: RenderSource<'_>,
 ) -> Result<ConfidentialApp, DeployError> {
     let containers_rows: Vec<AppContainer> =
         sqlx::query_as("SELECT * FROM app_containers WHERE app_id = $1 ORDER BY is_primary DESC")
@@ -6381,13 +6437,16 @@ pub async fn build_confidential_app(
         api_url,
         &containers_rows,
         &resources,
+        render,
     )
 }
 
 /// Build a `ConfidentialApp` from an immutable snapshot of database rows.
 ///
 /// Deployment request validation uses this helper to render a candidate spec
-/// before any requested app or container changes are persisted.
+/// before any requested app or container changes are persisted. `render`
+/// names where the pod shape comes from; there is no default.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_confidential_app_from_rows(
     app: &App,
     deployment_id: Uuid,
@@ -6396,6 +6455,7 @@ pub(crate) fn build_confidential_app_from_rows(
     api_url: &str,
     containers_rows: &[AppContainer],
     resources: &AppResources,
+    render: RenderSource<'_>,
 ) -> Result<ConfidentialApp, DeployError> {
     if containers_rows.is_empty() {
         return Err(DeployError::NoContainers);
@@ -6514,6 +6574,7 @@ pub(crate) fn build_confidential_app_from_rows(
         log_encryption: None,
         workload_artifact_binding: None,
         generated_agent_policy: None,
+        render: render.recorded().cloned(),
     })
 }
 
@@ -7141,6 +7202,8 @@ pub async fn reapply_tenant_ingress(
     };
 
     let deployment_id = latest_deployment_id_for_app(pool, app.id).await?;
+    // Only the ingress ConfigMap is rendered from this spec, and it reads
+    // nothing of the pod shape.
     let app_spec = build_confidential_app(
         pool,
         app,
@@ -7148,6 +7211,7 @@ pub async fn reapply_tenant_ingress(
         attestation_config,
         api_signing_pubkey,
         api_url,
+        RenderSource::Legacy,
     )
     .await?;
     enclava_engine::validate::validate_app(&app_spec)
@@ -8346,6 +8410,7 @@ pub async fn apply_deployment_manifests(
         &api_url,
         &snapshot.containers,
         &snapshot.resources,
+        RenderSource::from_snapshot(&snapshot),
     )?;
     app_spec.workload_artifact_binding = workload_artifact_binding;
     app_spec.log_encryption = log_encryption;
