@@ -660,6 +660,7 @@ mod tests {
                 code,
                 retry_after: None,
                 stage: None,
+                retrying: false,
             };
             let rendered = diagnostic.render_json();
             assert_eq!(
@@ -696,6 +697,7 @@ mod tests {
                 code,
                 retry_after: None,
                 stage: None,
+                retrying: false,
             };
             let rendered = diagnostic.render_json();
             let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
