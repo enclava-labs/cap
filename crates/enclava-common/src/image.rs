@@ -17,6 +17,21 @@ pub enum ImageRefError {
     DigestRequired(String),
 }
 
+/// The digest is authoritative: the image that runs - and that an unlock
+/// status may sign - is `registry/repository@digest`, with any tag the
+/// reference carries stripped (#210 review). The digest is taken as stored,
+/// never re-resolved here. One definition for the deploy renderer and the
+/// unlock status gate (cap#371 D6.1).
+pub fn pinned_image_ref(image_ref: &str, digest: &str) -> Result<String, String> {
+    let image = ImageRef::parse(image_ref).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{}/{}@{}",
+        image.registry(),
+        image.repository(),
+        digest
+    ))
+}
+
 impl ImageRef {
     pub fn parse(raw: &str) -> Result<Self, ImageRefError> {
         // Split on @ first (digest takes priority)

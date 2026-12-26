@@ -356,6 +356,8 @@ impl SignDeployOutput {
         Self::AgentPolicyRequest {
             agent_policy_request: Box::new(AgentPolicyRequest {
                 descriptor,
+                // A partner relay never pins a recipient: omit the field.
+                log_encryption: None,
                 supports_pod_supplemental_groups,
             }),
         }
@@ -412,6 +414,7 @@ fn sign_deploy_round(
         app,
         app_config: &app_config,
         image_ref,
+        container_name: "web",
         deploy_unlock_mode: &template.unlock_mode,
         workload_security_profile,
         deployment_context: inputs.deployment_context,
@@ -992,6 +995,7 @@ mod tests {
             app: &app,
             app_config: &app_config,
             image_ref: ImageRef::parse(&template.image).unwrap(),
+            container_name: "web",
             deploy_unlock_mode: &template.unlock_mode,
             workload_security_profile: template_workload_security_profile(&template).unwrap(),
             deployment_context: context,
@@ -1007,6 +1011,7 @@ mod tests {
         .unwrap();
         let request = AgentPolicyRequest {
             descriptor: interactive.descriptor.clone(),
+            log_encryption: None,
             supports_pod_supplemental_groups: false,
         };
         let answer = serde_json::from_value(policy_answer(POLICY)).unwrap();

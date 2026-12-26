@@ -6926,7 +6926,7 @@ async fn discovery_merges_canonicalizes_and_re_calls_before_any_hash() {
     // Bounded: fail fast instead of hanging if a mock never answers.
     let (policy, log_encryption) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        fetch_policy_with_group_discovery(&api, &release, &mut descriptor, true),
+        fetch_policy_with_group_discovery(&api, &release, &mut descriptor, true, None, false),
     )
     .await
     .expect("the discovery flow must complete")
@@ -6983,7 +6983,7 @@ async fn discovery_is_disabled_without_the_capability() {
     // Bounded: a mock that never answers must fail fast, not hang.
     let fetched = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        fetch_policy_with_group_discovery(&api, &release, &mut descriptor, false),
+        fetch_policy_with_group_discovery(&api, &release, &mut descriptor, false, None, false),
     )
     .await
     .expect("the legacy single call must complete");
@@ -7018,7 +7018,7 @@ async fn discovery_fails_closed_on_invalid_discovered_groups() {
     // Bounded: fail fast instead of hanging if the fixture never answers.
     let err = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        fetch_policy_with_group_discovery(&api, &release, &mut descriptor, true),
+        fetch_policy_with_group_discovery(&api, &release, &mut descriptor, true, None, false),
     )
     .await
     .expect("the invalid-groups call must complete")

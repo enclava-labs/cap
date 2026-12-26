@@ -6409,13 +6409,12 @@ pub(crate) fn build_confidential_app_from_rows(
             // The digest is authoritative: render the digest-pinned name with
             // any tag stripped, so the cc-init render matches the signed
             // descriptor's registry/repository@digest even when the request
-            // carried a tag (#210 review).
-            image = ImageRef::parse(&format!(
-                "{}/{}@{}",
-                image.registry(),
-                image.repository(),
-                d
-            ))
+            // carried a tag (#210 review). The pinning is the one shared with
+            // the unlock status gate (pinned_image_ref, cap#371 D6.1).
+            image = ImageRef::parse(
+                &enclava_common::image::pinned_image_ref(&row.image_ref, d)
+                    .map_err(DeployError::ImageParse)?,
+            )
             .map_err(|e| DeployError::ImageParse(e.to_string()))?;
         }
 
