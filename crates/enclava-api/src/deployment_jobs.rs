@@ -2215,6 +2215,22 @@ async fn claim_job_candidate(
     Ok(job)
 }
 
+/// cap#546 (A1b): the deployment id every manifest of an apply is keyed on.
+/// It is the APPLYING job's own row — the one whose StatefulSet pod
+/// template, generation-named material ConfigMap (`{app}-verification-{id}`)
+/// and creation-ledger rows belong together — never the artifact deployment
+/// a rollback is bound to: a rollback is a NEW deployment row and renders
+/// its own material ConfigMap carrying the older artifact's material, so it
+/// never shares a ConfigMap with the generation it replaces. Pinned by
+/// `rollback_after_a_redeploy_renders_its_own_material_configmap`.
+pub(crate) fn rendering_deployment_id(
+    applying_deployment_id: Uuid,
+    artifact_deployment_id: Option<Uuid>,
+) -> Uuid {
+    let _ = artifact_deployment_id;
+    applying_deployment_id
+}
+
 async fn process_apply_job(
     state: AppState,
     job: ClaimedJob,
@@ -2266,7 +2282,30 @@ async fn process_apply_job(
                         );
                     }
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    // cap#546 (A3): the transition to healthy is the one
+                    // moment every OTHER generation's material ConfigMap is
+                    // provably unmounted (a redeploy always rolls the pod,
+                    // whose template names this generation's ConfigMap).
+                    // Best-effort, after the transition is durable: it never
+                    // fails it and never touches the current generation's.
+                    if outcome.deploy_status == "healthy" {
+                        let failures =
+                            crate::deployment_failure_cleanup::sweep_superseded_material_configmaps(
+                                &state,
+                                job.app_id,
+                                deployment_id,
+                            )
+                            .await;
+                        if failures > 0 {
+                            tracing::warn!(
+                                deployment_id = %deployment_id,
+                                failures,
+                                "superseded material ConfigMaps remain; they stay until a later transition or app deletion"
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(Ok(JobApplyOutcome::AlreadyTerminal)) => {
@@ -3212,7 +3251,10 @@ async fn apply_claimed_job(
                 // The operation deployment remains distinct from the historical
                 // source/artifact deployment used by rollback signatures. Manifests
                 // and encrypted log frame metadata report this new operation ID.
-                deployment_id: job.deployment_id,
+                deployment_id: rendering_deployment_id(
+                    job.deployment_id,
+                    payload.artifact_deployment_id,
+                ),
                 attestation_config: payload.attestation_config.clone(),
                 kbs_policy_config: state.kbs_policy.clone(),
                 edge_config_generation,
@@ -12756,5 +12798,419 @@ pub(crate) mod tests {
         .await
         .expect("the requeued cleanup's claim succeeds after the bound");
         retry.finish().await.expect("finish the retried claim");
+    }
+
+    /// A Kubernetes API double for cap#546's transition test: a ready
+    /// StatefulSet under `statefulset_name` (every replica ready, its
+    /// generation observed) whose pod template mounts the current
+    /// generation's ConfigMap — or `statefulset_mounts` when set — the pods
+    /// of `pods` (or a 500 when `pods_unreadable` is set), and an in-memory
+    /// ConfigMap store answering GET, LIST and DELETE — a DELETE answers 500
+    /// while `delete_fails` is set. Only the paths kube's `Api<ConfigMap>`,
+    /// `Api<Pod>` and `Api<StatefulSet>` issue are served; anything else is
+    /// NotFound.
+    #[derive(Default)]
+    struct MaterialTransitionCluster {
+        statefulset_name: String,
+        configmaps: std::collections::BTreeMap<String, serde_json::Value>,
+        delete_fails: bool,
+        current_configmap: Option<String>,
+        statefulset_mounts: Option<String>,
+        pods: Vec<serde_json::Value>,
+        pods_unreadable: bool,
+    }
+
+    fn material_transition_engine(
+        cluster: Arc<std::sync::Mutex<MaterialTransitionCluster>>,
+    ) -> ApplyEngine {
+        use axum::http::{Method, Request, Response};
+        use http_body_util::BodyExt;
+        use kube::client::Body;
+        use tower::service_fn;
+
+        ApplyEngine::new(
+            kube::Client::new(
+                service_fn(move |request: Request<Body>| {
+                    let cluster = cluster.clone();
+                    async move {
+                        let method = request.method().clone();
+                        let path = request.uri().path().to_string();
+                        let _ = request.into_body().collect().await;
+                        let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+                        let (status, body) = {
+                            let mut cluster = cluster.lock().unwrap();
+                            let statefulset_name = cluster.statefulset_name.clone();
+                            let statefulset_mounts = cluster
+                                .statefulset_mounts
+                                .clone()
+                                .or_else(|| cluster.current_configmap.clone());
+                            let pods = cluster.pods.clone();
+                            let pods_unreadable = cluster.pods_unreadable;
+                            let server_error = |message: &str| {
+                                serde_json::json!({
+                                    "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                                    "reason": "InternalError", "message": message, "code": 500,
+                                })
+                            };
+                            let not_found = || {
+                                serde_json::json!({
+                                    "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                                    "reason": "NotFound", "code": 404,
+                                })
+                            };
+                            match segments.as_slice() {
+                                ["apis", "apps", "v1", "namespaces", _, "statefulsets", name]
+                                    if *name == statefulset_name =>
+                                {
+                                    (
+                                        200,
+                                        serde_json::json!({
+                                            "apiVersion": "apps/v1",
+                                            "kind": "StatefulSet",
+                                            "metadata": {
+                                                "name": statefulset_name,
+                                                "generation": 1,
+                                                "uid": "uid-transition-statefulset",
+                                                "resourceVersion": "1",
+                                            },
+                                            "spec": {
+                                                "replicas": 1,
+                                                "template": {"spec": {"volumes": [{
+                                                    "name": "verification-material",
+                                                    "configMap": {"name": statefulset_mounts},
+                                                }]}},
+                                            },
+                                            "status": {
+                                                "observedGeneration": 1,
+                                                "replicas": 1,
+                                                "readyReplicas": 1,
+                                                "currentReplicas": 1,
+                                                "updatedReplicas": 1,
+                                            },
+                                        }),
+                                    )
+                                }
+                                ["api", "v1", "namespaces", _, "pods"] => {
+                                    if pods_unreadable {
+                                        (500, server_error("simulated pods list failure"))
+                                    } else {
+                                        (
+                                            200,
+                                            serde_json::json!({
+                                                "apiVersion": "v1",
+                                                "kind": "PodList",
+                                                "metadata": {},
+                                                "items": pods,
+                                            }),
+                                        )
+                                    }
+                                }
+                                ["api", "v1", "namespaces", _, "configmaps"] => (
+                                    200,
+                                    serde_json::json!({
+                                        "apiVersion": "v1",
+                                        "kind": "ConfigMapList",
+                                        "metadata": {},
+                                        "items": cluster
+                                            .configmaps
+                                            .values()
+                                            .cloned()
+                                            .collect::<Vec<_>>(),
+                                    }),
+                                ),
+                                ["api", "v1", "namespaces", _, "configmaps", name] => {
+                                    if method == Method::GET {
+                                        match cluster.configmaps.get(*name) {
+                                            Some(object) => (200, object.clone()),
+                                            None => (404, not_found()),
+                                        }
+                                    } else if method == Method::DELETE {
+                                        if cluster.delete_fails {
+                                            (
+                                                500,
+                                                serde_json::json!({
+                                                    "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                                                    "reason": "InternalError",
+                                                    "message": "simulated delete failure",
+                                                    "code": 500,
+                                                }),
+                                            )
+                                        } else {
+                                            cluster.configmaps.remove(*name);
+                                            (
+                                                200,
+                                                serde_json::json!({
+                                                    "kind": "Status", "apiVersion": "v1", "status": "Success",
+                                                    "details": {"name": name, "kind": "ConfigMap"},
+                                                }),
+                                            )
+                                        }
+                                    } else {
+                                        (404, not_found())
+                                    }
+                                }
+                                _ => (404, not_found()),
+                            }
+                        };
+                        Ok::<_, std::io::Error>(
+                            Response::builder()
+                                .status(status)
+                                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                                .unwrap(),
+                        )
+                    }
+                }),
+                "default",
+            ),
+            enclava_engine::apply::types::ApplyConfig::default(),
+        )
+    }
+
+    /// A material ConfigMap as step 2 wrote it: the engine's two labels, CAP
+    /// creation evidence and the mutation generation under the platform's
+    /// field manager, and `material` under the material key.
+    fn transition_material_configmap(
+        namespace: &str,
+        app_name: &str,
+        deployment_id: Uuid,
+        generation: i64,
+        material: u8,
+    ) -> (String, serde_json::Value) {
+        use enclava_engine::apply::generation::{
+            MUTATION_GENERATION_ANNOTATION, RESOURCE_CREATED_BY_ANNOTATION,
+        };
+        use enclava_engine::manifest::DEPLOYMENT_ID_LABEL;
+        use enclava_engine::manifest::verification_material::{APP_LABEL, configmap_name};
+        let name = configmap_name(app_name, deployment_id);
+        let created_by = format!("f:{RESOURCE_CREATED_BY_ANNOTATION}");
+        let mutation = format!("f:{MUTATION_GENERATION_ANNOTATION}");
+        let app_label = format!("f:{APP_LABEL}");
+        let deployment_label = format!("f:{DEPLOYMENT_ID_LABEL}");
+        (
+            name.clone(),
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": name,
+                    "namespace": namespace,
+                    "uid": format!("uid-{name}"),
+                    "resourceVersion": "1",
+                    "labels": {
+                        APP_LABEL: app_name,
+                        DEPLOYMENT_ID_LABEL: deployment_id.to_string(),
+                    },
+                    "annotations": {
+                        MUTATION_GENERATION_ANNOTATION: generation.to_string(),
+                        RESOURCE_CREATED_BY_ANNOTATION: generation.to_string(),
+                    },
+                    "managedFields": [{
+                        "manager": enclava_engine::apply::types::ApplyConfig::default().field_manager,
+                        "operation": "Update",
+                        "apiVersion": "v1",
+                        "fieldsType": "FieldsV1",
+                        "fieldsV1": {"f:metadata": {"f:annotations": {
+                            mutation: {},
+                            created_by: {},
+                        }, "f:labels": {
+                            app_label: {},
+                            deployment_label: {},
+                        }}},
+                    }],
+                },
+                "binaryData": {
+                    enclava_engine::manifest::verification_material::FILE_NAME:
+                        serde_json::to_value(k8s_openapi::ByteString(vec![material; 32])).unwrap(),
+                },
+            }),
+        )
+    }
+
+    /// cap#546 (A3), through the transition itself: a generation the worker
+    /// observes healthy publishes `healthy` durably and THEN removes every
+    /// other generation's material ConfigMap — the call in
+    /// `process_apply_job`, which the sweep function's own test cannot
+    /// reach — and a ConfigMap DELETE that answers 500 is counted and
+    /// logged, never a failed transition: the deployment is `healthy` and
+    /// the job `completed` either way, and the current generation's
+    /// ConfigMap is never touched. A ConfigMap a live workload still
+    /// references (a pod's volume, the live StatefulSet's template) is kept
+    /// (review on cap#556), and so is every candidate when the pods cannot
+    /// be listed.
+    #[tokio::test]
+    async fn healthy_transition_runs_the_material_sweep_and_a_failing_delete_does_not_fail_it() {
+        use enclava_engine::manifest::verification_material::configmap_name;
+        let pool = database_test_pool().await;
+
+        for (delete_fails, still_mounted, pods_unreadable) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let (app, deployment_id, _setup, _payload) = insert_job_fixture(&pool).await;
+            let setup = claim_job(&pool, "setup_pending", "setting_up", Some(deployment_id))
+                .await
+                .expect("claim the transition's setup")
+                .expect("the transition's setup exists");
+            mark_setup_accepted(&pool, deployment_id, setup.lock_token)
+                .await
+                .expect("accept the transition's setup");
+            let claimed = claim_job(&pool, "pending", "running", Some(deployment_id))
+                .await
+                .expect("claim the transition's apply")
+                .expect("the transition's apply exists");
+            // A previous worker made this generation durable as `watching`
+            // (its apply completed every step): this worker resumes with
+            // read-only observation, so no mutation lease is involved.
+            sqlx::query(
+                "UPDATE deployments
+                    SET status = 'watching'::deploy_status_enum,
+                        manifest_hash = 'transition-manifest',
+                        observing_since = clock_timestamp()
+                  WHERE id = $1",
+            )
+            .bind(deployment_id)
+            .execute(&pool)
+            .await
+            .expect("publish the watching marker");
+
+            // The previous generation (healthy, orphaned by the roll) and a
+            // failed generation's orphan, each with its row and its ConfigMap.
+            let previous = Uuid::new_v4();
+            let failed_orphan = Uuid::new_v4();
+            for (generation_id, status) in [(previous, "healthy"), (failed_orphan, "failed")] {
+                sqlx::query(
+                    "INSERT INTO deployments (
+                         id, org_id, app_id, status, spec_snapshot, manifest_hash, apply_started_at
+                     ) VALUES ($1, $2, $3, $4::deploy_status_enum, '{}'::jsonb, 'material-hash', clock_timestamp())",
+                )
+                .bind(generation_id)
+                .bind(app.org_id)
+                .bind(app.id)
+                .bind(status)
+                .execute(&pool)
+                .await
+                .expect("insert an older generation's row");
+            }
+            let cluster = Arc::new(std::sync::Mutex::new(MaterialTransitionCluster {
+                statefulset_name: app.name.clone(),
+                delete_fails,
+                current_configmap: Some(configmap_name(&app.name, deployment_id)),
+                ..Default::default()
+            }));
+            let mut records = Vec::new();
+            for (generation_id, generation, material) in [
+                (previous, 10, 0x66),
+                (failed_orphan, 11, 0x77),
+                (deployment_id, 12, 0x88),
+            ] {
+                let (name, object) = transition_material_configmap(
+                    &app.namespace,
+                    &app.name,
+                    generation_id,
+                    generation,
+                    material,
+                );
+                cluster
+                    .lock()
+                    .unwrap()
+                    .configmaps
+                    .insert(name.clone(), object);
+                records.push(enclava_engine::apply::creation_ledger::CreationRecord {
+                    uid: format!("uid-{name}"),
+                    name,
+                    namespace: Some(app.namespace.clone()),
+                    mutation_generation: generation,
+                    kind: "ConfigMap".to_string(),
+                });
+            }
+            crate::deployment_failure_cleanup::persist_creation_records(
+                &pool,
+                app.id,
+                deployment_id,
+                &records,
+            )
+            .await
+            .expect("record the creations");
+            if still_mounted {
+                // A pod still mounting the previous generation's ConfigMap
+                // (one stuck terminating), and a live StatefulSet template
+                // naming the failed orphan's.
+                let mut cluster = cluster.lock().unwrap();
+                cluster.pods.push(serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {"name": "stuck-0", "namespace": app.namespace},
+                    "spec": {"volumes": [{
+                        "name": "verification-material",
+                        "configMap": {"name": configmap_name(&app.name, previous)},
+                    }]},
+                }));
+                cluster.statefulset_mounts = Some(configmap_name(&app.name, failed_orphan));
+            }
+            if pods_unreadable {
+                cluster.lock().unwrap().pods_unreadable = true;
+            }
+
+            let engine = material_transition_engine(cluster.clone());
+            let mut state = crate::test_support::lazy_state();
+            state.db = pool.clone();
+            state.kube_client = engine.client().clone();
+            let worker_slot = Arc::new(tokio::sync::Semaphore::new(1))
+                .acquire_owned()
+                .await
+                .expect("acquire the transition's worker slot");
+            process_apply_job(state, claimed, worker_slot).await;
+
+            let (deploy_status, job_state): (String, String) = sqlx::query_as(
+                "SELECT d.status::text, j.state
+                   FROM deployments d
+                   JOIN deployment_apply_jobs j ON j.deployment_id = d.id
+                  WHERE d.id = $1",
+            )
+            .bind(deployment_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the transition back");
+            assert_eq!(
+                deploy_status, "healthy",
+                "delete_fails={delete_fails}: the sweep never fails the transition"
+            );
+            assert_eq!(job_state, "completed", "delete_fails={delete_fails}");
+            let kept = format!(
+                "delete_fails={delete_fails} still_mounted={still_mounted} pods_unreadable={pods_unreadable}"
+            );
+            let expected_to_remain = delete_fails || still_mounted || pods_unreadable;
+            {
+                let stored = cluster.lock().unwrap();
+                let present = |generation_id: &Uuid| {
+                    stored
+                        .configmaps
+                        .contains_key(&configmap_name(&app.name, *generation_id))
+                };
+                assert!(
+                    present(&deployment_id),
+                    "{kept}: the current generation's ConfigMap is never touched"
+                );
+                assert_eq!(
+                    present(&previous),
+                    expected_to_remain,
+                    "{kept}: the previous generation's ConfigMap is removed unless a delete fails, a live workload still mounts it or the pods cannot be listed"
+                );
+                assert_eq!(
+                    present(&failed_orphan),
+                    expected_to_remain,
+                    "{kept}: the failed generation's orphan is removed unless a delete fails, a live workload still mounts it or the pods cannot be listed"
+                );
+            }
+
+            sqlx::query("DELETE FROM organizations WHERE id = $1")
+                .bind(app.org_id)
+                .execute(&pool)
+                .await
+                .expect("delete the transition fixture");
+        }
+        pool.close().await;
     }
 }
