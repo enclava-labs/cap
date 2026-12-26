@@ -73,6 +73,12 @@ impl std::fmt::Display for OwnerWaitDeadlineExceeded {
 }
 
 impl std::error::Error for OwnerWaitDeadlineExceeded {}
+
+/// Terminal message when the delivery deadline passes while `enclava-init`
+/// is still preparing the encrypted volumes. Distinct from
+/// `OwnerWaitDeadlineExceeded`: the app is unlocked, so unlocking it again
+/// is not the recovery.
+const INIT_NOT_READY_DEADLINE_MESSAGE: &str = "the TEE was still preparing its encrypted storage (init_not_ready) when the config delivery deadline passed";
 /// How long a password-mode TEE must keep reporting `423 locked` before the
 /// delivery treats it as an owner-blocked relock (unlock guidance + extended
 /// wait) instead of rollout noise. Must exceed the claim/unlock window of a
@@ -2928,6 +2934,7 @@ async fn deliver_template_config_with_retry(
         timings_mode: target.timings_mode,
         observed_lock: false,
         engaged_deadline: None,
+        init_preparing: false,
     };
     // Phase 1: every value reaches the TEE store before any metadata sync,
     // so a slow or failing sync cannot consume the write budget of the keys
@@ -3069,6 +3076,12 @@ struct TemplateConfigDeliveryState<'a> {
     /// Sticky for the delivery: a successful write clears the lock window
     /// but must not discard the deadline the post-write sync still needs.
     engaged_deadline: Option<Instant>,
+    /// The TEE last reported `423 init_not_ready`: it is unlocked and
+    /// `enclava-init` is still formatting or opening the encrypted volumes,
+    /// which takes minutes on a first boot. Bounds the delivery by
+    /// `owner_wait_budget` instead of the attempt count. Survives transport
+    /// and token errors; cleared by a locked response or a successful write.
+    init_preparing: bool,
     /// Absolute deadline of a held redeploy's roll hold. Bounds every
     /// request the delivery makes, including auto-unlock deliveries and
     /// password-mode requests before the first lock response. `None` on
@@ -3120,15 +3133,19 @@ impl TemplateConfigDeliveryState<'_> {
     /// password-mode lock candidate that appeared late in the default
     /// window (e.g. transient rollout errors consumed most of it) gets
     /// grace to reach the persistence threshold rather than dying with the
-    /// attempt budget mid-window.
-    fn delivery_continues(&self, attempt: usize) -> bool {
+    /// attempt budget mid-window. A TEE still preparing its storage is
+    /// making progress, so it gets the same clock-bounded wait; `error` is
+    /// consulted directly because it has not been noted yet.
+    fn delivery_continues(&self, attempt: usize, error: &TeeError) -> bool {
         let now = Instant::now();
         let engaged = self.owner_wait_engaged(now);
         template_config_delivery_continues(
             attempt,
             engaged,
             self.delivery_started.elapsed() < self.owner_wait_budget,
-            self.password_mode && self.locked_since.is_some() && !engaged,
+            (self.password_mode && self.locked_since.is_some() && !engaged)
+                || self.init_preparing
+                || is_init_not_ready_template_config_error(error),
         )
     }
 
@@ -3164,6 +3181,22 @@ impl TemplateConfigDeliveryState<'_> {
     /// channel: the operator action must stay visible in non-interactive
     /// modes too.
     fn note_delivery_error(&mut self, error: &TeeError) {
+        if is_init_not_ready_template_config_error(error) {
+            // Positive evidence that the TEE is unlocked: end the lock
+            // window, even an engaged one, so the unlock guidance goes away.
+            self.init_preparing = true;
+            self.locked_since = None;
+        } else if is_locked_template_config_error(error) {
+            self.init_preparing = false;
+        }
+        if self.init_preparing {
+            self.progress.set_message(timed_progress(
+                "Customer config: waiting for encrypted storage to be prepared",
+                self.delivery_started.elapsed(),
+                self.owner_wait_budget,
+            ));
+            return;
+        }
         self.observed_lock |= is_locked_template_config_error(error);
         self.locked_since = template_config_next_locked_since(
             error,
@@ -3237,19 +3270,20 @@ impl TemplateConfigDeliveryState<'_> {
     /// password-mode lock is even a candidate (a stalled request must not
     /// outlive the budget waiting for the persistence threshold) and
     /// retained for the rest of the delivery once engaged — a successful
-    /// write clears the lock window but not this deadline. A held redeploy
+    /// write clears the lock window but not this deadline. A TEE still
+    /// preparing its storage is bounded by the same budget. A held redeploy
     /// additionally bounds every request by the absolute hold deadline, so
     /// a stalled write cannot outlive the roll hold even while no
     /// password-mode lock state exists. Deliveries with neither pass `None`
     /// and keep today's exact behavior.
     fn request_deadline(&self) -> Option<Instant> {
-        let owner_wait = if !self.password_mode
-            || (self.locked_since.is_none() && self.engaged_deadline.is_none())
-        {
-            None
-        } else {
+        let owner_blocked =
+            self.password_mode && (self.locked_since.is_some() || self.engaged_deadline.is_some());
+        let owner_wait = if owner_blocked || self.init_preparing {
             self.engaged_deadline
                 .or_else(|| self.delivery_started.checked_add(self.owner_wait_budget))
+        } else {
+            None
         };
         match (self.hold_deadline, owner_wait) {
             (Some(hold), Some(owner_wait)) => Some(hold.min(owner_wait)),
@@ -3284,6 +3318,9 @@ impl TemplateConfigDeliveryState<'_> {
                     Ok(result) => result,
                     Err(_elapsed) => {
                         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            if self.init_preparing {
+                                return Err(INIT_NOT_READY_DEADLINE_MESSAGE.into());
+                            }
                             return Err(OwnerWaitDeadlineExceeded.into());
                         }
                         // Threshold wake: surface the guidance, then re-issue
@@ -3302,10 +3339,11 @@ impl TemplateConfigDeliveryState<'_> {
                     // A success is a non-locked outcome: the persistence
                     // window must not leak into the next key's delivery.
                     self.locked_since = None;
+                    self.init_preparing = false;
                     return Ok(());
                 }
                 Err(error) if should_refresh_template_config_token(&error) => {
-                    if !self.delivery_continues(attempt) {
+                    if !self.delivery_continues(attempt, &error) {
                         return Err(error.into());
                     }
                     self.note_delivery_error(&error);
@@ -3341,7 +3379,7 @@ impl TemplateConfigDeliveryState<'_> {
                     template_config_sleep_until_retry(deadline).await;
                 }
                 Err(error) if should_retry_template_config_tee_error(&error) => {
-                    if !self.delivery_continues(attempt) {
+                    if !self.delivery_continues(attempt, &error) {
                         return Err(error.into());
                     }
                     self.note_delivery_error(&error);
@@ -4013,6 +4051,16 @@ fn is_locked_template_config_error(error: &TeeError) -> bool {
     }
 }
 
+/// A `423 init_not_ready` from the TEE config endpoint: the TEE is unlocked
+/// and `enclava-init` has not finished preparing the decrypted storage.
+fn is_init_not_ready_template_config_error(error: &TeeError) -> bool {
+    matches!(
+        error,
+        TeeError::Tee { status: 423, message }
+            if message.contains("\"error\":\"init_not_ready\"")
+    )
+}
+
 /// Password mode plus an uninterrupted `423 locked` window of at least the
 /// guidance delay: rollout noise and first-deploy claim/unlock races settle
 /// well inside it, an owner-blocked relock does not.
@@ -4031,16 +4079,17 @@ fn template_config_delivery_continues(
     attempt: usize,
     owner_wait_engaged: bool,
     before_deadline: bool,
-    lock_pending: bool,
+    wait_pending: bool,
 ) -> bool {
-    // A password-mode lock candidate or an engaged owner-wait is bounded by
-    // the owner-wait budget regardless of the attempt count — an expired
+    // `wait_pending` is a password-mode lock candidate or a TEE still
+    // preparing its encrypted storage. Either, or an engaged owner-wait, is
+    // bounded by the owner-wait budget regardless of the attempt count — an expired
     // budget terminates it even before the persistence threshold would
     // engage (short --ssh-timeout-seconds). A candidate is inherently
     // short-lived: it either crosses the threshold (still budget-bounded)
     // or a non-locked outcome clears it. Without either, the ordinary
     // attempt budget governs (rollout-coverage, unchanged).
-    if owner_wait_engaged || lock_pending {
+    if owner_wait_engaged || wait_pending {
         return before_deadline;
     }
     attempt < TEMPLATE_CONFIG_DELIVERY_ATTEMPTS
@@ -8301,6 +8350,7 @@ mod tests {
             timings_mode: false,
             observed_lock: false,
             engaged_deadline: None,
+            init_preparing: false,
         };
 
         // Auto-unlock deliveries and password-mode deliveries before the
@@ -8329,6 +8379,143 @@ mod tests {
         state.engaged_deadline = None;
         state.locked_since = None;
         assert_eq!(state.request_deadline(), None);
+    }
+
+    #[test]
+    fn init_not_ready_delivery_is_bounded_by_the_deadline_not_the_attempts() {
+        let tee_error = |body: &str| TeeError::Tee {
+            status: 423,
+            message: body.to_string(),
+        };
+        // The attestation proxy's live body.
+        let init_not_ready = tee_error(
+            "{\"detail\":\"enclava-init has not finished preparing decrypted config storage\",\"error\":\"init_not_ready\"}",
+        );
+        let locked = tee_error("{\"error\":\"locked\",\"state\":\"locked\"}");
+        let blip = TeeError::Attestation("TEE TCP connect timed out".to_string());
+        assert!(is_init_not_ready_template_config_error(&init_not_ready));
+        assert!(!is_init_not_ready_template_config_error(&locked));
+        assert!(!is_locked_template_config_error(&init_not_ready));
+
+        let api = ApiClient::new("https://api.example.test", Some("test".to_string()));
+        let mut tee = TeeClient::new("shell.example.test");
+        let mut config_token = "token".to_string();
+        let mut tee_url = "https://shell.example.test/config".to_string();
+        let mut tee_resolve_ip = None;
+        let progress = ProgressBar::hidden();
+        let started = Instant::now();
+        let budget = Duration::from_secs(600);
+        let mut state = TemplateConfigDeliveryState {
+            api: &api,
+            tee: &mut tee,
+            instance_name: "shell",
+            deployment: DeploymentWait::trusted("expected-1", None),
+            config_token: &mut config_token,
+            tee_url: &mut tee_url,
+            tee_resolve_ip: &mut tee_resolve_ip,
+            terminal_probe_at: None,
+            locked_since: None,
+            password_mode: true,
+            owner_wait_budget: budget,
+            hold_deadline: None,
+            delivery_started: started,
+            progress: &progress,
+            owner_wait_announced: false,
+            post_lock_note_printed: false,
+            timings_mode: false,
+            observed_lock: false,
+            engaged_deadline: None,
+            init_preparing: false,
+        };
+        let past_attempts = TEMPLATE_CONFIG_DELIVERY_ATTEMPTS + 1;
+
+        // Other errors keep the attempt budget; the first init_not_ready
+        // extends it even on the last attempt.
+        assert!(!state.delivery_continues(past_attempts, &blip));
+        assert!(state.delivery_continues(past_attempts, &init_not_ready));
+        state.note_delivery_error(&init_not_ready);
+        assert_eq!(state.request_deadline(), Some(started + budget));
+        assert!(!state.owner_wait_ever_engaged());
+
+        // A transport blip does not end the wait.
+        state.note_delivery_error(&blip);
+        assert!(state.delivery_continues(past_attempts, &blip));
+
+        // A held redeploy stops at the hold deadline.
+        let hold = started + Duration::from_secs(60);
+        state.hold_deadline = Some(hold);
+        assert_eq!(state.request_deadline(), Some(hold));
+        state.hold_deadline = None;
+
+        // init_not_ready ends an engaged owner-wait: the owner has unlocked.
+        state.init_preparing = false;
+        state.locked_since = started.checked_sub(TEMPLATE_CONFIG_LOCKED_GUIDANCE_DELAY);
+        assert!(state.owner_wait_engaged(Instant::now()));
+        state.note_delivery_error(&init_not_ready);
+        assert!(!state.owner_wait_engaged(Instant::now()));
+
+        // The deadline ends the wait.
+        state.owner_wait_budget = Duration::ZERO;
+        assert!(!state.delivery_continues(1, &init_not_ready));
+    }
+
+    #[tokio::test]
+    async fn expired_init_not_ready_delivery_does_not_prescribe_unlock() {
+        use terminal_delivery_support::*;
+
+        let requests = std::sync::Arc::new(TestMutex::new(Vec::new()));
+        let tee_address = spawn_local_tls_server(requests.clone(), |_| {
+            (423, "{\"error\":\"init_not_ready\"}".to_string())
+        })
+        .await;
+        let api_address = spawn_json_api_stub(|_| None).await;
+        let api = ApiClient::new(&format!("http://{api_address}"), Some("test".to_string()));
+        let mut tee_url = format!(
+            "https://localhost:{}/.well-known/confidential/config",
+            tee_address.port()
+        );
+        let mut tee = {
+            let _guard = tls_env_lock();
+            unsafe {
+                std::env::set_var("ENCLAVA_TEE_TLS_MODE", "staging");
+            }
+            TeeClient::from_config_url_with_resolve_ip(&tee_url, Some(tee_address.ip()))
+        };
+        let mut config_token = "token".to_string();
+        let mut tee_resolve_ip = Some(tee_address.ip());
+        let progress = ProgressBar::hidden();
+        let error = tokio::time::timeout(
+            Duration::from_secs(30),
+            deliver_template_config_with_retry(
+                &api,
+                DeliverTemplateConfigTarget {
+                    instance_name: "shell",
+                    deployment: DeploymentWait::trusted("expected-1", None),
+                    password_mode: true,
+                    owner_wait_budget: Duration::from_secs(3),
+                    hold_deadline: None,
+                    progress: &progress,
+                    timings_mode: false,
+                },
+                &mut tee,
+                &mut config_token,
+                &mut tee_url,
+                &mut tee_resolve_ip,
+                &[("SKEY", "1".to_string())],
+            ),
+        )
+        .await
+        .expect("the delivery must stop at its deadline")
+        .expect_err("storage never became ready")
+        .to_string();
+        assert!(error.contains("NOT delivered: SKEY"), "{error}");
+        assert!(error.contains("init_not_ready"), "{error}");
+        assert!(!error.contains("enclava unlock"), "{error}");
+        assert!(requests.lock().unwrap().len() >= 2);
+        let _guard = tls_env_lock();
+        unsafe {
+            std::env::remove_var("ENCLAVA_TEE_TLS_MODE");
+        }
     }
 
     #[test]
@@ -10405,6 +10592,7 @@ mod tests {
             timings_mode: false,
             observed_lock: false,
             engaged_deadline: None,
+            init_preparing: false,
             hold_deadline: None,
         };
         state
@@ -10492,6 +10680,7 @@ mod tests {
             timings_mode: false,
             observed_lock: false,
             engaged_deadline: None,
+            init_preparing: false,
             hold_deadline: None,
         };
         assert!(

@@ -623,6 +623,19 @@ pub(crate) async fn rollback_with_operation_id(
                 json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
             }
         })?;
+    // cap#517 round 2 (GAP C fix, plan C-D1, R3.1): this admission's
+    // retiring list, read ONCE — the signed render below consumes the SAME
+    // Vec and the snapshot OVERWRITES any `retiring_hosts` pin the previous
+    // deployment carried (this rollback's own list is the authority, never
+    // the inherited pin), in the same INSERT.
+    let rollback_retiring_hosts = crate::deploy::retiring_hosts_for_app(&state.db, app.id)
+        .await
+        .map_err(|_| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "custom domain swap state could not be read",
+            )
+        })?;
     let mut rollback_spec_snapshot = prev.spec_snapshot.clone();
     rollback_spec_snapshot[DEPLOYMENT_SETUP_STATE] =
         serde_json::json!(crate::deployment_jobs::DEPLOYMENT_SETUP_ACCEPTED);
@@ -657,6 +670,7 @@ pub(crate) async fn rollback_with_operation_id(
             "rollback snapshot serialization failed",
         )
     })?;
+    rollback_spec_snapshot["retiring_hosts"] = serde_json::json!(&rollback_retiring_hosts);
     sqlx::query(
         "INSERT INTO deployments (id, org_id, app_id, trigger, spec_snapshot, image_digest, source_provider, source_repository)
          VALUES ($1, $2, $3, 'rollback', $4, $5, $6, $7)",
@@ -724,6 +738,7 @@ pub(crate) async fn rollback_with_operation_id(
             &state.api_url,
             &apply_payload.snapshot.containers,
             &apply_payload.snapshot.resources,
+            rollback_retiring_hosts.clone(),
         )
         .map_err(|_| {
             json_error(
@@ -1289,6 +1304,7 @@ mod exact_snapshot_tests {
             &payload.api_url,
             &payload.snapshot.containers,
             &payload.snapshot.resources,
+            Vec::new(),
         )
         .expect("build cap424 signed fixture runtime");
         app_spec.workload_artifact_binding = Some(WorkloadArtifactBinding {
@@ -2028,6 +2044,33 @@ mod exact_snapshot_tests {
             .execute(&pool)
             .await
             .expect("mark cap424-on app running");
+        // cap#517 round 2 (GAP C fix, R3.1), unit (xvii): the rollback
+        // admission's pin must be THIS admission's live list, never the
+        // previous deployment's pin. Seed a live marker AND poison the
+        // source deployment's own pin with a foreign list — the committed
+        // rollback row must overwrite it.
+        sqlx::query(
+            "INSERT INTO custom_domain_swaps (app_id, outgoing_domain) VALUES ($1::uuid, $2)",
+        )
+        .bind(app.id)
+        .bind("rollback-old.example.test")
+        .execute(&pool)
+        .await
+        .expect("insert rollback marker");
+        sqlx::query(
+            r#"UPDATE deployments
+                  SET spec_snapshot = jsonb_set(
+                        spec_snapshot,
+                        '{retiring_hosts}',
+                        '["inherited-must-not-survive.example.test"]'::jsonb,
+                        true
+                      )
+                WHERE id = $1"#,
+        )
+        .bind(source_id)
+        .execute(&pool)
+        .await
+        .expect("poison the source deployment pin");
         let auth_user_id = Uuid::new_v4();
         sqlx::query("INSERT INTO users (id, display_name) VALUES ($1, 'cap424-on caller')")
             .bind(auth_user_id)
@@ -2062,6 +2105,23 @@ mod exact_snapshot_tests {
         .expect("gate on: the group-bearing rollback target is admitted");
         assert_eq!(status, axum::http::StatusCode::CREATED);
         assert_eq!(accepted.rolled_back_to, source_id);
+        // (xvii): the NEW rollback deployment row carries this admission's
+        // live list, overwriting the source pin it would otherwise inherit.
+        let rollback_pin: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT spec_snapshot->'retiring_hosts'
+               FROM deployments
+              WHERE app_id = $1 AND trigger = 'rollback'
+              ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(app.id)
+        .fetch_one(&pool)
+        .await
+        .expect("load the rollback pin");
+        assert_eq!(
+            rollback_pin,
+            Some(serde_json::json!(["rollback-old.example.test"])),
+            "(xvii) the rollback admission pins its OWN live list, never the inherited one"
+        );
     }
 
     #[tokio::test]

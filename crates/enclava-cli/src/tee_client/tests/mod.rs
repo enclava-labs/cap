@@ -1217,6 +1217,42 @@ fn terminal_bootstrap_error_codes_are_the_stable_contract() {
 }
 
 #[test]
+fn init_publication_for_mapped_refusals_parses_as_the_issuance_failure() {
+    // cap#517 R4-D1: the init renders the two mapped broker refusals
+    // (`acme_delegation_missing`, `hostname_not_attested`) as the
+    // pre-round-3 public contract. This is the exact literal
+    // enclava-init's `render_json` emits, written here as a literal so the
+    // publication and the consumer are pinned together WITHOUT a
+    // cross-crate dependency: the CLI recognizes the closed code and
+    // fails fast, and the `broker_refusal_code` sibling is ignored
+    // (named-key read, never a parse failure).
+    for refusal in ["acme_delegation_missing", "hostname_not_attested"] {
+        let body = serde_json::json!({
+            "ownership_state": "unclaimed",
+            "unlock_state": "locked",
+            "bootstrap_error": {
+                "error": "acme_certificate_issuance_failed",
+                "terminal": true,
+                "retry_after": serde_json::Value::Null,
+                "failed_stage": serde_json::Value::Null,
+                "failed_step": serde_json::Value::Null,
+                "broker_refusal_code": refusal,
+                "transport_attempts": serde_json::Value::Null,
+                "transport_elapsed_ms": serde_json::Value::Null,
+            },
+        });
+        let diagnostic = super::parse_terminal_bootstrap_error(&body)
+            .unwrap_or_else(|| panic!("the mapped publication must parse for {refusal}"));
+        assert_eq!(diagnostic.code(), "acme_certificate_issuance_failed");
+        assert_eq!(diagnostic.retry_after(), None);
+        assert_eq!(
+            diagnostic.stable_summary(),
+            "acme_certificate_issuance_failed"
+        );
+    }
+}
+
+#[test]
 fn parses_each_recognized_terminal_bootstrap_error() {
     for code in super::TERMINAL_BOOTSTRAP_ERROR_CODES {
         let diagnostic = super::parse_terminal_bootstrap_error(&terminal_error_body(

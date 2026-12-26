@@ -132,6 +132,7 @@ fn failure_surfaces_render_safe_json_and_stage_markers_stay_in_stage_file() {
         "failed_step": serde_json::Value::Null,
         "transport_attempts": serde_json::Value::Null,
         "transport_elapsed_ms": serde_json::Value::Null,
+        "broker_refusal_code": serde_json::Value::Null,
         "failed_stage": "provisioning static tls certificate",
     });
     let error_body = std::fs::read_to_string(&env.error).unwrap();
@@ -184,6 +185,7 @@ fn generic_bootstrap_failures_render_generic_safe_code() {
             "failed_step": serde_json::Value::Null,
             "transport_attempts": serde_json::Value::Null,
             "transport_elapsed_ms": serde_json::Value::Null,
+            "broker_refusal_code": serde_json::Value::Null,
             "failed_stage": "opening luks volumes",
         }),
         "unknown failures must degrade to the generic safe code: {error_body}"
@@ -278,6 +280,7 @@ fn re_latched_failure_re_pairs_stage_and_error_files() {
             "failed_step": serde_json::Value::Null,
             "transport_attempts": serde_json::Value::Null,
             "transport_elapsed_ms": serde_json::Value::Null,
+            "broker_refusal_code": serde_json::Value::Null,
             "failed_stage": "verifying trustee policy",
         }),
         "the error payload must name the stage this failure occurred at: {error_body}"
@@ -318,6 +321,7 @@ fn stage_less_latch_drops_the_marker_instead_of_naming_a_stage_it_never_reached(
             "failed_step": serde_json::Value::Null,
             "transport_attempts": serde_json::Value::Null,
             "transport_elapsed_ms": serde_json::Value::Null,
+            "broker_refusal_code": serde_json::Value::Null,
             "failed_stage": null,
         }),
         "an unrecorded stage renders as null: {error_body}"
@@ -887,6 +891,7 @@ fn unsigned_config() -> Config {
         workload_artifacts_url: Some("file:///artifacts.json".to_string()),
         tls_certificate_broker_url: None,
         tls_certificate_hostnames: Vec::new(),
+        tls_certificate_retiring_hostnames: Vec::new(),
         tls_certificate_trust_anchors_pem: None,
         trustee_policy_url: Some("file:///policy.json".to_string()),
         kbs_attestation_token_url: "http://127.0.0.1:8006/aa/token?token_type=kbs".to_string(),
@@ -2294,7 +2299,7 @@ fn publish_public_tls_certificate_write_failure_reports_handoff_step() {
     assert_eq!(diagnostic.step(), Some(InitFailedStep::TlsHandoffFailed));
     assert_eq!(
         diagnostic.render_json(),
-        "{\"error\":\"enclava_init_failed\",\"failed_stage\":null,\"failed_step\":\"tls_handoff_failed\",\"retry_after\":null,\"terminal\":true,\"transport_attempts\":null,\"transport_elapsed_ms\":null}"
+        "{\"broker_refusal_code\":null,\"error\":\"enclava_init_failed\",\"failed_stage\":null,\"failed_step\":\"tls_handoff_failed\",\"retry_after\":null,\"terminal\":true,\"transport_attempts\":null,\"transport_elapsed_ms\":null}"
     );
 }
 
@@ -2363,6 +2368,7 @@ fn report_failure_carries_the_step_on_every_surface() {
         "failed_step": "bind_target_create_failed",
         "transport_attempts": serde_json::Value::Null,
         "transport_elapsed_ms": serde_json::Value::Null,
+        "broker_refusal_code": serde_json::Value::Null,
     });
     let error_body = std::fs::read_to_string(&env.error).unwrap();
     let termination_body = std::fs::read_to_string(&env.termination).unwrap();
@@ -2410,6 +2416,7 @@ fn join_volume_open_passes_through_success() {
     let outcome = VolumeOpenOutcome {
         profile: enclava_init::volume_profile::VolumeProfile::default(),
         elapsed_ms: 42,
+        mapper_path: PathBuf::from("/dev/mapper/cap-state"),
     };
     let joined: std::thread::Result<Result<VolumeOpenOutcome>> = std::thread::Builder::new()
         .spawn(|| Ok(outcome))
@@ -2418,4 +2425,412 @@ fn join_volume_open_passes_through_success() {
     let opened = join_volume_open(joined).expect("success must pass through");
     assert_eq!(opened.elapsed_ms, 42);
     assert!(!opened.profile.format_completed());
+}
+
+fn opened_volume(mapper: &str) -> VolumeOpenOutcome {
+    VolumeOpenOutcome {
+        profile: enclava_init::volume_profile::VolumeProfile::default(),
+        elapsed_ms: 0,
+        mapper_path: PathBuf::from(mapper),
+    }
+}
+
+/// The step of a recorded mount sequence that fails.
+#[derive(Clone, Copy)]
+enum Failing {
+    Nothing,
+    /// The mount at this mount point.
+    Mount(&'static str),
+    CarryOver,
+}
+
+/// Run `mount_opened_volumes` with recording stand-ins for the mount and
+/// the two carry-over steps, and return the steps in the order they ran.
+/// The volumes are passed in the order their pipelines finished: tls-state
+/// first when `tls_state_arrives_first`.
+fn recorded_mount_sequence(
+    cfg: &Config,
+    tls_state_arrives_first: bool,
+    failing: Failing,
+) -> (Vec<String>, Result<()>) {
+    let steps = std::cell::RefCell::new(Vec::new());
+    let mut state = opened_volume("/dev/mapper/cap-state");
+    let mut tls = opened_volume("/dev/mapper/cap-tls-state");
+    let pending = if tls_state_arrives_first {
+        [(&cfg.tls_state, &mut tls), (&cfg.state, &mut state)]
+    } else {
+        [(&cfg.state, &mut state), (&cfg.tls_state, &mut tls)]
+    };
+    let result = mount_opened_volumes(
+        cfg,
+        pending,
+        |volume, opened| {
+            steps.borrow_mut().push(format!(
+                "mount {} at {}",
+                opened.mapper_path.display(),
+                volume.mount_path
+            ));
+            if matches!(failing, Failing::Mount(mount) if mount == volume.mount_path) {
+                return Err(anyhow!("mount refused"));
+            }
+            Ok(())
+        },
+        |mount_point, store| {
+            steps.borrow_mut().push(format!(
+                "open leftover directory {} for {}",
+                mount_point.display(),
+                store.display()
+            ));
+            "the leftover"
+        },
+        |leftover, store| {
+            steps
+                .borrow_mut()
+                .push(format!("decide on {leftover} for {}", store.display()));
+            if matches!(failing, Failing::CarryOver) {
+                return Err(anyhow!("carry-over not written"));
+            }
+            Ok(())
+        },
+    );
+    (steps.into_inner(), result)
+}
+
+const MOUNT_STATE: &str = "mount /dev/mapper/cap-state at /state";
+const OPEN_LEFTOVER: &str =
+    "open leftover directory /state/tls-state for /state/tls-state/tenant-ingress";
+const MOUNT_TLS_STATE: &str = "mount /dev/mapper/cap-tls-state at /state/tls-state";
+const DECIDE: &str = "decide on the leftover for /state/tls-state/tenant-ingress";
+
+#[test]
+fn volumes_mount_parents_first_with_the_tls_carry_over_around_the_tls_state_mount() {
+    // The tls-state mount point lies below the state mount point.
+    // Whichever pipeline finished first, the state volume is mounted
+    // first, the directory it holds at the tls-state mount point is opened
+    // before the tls-state volume covers it, and the carry-over decides
+    // once the tls-state volume is mounted.
+    let cfg = unsigned_config();
+    for tls_state_arrives_first in [false, true] {
+        let (steps, result) =
+            recorded_mount_sequence(&cfg, tls_state_arrives_first, Failing::Nothing);
+        result.unwrap();
+        assert_eq!(
+            steps,
+            [MOUNT_STATE, OPEN_LEFTOVER, MOUNT_TLS_STATE, DECIDE],
+            "tls-state arrives first: {tls_state_arrives_first}"
+        );
+    }
+}
+
+#[test]
+fn failed_mount_ends_the_mount_sequence() {
+    let cfg = unsigned_config();
+    for tls_state_arrives_first in [false, true] {
+        // The state mount fails: nothing below it is opened or mounted.
+        let (steps, result) =
+            recorded_mount_sequence(&cfg, tls_state_arrives_first, Failing::Mount("/state"));
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains("mounting cap-state volume /dev/csi0"),
+            "{error}"
+        );
+        assert_eq!(steps, [MOUNT_STATE]);
+
+        // The tls-state mount fails: nothing is decided.
+        let (steps, result) = recorded_mount_sequence(
+            &cfg,
+            tls_state_arrives_first,
+            Failing::Mount("/state/tls-state"),
+        );
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains("mounting cap-tls-state volume /dev/csi1"),
+            "{error}"
+        );
+        assert_eq!(steps, [MOUNT_STATE, OPEN_LEFTOVER, MOUNT_TLS_STATE]);
+    }
+}
+
+#[test]
+fn failed_carry_over_ends_the_mount_sequence() {
+    let cfg = unsigned_config();
+    for tls_state_arrives_first in [false, true] {
+        let (steps, result) =
+            recorded_mount_sequence(&cfg, tls_state_arrives_first, Failing::CarryOver);
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("carry-over not written"), "{error}");
+        assert_eq!(steps, [MOUNT_STATE, OPEN_LEFTOVER, MOUNT_TLS_STATE, DECIDE]);
+    }
+}
+
+#[test]
+fn leftover_is_read_after_the_tls_state_mount_and_only_for_a_decision() {
+    // The production carry-over with a recording mount. The leftover is
+    // read under a store name longer than a file name may be, so the read
+    // fails with an error that says neither "missing" nor "not a
+    // directory", for every user. The mount of tls-state stands in for the
+    // volume by putting the store's content at its path.
+    for (store_has_certificate, decided) in [(false, false), (true, false), (true, true)] {
+        for tls_state_arrives_first in [false, true] {
+            let dir = tempdir().unwrap();
+            let state_mount = dir.path().join("state");
+            let tls_mount = state_mount.join("tls-state");
+            std::fs::create_dir_all(&tls_mount).unwrap();
+            let mut cfg = unsigned_config();
+            cfg.state.mount_path = state_mount.to_string_lossy().to_string();
+            cfg.tls_state.mount_path = tls_mount.to_string_lossy().to_string();
+            cfg.tls_certificate_broker_url = Some("http://127.0.0.1:9/".to_string());
+            cfg.tls_certificate_hostnames = vec!["app.example.test".to_string()];
+            let certificate = tls_certificate::cert_path(&caddy_tls_bind_dir(&tls_mount));
+
+            let mut mounted = Vec::new();
+            let mut state = opened_volume("/dev/mapper/cap-state");
+            let mut tls = opened_volume("/dev/mapper/cap-tls-state");
+            let pending = if tls_state_arrives_first {
+                [(&cfg.tls_state, &mut tls), (&cfg.state, &mut state)]
+            } else {
+                [(&cfg.state, &mut state), (&cfg.tls_state, &mut tls)]
+            };
+            let result = mount_opened_volumes(
+                &cfg,
+                pending,
+                |volume, _| {
+                    mounted.push(volume.mapping_name.clone());
+                    if volume.mapping_name == "cap-tls-state" {
+                        if store_has_certificate {
+                            writes::atomic_write(&certificate, b"stored certificate", 0o644)?;
+                        }
+                        if decided {
+                            writes::atomic_write(&tls_mount.join("carry-over/done"), b"", 0o600)?;
+                        }
+                    }
+                    Ok(())
+                },
+                |mount_point, _| {
+                    LeftoverTlsStore::open(mount_point, &mount_point.join("n".repeat(300)))
+                },
+                |leftover, store| leftover.carry_over_into(&cfg, store).map(drop),
+            );
+
+            // Opening the directory does not fail: the tls-state volume is
+            // mounted, and the leftover is read after that, when the
+            // carry-over has to decide.
+            assert_eq!(mounted, ["cap-state", "cap-tls-state"]);
+            if decided {
+                // An earlier boot decided: the leftover is not read, and
+                // the boot goes on with the store as it is.
+                result.unwrap();
+                assert_eq!(std::fs::read(&certificate).unwrap(), b"stored certificate");
+            } else {
+                // A leftover that cannot be read ends a boot that has to
+                // decide, whatever the store has.
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<InitStepError>().map(|step| step.0),
+                    Some(InitFailedStep::TlsDecodeFailed)
+                );
+                assert_eq!(certificate.exists(), store_has_certificate);
+                assert!(!tls_mount.join("carry-over").exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn app_storage_at_the_tls_state_mount_point_skips_the_tls_carry_over() {
+    // The storage path /tls/state maps to the subdir tls-state: what the
+    // state volume holds at the tls-state mount point is the app's data.
+    let mut cfg = unsigned_config();
+    cfg.app_bind_mounts = vec![
+        AppBindMountConfig {
+            subdir: "app-data".to_string(),
+            mount_path: "/app/data".to_string(),
+        },
+        AppBindMountConfig {
+            subdir: "tls-state".to_string(),
+            mount_path: "/tls/state".to_string(),
+        },
+    ];
+    for tls_state_arrives_first in [false, true] {
+        let (steps, result) =
+            recorded_mount_sequence(&cfg, tls_state_arrives_first, Failing::Nothing);
+        result.unwrap();
+        assert_eq!(steps, [MOUNT_STATE, MOUNT_TLS_STATE]);
+    }
+
+    // Storage directories elsewhere on the state volume do not skip it.
+    cfg.app_bind_mounts.pop();
+    let (steps, result) = recorded_mount_sequence(&cfg, false, Failing::Nothing);
+    result.unwrap();
+    assert_eq!(steps, [MOUNT_STATE, OPEN_LEFTOVER, MOUNT_TLS_STATE, DECIDE]);
+}
+
+#[test]
+fn tls_carry_over_applies_only_below_the_state_mount_and_clear_of_app_storage() {
+    let with = |state_mount: &str, tls_mount: &str, subdirs: &[&str]| {
+        let mut cfg = unsigned_config();
+        cfg.state.mount_path = state_mount.to_string();
+        cfg.tls_state.mount_path = tls_mount.to_string();
+        cfg.app_bind_mounts = subdirs
+            .iter()
+            .map(|subdir| AppBindMountConfig {
+                subdir: subdir.to_string(),
+                mount_path: "/app/data".to_string(),
+            })
+            .collect();
+        tls_carry_over_applies(&cfg)
+    };
+
+    // Derived from the configured paths, whatever they are named.
+    assert!(with("/state", "/state/tls-state", &[]));
+    assert!(with("/data", "/data/certs/tls", &[]));
+    assert!(with("/state/", "/state/tls-state/", &["app-data"]));
+    // Not below the state mount: no directory of the state volume is
+    // covered by the tls-state volume.
+    assert!(!with("/state/app-data", "/state/tls-state", &[]));
+    assert!(!with("/state", "/state-tls", &[]));
+    assert!(!with("/state", "/state", &[]));
+    assert!(!with("/state/tls-state", "/state", &[]));
+
+    // An app storage directory at the mount point, containing it, or
+    // below it.
+    assert!(!with("/state", "/state/tls-state", &["tls-state"]));
+    assert!(!with(
+        "/state",
+        "/state/tls-state",
+        &["app-data", "tls-state"]
+    ));
+    assert!(!with("/data", "/data/certs/tls", &["certs"]));
+    assert!(!with(
+        "/state",
+        "/state/tls-state",
+        &["tls-state/tenant-ingress"]
+    ));
+    // A subdir that cannot be resolved cannot be told apart from it.
+    assert!(!with("/state", "/state/tls-state", &[""]));
+    assert!(!with("/state", "/state/tls-state", &["../state/tls-state"]));
+    // Names that only share a prefix are other directories.
+    assert!(with(
+        "/state",
+        "/state/tls-state",
+        &["tls-state-data", "tls"]
+    ));
+}
+
+#[test]
+fn volumes_mount_parents_first_when_the_state_mount_is_the_lower_one() {
+    // The order follows the configured paths, not the volume names, and
+    // nothing is carried over when the tls-state mount is not the lower one.
+    let mut cfg = unsigned_config();
+    cfg.state.mount_path = "/tls-state/state".to_string();
+    cfg.tls_state.mount_path = "/tls-state".to_string();
+    for tls_state_arrives_first in [false, true] {
+        let (steps, result) =
+            recorded_mount_sequence(&cfg, tls_state_arrives_first, Failing::Nothing);
+        result.unwrap();
+        assert_eq!(
+            steps,
+            [
+                "mount /dev/mapper/cap-tls-state at /tls-state",
+                "mount /dev/mapper/cap-state at /tls-state/state",
+            ]
+        );
+    }
+}
+
+#[test]
+fn caddy_runtime_handoff_gets_nothing_of_the_tls_carry_over() {
+    // The production carry-over, with a mount of tls-state that stands in
+    // for the volume by putting another directory with its content at the
+    // mount point. The directory that was there, which the state volume
+    // holds, is reachable only through what was opened before. It has a
+    // pair the certificate phase serves; the tls-state volume has a key
+    // alone, which the carry-over supersedes.
+    let root_key = rcgen::KeyPair::generate().unwrap();
+    let mut root_params = rcgen::CertificateParams::default();
+    root_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let root_cert = root_params.self_signed(&root_key).unwrap();
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let leaf_cert = rcgen::CertificateParams::new(vec!["app.example.test".to_string()])
+        .unwrap()
+        .signed_by(
+            &leaf_key,
+            &rcgen::Issuer::from_params(&root_params, &root_key),
+        )
+        .unwrap();
+    let chain_pem = format!("{}{}", leaf_cert.pem(), root_cert.pem());
+
+    let dir = tempdir().unwrap();
+    let state_mount = dir.path().join("state");
+    let tls_mount = state_mount.join("tls-state");
+    let store = caddy_tls_bind_dir(&tls_mount);
+    let mut cfg = unsigned_config();
+    cfg.state.mount_path = state_mount.to_string_lossy().to_string();
+    cfg.tls_state.mount_path = tls_mount.to_string_lossy().to_string();
+    cfg.tls_certificate_broker_url = Some("http://127.0.0.1:9/".to_string());
+    cfg.tls_certificate_hostnames = vec!["app.example.test".to_string()];
+    cfg.tls_certificate_trust_anchors_pem = Some(root_cert.pem());
+    let cert_path = tls_certificate::cert_path(&store);
+    let key_path = tls_certificate::key_path(&store);
+    writes::atomic_write(&cert_path, chain_pem.as_bytes(), 0o644).unwrap();
+    writes::atomic_write(&key_path, leaf_key.serialize_pem().as_bytes(), 0o600).unwrap();
+
+    let mut state = opened_volume("/dev/mapper/cap-state");
+    let mut tls = opened_volume("/dev/mapper/cap-tls-state");
+    mount_opened_volumes(
+        &cfg,
+        [(&cfg.state, &mut state), (&cfg.tls_state, &mut tls)],
+        |volume, _| {
+            if volume.mapping_name == "cap-tls-state" {
+                std::fs::rename(&tls_mount, dir.path().join("covered"))?;
+                writes::atomic_write(&key_path, b"stored key", 0o600)?;
+            }
+            Ok(())
+        },
+        LeftoverTlsStore::open,
+        |leftover, store| leftover.carry_over_into(&cfg, store).map(drop),
+    )
+    .unwrap();
+
+    fn relative_files(root: &Path, directory: &Path, into: &mut Vec<String>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                relative_files(root, &path, into);
+            } else {
+                into.push(path.strip_prefix(root).unwrap().display().to_string());
+            }
+        }
+        into.sort();
+    }
+
+    // The carry-over's record and the generation it superseded are on the
+    // tls-state volume, next to the store and not in it. The store has
+    // the pair the state volume held.
+    let mut on_volume = Vec::new();
+    relative_files(&tls_mount, &tls_mount, &mut on_volume);
+    assert_eq!(
+        on_volume,
+        [
+            "carry-over/done",
+            "carry-over/superseded/tls.key",
+            "tenant-ingress/certificates/tls.crt",
+            "tenant-ingress/certificates/tls.key",
+        ]
+    );
+    assert_eq!(
+        std::fs::read(tls_mount.join("carry-over/superseded/tls.key")).unwrap(),
+        b"stored key"
+    );
+
+    // The runtime handoff is a copy of the store and of nothing else.
+    let runtime = dir.path().join("caddy-runtime");
+    seed_caddy_runtime_handoff_at(&store, &runtime, numeric_identity(0, 0), |_, _| Ok(())).unwrap();
+    let mut in_handoff = Vec::new();
+    relative_files(&runtime, &runtime, &mut in_handoff);
+    assert_eq!(in_handoff, ["certificates/tls.crt", "certificates/tls.key"]);
+    assert_eq!(
+        std::fs::read(runtime.join("certificates/tls.key")).unwrap(),
+        leaf_key.serialize_pem().as_bytes()
+    );
 }

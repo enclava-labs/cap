@@ -91,6 +91,17 @@ jobs:
         with:
           toolchain: "1.100.0"
 
+      # The release is the only place the CLI is built and tested on this
+      # OS (ci.yml runs these legs only when started by hand). The tests run
+      # as they do in CI: a debug build with the committed fixture profiles
+      # and no release version compiled in, so they come before the profile
+      # bundle is put in place. A failure stops the release job below.
+      - name: Run CLI unit tests
+        shell: bash
+        run: env -u ENCLAVA_RELEASE_VERSION -u ENCLAVA_PLATFORM_RELEASE_PROFILES_JSON cargo test --locked -p enclava-cli --target x86_64-pc-windows-msvc
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+
       - name: Materialize common platform-release profiles
         shell: bash
         run: |
@@ -137,6 +148,15 @@ jobs:
         with:
           toolchain: "1.100.0"
           targets: ${{ matrix.target }}
+
+      # The release is the only place the CLI is built and tested on this
+      # OS (ci.yml runs these legs only when started by hand). The tests run
+      # as they do in CI: a debug build with the committed fixture profiles
+      # and no release version compiled in, so they come before the profile
+      # bundle is put in place. A failure stops the release job below.
+      - name: Run CLI unit tests
+        shell: bash
+        run: env -u ENCLAVA_RELEASE_VERSION -u ENCLAVA_PLATFORM_RELEASE_PROFILES_JSON cargo test --locked -p enclava-cli --target ${{ matrix.target }}
 
       - name: Materialize common platform-release profiles
         shell: bash

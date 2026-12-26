@@ -357,8 +357,80 @@ impl FromRequestParts<AppState> for InternalAuth {
 pub async fn paas_deployment_context(
     _auth: InternalAuth,
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Json<DeploymentContextResponse> {
-    Json(deployment_context_response(&state))
+    // cap#436 follow-up (dual-host window): the PaaS-proxied signer needs
+    // the same live swap markers the direct /platform/deployment-context
+    // response publishes, or a mid-swap signed deploy would hash a
+    // marker-less render and fail admission against the API's
+    // marker-sourced render. The PaaS proxy always sends the caller's
+    // PaaS user id; resolve it to the mapped cap user's organization and
+    // scope the listing to it. A missing or unmapped caller keeps the
+    // pre-change (empty) list — the hash-mismatch diagnostic is the
+    // safety net, exactly as for an older CLI.
+    let custom_domain_swaps = match actor_paas_user_id(&headers) {
+        Ok(paas_user_id) => {
+            match paas_orgs_for_deployment_context(&state.db, &paas_user_id).await {
+                Ok(org_ids) => {
+                    match crate::routes::platform::custom_domain_swap_entries(&state.db, &org_ids)
+                        .await
+                    {
+                        Ok(entries) => entries,
+                        Err(error) => {
+                            tracing::error!(
+                                %paas_user_id,
+                                %error,
+                                "internal deployment-context custom-domain swap listing failed"
+                            );
+                            Vec::new()
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(
+                        %paas_user_id,
+                        %error,
+                        "internal deployment-context user mapping lookup failed"
+                    );
+                    Vec::new()
+                }
+            }
+        }
+        Err(_) => Vec::new(),
+    };
+    Json(deployment_context_response(&state, custom_domain_swaps))
+}
+
+/// The cap organizations the mapped PaaS user holds membership in, for
+/// scoping the internal deployment-context's swap listing (cap#517 round
+/// 2, bug B fix: the org lives on `memberships`, not on `users` — the
+/// round-1 query selected a `users.org_id` column that does not exist and
+/// the Err arm's degrade-to-empty masked it, so the hosted listing was
+/// silently always empty). The org SET: a user may hold several
+/// memberships; the marker rows are app-keyed, so the set only widens the
+/// listing. An empty set means the user is not mapped (or has no
+/// memberships) — kept on the pre-change empty list.
+async fn paas_orgs_for_deployment_context(
+    db: &sqlx::PgPool,
+    paas_user_id: &str,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT m.org_id
+           FROM paas_external_mappings AS em
+           JOIN memberships AS m ON m.user_id = em.cap_id
+          WHERE em.resource_type = 'user'
+            AND em.paas_external_id = $1
+            -- cap#517 round 3 (F2, Devin thread 4815301813): this
+            -- listing is an authorization path, and migration 0026
+            -- requires active authorization paths to keep only
+            -- removed_at IS NULL rows (the membership sync retains
+            -- removed rows for audit/reinvite semantics, never deleting).
+            AND m.removed_at IS NULL
+          ORDER BY m.org_id",
+    )
+    .bind(paas_user_id)
+    .fetch_all(db)
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -2082,6 +2154,25 @@ async fn complete_idempotent_result(
             Ok((status, body))
         }
         Err((status, Json(mut body))) => {
+            // cap#551 follow-up FU2 (tom-h's ruling): a 422 whose reason is
+            // the unreadable RuntimeClass list is a failed read, not a
+            // verdict on the request -- defer like the delete route's
+            // deferrals so the same key re-executes once the lease frees,
+            // carrying the reason. `small_runtime_class_unavailable` stays
+            // completed: a missing class is a configuration condition, and
+            // a same-key retry loop against it would spin; the CLI mints a
+            // fresh key per run.
+            if status == StatusCode::UNPROCESSABLE_ENTITY
+                && body.get("reason").and_then(serde_json::Value::as_str)
+                    == Some(crate::shape_admission::RUNTIME_CLASS_UNREADABLE)
+            {
+                let (deferred_status, Json(mut deferred_body)) =
+                    defer_idempotent_request(lease, None).await;
+                if let Some(reason) = body.get("reason") {
+                    deferred_body["reason"] = reason.clone();
+                }
+                return Err((deferred_status, Json(deferred_body)));
+            }
             match idempotency_error_disposition(status, &body) {
                 IdempotencyErrorDisposition::KnownNotApplied => {
                     release_known_not_applied_idempotent_request(lease).await?;
@@ -3975,6 +4066,18 @@ pub async fn create_paas_app(
             &state, app_id, cap_org_id, &org_name, &org_slug, &create,
         )
         .await?;
+
+        // cap#551 follow-up FU1 (tom-h's ruling on the PR): the hosted
+        // create persists the small memory override, so it takes the same
+        // live admission as the deploy site -- after every read-only check
+        // and before the first write, so a refusal leaves no row behind and
+        // a replayed successful create never re-admits. The refusal is the
+        // existing 422 (`deployment_validation_error` + `reason`).
+        let admission =
+            crate::shape_admission::admit_shape(&state.kube_client, &resources.memory_limit).await;
+        if let Some(refusal) = crate::shape_admission::refusal_response(admission) {
+            return Err(refusal);
+        }
 
         let mut tx = state.db.begin().await.map_err(|_| db_error())?;
         crate::routes::apps::create_app_inner(

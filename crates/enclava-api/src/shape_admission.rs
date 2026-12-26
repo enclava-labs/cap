@@ -31,6 +31,9 @@ use enclava_engine::manifest::shape::{
 
 /// `reason` when the cluster lists no [`SMALL_RUNTIME_CLASS`].
 pub(crate) const SMALL_RUNTIME_CLASS_UNAVAILABLE: &str = "small_runtime_class_unavailable";
+/// `reason` when the cluster's class carries another pod overhead.
+pub(crate) const SMALL_RUNTIME_CLASS_OVERHEAD_MISMATCH: &str =
+    "small_runtime_class_overhead_mismatch";
 /// `reason` when the RuntimeClass list could not be read.
 pub(crate) const RUNTIME_CLASS_UNREADABLE: &str = "runtime_class_unreadable";
 
@@ -56,6 +59,10 @@ pub(crate) enum ShapeAdmission {
     Admitted,
     /// The small shape on a cluster whose list does not name the class.
     SmallRuntimeClassUnavailable,
+    /// The small shape on a cluster whose class carries another pod overhead
+    /// than the one this build counts in the tenant quota. Kubernetes charges
+    /// the class's overhead, so the pod would not fit the quota CAP renders.
+    SmallRuntimeClassOverheadMismatch,
     /// The small shape and the list call failed. `status` is the API
     /// server's HTTP status when it answered one (a timeout or transport
     /// failure carries none).
@@ -72,19 +79,35 @@ pub(crate) async fn admit_shape(kube: &kube::Client, memory_limit: &str) -> Shap
         .list(&ListParams::default())
         .await;
     match listed {
-        Ok(classes)
-            if classes
-                .items
-                .iter()
-                .any(|class| class.name_any() == SMALL_RUNTIME_CLASS) =>
+        Ok(classes) => match classes
+            .items
+            .iter()
+            .find(|class| class.name_any() == SMALL_RUNTIME_CLASS)
         {
-            ShapeAdmission::Admitted
-        }
-        Ok(_) => ShapeAdmission::SmallRuntimeClassUnavailable,
+            Some(class) if small_class_overhead_matches(class) => ShapeAdmission::Admitted,
+            Some(_) => ShapeAdmission::SmallRuntimeClassOverheadMismatch,
+            None => ShapeAdmission::SmallRuntimeClassUnavailable,
+        },
         Err(error) => ShapeAdmission::RuntimeClassUnreadable {
             status: api_server_status(&error),
         },
     }
+}
+
+/// Whether the class's fixed pod overhead is exactly what the small shape
+/// counts in the tenant quota (`shape::rc_overhead`).
+fn small_class_overhead_matches(class: &RuntimeClass) -> bool {
+    let (cpu, memory) = enclava_engine::manifest::shape::rc_overhead(WorkloadShape::Small);
+    let fixed = class.overhead.as_ref().and_then(|o| o.pod_fixed.as_ref());
+    let quantity = |key: &str| fixed.and_then(|f| f.get(key)).map(|q| q.0.as_str());
+    // Compare values, not spellings: "0.5" is 500m and "738197504" is 704Mi.
+    let cpu_matches = quantity("cpu").is_some_and(|found| {
+        let millis = enclava_engine::manifest::shape::cpu_quantity_millis;
+        millis(found).is_some() && millis(found) == millis(cpu)
+    });
+    let memory_matches = quantity("memory")
+        .is_some_and(|found| crate::entitlements::binary_quantities_equal(found, memory));
+    cpu_matches && memory_matches
 }
 
 fn api_server_status(error: &kube::Error) -> Option<u16> {
@@ -106,6 +129,16 @@ pub(crate) fn refusal_response(
             format!(
                 "memory limits below {STANDARD_APP_MEMORY_REQUEST} render with the RuntimeClass \
                  {SMALL_RUNTIME_CLASS}, which this cluster does not list"
+            ),
+        ),
+        ShapeAdmission::SmallRuntimeClassOverheadMismatch => (
+            SMALL_RUNTIME_CLASS_OVERHEAD_MISMATCH,
+            format!(
+                "memory limits below {STANDARD_APP_MEMORY_REQUEST} render with the RuntimeClass \
+                 {SMALL_RUNTIME_CLASS}, whose pod overhead on this cluster differs from the \
+                 small shape's ({} memory, {} cpu)",
+                enclava_engine::manifest::shape::rc_overhead(WorkloadShape::Small).1,
+                enclava_engine::manifest::shape::rc_overhead(WorkloadShape::Small).0
             ),
         ),
         ShapeAdmission::RuntimeClassUnreadable { status } => (
@@ -211,7 +244,24 @@ pub(crate) mod fake {
                         "kind": "RuntimeClassList",
                         "items": names
                             .iter()
-                            .map(|name| serde_json::json!({"metadata": {"name": name}}))
+                            .map(|name| {
+                                // The small class carries the overhead this
+                                // build expects unless a test names another.
+                                let memory = name.strip_prefix("small-overhead=");
+                                if *name == super::SMALL_RUNTIME_CLASS || memory.is_some() {
+                                    serde_json::json!({
+                                        "metadata": {"name": super::SMALL_RUNTIME_CLASS},
+                                        "handler": super::SMALL_RUNTIME_CLASS,
+                                        "overhead": {"podFixed": {
+                                            "cpu": enclava_engine::manifest::shape::SMALL_RC_OVERHEAD_CPU,
+                                            "memory": memory.unwrap_or(
+                                                enclava_engine::manifest::shape::SMALL_RC_OVERHEAD_MEMORY),
+                                        }},
+                                    })
+                                } else {
+                                    serde_json::json!({"metadata": {"name": name}, "handler": name})
+                                }
+                            })
                             .collect::<Vec<_>>(),
                     }))
                     .unwrap(),
@@ -308,6 +358,31 @@ mod tests {
         let (kube, state) = runtime_class_kube(vec![Listed::Names(vec!["runc", SMALL])]);
         assert_eq!(admit_shape(&kube, "128Mi").await, ShapeAdmission::Admitted);
         assert_eq!(lists_seen(&state), 1, "one list, then admitted");
+    }
+
+    #[tokio::test]
+    async fn small_shape_is_refused_when_the_class_overhead_differs() {
+        let (kube, _state) = runtime_class_kube(vec![Listed::Names(vec!["small-overhead=768Mi"])]);
+        assert_eq!(
+            admit_shape(&kube, "256Mi").await,
+            ShapeAdmission::SmallRuntimeClassOverheadMismatch
+        );
+        let (status, Json(body)) =
+            refusal_response(ShapeAdmission::SmallRuntimeClassOverheadMismatch).expect("a refusal");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["reason"], SMALL_RUNTIME_CLASS_OVERHEAD_MISMATCH);
+    }
+
+    #[tokio::test]
+    async fn small_shape_accepts_an_equivalent_overhead_spelling() {
+        let mib = enclava_engine::manifest::shape::memory_limit_mib(
+            enclava_engine::manifest::shape::SMALL_RC_OVERHEAD_MEMORY,
+        )
+        .unwrap();
+        let equivalent = format!("small-overhead={}Gi", mib / 1024.0);
+        let name: &'static str = Box::leak(equivalent.into_boxed_str());
+        let (kube, _state) = runtime_class_kube(vec![Listed::Names(vec![name])]);
+        assert_eq!(admit_shape(&kube, "256Mi").await, ShapeAdmission::Admitted);
     }
 
     #[tokio::test]
