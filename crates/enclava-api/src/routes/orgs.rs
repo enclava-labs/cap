@@ -2360,7 +2360,7 @@ pub async fn invite_member(
     )
     .bind(invitee_id)
     .bind(org_id)
-    .bind(scopes::role_name(requested_role))
+    .bind(requested_role.as_str())
     .execute(&mut *tx)
     .await
     .map_err(|_| db_error())?;
@@ -2415,7 +2415,7 @@ pub async fn list_members(
         .map(|(user_id, display_name, role)| MemberResponse {
             user_id,
             display_name,
-            role: format!("{role:?}").to_lowercase(),
+            role: role.as_str().to_string(),
         })
         .collect();
 
