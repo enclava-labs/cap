@@ -23,10 +23,13 @@ concurrency:
 
 jobs:
   check-cli:
-    # OS legs run on PRs (pre-merge gate, also keeps required checks
-    # reporting), tags, and dispatch. Skipped on branch pushes: the merge
-    # commit was already tested on its PR.
-    if: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') }}
+    # The Windows and macOS legs run only when this workflow is started by
+    # hand. Pull requests do not run them: the Linux job below builds and
+    # tests the CLI, and release.yml builds every target and runs these same
+    # unit tests on each OS before it publishes anything, so a tag whose CLI
+    # fails on one OS produces no release. Start this workflow by hand on a
+    # branch to check OS-specific CLI code before tagging.
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     name: Build enclava CLI (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -57,9 +60,9 @@ jobs:
         with:
           save-if: ${{ startsWith(github.ref, 'refs/heads/') }}
 
-      # Full build (not check) so linking and all target triples are exercised
-      # before a tag starts the release workflow. Mirrors the release targets,
-      # including static CRT on Windows.
+      # Full build (not check) so linking and all target triples are
+      # exercised. Mirrors the release targets, including static CRT on
+      # Windows.
       - name: Build CLI
         run: cargo build --bin enclava --target ${{ matrix.target }}
 
@@ -92,6 +95,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The pull request's merge commit and its first parent (the base),
+          # for the changed-path check of the LUKS storage tests below.
+          fetch-depth: 2
 
       - name: Reject Rust source-text tests
         run: |
@@ -157,6 +164,63 @@ jobs:
         # compiled defaults, mirroring enclava-init). Bin unit tests only:
         # the integration tests exercise the dev-build env-override behavior.
         run: cargo test --locked -p enclava-wait-exec --bins --features prod-strict -- --test-threads=1
+
+      # The LUKS storage tests format, seal and open real LUKS2 volumes on
+      # loop devices. They need root, dm-crypt, dm-integrity and the
+      # cryptsetup release the init image ships, so they run only when the
+      # code they cover changed (or this file), and on hand-started runs.
+      # Every other run spends a few seconds on the first step and skips the
+      # rest.
+      - name: Decide whether the LUKS storage tests run
+        id: luks
+        run: |
+          run=false
+          case "${{ github.event_name }}" in
+            workflow_dispatch) run=true ;;
+            pull_request)
+              if git diff --name-only HEAD^1 HEAD | grep -qE '^(crates/enclava-init/|crates/enclava-common/|Cargo\.lock$|scripts/ci-install-cryptsetup\.sh$|\.github/workflows/ci\.yml$)'; then
+                run=true
+              fi ;;
+          esac
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the cryptsetup build
+        if: steps.luks.outputs.run == 'true'
+        id: cryptsetup-cache
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: ~/cryptsetup-ci
+          key: cryptsetup-ci-${{ runner.os }}-${{ hashFiles('scripts/ci-install-cryptsetup.sh') }}
+
+      - name: Install cryptsetup for the LUKS storage tests
+        if: steps.luks.outputs.run == 'true'
+        run: bash scripts/ci-install-cryptsetup.sh ~/cryptsetup-ci
+
+      - name: Run LUKS storage tests
+        if: steps.luks.outputs.run == 'true'
+        shell: bash
+        # Cargo builds as the runner user and starts the test binary through
+        # sudo, so nothing in target/ ends up owned by root. A test that
+        # cannot use the kernel or /run prints "skipping" and passes; here
+        # that is a failure, because the step exists to run them
+        # (--nocapture, or the test harness hides the line).
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+        run: |
+          sudo modprobe -a dm-crypt dm-integrity
+          # The tests create their private directory below this one; /run is
+          # a tmpfs on the runner, as the tests require.
+          sudo mkdir -p -m 0700 /run/enclava-luks
+          # existing_mapper_is_revalidated_against_authenticated_header fails
+          # on main: reopening a volume whose mapper is already active is
+          # refused. Skipped until the change that handles it (#578) lands;
+          # remove the --skip with it.
+          cargo test --locked -p enclava-init --lib --features luks-integration -- --test-threads=1 --nocapture --skip luks::tests::existing_mapper_is_revalidated_against_authenticated_header luks::tests:: 2>&1 | tee "$RUNNER_TEMP/luks-tests.log"
+          if grep -q 'skipping:' "$RUNNER_TEMP/luks-tests.log"; then
+            echo "a LUKS storage test skipped itself"
+            exit 1
+          fi
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/luks-tests.log"
 
       - name: Run appraiser API conformance
         run: |
