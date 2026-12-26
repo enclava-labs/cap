@@ -546,8 +546,10 @@ pub const ENCLAVA_INIT_CONTAINER_NAME: &str = "enclava-init";
 /// The sidecar needs device-mapper and mount namespace rights. App and caddy
 /// remain unprivileged and only consume the decrypted mountpoints.
 pub fn build_enclava_init_container(app: &ConfidentialApp) -> Container {
-    let init_memory =
-        crate::manifest::shape::init_memory(crate::manifest::shape::shape_for_app(app));
+    let shape = crate::manifest::shape::shape_for_app(app);
+    let init_memory = crate::manifest::shape::init_memory(shape);
+    // Only rendered outside the legacy bootstrap layout.
+    let init_cpu_limit = crate::manifest::shape::init_cpu_limit(shape, false);
     let primary = app.primary_container().unwrap();
     let wait_containers = format!("{},tenant-ingress,attestation-proxy", primary.name);
     let mut env_vars = vec![
@@ -668,10 +670,7 @@ pub fn build_enclava_init_container(app: &ConfidentialApp) -> Container {
                 // Single definition lives in shape::init_memory: it also
                 // feeds the namespace ResourceQuota sum in resource_quota.rs.
                 m.insert("memory".to_string(), Quantity(init_memory.1.to_string()));
-                m.insert(
-                    "cpu".to_string(),
-                    Quantity(crate::manifest::shape::INIT_CPU_LIMIT.to_string()),
-                );
+                m.insert("cpu".to_string(), Quantity(init_cpu_limit.to_string()));
                 m
             }),
             ..Default::default()
@@ -748,6 +747,59 @@ pub fn build_enclava_tools_init_container(include_logs: bool) -> Container {
                 m.insert("cpu".to_string(), Quantity("50m".to_string()));
                 m
             }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// The exact command of the image-store sidecar: the signer-generated pod
+/// render must reproduce these bytes verbatim.
+const IMAGE_STORE_COMMAND: [&str; 3] = ["/bin/sh", "-c", "while true; do sleep 3600; done"];
+
+/// Native sidecar (an init container with `restartPolicy: Always`) that holds
+/// the small shape's image-store device. It must be the FIRST entry of
+/// `initContainers` and the only container with the device: Kata's agent
+/// mounts the encrypted image store when this container is created, and every
+/// image pulled afterwards lands on it (see `shape::renders_image_store`).
+pub fn build_image_store_container() -> Container {
+    use crate::manifest::shape;
+    let resources = || {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert(
+            "memory".to_string(),
+            Quantity(shape::IMAGE_STORE_MEMORY.to_string()),
+        );
+        m.insert(
+            "cpu".to_string(),
+            Quantity(shape::IMAGE_STORE_CPU.to_string()),
+        );
+        m
+    };
+    Container {
+        name: shape::IMAGE_STORE_CONTAINER_NAME.to_string(),
+        image: Some(enclava_init_image()),
+        command: Some(IMAGE_STORE_COMMAND.iter().map(|s| s.to_string()).collect()),
+        restart_policy: Some("Always".to_string()),
+        volume_devices: Some(vec![VolumeDevice {
+            name: shape::IMAGE_STORE_NAME.to_string(),
+            device_path: shape::IMAGE_STORE_DEVICE_PATH.to_string(),
+        }]),
+        security_context: Some(SecurityContext {
+            allow_privilege_escalation: Some(false),
+            read_only_root_filesystem: Some(true),
+            run_as_non_root: Some(false),
+            run_as_user: Some(0),
+            run_as_group: Some(0),
+            capabilities: Some(Capabilities {
+                add: None,
+                drop: Some(vec!["ALL".to_string()]),
+            }),
+            ..Default::default()
+        }),
+        resources: Some(k8s_openapi::api::core::v1::ResourceRequirements {
+            requests: Some(resources()),
+            limits: Some(resources()),
             ..Default::default()
         }),
         ..Default::default()

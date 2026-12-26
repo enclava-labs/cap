@@ -100,7 +100,7 @@ fn small_class_overhead_matches(class: &RuntimeClass) -> bool {
     let (cpu, memory) = enclava_engine::manifest::shape::rc_overhead(WorkloadShape::Small);
     let fixed = class.overhead.as_ref().and_then(|o| o.pod_fixed.as_ref());
     let quantity = |key: &str| fixed.and_then(|f| f.get(key)).map(|q| q.0.as_str());
-    // Compare values, not spellings: "0.5" is 500m and "738197504" is 704Mi.
+    // Compare values, not spellings: "0.5" is 500m and "402653184" is 384Mi.
     let cpu_matches = quantity("cpu").is_some_and(|found| {
         let millis = enclava_engine::manifest::shape::cpu_quantity_millis;
         millis(found).is_some() && millis(found) == millis(cpu)
