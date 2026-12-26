@@ -77,7 +77,7 @@ Release builds also require:
 | --- | --- |
 | `API_KEY_HMAC_PEPPER` or `API_KEY_HMAC_PEPPER_BASE64` | Pepper for HMAC-format API keys. Must be at least 32 bytes. |
 | `TRUSTEE_POLICY_READ_AVAILABLE=true` | Enables the supported signed-policy and in-TEE verification path. |
-| `ENCLAVA_PLATFORM_RELEASE_PROFILE` | Required API runtime profile: `dev`, `preprod`, or `production`. Must match the `API_URL` origin. |
+| `ENCLAVA_PLATFORM_RELEASE_PROFILE` | Required API runtime profile: `dev` or `production`. Must match the `API_URL` origin. |
 
 `CAP_MANAGEMENT_MODE=paas_managed` also requires the following. Startup is
 refused without them, and `/internal/paas/*` answers 503 if a running config
@@ -262,7 +262,7 @@ Release builds also require `API_KEY_HMAC_PEPPER` or
 
 API and CLI images embed the same
 `crates/enclava-common/platform-release-profiles.json` bundle. It contains
-exactly `dev`, `preprod`, and `production`, each with `api_origins`,
+exactly `dev` and `production`, each with `api_origins`,
 `root_pubkey_hex`, and a signed `baseline` envelope. The CLI selects the profile
 from the configured API origin, never from a server-supplied root. The API
 requires `ENCLAVA_PLATFORM_RELEASE_PROFILE` and a matching `API_URL`.

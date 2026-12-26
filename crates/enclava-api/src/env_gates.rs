@@ -239,9 +239,9 @@ fn enforce_with(
 
         // The trustee attestation-verify bearer token must never transit
         // cleartext. Unlike PLATFORM_SIGNING_SERVICE_URL there is no
-        // cluster-internal http:// carve-out: every deployed overlay
-        // (dev/preprod) fronts the Trustee verify endpoint with https
-        // (enclava-ops-manifests cap-api).
+        // cluster-internal http:// carve-out: the deployed cap-api manifest
+        // fronts the Trustee verify endpoint with https
+        // (enclava-ops-manifests platform/workloads/cap-api.yaml).
         if let Some(value) = lookup("TRUSTEE_ATTESTATION_VERIFY_URL")
             && http_scheme(&value)
         {
@@ -254,8 +254,8 @@ fn enforce_with(
         // off-cluster. Scheme comes from the parsed URL (case-insensitive:
         // `HTTP://` must not slip a prefix check). The same loopback /
         // cluster-internal `.svc` carve-out as SigningServiceClient applies:
-        // preprod legitimately fronts the service with an in-cluster
-        // http://*.svc.cluster.local URL (ops manifests overlay).
+        // the ops manifests front the service with an in-cluster
+        // http://*.svc.cluster.local URL (platform/workloads/cap-api.yaml).
         if let Some(value) = lookup("PLATFORM_SIGNING_SERVICE_URL")
             && http_scheme(&value)
             && !signing_url_http_host_allowed(&value)
@@ -522,7 +522,7 @@ mod tests {
 
     #[test]
     fn release_allows_cluster_internal_http_signing_service_url() {
-        // Preprod manifests front the signing service with an in-cluster
+        // The ops manifests front the signing service with an in-cluster
         // http://*.svc.cluster.local URL; it must pass the gate (the bearer
         // token never leaves the cluster network).
         for ok in [

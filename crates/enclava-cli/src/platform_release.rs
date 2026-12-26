@@ -704,23 +704,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_root_does_not_authorize_a_different_installation() {
-        let profiles = verify_profile_bundle(release_profiles::BUNDLED_PROFILES, false).unwrap();
-        let preprod = profiles.named("preprod").unwrap();
-        let production = profiles.named("production").unwrap();
-        assert_eq!(preprod.root_pubkey_hex, production.root_pubkey_hex);
-        let mut envelope: PlatformReleaseEnvelope =
-            serde_json::from_str(preprod.baseline.get()).unwrap();
-        envelope.payload.created_at = "2099-01-01T00:00:00Z".into();
-        let envelope = sign_with_dev_fixture_key(envelope.payload);
-        verify_envelope(envelope.clone(), preprod).unwrap();
-        assert!(matches!(
-            verify_envelope(envelope, production),
-            Err(PlatformReleaseError::Profile(_)),
-        ));
-    }
-
-    #[test]
     fn api_release_can_predate_profile_floor_but_not_last_seen_release() {
         let mut envelope: PlatformReleaseEnvelope =
             serde_json::from_str(test_profile().baseline.get()).unwrap();
@@ -852,33 +835,32 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("baselines.json");
 
-        // A preprod API serving an OLDER-than-bundle release is fine the
+        // An API serving an OLDER-than-bundle release is fine the
         // first time (the bundle is not that environment's high-water mark).
-        let api_release = release("preprod-2026.07.12-x", "2026-07-12T09:33:00Z");
-        enforce_release_not_older_than_last_accepted(&store, "https://preprod.api", &api_release)
+        let api_release = release("api-2026.07.12-x", "2026-07-12T09:33:00Z");
+        enforce_release_not_older_than_last_accepted(&store, "https://one.api", &api_release)
             .unwrap();
 
         // Same release again (idempotent) and a NEWER one both pass.
-        enforce_release_not_older_than_last_accepted(&store, "https://preprod.api", &api_release)
+        enforce_release_not_older_than_last_accepted(&store, "https://one.api", &api_release)
             .unwrap();
-        let newer = release("preprod-2026.08.01-y", "2026-08-01T00:00:00Z");
-        enforce_release_not_older_than_last_accepted(&store, "https://preprod.api", &newer)
-            .unwrap();
+        let newer = release("api-2026.08.01-y", "2026-08-01T00:00:00Z");
+        enforce_release_not_older_than_last_accepted(&store, "https://one.api", &newer).unwrap();
 
-        let equal_time_divergence = release("preprod-2026.08.01-other", "2026-08-01T00:00:00Z");
+        let equal_time_divergence = release("api-2026.08.01-other", "2026-08-01T00:00:00Z");
         assert!(matches!(
             enforce_release_not_older_than_last_accepted(
                 &store,
-                "https://preprod.api",
+                "https://one.api",
                 &equal_time_divergence,
             ),
             Err(PlatformReleaseError::ApiDowngradeRefused { .. })
         ));
 
         // An older one is refused (replayed stale envelope from the same API).
-        let stale = release("preprod-2026.07.30-z", "2026-07-30T00:00:00Z");
+        let stale = release("api-2026.07.30-z", "2026-07-30T00:00:00Z");
         assert!(matches!(
-            enforce_release_not_older_than_last_accepted(&store, "https://preprod.api", &stale),
+            enforce_release_not_older_than_last_accepted(&store, "https://one.api", &stale),
             Err(PlatformReleaseError::ApiDowngradeRefused { .. })
         ));
 
@@ -902,8 +884,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join("baselines.json");
 
-        let api_release = release("preprod-2026.09.01-x", "2026-09-01T00:00:00Z");
-        enforce_release_not_older_than_last_accepted(&store, "https://preprod.api", &api_release)
+        let api_release = release("api-2026.09.01-x", "2026-09-01T00:00:00Z");
+        enforce_release_not_older_than_last_accepted(&store, "https://one.api", &api_release)
             .unwrap();
 
         let mode = std::fs::metadata(&store).unwrap().permissions().mode();
@@ -1426,7 +1408,7 @@ mod tests {
 }
 
 /// Per-API anti-downgrade baseline. The bundled release is NOT a high-water
-/// mark for API-provided envelopes — a preprod API can legitimately serve an
+/// mark for API-provided envelopes — an API can legitimately serve an
 /// older active release than this CLI bundles. Instead, persist the newest
 /// release accepted from each API origin and refuse anything older than the
 /// last one that API served. The bundled-release baseline stays reserved for
