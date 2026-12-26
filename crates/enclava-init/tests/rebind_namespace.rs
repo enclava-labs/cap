@@ -80,6 +80,20 @@ test "$(mounts_at "$third" "$target/cache")" = 1 || { echo "NESTED_BOUND_TWICE";
 test "$(mounts_at "$third" "$target")" = 1 || { echo "PARENT_BOUND_TWICE"; exit 1; }
 kill "$third"
 
+# The image has a symlink loop at the child path, and the stored parent an
+# ordinary directory there: the parent bind hides the loop, so both are
+# bound. The loop alone, with no parent bind to hide it, stays a failure.
+looped="$work/looped"
+mkdir "$looped"
+ln -s cache "$looped/cache"
+container; loop=$container_pid
+test "$(pass "$loop" app-data "$looped" cache-data "$looped/cache")" = "$nested" || { echo "LOOP_UNDER_A_PARENT_BIND_NOT_BOUND"; exit 1; }
+test "$(nsenter -t "$loop" -m cat "$looped/cache/marker")" = cached || { echo "LOOP_UNDER_A_PARENT_BIND_NOT_HIDDEN"; exit 1; }
+kill "$loop"
+container; loop=$container_pid
+if pass "$loop" cache-data "$looped/cache" > /dev/null 2>&1; then echo "SYMLINK_LOOP_BOUND"; exit 1; fi
+kill "$loop"
+
 # A pass that stopped after its first bind: the next pass is given the whole
 # list, finds the first bind in place and makes the second.
 container; half=$container_pid

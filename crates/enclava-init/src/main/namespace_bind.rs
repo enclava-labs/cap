@@ -1535,13 +1535,15 @@ pub(super) fn run_bind_pass_in_ns(args: &[String]) -> Result<String> {
     };
 
     // The binds that are in place already, each by the mount at its own
-    // path.
+    // path. A path that is a symlink loop has no mount at it. That is not
+    // a failure yet: an earlier bind may hide the loop, and the path is
+    // looked at again at its own turn.
     let mut own_mounts = Vec::with_capacity(binds.len());
     for (target, source) in targets.iter().zip(&sources) {
-        own_mounts.push(
-            own_mount_at(target, source.identity)
-                .map_err(looking(target, "before the bind pass"))?,
-        );
+        own_mounts.push(match own_mount_at(target, source.identity) {
+            Err(err) if err.raw_os_error() == Some(nix::libc::ELOOP) => None,
+            looked => looked.map_err(looking(target, "before the bind pass"))?,
+        });
     }
 
     for (index, (target, source)) in targets.iter().zip(&sources).enumerate() {
