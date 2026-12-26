@@ -33,3 +33,21 @@ fn a_worker_failure_is_retried_in_place_only_when_the_supervisor_holds_the_seed(
     retried.as_object_mut().unwrap().remove("retrying");
     assert_eq!(retried, ended);
 }
+
+#[test]
+#[cfg(not(feature = "prod-strict"))]
+fn a_failure_that_is_retried_in_place_ends_the_worker_in_a_dev_build_too() {
+    let _env_lock = FAILURE_ENV_LOCK.lock().unwrap();
+    let previous = std::env::var_os("ENCLAVA_INIT_STAY_ALIVE");
+    unsafe { std::env::set_var("ENCLAVA_INIT_STAY_ALIVE", "1") };
+    // Before a seed is held the failed sidecar stays up, as it did.
+    let ended = failed_run_stays_alive(&failure_of_this_run(bind_failure(), false));
+    // A worker its supervisor replaces has to end for that to happen.
+    let retried = failed_run_stays_alive(&failure_of_this_run(bind_failure(), true));
+    match previous {
+        Some(value) => unsafe { std::env::set_var("ENCLAVA_INIT_STAY_ALIVE", value) },
+        None => unsafe { std::env::remove_var("ENCLAVA_INIT_STAY_ALIVE") },
+    }
+    assert!(ended);
+    assert!(!retried);
+}

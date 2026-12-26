@@ -179,8 +179,9 @@ fn a_resumed_worker_gives_storage_back_before_any_certificate_work() {
     // The same certificate and the same broker on a first boot: it asks,
     // and waits for the cooldown to end. No ingress runs yet.
     let first_boot = certificate_step_before_storage(false, &cfg, &persistent, &cooldown);
-    assert!(
-        first_boot.recv_timeout(Duration::from_secs(3)).is_err(),
+    assert_eq!(
+        first_boot.recv_timeout(Duration::from_secs(3)),
+        Err(mpsc::RecvTimeoutError::Timeout),
         "a first boot is expected to wait for the cooldown; without that this test shows nothing"
     );
     assert_eq!(broker.orders(), 1);

@@ -96,7 +96,7 @@ impl Pod {
         let cfg = &self.cfg;
         uncover_leftover_tls_store(
             cfg,
-            |_| self.mounted.get(),
+            |_| Ok(self.mounted.get()),
             |store| leftover_would_be_read(cfg, store),
             |_| self.unmount(),
         )?;
@@ -217,7 +217,7 @@ fn a_worker_that_cannot_unmount_or_inspect_fails_before_the_mount_sequence() {
 
     let busy = uncover_leftover_tls_store(
         &pod.cfg,
-        |_| true,
+        |_| Ok(true),
         |store| leftover_would_be_read(&pod.cfg, store),
         |_| Err(anyhow!("busy")),
     )
@@ -226,23 +226,34 @@ fn a_worker_that_cannot_unmount_or_inspect_fails_before_the_mount_sequence() {
 
     let unreadable = uncover_leftover_tls_store(
         &pod.cfg,
-        |_| true,
+        |_| Ok(true),
         |_| Err(std::io::Error::other("unreadable")),
         |_| panic!("unmounted without knowing whether a decision is open"),
     )
     .unwrap_err();
     assert_eq!(step_of(&unreadable), Some(InitFailedStep::TlsDecodeFailed));
+
+    // Whether the volume is mounted could not be seen: that is not "not
+    // mounted", and the worker does not go on to the mount sequence.
+    let unseen = uncover_leftover_tls_store(
+        &pod.cfg,
+        |_| Err(anyhow!("the mount point could not be looked at")),
+        |_| panic!("went on without knowing whether the volume is mounted"),
+        |_| panic!("unmounted without knowing whether the volume is mounted"),
+    )
+    .unwrap_err();
+    assert_eq!(step_of(&unseen), Some(InitFailedStep::TlsDecodeFailed));
     assert!(!pod.decided());
     assert!(!tls_certificate::key_path(&store).exists());
 
     // Not mounted, or no certificate broker: nothing is unmounted.
     let untouched = |_: &Path| -> Result<()> { panic!("unmounted") };
-    uncover_leftover_tls_store(&pod.cfg, |_| false, |_| Ok(true), untouched).unwrap();
+    uncover_leftover_tls_store(&pod.cfg, |_| Ok(false), |_| Ok(true), untouched).unwrap();
     let mut without_broker = pod.cfg.clone();
     without_broker.tls_certificate_broker_url = None;
     uncover_leftover_tls_store(
         &without_broker,
-        |_| true,
+        |_| Ok(true),
         |store| leftover_would_be_read(&without_broker, store),
         untouched,
     )

@@ -160,13 +160,23 @@ fn end_failed_run(error: &anyhow::Error) -> ExitCode {
     // masks the failure from orchestration (no restart, no backoff).
     // Dev builds keep the diagnostics-readable stay-alive; the
     // predicate compiles the bypass out of prod-strict builds.
-    if stay_alive_after_failure_enabled() {
+    if failed_run_stays_alive(error) {
         tracing::error!(
             "enclava-init failed; keeping sidecar alive so diagnostics remain readable"
         );
         stay_alive_after_failure();
     }
     ExitCode::from(1)
+}
+
+/// Whether a failed run stays up so that its diagnostics remain readable
+/// (dev builds only). Never a run whose failure is retried in place: its
+/// supervisor starts the next worker only once this one has ended.
+fn failed_run_stays_alive(error: &anyhow::Error) -> bool {
+    stay_alive_after_failure_enabled()
+        && error
+            .downcast_ref::<enclava_init::safe_diagnostics::RetriedInPlace>()
+            .is_none()
 }
 
 /// Report a failed bootstrap on every ordinary failure surface with the
@@ -387,12 +397,14 @@ fn run_with_stats(
 /// Bind the storage paths into the workload containers that are at their
 /// launcher when this boot gets there, and return the plan that says so.
 ///
-/// A first boot waits for every waited-for container. A restarted worker
-/// does not: workloads that are at their launcher now are bound now, a
-/// start an earlier worker had bound is left as it is, and the watcher
-/// binds any that starts later. Waiting could never end for a running
-/// workload that has since changed its own uid. Also returns how long the
-/// binding itself took, in milliseconds.
+/// A boot waits for every waited-for container as long as no worker of
+/// this container has reached ready: none of them has passed its launcher,
+/// so each can be identified, and ready is not set before each is bound. A
+/// worker that resumes after ready does not wait: workloads that are at
+/// their launcher now are bound now, a start an earlier worker had bound
+/// is left as it is, and the watcher binds any that starts later. Waiting
+/// could never end for a running workload that has since changed its own
+/// uid. Also returns how long the binding itself took, in milliseconds.
 fn bind_storage_at_boot(
     cfg: &Config,
     resume: Resume,
@@ -401,7 +413,7 @@ fn bind_storage_at_boot(
     record_stage("waiting for workload containers").ok();
     namespace_bind::require_a_workload_for_storage_paths(cfg)
         .context("looking for the workload containers the storage paths go to")?;
-    let workload_namespaces = if resume != Resume::No {
+    let workload_namespaces = if resume == Resume::AfterReady {
         namespace_bind::sentinel_workloads(cfg)
     } else {
         wait_for_container_start_sentinels(cfg)
@@ -2184,7 +2196,7 @@ fn open_luks_volumes(
     // tls-state volume mounted with the carry-over still to decide.
     uncover_leftover_tls_store(
         cfg,
-        |mount| luks::mounted_from(&tls.mapper_path, mount),
+        |mount| luks::mounted_from(&tls.mapper_path, mount).map_err(Into::into),
         |store| enclava_init::tls_certificate::carry_over::leftover_would_be_read(cfg, store),
         |mount| luks::unmount(mount).map_err(Into::into),
     )?;
@@ -2292,17 +2304,23 @@ fn mount_opened_volumes<L>(
 /// on a first boot: open the directory, mount, decide. With the decision
 /// recorded, or where the carry-over does not apply, nothing is done.
 ///
-/// If the store cannot be inspected or the volume cannot be unmounted, the
+/// If the mount point or the store cannot be inspected, or the volume
+/// cannot be unmounted, the
 /// worker fails here, before the certificate phase, and the next worker
 /// tries again.
 fn uncover_leftover_tls_store(
     cfg: &Config,
-    tls_state_mounted: impl FnOnce(&Path) -> bool,
+    tls_state_mounted: impl FnOnce(&Path) -> Result<bool>,
     decision_open: impl FnOnce(&Path) -> std::io::Result<bool>,
     unmount: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
     let tls_mount = Path::new(&cfg.tls_state.mount_path);
-    if !tls_state_mounted(tls_mount) || !tls_carry_over_applies(cfg) {
+    // Not knowing whether the volume is mounted is not "not mounted": the
+    // mount sequence would then take the mounted volume for the leftover.
+    let mounted = tls_state_mounted(tls_mount)
+        .with_context(|| format!("looking at the mount point {}", tls_mount.display()))
+        .context(InitStepError(InitFailedStep::TlsDecodeFailed))?;
+    if !mounted || !tls_carry_over_applies(cfg) {
         return Ok(());
     }
     let store = caddy_tls_bind_dir(tls_mount);

@@ -111,6 +111,14 @@ impl StoragePlan {
         }
     }
 
+    /// The containers that take storage paths.
+    pub(super) fn storage_containers(&self) -> impl Iterator<Item = &str> {
+        self.containers
+            .iter()
+            .filter(|entry| entry.takes_storage_paths)
+            .map(|entry| entry.container.as_str())
+    }
+
     /// The start `container`'s storage paths are bound for, if any.
     pub(super) fn bound_start(&self, container: &str) -> Option<Generation> {
         self.containers
@@ -684,6 +692,18 @@ pub(super) fn plan_for_boot(
         })?;
         plan = plan.with_bound(name, *start, binds);
     }
+    // Ready follows this plan. A container that takes storage paths and has
+    // no start bound, neither now nor by an earlier worker, was not
+    // identified: that is no ground to report ready on.
+    if let Some(unbound) = plan
+        .storage_containers()
+        .find(|name| plan.bound_start(name).is_none())
+    {
+        return Err(anyhow!(
+            "no start of {unbound} could be identified to bind its storage paths for"
+        ))
+        .context(InitStepError(InitFailedStep::BindSentinelFailed));
+    }
     Ok(plan)
 }
 
@@ -939,18 +959,26 @@ impl RebindWatch {
     /// readiness is set again. That is tried on every later pass until the
     /// ready file is written, also when no start has changed since: the
     /// starts are bound by then, and nothing else would come back to it.
+    ///
+    /// Readiness comes back only on a look that identified every container
+    /// that takes storage paths. A look that misses one says nothing about
+    /// the start whose bind failed, and the failure stays reported.
     pub(super) fn pass(
         &mut self,
         current: Vec<(String, Generation)>,
         actions: &mut impl RebindActions,
     ) -> Duration {
+        let every_container_identified = self
+            .plan
+            .storage_containers()
+            .all(|name| current.iter().any(|(seen, _)| seen == name));
         match rebind_changed(&mut self.plan, current, actions) {
             Ok(rebound) => {
                 if rebound > 0 {
                     tracing::info!(rebound, "bound storage paths into restarted workload");
                 }
                 self.failures = 0;
-                if self.withdrawn {
+                if self.withdrawn && every_container_identified {
                     match actions.restore_readiness() {
                         Ok(()) => self.withdrawn = false,
                         Err(err) => tracing::warn!(

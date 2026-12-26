@@ -331,6 +331,47 @@ fn storage_paths_with_no_workload_container_to_wait_for_never_reach_ready() {
 }
 
 #[test]
+fn a_replaced_worker_waits_for_the_workload_container_as_the_first_one_did() {
+    // The app container does not show up. The first worker gives up
+    // waiting for it; the seed is held by then, so it is replaced. Its
+    // replacement must not report ready over a container it never saw.
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("worker-starts");
+    let mut command = container("storage", &log);
+    command
+        .env(
+            "ENCLAVA_INIT_CONFIG",
+            config_with_a_storage_path(dir.path()),
+        )
+        .env("ENCLAVA_INIT_WAIT_FOR_CONTAINERS", "web")
+        .env("ENCLAVA_INIT_WAIT_FOR_CONTAINERS_TIMEOUT_SECONDS", "1");
+    let mut container = command.spawn().expect("start enclava-init");
+
+    // Time for the first worker and at least one replacement.
+    let ready = dir.path().join("init-ready");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut became_ready = false;
+    while Instant::now() < deadline && !became_ready {
+        became_ready = std::fs::read_to_string(&ready).unwrap_or_default().trim() == "ready";
+        thread::sleep(Duration::from_millis(50));
+    }
+    let reported = std::fs::read_to_string(dir.path().join("init-error")).unwrap_or_default();
+    let ready_starts = std::fs::read_to_string(&log).unwrap_or_default();
+    kill(Pid::from_raw(container.id() as i32), Signal::SIGTERM).unwrap();
+    let status = wait_for_exit(&mut container);
+
+    assert!(
+        !became_ready,
+        "ready was set with no start of the app container identified"
+    );
+    assert!(!ready_starts.contains("ready"), "{ready_starts}");
+    let reported: serde_json::Value = serde_json::from_str(reported.trim())
+        .unwrap_or_else(|_| panic!("no failure was reported: {reported:?}"));
+    assert_eq!(reported["failed_step"], "bind_sentinel_failed");
+    assert!(status.is_some(), "the container must stop on SIGTERM");
+}
+
+#[test]
 fn a_worker_that_fails_before_any_seed_stops_the_container_with_its_code() {
     // Unchanged from the single-process sidecar: the kubelet restarts the
     // container and the rollout watcher sees the exit.

@@ -1597,16 +1597,27 @@ fn truncate_output(value: &str) -> String {
     }
 }
 
-/// True when `mount_point` already shows the filesystem on `mapper_path`.
-pub fn mounted_from(mapper_path: &Path, mount_point: &Path) -> bool {
+/// Whether `mount_point` already shows the filesystem on `mapper_path`.
+///
+/// "No" is an answer only when it was seen: the mount point does not
+/// exist, the mapper is no block device, or the mount point is on another
+/// device. A mapper or mount point that cannot be looked at is an error,
+/// and is never taken for "not mounted".
+pub fn mounted_from(mapper_path: &Path, mount_point: &Path) -> Result<bool> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let (Ok(mapper), Ok(mount)) = (
-        std::fs::metadata(mapper_path),
-        std::fs::metadata(mount_point),
-    ) else {
-        return false;
-    };
-    mapper.file_type().is_block_device() && mapper.rdev() == mount.dev()
+    let mapper = std::fs::metadata(mapper_path)
+        .map_err(|e| InitError::Luks(format!("stat {}: {e}", mapper_path.display())))?;
+    if !mapper.file_type().is_block_device() {
+        return Ok(false);
+    }
+    match std::fs::metadata(mount_point) {
+        Ok(mount) => Ok(mapper.rdev() == mount.dev()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(InitError::Luks(format!(
+            "stat {}: {e}",
+            mount_point.display()
+        ))),
+    }
 }
 
 /// [`mount`], unless `mount_point` already shows that filesystem. A
@@ -1614,7 +1625,7 @@ pub fn mounted_from(mapper_path: &Path, mount_point: &Path) -> bool {
 /// would stack one more copy in every container on each restart. Returns
 /// whether a mount was made.
 pub fn mount_once(mapper_path: &Path, mount_point: &Path) -> Result<bool> {
-    if mounted_from(mapper_path, mount_point) {
+    if mounted_from(mapper_path, mount_point)? {
         return Ok(false);
     }
     mount(mapper_path, mount_point)?;
@@ -1687,9 +1698,33 @@ mod unit_tests {
         let dir = tempfile::tempdir().unwrap();
         let not_a_device = dir.path().join("mapper");
         std::fs::write(&not_a_device, b"").unwrap();
-        assert!(!mounted_from(&not_a_device, dir.path()));
-        assert!(!mounted_from(&dir.path().join("absent"), dir.path()));
-        assert!(!mounted_from(&not_a_device, &dir.path().join("absent")));
+        assert!(!mounted_from(&not_a_device, dir.path()).unwrap());
+        assert!(!mounted_from(&not_a_device, &dir.path().join("absent")).unwrap());
+    }
+
+    #[test]
+    fn mounted_from_does_not_answer_when_it_cannot_look() {
+        let dir = tempfile::tempdir().unwrap();
+        // A mapper that cannot be looked at.
+        assert!(mounted_from(&dir.path().join("absent"), dir.path()).is_err());
+        // A mount point that cannot be looked at, under a real block
+        // device where this machine has one to stat.
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let Some(device) = std::fs::read_dir("/sys/class/block")
+            .ok()
+            .and_then(|mut entries| entries.next())
+            .and_then(|entry| entry.ok())
+            .map(|entry| Path::new("/dev").join(entry.file_name()))
+            .filter(|device| std::fs::metadata(device).is_ok())
+        else {
+            return;
+        };
+        // No such mount point is seen: an answer. A path through a file is
+        // not: the lookup itself fails.
+        assert!(!mounted_from(&device, &dir.path().join("absent")).unwrap());
+        assert!(mounted_from(&device, &file.join("below")).is_err());
+        assert!(mount_once(&device, &file.join("below")).is_err());
     }
 
     struct WipeAbort {

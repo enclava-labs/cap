@@ -536,3 +536,63 @@ fn a_resumed_worker_needs_the_plan_the_supervisor_keeps() {
         );
     }
 }
+
+#[test]
+fn readiness_does_not_come_back_on_a_look_that_misses_the_container() {
+    let mut watch = RebindWatch::new(plan_bound_at_boot());
+    let mut actions = Recorded {
+        ino: 100,
+        bind_fails: true,
+        ..Recorded::default()
+    };
+    // A new start whose bind fails twice: reported, readiness withdrawn.
+    watch.pass(web(11, 200), &mut actions);
+    watch.pass(web(11, 200), &mut actions);
+    assert_eq!((actions.reports, actions.withdrawals), (1, 1));
+
+    // The container cannot be identified on the next looks. Nothing was
+    // bound, so nothing is taken back.
+    let wait = watch.pass(Vec::new(), &mut actions);
+    watch.pass(Vec::new(), &mut actions);
+    assert_eq!(actions.restorations, 0);
+    assert!(
+        wait > watch_poll(),
+        "the watcher went back to its idle pace"
+    );
+
+    // It is identified again and its bind succeeds: now readiness returns.
+    actions.bind_fails = false;
+    watch.pass(web(11, 200), &mut actions);
+    assert_eq!(actions.restorations, 1);
+}
+
+/// The pace of a watcher with nothing to retry.
+fn watch_poll() -> Duration {
+    let mut watch = RebindWatch::new(plan_bound_at_boot());
+    watch.pass(web(10, 100), &mut Recorded::default())
+}
+
+#[test]
+fn a_boot_does_not_end_with_a_storage_container_no_start_was_identified_for() {
+    let mut cfg = unsigned_config();
+    cfg.app_bind_mounts = vec![bind("/app/data")];
+    // No start of `web` is seen, and no earlier worker bound one.
+    let unbound = namespace_bind::plan_for_boot(&cfg, &waited(), &[], None, |_| {
+        panic!("a bind pass without a start")
+    })
+    .unwrap_err();
+    assert_eq!(
+        enclava_init::safe_diagnostics::SafeBootstrapDiagnostic::diagnose(&unbound).step(),
+        Some(InitFailedStep::BindSentinelFailed)
+    );
+    // With a start an earlier worker bound, the plan stands.
+    let kept = plan_bound_at_boot();
+    let (plan, passes) = boot_plan(Some(&kept), &[]);
+    assert_eq!(plan.bound_start("web"), Some((10, 100)));
+    assert!(passes.is_empty());
+    // Without storage paths there is nothing to identify a start for.
+    namespace_bind::plan_for_boot(&unsigned_config(), &waited(), &[], None, |_| {
+        panic!("a bind pass without storage paths")
+    })
+    .unwrap();
+}
