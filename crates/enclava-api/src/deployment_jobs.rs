@@ -409,8 +409,28 @@ impl DeploymentApplyJobPayload {
         }
     }
 
+    /// The same payload with other recorded render inputs, and the version
+    /// that goes with them. Fixtures use it to store a deployment that
+    /// recorded its shape.
+    #[cfg(test)]
+    pub(crate) fn with_snapshot_render(
+        mut self,
+        render: Option<enclava_engine::manifest::shape::RenderInputs>,
+    ) -> Self {
+        self.snapshot.render = render;
+        self.version = job_payload_version_for(&self.snapshot);
+        self
+    }
+
     fn validate_for_app(&self, app_id: Uuid, org_id: Uuid) -> Result<(), DeploymentJobError> {
         if self.version != job_payload_version_for(&self.snapshot) {
+            return Err(DeploymentJobError::InvalidPayload);
+        }
+        // Recorded inputs are rendered verbatim, so inputs the engine cannot
+        // render are refused here, before anything is built from them.
+        if let Some(render) = self.snapshot.render.as_ref()
+            && render.check(&self.snapshot.resources.memory_limit).is_err()
+        {
             return Err(DeploymentJobError::InvalidPayload);
         }
         if self.app.id != app_id || self.app.org_id != org_id {
@@ -3633,12 +3653,17 @@ async fn acquire_apply_permit_and_revalidate(
         // releases this claim's leases, so accepted work requeues without
         // leaking ownership.
         let fresh_volume_claims = read_fresh_volume_claims(payload, engine).await?;
-        crate::routes::deployments::enforce_authoritative_entitlement(
+        crate::routes::deployments::enforce_authoritative_entitlement_for(
             &mut authority_lane,
             job.org_id,
             &payload.snapshot.resources,
             false,
             fresh_volume_claims,
+            payload
+                .snapshot
+                .render
+                .as_ref()
+                .map(|render| render.runtime_class.as_str()),
         )
         .await
         .map_err(|_| DeploymentJobError::Authority)?;
@@ -6031,6 +6056,33 @@ pub(crate) mod tests {
             );
             enclava_engine::validate::validate_app(&spec).expect("legacy render validates");
         }
+    }
+
+    /// Recorded inputs the engine cannot render make the whole payload
+    /// invalid, even with a matching hash.
+    #[test]
+    fn v2_payload_with_an_empty_runtime_class_is_invalid() {
+        use enclava_engine::manifest::shape::{InitMemoryProfile, Recipe, RenderInputs};
+
+        let app = test_app(Uuid::new_v4(), Uuid::new_v4());
+        let payload = test_payload(&app);
+        let mut render = RenderInputs::v1(
+            Recipe::Tuned,
+            InitMemoryProfile::Pbkdf2,
+            &payload.snapshot.resources.memory_limit,
+            "kata-qemu-snp",
+        );
+        render.runtime_class = String::new();
+        let payload = payload.with_snapshot_render(Some(render));
+
+        assert!(matches!(
+            payload.validate_for_app(app.id, app.org_id),
+            Err(DeploymentJobError::InvalidPayload)
+        ));
+        assert!(matches!(
+            stored_job(&payload).decode_payload(),
+            Err(DeploymentJobError::InvalidPayload)
+        ));
     }
 
     /// A payload that carries render inputs is version 2, and the inputs sit

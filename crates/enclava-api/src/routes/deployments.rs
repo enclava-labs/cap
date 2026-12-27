@@ -101,6 +101,24 @@ fn resource_limit_error_response(
 pub(crate) fn validate_vm_cpu_shape(
     resources: &AppResources,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    validate_vm_cpu_shape_for(resources, None)
+}
+
+/// [`validate_vm_cpu_shape`] for a deployment that may have recorded its pod
+/// shape. The pod binds the recorded class, so that class is the one checked;
+/// without one the class is derived from the memory limit as before.
+pub(crate) fn validate_vm_cpu_shape_for(
+    resources: &AppResources,
+    recorded_runtime_class: Option<&str>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if let Some(runtime_class) = recorded_runtime_class {
+        return enclava_engine::manifest::shape::check_vm_cpu_shape(
+            &resources.cpu_limit,
+            runtime_class,
+            enclava_engine::manifest::containers::legacy_bootstrap_enabled(),
+        )
+        .map_err(vm_cpu_shape_error_response);
+    }
     // Startup already refused an invalid runtime class; treat a late failure
     // as the measured default rather than skipping the check.
     let default_runtime_class = enclava_engine::manifest::cc_init_data::try_runtime_class()
@@ -158,6 +176,28 @@ pub(crate) async fn enforce_authoritative_entitlement(
     creating_app: bool,
     fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims,
 ) -> Result<crate::entitlements::AuthoritativeEntitlement, (StatusCode, Json<serde_json::Value>)> {
+    enforce_authoritative_entitlement_for(
+        tx,
+        org_id,
+        resources,
+        creating_app,
+        fresh_volume_claims,
+        None,
+    )
+    .await
+}
+
+/// [`enforce_authoritative_entitlement`] for a stored deployment:
+/// `recorded_runtime_class` is the class its snapshot recorded, if any, and
+/// the CPU shape is checked against it.
+pub(crate) async fn enforce_authoritative_entitlement_for(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: Uuid,
+    resources: &AppResources,
+    creating_app: bool,
+    fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims,
+    recorded_runtime_class: Option<&str>,
+) -> Result<crate::entitlements::AuthoritativeEntitlement, (StatusCode, Json<serde_json::Value>)> {
     let authority = crate::entitlements::authoritative_entitlement_in_tx(tx, org_id)
         .await
         .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
@@ -180,7 +220,7 @@ pub(crate) async fn enforce_authoritative_entitlement(
     })?;
     crate::entitlements::validate_resource_limits(resources, limits)
         .map_err(resource_limit_error_response)?;
-    validate_vm_cpu_shape(resources)?;
+    validate_vm_cpu_shape_for(resources, recorded_runtime_class)?;
     // The 32 MiB LUKS2 fresh-format floor (shared with enclava-init's
     // MIN_VOLUME_BYTES), enforced per claim: only sizes that would
     // provision a NEW PVC are checked. Surviving sub-floor claims are
@@ -1117,6 +1157,7 @@ async fn build_accepted_apply_payload(
     artifact_descriptor_core_hash: Option<[u8; 32]>,
     log_encryption: Option<LogEncryptionConfig>,
     delete_app_on_setup_failure: bool,
+    render: Option<enclava_engine::manifest::shape::RenderInputs>,
 ) -> Result<DeploymentApplyJobPayload, sqlx::Error> {
     let accepted_app: App = sqlx::query_as("SELECT * FROM apps WHERE id = $1")
         .bind(app_id)
@@ -1135,7 +1176,8 @@ async fn build_accepted_apply_payload(
             .await?;
     Ok(DeploymentApplyJobPayload::new(
         accepted_app,
-        crate::deploy::DeploymentApplySnapshot::new(accepted_containers, accepted_resources),
+        crate::deploy::DeploymentApplySnapshot::new(accepted_containers, accepted_resources)
+            .with_render(render),
         attestation_config,
         api_signing_pubkey,
         api_url,
@@ -2200,6 +2242,7 @@ async fn deploy_app_candidate(
             .map(|artifacts| artifacts.descriptor_core_hash),
         log_encryption,
         app_mutation == AppMutation::Insert,
+        None,
     )
     .await
     .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
@@ -3574,6 +3617,37 @@ mod tests {
         }
     }
 
+    /// A recorded class is the one the pod binds, so it decides the check
+    /// whatever the memory limit and the deployment default would derive.
+    #[test]
+    fn vm_cpu_shape_check_uses_a_recorded_runtime_class() {
+        let resources = crate::models::AppResources {
+            app_id: Uuid::nil(),
+            cpu_limit: "2".to_string(),
+            memory_limit: "1Gi".to_string(),
+            app_data_size: "5Gi".to_string(),
+            tls_data_size: "2Gi".to_string(),
+        };
+        let dev = enclava_engine::manifest::cc_init_data::COCO_DEV_RUNTIME_CLASS;
+
+        // Derived from 1Gi on a simulated-CoCo default this is the dev class
+        // and passes; recorded on the small SNP class it boots five vCPUs.
+        super::vm_cpu_shape_for_default_class(&resources, dev, false)
+            .expect("the derived dev class is exempt");
+        let (status, Json(body)) = super::validate_vm_cpu_shape_for(
+            &resources,
+            Some(enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS),
+        )
+        .expect_err("the recorded small SNP class is measured");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "unsupported_cpu_shape");
+        assert_eq!(body["vm_vcpus"], 5);
+
+        // The recorded dev class keeps its exemption.
+        super::validate_vm_cpu_shape_for(&resources, Some(dev))
+            .expect("the recorded dev class has no launch measurement");
+    }
+
     #[test]
     fn unapproved_vm_cpu_shape_is_a_named_rejection() {
         let resources = |cpu: &str| crate::models::AppResources {
@@ -3949,6 +4023,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .expect("build payload from accepted rows");

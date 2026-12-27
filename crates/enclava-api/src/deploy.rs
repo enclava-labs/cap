@@ -6009,6 +6009,16 @@ impl DeploymentApplySnapshot {
             render: None,
         }
     }
+
+    /// The same snapshot carrying `render`, for a deployment that repeats
+    /// one which recorded its pod shape.
+    pub fn with_render(
+        mut self,
+        render: Option<enclava_engine::manifest::shape::RenderInputs>,
+    ) -> Self {
+        self.render = render;
+        self
+    }
 }
 
 /// Where a rendered app takes its pod shape from. Every caller of the app
