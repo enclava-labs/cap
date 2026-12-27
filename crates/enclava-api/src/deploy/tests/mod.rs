@@ -122,6 +122,7 @@ fn stored_auto_unlock_app_cannot_build_a_workload() {
         &snapshot.containers,
         &snapshot.resources,
         Vec::new(),
+        crate::deploy::RenderSource::from_snapshot(&snapshot),
     )
     .expect_err("stored-auto app must not build a workload");
     match error {
@@ -154,6 +155,7 @@ async fn queued_apply_renders_its_captured_rows_after_later_state_changes() {
             &first_snapshot.containers,
             &first_snapshot.resources,
             Vec::new(),
+            crate::deploy::RenderSource::from_snapshot(&first_snapshot),
         )
         .expect("captured apply snapshot")
     });
@@ -168,6 +170,7 @@ async fn queued_apply_renders_its_captured_rows_after_later_state_changes() {
         &later_snapshot.containers,
         &later_snapshot.resources,
         Vec::new(),
+        crate::deploy::RenderSource::from_snapshot(&later_snapshot),
     )
     .expect("later apply snapshot");
     gate.add_permits(1);
@@ -196,6 +199,7 @@ fn tagged_rows_render_the_digest_pinned_name() {
         &snapshot.containers,
         &snapshot.resources,
         Vec::new(),
+        crate::deploy::RenderSource::from_snapshot(&snapshot),
     )
     .expect("render");
     // A stored tag must not leak into the rendered name: the signed
@@ -1165,6 +1169,7 @@ fn signed_descriptor_runtime_fields_match_descriptor_expectations() {
 fn descriptor_runtime_overrides_stale_primary_container_fields() {
     let descriptor = customer_app_descriptor();
     let mut app = ConfidentialApp {
+        render: None,
         pod_supplemental_groups: None,
             app_id: descriptor.app_id,
             deployment_id: descriptor.deploy_id,
@@ -1252,6 +1257,7 @@ fn signed_descriptor_without_subpath_mounts_clears_stale_storage_paths() {
         .mounts
         .retain(|mount| mount.destination == "/state");
     let mut app = ConfidentialApp {
+        render: None,
         pod_supplemental_groups: None,
             app_id: descriptor.app_id,
             deployment_id: descriptor.deploy_id,
@@ -11532,6 +11538,7 @@ async fn the_pinned_retiring_list_keeps_the_signed_digest_stable_across_settleme
             &snapshot.containers,
             &snapshot.resources,
             retiring_hosts,
+            crate::deploy::RenderSource::from_snapshot(&snapshot),
         )
         .expect("render")
     };
@@ -11610,6 +11617,7 @@ async fn an_empty_pin_renders_the_empty_list_even_after_the_marker_lands() {
             &snapshot.containers,
             &snapshot.resources,
             retiring_hosts,
+            crate::deploy::RenderSource::from_snapshot(&snapshot),
         )
         .expect("render")
     };
@@ -11743,6 +11751,7 @@ async fn an_absent_pin_resolves_to_the_empty_list_never_the_live_marker() {
             &snapshot.containers,
             &snapshot.resources,
             retiring_hosts,
+            crate::deploy::RenderSource::from_snapshot(&snapshot),
         )
         .expect("render")
     };
@@ -11909,6 +11918,7 @@ async fn same_named_app_marker_from_the_widened_org_set_diverges_and_refuses_at_
             &snapshot.containers,
             &snapshot.resources,
             retiring_hosts,
+            crate::deploy::RenderSource::from_snapshot(&snapshot),
         )
         .expect("render")
     };

@@ -51,6 +51,8 @@ pub enum ValidationError {
         "auto_unlock_disabled: auto-unlock workloads cannot be applied; the app must use password unlock"
     )]
     AutoUnlockDisabled,
+    #[error("invalid render inputs: {0}")]
+    InvalidRenderInputs(String),
 }
 
 /// Validates that a ConfidentialApp spec is well-formed.
@@ -162,6 +164,15 @@ pub fn validate_app(app: &ConfidentialApp) -> Result<(), ValidationError> {
             detail: format!("memory uses binary Mi/Gi/Ti units: {detail}"),
         }
     })?;
+    // Recorded render inputs are rendered verbatim, so they are checked like
+    // any other stored value: a formula this build knows, and no request
+    // above its limit. A deployment that recorded none renders formula 0,
+    // which satisfies both by construction and is not re-checked here.
+    if let Some(render) = app.render.as_ref() {
+        render
+            .check(&app.resources.memory)
+            .map_err(ValidationError::InvalidRenderInputs)?;
+    }
     // Grammar only (positive binary quantity): the 32 MiB fresh-format
     // floor is deliberately NOT here — validate_app runs on every apply
     // path and the spec carries no provisioning state, so a floor would

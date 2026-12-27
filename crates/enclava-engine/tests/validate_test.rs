@@ -275,3 +275,74 @@ fn v2_spool_layout_rejects_storage_paths_covering_the_spool_target() {
         );
     }
 }
+
+/// Recorded render inputs are rendered verbatim, so the engine refuses ones it
+/// could not have written: an unknown formula, a class that is not a DNS
+/// label, or a request Kubernetes would reject for exceeding its limit.
+#[test]
+fn rejects_render_inputs_it_cannot_render() {
+    use enclava_engine::manifest::shape::{InitMemoryProfile, Recipe, RenderInputs};
+
+    let tuned = || {
+        RenderInputs::v1(
+            Recipe::Tuned,
+            InitMemoryProfile::Pbkdf2,
+            "1Gi",
+            "kata-qemu-snp",
+        )
+    };
+    let mut app = sample_app();
+    assert_eq!(app.resources.memory, "1Gi");
+    app.render = Some(tuned());
+    validate_app(&app).expect("tuned inputs at the app's limit validate");
+
+    let rejected = |render: RenderInputs, memory: &str| {
+        let mut app = sample_app();
+        app.resources.memory = memory.to_string();
+        app.render = Some(render);
+        match validate_app(&app) {
+            Err(ValidationError::InvalidRenderInputs(detail)) => detail,
+            other => panic!("expected InvalidRenderInputs, got {other:?}"),
+        }
+    };
+
+    let mut unknown_formula = tuned();
+    unknown_formula.formula_version = 2;
+    assert_eq!(
+        rejected(unknown_formula, "1Gi"),
+        "render formula version 2 is not known to this build"
+    );
+
+    let mut bad_class = tuned();
+    bad_class.runtime_class = "kata\nqemu".to_string();
+    assert_eq!(
+        rejected(bad_class, "1Gi"),
+        "runtime_class is not a DNS label"
+    );
+
+    // Inputs recorded for a 1Gi limit cannot be rendered against a lower one.
+    assert_eq!(
+        rejected(tuned(), "512Mi"),
+        "app memory request 1Gi exceeds its limit 512Mi"
+    );
+    // The standard recipe requests 512Mi, which a smaller limit cannot carry.
+    assert_eq!(
+        rejected(
+            RenderInputs::v1(
+                Recipe::Standard,
+                InitMemoryProfile::Unknown,
+                "256Mi",
+                "kata-qemu-snp"
+            ),
+            "256Mi"
+        ),
+        "app memory request 512Mi exceeds its limit 256Mi"
+    );
+
+    let mut init_over = tuned();
+    init_over.init_memory = ("768Mi".to_string(), "128Mi".to_string());
+    assert_eq!(
+        rejected(init_over, "1Gi"),
+        "enclava-init memory request 768Mi exceeds its limit 128Mi"
+    );
+}

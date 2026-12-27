@@ -1683,7 +1683,8 @@ async fn deploy_app_candidate(
                 &api_signing_pubkey,
                 &crate::signing_service::descriptor_platform_binding_for(
                     &state,
-                    &candidate_resources.memory_limit,
+                    &crate::deploy::RenderSource::Legacy
+                        .descriptor_runtime_class(&state, &candidate_resources.memory_limit),
                 )
                 .map_err(|e| signing_error_response(e, operation_id))?,
             )
@@ -1704,6 +1705,7 @@ async fn deploy_app_candidate(
             &candidate_containers,
             &candidate_resources,
             admission_retiring_hosts.clone(),
+            crate::deploy::RenderSource::Legacy,
         )
         .map_err(|e| {
             (

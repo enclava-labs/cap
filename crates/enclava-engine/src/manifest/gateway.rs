@@ -93,9 +93,9 @@ pub fn generate_envoy_proxy(app: &ConfidentialApp) -> Value {
             "externalTrafficPolicy": "Local"
         }
     });
-    if let Some(containers) = crate::manifest::shape::gateway_container_requests(
-        crate::manifest::shape::shape_for_app(app),
-    ) {
+    if let Some(containers) =
+        crate::manifest::shape::gateway_container_requests(app.render_inputs().recipe)
+    {
         let (node_key, node_value) = crate::manifest::shape::WORKER_NODE_LABEL;
         let mut envoy_deployment = json!({
             "pod": {
