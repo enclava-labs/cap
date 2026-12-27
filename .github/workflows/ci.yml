@@ -134,6 +134,17 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Allow unprivileged user namespaces
+        # The enclava-init rebind scenario (tests/rebind_namespace.rs) builds
+        # its mount namespaces inside an unprivileged user namespace, which
+        # the runner refuses by default. The last line proves the runner now
+        # grants one; ENCLAVA_REQUIRE_NAMESPACE_TESTS below turns a scenario
+        # that cannot run into a failure instead of a pass.
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w kernel.unprivileged_userns_clone=1 2>/dev/null || true
+          unshare -Urm --propagation private true
+
       - name: Run tests
         # Database-backed tests share one PostgreSQL service and exercise
         # intentionally global provider fences; enclava-cli, enclava-init,
@@ -144,6 +155,7 @@ jobs:
         run: cargo test --workspace -- --test-threads=1
         env:
           DATABASE_URL: postgresql://test:test@localhost:5432/test
+          ENCLAVA_REQUIRE_NAMESPACE_TESTS: "1"
 
       - name: Run enclava-init prod-strict lib tests
         # Runs prod_strict_ignores_dev_no_luks_value against a debug build
@@ -211,11 +223,7 @@ jobs:
           # The tests create their private directory below this one; /run is
           # a tmpfs on the runner, as the tests require.
           sudo mkdir -p -m 0700 /run/enclava-luks
-          # existing_mapper_is_revalidated_against_authenticated_header fails
-          # on main: reopening a volume whose mapper is already active is
-          # refused. Skipped until the change that handles it (#578) lands;
-          # remove the --skip with it.
-          cargo test --locked -p enclava-init --lib --features luks-integration -- --test-threads=1 --nocapture --skip luks::tests::existing_mapper_is_revalidated_against_authenticated_header luks::tests:: 2>&1 | tee "$RUNNER_TEMP/luks-tests.log"
+          cargo test --locked -p enclava-init --lib --features luks-integration -- --test-threads=1 --nocapture luks::tests:: 2>&1 | tee "$RUNNER_TEMP/luks-tests.log"
           if grep -q 'skipping:' "$RUNNER_TEMP/luks-tests.log"; then
             echo "a LUKS storage test skipped itself"
             exit 1

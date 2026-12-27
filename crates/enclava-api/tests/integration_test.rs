@@ -2034,6 +2034,7 @@ async fn paas_internal_create_app_persists_cli_signer_identity() {
         &attestation,
         &api_signing_pubkey,
         &api_url,
+        enclava_api::deploy::RenderSource::Legacy,
     )
     .await
     .expect("confidential app spec");
