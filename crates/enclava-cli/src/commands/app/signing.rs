@@ -382,6 +382,7 @@ pub(crate) fn confidential_app_for_cc_hash(
     };
 
     Ok(ConfidentialApp {
+        render: None,
         app_id: parse_app_id(&app.id)?,
         deployment_id,
         name: app.name.clone(),
