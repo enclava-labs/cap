@@ -74,9 +74,12 @@ static TEARDOWN_EPOCH_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 
 fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if args.first().map(String::as_str) == Some("--bind-mount-into-ns") {
-        return match run_bind_mount_into_ns(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
+    if args.first().map(String::as_str) == Some(namespace_bind::BIND_STORAGE_FLAG) {
+        return match namespace_bind::run_bind_pass_in_ns(&args[1..]) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
             Err(e) => {
                 eprintln!("enclava-init namespace bind: {e:#}");
                 // The typed step crosses the process boundary through the
@@ -110,23 +113,70 @@ fn main() -> ExitCode {
         .json()
         .init();
 
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            report_failure(&e);
-            // Prod-strict fails fast: an indefinitely-alive failed sidecar
-            // masks the failure from orchestration (no restart, no backoff).
-            // Dev builds keep the diagnostics-readable stay-alive; the
-            // predicate compiles the bypass out of prod-strict builds.
-            if stay_alive_after_failure_enabled() {
-                tracing::error!(
-                    "enclava-init failed; keeping sidecar alive so diagnostics remain readable"
-                );
-                stay_alive_after_failure();
+    // The mounter sidecar runs as a supervisor plus a worker (cap#566): the
+    // container's own process must not stop once storage is open, because
+    // Kata then unplugs the encrypted disks from the guest. One-shot runs
+    // (no stay-alive) have nothing to keep attached and stay one process.
+    if args.first().map(String::as_str) == Some(supervisor::WORKER_FLAG) {
+        // A worker does its work under the supervisor that started it. One
+        // that cannot adopt its link does none of it: in particular it does
+        // not go on as the single process of a one-shot run.
+        return match supervisor::WorkerLink::from_worker_args(&args[1..]) {
+            Ok(link) => run_worker(Some(link)),
+            Err(err) => {
+                let err = anyhow::Error::new(err).context("adopting the link to the supervisor");
+                end_failed_run(&failure_of_this_run(
+                    err,
+                    supervisor::worker_replaces_one(&args[1..]),
+                ))
             }
-            ExitCode::from(1)
-        }
+        };
     }
+    if stay_alive_enabled() {
+        return supervisor::supervise();
+    }
+    // A one-shot run: nothing stays open after it, so there is no
+    // supervisor, and no link.
+    run_worker(None)
+}
+
+/// Run the bootstrap and the stay-alive loop: the whole of enclava-init's
+/// work, as the supervisor's child or directly in a one-shot run.
+fn run_worker(link: Option<supervisor::WorkerLink>) -> ExitCode {
+    #[cfg(not(feature = "prod-strict"))]
+    if let Some(mode) = env_override(supervisor::TEST_WORKER_ENV) {
+        return supervisor::run_test_worker(&mode, link);
+    }
+    match run(link) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => end_failed_run(&e),
+    }
+}
+
+/// Report a failed run on the failure surfaces and end it.
+fn end_failed_run(error: &anyhow::Error) -> ExitCode {
+    report_failure(error);
+    // Prod-strict fails fast: an indefinitely-alive failed sidecar
+    // masks the failure from orchestration (no restart, no backoff).
+    // Dev builds keep the diagnostics-readable stay-alive; the
+    // predicate compiles the bypass out of prod-strict builds.
+    if failed_run_stays_alive(error) {
+        tracing::error!(
+            "enclava-init failed; keeping sidecar alive so diagnostics remain readable"
+        );
+        stay_alive_after_failure();
+    }
+    ExitCode::from(1)
+}
+
+/// Whether a failed run stays up so that its diagnostics remain readable
+/// (dev builds only). Never a run whose failure is retried in place: its
+/// supervisor starts the next worker only once this one has ended.
+fn failed_run_stays_alive(error: &anyhow::Error) -> bool {
+    stay_alive_after_failure_enabled()
+        && error
+            .downcast_ref::<enclava_init::safe_diagnostics::RetriedInPlace>()
+            .is_none()
 }
 
 /// Report a failed bootstrap on every ordinary failure surface with the
@@ -138,16 +188,29 @@ fn main() -> ExitCode {
 /// contextual anyhow wrappers); every other failure degrades to the generic
 /// `enclava_init_failed` code. The raw anyhow chain — which may carry
 /// paths, supplied values, or provider text — is never rendered here.
+///
+/// A failure this container goes on retrying by itself says so
+/// (`retrying`): the run's error carries the frame for it, or the caller
+/// knows ([`report_retried_failure`]).
 fn report_failure(error: &anyhow::Error) {
     // diagnose reads the stage tracker record_stage writes. There is no
     // stage parameter, so a caller cannot name a stage the run never reached.
-    let diagnostic = SafeBootstrapDiagnostic::diagnose(error);
+    publish_failure(SafeBootstrapDiagnostic::diagnose(error));
+}
+
+/// [`report_failure`] for a failure whose work is tried again in place.
+fn report_retried_failure(error: &anyhow::Error) {
+    publish_failure(SafeBootstrapDiagnostic::diagnose(error).retried_in_place());
+}
+
+fn publish_failure(diagnostic: SafeBootstrapDiagnostic) {
     let stage = diagnostic.stage();
     let safe_json = diagnostic.render_json();
     record_failure_file(&safe_json, stage);
     tracing::error!(
         error = diagnostic.code.as_str(),
         terminal = true,
+        retrying = diagnostic.retrying(),
         retry_after = diagnostic.retry_after_rfc3339().as_deref(),
         failed_stage = stage,
         failed_step = diagnostic.step().map(InitFailedStep::as_str),
@@ -156,16 +219,35 @@ fn report_failure(error: &anyhow::Error) {
     eprintln!("enclava-init: {safe_json}");
 }
 
-fn run() -> Result<()> {
+fn run(link: Option<supervisor::WorkerLink>) -> Result<()> {
     let mut stats = init_stats::BootStats::begin();
-    let result = run_with_stats(&mut stats);
+    // A worker whose supervisor holds the owner seed is replaced in its
+    // container when it fails: its failure is one that is being retried.
+    let mut supervisor_holds_seed = link
+        .as_ref()
+        .is_some_and(supervisor::WorkerLink::seed_held_at_start);
+    let result = run_with_stats(&mut stats, link, &mut supervisor_holds_seed);
     if result.is_err() {
         let _ = stats.write(&init_stats::stats_path_for(&ready_file_path()));
     }
-    result
+    result.map_err(|err| failure_of_this_run(err, supervisor_holds_seed))
 }
 
-fn run_with_stats(stats: &mut init_stats::BootStats) -> Result<()> {
+/// Mark a failed run's error as retried in place when the supervisor will
+/// start another worker for it.
+fn failure_of_this_run(error: anyhow::Error, supervisor_holds_seed: bool) -> anyhow::Error {
+    if supervisor_holds_seed {
+        error.context(enclava_init::safe_diagnostics::RetriedInPlace)
+    } else {
+        error
+    }
+}
+
+fn run_with_stats(
+    stats: &mut init_stats::BootStats,
+    mut link: Option<supervisor::WorkerLink>,
+    supervisor_holds_seed: &mut bool,
+) -> Result<()> {
     record_stage("loading config").ok();
     let cfg_path = std::env::var("ENCLAVA_INIT_CONFIG")
         .map(PathBuf::from)
@@ -227,19 +309,27 @@ fn run_with_stats(stats: &mut init_stats::BootStats) -> Result<()> {
     record_stage("waiting for owner seed").ok();
     let phase = stats.elapsed_ms();
     // Legacy auto metadata must still accept owner-authorized manual handoff.
-    let owner = acquire_owner_seed_password(&cfg)?;
+    // A restarted worker gets the seed back from its supervisor instead.
+    let (owner, resume) = acquire_owner_seed(&cfg, link.as_mut())?;
+    // With a supervisor, the seed is in its custody from here on.
+    *supervisor_holds_seed = link.is_some();
     stats.record_owner_seed(phase);
     clear_error_file(&error_file_path());
 
     record_stage("opening luks volumes").ok();
-    open_luks_volumes(
-        &cfg,
-        &owner,
-        stats,
-        &luks_rollout_policy(cc_init_data.as_deref())?,
-    )?;
+    let luks_policy = luks_rollout_policy(cc_init_data.as_deref())?;
+    open_luks_volumes(&cfg, &owner, stats, &luks_policy)?;
+    // From here on the boot touches what a running workload uses.
+    let workloads_may_be_live = resume == Resume::AfterReady;
     record_stage("preparing mount ownership").ok();
-    prepare_mount_ownership(&cfg)?;
+    if workloads_may_be_live {
+        // Ownership was set before the workload started. Resetting it now,
+        // down every storage tree, would take files away from a service
+        // that runs under another uid inside a rootful app.
+        tracing::info!("mount ownership was prepared by an earlier worker; left as it is");
+    } else {
+        prepare_mount_ownership(&cfg)?;
+    }
     // The spool dir is prepared fd-relative (a symlinked <state-root>/
     // .enclava or log-spool fails closed) and the bind pins the verified
     // inode via /proc/self/fd rather than a re-resolved path (cap#290
@@ -249,25 +339,38 @@ fn run_with_stats(stats: &mut init_stats::BootStats) -> Result<()> {
     bind_log_spool_to_state(&cfg, &log_encryption_handoff, spool_dir.as_ref())
         .context("binding log spool to encrypted state")?;
 
-    record_stage("provisioning static tls certificate").ok();
-    provision_static_tls_certificate(&cfg).context("provisioning static TLS certificate")?;
+    if !workloads_may_be_live {
+        record_stage("provisioning static tls certificate").ok();
+    }
+    provision_tls_for_boot(workloads_may_be_live, || {
+        provision_static_tls_certificate(&cfg)
+    })
+    .context("provisioning static TLS certificate")?;
     record_stage("writing component seeds").ok();
     let phase = stats.elapsed_ms();
-    write_per_component_seeds(&cfg, &owner)?;
-    write_log_encryption_handoff(&cfg, &log_encryption_handoff)?;
+    if workloads_may_be_live {
+        // The same bytes are already in place. Writing them again replaces
+        // each file with a root-owned one for a moment, under a workload
+        // that may be reading it.
+        tracing::info!("component seeds were written by an earlier worker; left as they are");
+    } else {
+        write_per_component_seeds(&cfg, &owner)?;
+        write_log_encryption_handoff(&cfg, &log_encryption_handoff)?;
+    }
     stats.record_component_seeds(phase);
 
+    let mut storage_plan = namespace_bind::StoragePlan::default();
     if stay_alive {
-        record_stage("waiting for workload containers").ok();
-        let workload_namespaces = wait_for_container_start_sentinels(&cfg)
-            .context("waiting for workload containers before bind-mounting decrypted volumes")?;
-        record_stage("binding workload mount namespaces").ok();
-        let phase = stats.elapsed_ms();
-        bind_mounts_into_workload_namespaces(&cfg, &workload_namespaces)
-            .context("binding decrypted mounts into workload namespaces")?;
-        stats.record_bind_mounts(phase);
-        record_stage("seeding caddy runtime handoff").ok();
-        seed_caddy_runtime_handoff(&cfg).context("seeding caddy runtime handoff")?;
+        let binding_ms;
+        (storage_plan, binding_ms) = bind_storage_at_boot(&cfg, resume, link.as_mut())?;
+        // The phase is the binding alone, as before, not the wait for the
+        // containers: its start is back-computed.
+        stats.record_bind_mounts(stats.elapsed_ms().saturating_sub(binding_ms));
+        if !workloads_may_be_live {
+            record_stage("seeding caddy runtime handoff").ok();
+        }
+        hand_tls_state_to_ingress(&cfg, workloads_may_be_live)
+            .context("seeding caddy runtime handoff")?;
     }
 
     // Write the numeric boot summary before flipping ready so consumers
@@ -279,18 +382,114 @@ fn run_with_stats(stats: &mut init_stats::BootStats) -> Result<()> {
     }
 
     if stay_alive {
-        record_stage("marking ready").ok();
-        mark_ready_file(&ready_file)
-            .with_context(|| format!("writing ready file {}", ready_file.display()))?;
+        serve_storage_and_mark_ready(&cfg, &ready_file, storage_plan, &mut link)?;
         tracing::info!(
             ready_file = %ready_file.display(),
             "enclava-init: seeds released; keeping mounter sidecar alive"
         );
-        stay_alive_forever(&cfg);
+        stay_alive_forever(&cfg, first_tls_check_delay(workloads_may_be_live));
     }
 
     tracing::info!("enclava-init: seeds released");
     Ok(())
+}
+
+/// Bind the storage paths into the workload containers that are at their
+/// launcher when this boot gets there, and return the plan that says so.
+///
+/// A boot waits for every waited-for container as long as no worker of
+/// this container has reached ready: none of them has passed its launcher,
+/// so each can be identified, and ready is not set before each is bound. A
+/// worker that resumes after ready does not wait: workloads that are at
+/// their launcher now are bound now, a start an earlier worker had bound
+/// is left as it is, and the watcher binds any that starts later. Waiting
+/// could never end for a running workload that has since changed its own
+/// uid. Also returns how long the binding itself took, in milliseconds.
+fn bind_storage_at_boot(
+    cfg: &Config,
+    resume: Resume,
+    link: Option<&mut supervisor::WorkerLink>,
+) -> Result<(namespace_bind::StoragePlan, u64)> {
+    record_stage("waiting for workload containers").ok();
+    namespace_bind::require_a_workload_for_storage_paths(cfg)
+        .context("looking for the workload containers the storage paths go to")?;
+    let workload_namespaces = if resume == Resume::AfterReady {
+        namespace_bind::sentinel_workloads(cfg)
+    } else {
+        wait_for_container_start_sentinels(cfg)
+            .context("waiting for workload containers before bind-mounting decrypted volumes")?
+    };
+    record_stage("binding workload mount namespaces").ok();
+    let binding = Instant::now();
+    // What an earlier worker of this container had bound stays as it is:
+    // the supervisor kept the plan that worker published.
+    let kept_plan = match link {
+        Some(link) if resume != Resume::No => kept_storage_plan(
+            link.kept_plan()
+                .context("asking the supervisor for the storage plan it keeps")?
+                .as_deref(),
+            resume,
+        )?,
+        _ => None,
+    };
+    let plan = bind_mounts_into_workload_namespaces(cfg, &workload_namespaces, kept_plan.as_ref())
+        .context("binding decrypted mounts into workload namespaces")?;
+    Ok((plan, binding.elapsed().as_millis() as u64))
+}
+
+/// The storage plan an earlier worker of this container left with the
+/// supervisor, read back.
+///
+/// A resumed worker goes by it for which workload starts are bound. If it
+/// cannot be read, or an earlier worker had reached ready and there is
+/// none, this worker does not know: it fails rather than treat running
+/// workloads as starts that were never bound.
+fn kept_storage_plan(
+    kept: Option<&[u8]>,
+    resume: Resume,
+) -> Result<Option<namespace_bind::StoragePlan>> {
+    match kept {
+        Some(rendered) => namespace_bind::StoragePlan::parse(rendered)
+            .map(Some)
+            .ok_or_else(|| anyhow!("the storage plan the supervisor keeps cannot be read")),
+        None if resume == Resume::AfterReady => Err(anyhow!(
+            "an earlier worker reached ready, but the supervisor keeps no storage plan"
+        )),
+        None => Ok(None),
+    }
+    .context(InitStepError(InitFailedStep::BindMountFailed))
+}
+
+/// Publish the storage plan, start the rebind watcher and set ready, in
+/// the order the launchers and a later worker depend on.
+fn serve_storage_and_mark_ready(
+    cfg: &Config,
+    ready_file: &Path,
+    storage_plan: namespace_bind::StoragePlan,
+    link: &mut Option<supervisor::WorkerLink>,
+) -> Result<()> {
+    record_stage("marking ready").ok();
+    // The launcher compares this plan with what is mounted in its own
+    // container, so it must describe the binds before ready is set.
+    publish_storage_plan(link.as_mut(), ready_file, &storage_plan)
+        .context("publishing the storage plan")?;
+    if let Some(link) = link.as_mut() {
+        // Before ready, not after: a worker that replaces this one must
+        // never take running workloads for a boot that has not started
+        // them (`Resume::AfterReady`).
+        link.reached_ready()
+            .context("telling the supervisor that this boot reached ready")?;
+    }
+    // A workload container restarted from here on starts unbound and
+    // waits in its launcher; without this watcher it would wait forever.
+    // Started before ready is set, so ready never stands without it. It
+    // takes the link: every plan it publishes goes to the supervisor
+    // first.
+    namespace_bind::spawn_rebind_watcher(cfg.clone(), storage_plan, link.take())
+        .context("starting the storage rebind watcher")
+        .context(InitStepError(InitFailedStep::BindMountFailed))?;
+    mark_ready_file(ready_file)
+        .with_context(|| format!("writing ready file {}", ready_file.display()))
 }
 
 fn stay_alive_enabled() -> bool {
@@ -350,6 +549,163 @@ fn started_dir_path() -> PathBuf {
 
 fn termination_log_path() -> PathBuf {
     init_surface_path("ENCLAVA_INIT_TERMINATION_LOG", "/dev/termination-log")
+}
+
+/// The storage plan sits beside the ready file (as the boot stats do), so
+/// the launcher finds it from the one path both already share.
+fn storage_plan_path(ready_file: &Path) -> PathBuf {
+    ready_file
+        .parent()
+        .unwrap_or_else(|| Path::new("/"))
+        .join("storage-plan")
+}
+
+fn hand_tls_state_to_ingress(cfg: &Config, ingress_may_be_live: bool) -> Result<()> {
+    let persistent = caddy_tls_bind_dir(Path::new(&cfg.tls_state.mount_path));
+    hand_tls_state_to_ingress_at(
+        &persistent,
+        Path::new(CADDY_RUNTIME_HANDOFF_PATH),
+        numeric_identity(cfg.caddy_uid, cfg.caddy_gid),
+        ingress_may_be_live,
+        |path, identity| chown::chown_recursive(path, identity).map_err(Into::into),
+    )
+}
+
+/// Give the ingress its TLS state for this boot.
+///
+/// On a first boot nothing runs yet, and the stored tree is copied into
+/// the ingress runtime directory. A restarted worker whose predecessor got
+/// that far must not copy it again: caddy may be serving from that
+/// directory, the copy rewrites files in place, and it would put the stored
+/// state back over whatever caddy has renewed since the last back-sync.
+/// The stay-alive loop that follows saves caddy's side as it always does.
+///
+/// Nor is a certificate passed on here. One reaches a running ingress only
+/// from a check that found it valid ([`pass_on_checked_certificate`]), and
+/// this boot has not checked it: the stay-alive loop does, first thing
+/// after ready ([`first_tls_check_delay`]).
+fn hand_tls_state_to_ingress_at<F>(
+    persistent: &Path,
+    runtime: &Path,
+    caddy_identity: chown::ExecIdentity,
+    ingress_may_be_live: bool,
+    chown_runtime: F,
+) -> Result<()>
+where
+    F: FnOnce(&Path, chown::ExecIdentity) -> Result<()>,
+{
+    if ingress_may_be_live {
+        return Ok(());
+    }
+    seed_caddy_runtime_handoff_at(persistent, runtime, caddy_identity, chown_runtime)
+}
+
+/// Publish the storage plan: first to the supervisor, which keeps it for a
+/// worker that replaces this one, then to the launchers.
+///
+/// The order matters to that next worker. A launcher is released by the
+/// published file, so every start a launcher was ever released for is in
+/// the plan the supervisor holds, and the next worker leaves it alone.
+fn publish_storage_plan(
+    link: Option<&mut supervisor::WorkerLink>,
+    ready_file: &Path,
+    plan: &namespace_bind::StoragePlan,
+) -> Result<()> {
+    let rendered = publishable_storage_plan(plan)?;
+    if let Some(link) = link {
+        link.keep_plan(rendered.as_bytes())
+            .context("leaving the storage plan with the supervisor")?;
+    }
+    writes::atomic_write(&storage_plan_path(ready_file), rendered.as_bytes(), 0o644)?;
+    Ok(())
+}
+
+/// The plan as the launcher will read it. A plan beyond the launcher's
+/// read limit would hold every workload with nothing reported, so it is
+/// refused here, where the boot fails with an error instead.
+fn publishable_storage_plan(plan: &namespace_bind::StoragePlan) -> Result<String> {
+    let rendered = plan.render();
+    if rendered.len() > namespace_bind::STORAGE_PLAN_MAX_BYTES {
+        return Err(anyhow!(
+            "the storage plan is {} bytes, more than the launcher reads",
+            rendered.len()
+        ));
+    }
+    Ok(rendered)
+}
+
+/// A storage path could not be bound into a restarted workload container.
+/// The launcher already holds that workload; say so on the ordinary
+/// failure surfaces. The watcher withdraws readiness and keeps retrying.
+fn report_rebind_failure(error: &anyhow::Error) {
+    record_stage("binding workload mount namespaces").ok();
+    report_retried_failure(error);
+}
+
+/// Every live workload start is bound again: set ready, and only then take
+/// the reported failure back. If ready cannot be written the failure stays
+/// reported, and the watcher comes back to this until it can.
+fn restore_readiness_after_rebind() -> Result<()> {
+    mark_ready_file(&ready_file_path()).context("restoring readiness after a rebind")?;
+    clear_error_file(&error_file_path());
+    record_stage("marking ready").ok();
+    tracing::info!("storage paths bound again; ready");
+    Ok(())
+}
+
+/// Where a boot stands in the life of its container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resume {
+    /// The container's first boot: the seed came over the unlock socket.
+    No,
+    /// A restarted worker, and no earlier one reached ready: no workload
+    /// has passed its launcher, so the boot may treat everything as new.
+    BeforeReady,
+    /// A restarted worker after an earlier one had reached ready. The
+    /// workloads may be running: this boot must not reset the ownership of
+    /// their storage, rewrite their seeds or seed the ingress again.
+    AfterReady,
+}
+
+/// The owner seed for this boot, and whether it came back from the
+/// supervisor (a restarted worker) rather than from the unlock socket.
+///
+/// The first worker waits on the unlock socket as before and hands the
+/// seed to its supervisor before it acknowledges the unlock. That is the
+/// only way a later worker in this container can check the open volumes
+/// again: the attestation proxy keeps no copy and treats the pod as
+/// unlocked. Without a supervisor (one-shot runs) nothing changes.
+fn acquire_owner_seed(
+    cfg: &Config,
+    link: Option<&mut supervisor::WorkerLink>,
+) -> Result<(OwnerSeed, Resume)> {
+    let Some(link) = link else {
+        return Ok((acquire_owner_seed_password(cfg, |_| Ok(()))?, Resume::No));
+    };
+    // A supervisor that cannot be asked may be holding the seed. Waiting on
+    // the unlock socket would then never end, so this is a failed boot: the
+    // supervisor starts another worker, or ends the container if it holds
+    // nothing.
+    if let Some(held) = link
+        .held_seed()
+        .context("asking the supervisor for the owner seed")?
+    {
+        let resume = if held.reached_ready {
+            Resume::AfterReady
+        } else {
+            Resume::BeforeReady
+        };
+        tracing::info!(
+            ?resume,
+            "resuming with the owner seed held by the supervisor"
+        );
+        return Ok((held.seed, resume));
+    }
+    let seed = acquire_owner_seed_password(cfg, |seed| {
+        link.entrust(seed)
+            .context("handing the owner seed to the supervisor")
+    })?;
+    Ok((seed, Resume::No))
 }
 
 /// Resolve the path of an init output surface (ready/error/stage/started/
@@ -420,17 +776,17 @@ mod test_surface_paths {
 mod init_stats;
 #[path = "main/namespace_bind.rs"]
 mod namespace_bind;
+#[path = "main/supervisor.rs"]
+mod supervisor;
 #[cfg(test)]
 use namespace_bind::{
-    ExpectedIdentity, MountSourceStrategy, SentinelRecord, WorkloadNamespace,
-    bind_mount_plan_for_workload, expected_identity, find_workload_pid_by_env,
-    mount_source_strategy, namespace_source, parse_sentinel_record, paths_resolve_to_same_object,
-    read_sentinel_pid, validate_sentinel_name, validate_sentinel_record, workload_proc_root_path,
+    ExpectedIdentity, SentinelRecord, WorkloadNamespace, bind_mount_plan_for_workload,
+    expected_identity, find_workload_pid_by_env, parse_sentinel_record, read_sentinel_pid,
+    validate_sentinel_name, validate_sentinel_record, workload_proc_root_path,
     workload_target_path,
 };
 use namespace_bind::{
-    app_bind_mount_dir, bind_mounts_into_workload_namespaces, run_bind_mount_into_ns,
-    wait_for_container_start_sentinels,
+    app_bind_mount_dir, bind_mounts_into_workload_namespaces, wait_for_container_start_sentinels,
 };
 fn clear_ready_file(path: &Path) -> Result<()> {
     write_ready_file_state(path, b"not-ready\n")
@@ -663,11 +1019,23 @@ fn write_ready_file_state(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn stay_alive_forever(cfg: &Config) -> ! {
+/// How long after ready the stay-alive loop first checks the workload
+/// certificate. A first boot has just provisioned it. A worker that resumed
+/// under a serving ingress has not looked at it yet, so that nothing kept
+/// it from binding storage and setting ready: its check is due at once.
+fn first_tls_check_delay(resumed_under_a_serving_ingress: bool) -> Duration {
+    if resumed_under_a_serving_ingress {
+        Duration::ZERO
+    } else {
+        TLS_RENEWAL_CHECK_INTERVAL
+    }
+}
+
+fn stay_alive_forever(cfg: &Config, first_tls_check: Duration) -> ! {
     // The teardown flush (handler + monitor thread) is already installed:
     // run_with_stats starts it as soon as the config names the mounts,
     // before readiness flips (round-2 review suggestion 4).
-    let mut next_tls_check = Instant::now() + TLS_RENEWAL_CHECK_INTERVAL;
+    let mut next_tls_check = Instant::now() + first_tls_check;
     if tls_renewal_check_required(cfg)
         && let Err(err) = spawn_served_tls_readiness_watch(cfg.clone())
     {
@@ -747,13 +1115,34 @@ fn tls_renewal_check_required(cfg: &Config) -> bool {
 /// a successful renewal into the caddy runtime handoff so tenant-ingress
 /// picks it up on its certificate watch.
 fn renew_workload_tls_certificate(cfg: &Config) -> Result<()> {
-    renew_static_tls_certificate(cfg)?;
     let persistent = caddy_tls_bind_dir(Path::new(&cfg.tls_state.mount_path));
-    let runtime = Path::new(CADDY_RUNTIME_HANDOFF_PATH);
-    let caddy_identity = numeric_identity(cfg.caddy_uid, cfg.caddy_gid);
-    refresh_caddy_runtime_certificate_at(&persistent, runtime, caddy_identity, |path, identity| {
-        chown::chown_recursive(path, identity).map_err(Into::into)
-    })
+    pass_on_checked_certificate(
+        || renew_static_tls_certificate(cfg),
+        &persistent,
+        Path::new(CADDY_RUNTIME_HANDOFF_PATH),
+        numeric_identity(cfg.caddy_uid, cfg.caddy_gid),
+        |path, identity| chown::chown_recursive(path, identity).map_err(Into::into),
+    )
+}
+
+/// One certificate check, and the stored certificate passed on to the
+/// running ingress only when the check came back good: the stored
+/// certificate validated, or a renewed one did and was stored. After a
+/// check that failed, the ingress keeps the certificate it has. This is
+/// the only way a certificate reaches an ingress that is already serving,
+/// for the periodic check and for a worker that has just resumed alike.
+fn pass_on_checked_certificate<F>(
+    check: impl FnOnce() -> Result<()>,
+    persistent: &Path,
+    runtime: &Path,
+    caddy_identity: chown::ExecIdentity,
+    chown_runtime: F,
+) -> Result<()>
+where
+    F: FnOnce(&Path, chown::ExecIdentity) -> Result<()>,
+{
+    check()?;
+    refresh_caddy_runtime_certificate_at(persistent, runtime, caddy_identity, chown_runtime)
 }
 
 /// Probe the certificate tenant-ingress serves for the first configured
@@ -1000,7 +1389,21 @@ fn log_flush_report(reason: FlushReason, report: &guest_flush::FlushReport) {
     }
 }
 
-fn acquire_owner_seed_password(cfg: &Config) -> Result<OwnerSeed> {
+/// Wait on the unlock socket for the owner seed.
+///
+/// `take_custody` is called with the seed before the unlock is answered.
+/// Only when it has returned is the request acknowledged: from then on the
+/// proxy treats the pod as unlocked and sends no seed again, so whoever
+/// has to give the seed to a later worker must hold it by then. If custody
+/// fails the request is answered with an error and the boot fails; the
+/// seed was not accepted, and the unlock can be asked for again.
+///
+/// An acknowledgement the proxy never receives changes nothing here: the
+/// seed is in custody, and this boot goes on to open storage with it.
+fn acquire_owner_seed_password(
+    cfg: &Config,
+    mut take_custody: impl FnMut(&OwnerSeed) -> Result<()>,
+) -> Result<OwnerSeed> {
     let listener =
         socket::bind_with_peer_gid(Path::new(&cfg.unlock_socket), unlock_socket_peer_gid())?;
     tracing::info!(socket = %cfg.unlock_socket, "awaiting unlock request");
@@ -1017,6 +1420,12 @@ fn acquire_owner_seed_password(cfg: &Config) -> Result<OwnerSeed> {
 
         match request {
             socket::UnlockRequest::OwnerSeed(seed) => {
+                if let Err(err) = take_custody(&seed) {
+                    // A fixed reason: the proxy carries it into its own
+                    // error text.
+                    socket::reply_err(&mut stream, "seed handoff failed").ok();
+                    return Err(err.context("the owner seed could not be taken into custody"));
+                }
                 clear_error_file(&error_file_path());
                 socket::reply_ok(&mut stream).ok();
                 return Ok(seed);
@@ -1783,6 +2192,14 @@ fn open_luks_volumes(
         .with_context(|| format!("opening state volume {}", cfg.state.device))?;
     let mut tls = join_volume_open(tls_result)
         .with_context(|| format!("opening tls-state volume {}", cfg.tls_state.device))?;
+    // A worker that replaces one in the same container can find the
+    // tls-state volume mounted with the carry-over still to decide.
+    uncover_leftover_tls_store(
+        cfg,
+        |mount| luks::mounted_from(&tls.mapper_path, mount).map_err(Into::into),
+        |store| enclava_init::tls_certificate::carry_over::leftover_would_be_read(cfg, store),
+        |mount| luks::unmount(mount).map_err(Into::into),
+    )?;
     // Only the open pipelines run concurrently. The mounts are made here,
     // in an order that does not depend on which pipeline finished first.
     mount_opened_volumes(
@@ -1875,6 +2292,58 @@ fn mount_opened_volumes<L>(
     Ok(())
 }
 
+/// Unmount the tls-state volume an earlier worker of this container left
+/// mounted, when the TLS carry-over has yet to decide.
+///
+/// The carry-over reads what the state volume holds at the tls-state mount
+/// point through a directory opened before the tls-state volume is mounted
+/// there ([`mount_opened_volumes`]). A worker that finds the volume mounted
+/// cannot open that directory. While the carry-over would still go to it
+/// (`decision_open`, the carry-over's own reading of its record), the
+/// volume is unmounted here, and the mount sequence that follows runs as
+/// on a first boot: open the directory, mount, decide. With the decision
+/// recorded, or where the carry-over does not apply, nothing is done.
+///
+/// If the mount point or the store cannot be inspected, or the volume
+/// cannot be unmounted, the
+/// worker fails here, before the certificate phase, and the next worker
+/// tries again.
+fn uncover_leftover_tls_store(
+    cfg: &Config,
+    tls_state_mounted: impl FnOnce(&Path) -> Result<bool>,
+    decision_open: impl FnOnce(&Path) -> std::io::Result<bool>,
+    unmount: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let tls_mount = Path::new(&cfg.tls_state.mount_path);
+    // Not knowing whether the volume is mounted is not "not mounted": the
+    // mount sequence would then take the mounted volume for the leftover.
+    let mounted = tls_state_mounted(tls_mount)
+        .with_context(|| format!("looking at the mount point {}", tls_mount.display()))
+        .context(InitStepError(InitFailedStep::TlsDecodeFailed))?;
+    if !mounted || !tls_carry_over_applies(cfg) {
+        return Ok(());
+    }
+    let store = caddy_tls_bind_dir(tls_mount);
+    let open = decision_open(&store)
+        .with_context(|| format!("inspecting the TLS store {}", store.display()))
+        .context(InitStepError(InitFailedStep::TlsDecodeFailed))?;
+    if !open {
+        return Ok(());
+    }
+    tracing::info!(
+        mount = %tls_mount.display(),
+        "the tls-state volume is mounted and the TLS carry-over has not decided; unmounting it to run the mount sequence from the start"
+    );
+    unmount(tls_mount)
+        .with_context(|| {
+            format!(
+                "unmounting {} to reach the TLS state left on the state volume",
+                tls_mount.display()
+            )
+        })
+        .context(InitStepError(InitFailedStep::TlsDecodeFailed))
+}
+
 /// Whether a TLS store left on the state volume is looked for: the
 /// tls-state mount point lies below the state mount point, so the state
 /// volume has a directory there that the tls-state volume covers. Derived
@@ -1905,20 +2374,23 @@ fn tls_carry_over_applies(cfg: &Config) -> bool {
     true
 }
 
-/// Mount an opened volume and add the mount to its recorded wall time.
+/// Mount an opened volume, unless its mount point already shows it (a
+/// restarted worker in the same container), and add the mount to its
+/// recorded wall time.
 fn mount_opened_volume(vol: &VolumeConfig, outcome: &mut VolumeOpenOutcome) -> Result<()> {
     let started = Instant::now();
     let mapper_path = outcome.mapper_path.clone();
-    outcome
+    let mounted = outcome
         .profile
         .run(enclava_init::volume_profile::Stage::Mount, |_| {
-            luks::mount(&mapper_path, Path::new(&vol.mount_path))
+            luks::mount_once(&mapper_path, Path::new(&vol.mount_path))
         })?;
     outcome.elapsed_ms += started.elapsed().as_millis() as u64;
     tracing::info!(
         device = %vol.device,
         mapper = %mapper_path.display(),
         mount = %vol.mount_path,
+        already_mounted = !mounted,
         "opened luks volume"
     );
     Ok(())
@@ -2048,19 +2520,79 @@ fn prepare_mount_ownership(cfg: &Config) -> Result<()> {
     chown::chown_recursive(&caddy_seed_dir, caddy_identity)
         .with_context(|| format!("chown {}", caddy_seed_dir.display()))?;
 
+    prepare_app_bind_sources(cfg, state_root)
+}
+
+/// Create and re-own the directory of every storage path.
+fn prepare_app_bind_sources(cfg: &Config, state_root: &Path) -> Result<()> {
+    if cfg.app_bind_mounts.is_empty() {
+        return Ok(());
+    }
+    let app_identity = numeric_identity(cfg.app_uid, cfg.app_gid);
+    let root = namespace_bind::open_state_root(state_root)
+        .with_context(|| format!("opening {}", state_root.display()))?;
     for bind in &cfg.app_bind_mounts {
         let dir = app_bind_mount_dir(state_root, &bind.subdir)?;
-        std::fs::create_dir_all(&dir).with_context(|| {
-            format!(
-                "creating app bind mount source {} for {}",
-                dir.display(),
-                bind.mount_path
-            )
-        })?;
-        chown::chown_recursive(&dir, app_identity)
-            .with_context(|| format!("chown {}", dir.display()))?;
+        // The same step a bind pass reports for a directory it cannot
+        // open: here is where a first boot meets it.
+        prepare_app_bind_source(&root, &bind.subdir, app_identity)
+            .with_context(|| {
+                format!(
+                    "preparing app bind mount source {} for {}",
+                    dir.display(),
+                    bind.mount_path
+                )
+            })
+            .context(InitStepError(InitFailedStep::BindSourceFailed))?;
     }
+    Ok(())
+}
 
+/// Create a storage path's directory beneath the state root if it is not
+/// there, and give it and what it holds to the app.
+///
+/// Every component is opened beneath the one above it without following a
+/// symlink (cap#582), the same way the bind opens it afterwards; a name
+/// that is a link is refused here already. Ownership is set through the
+/// open directory, never through a name.
+fn prepare_app_bind_source(
+    root: &std::os::fd::OwnedFd,
+    subdir: &str,
+    app_identity: ExecIdentity,
+) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut dir = root.try_clone().context("duplicating the state root")?;
+    for component in Path::new(subdir).components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(anyhow!("invalid app bind mount subdir: {subdir}"));
+        };
+        let name = name
+            .to_str()
+            .ok_or_else(|| anyhow!("invalid app bind mount subdir: {subdir}"))?;
+        dir = match namespace_bind::open_dir_beneath(&dir, name) {
+            Ok(next) => next,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match nix::sys::stat::mkdirat(
+                    Some(dir.as_raw_fd()),
+                    name,
+                    nix::sys::stat::Mode::from_bits_truncate(0o755),
+                ) {
+                    Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+                    Err(err) => return Err(err).with_context(|| format!("creating {name}")),
+                }
+                namespace_bind::open_dir_beneath(&dir, name)
+                    .with_context(|| format!("opening {name}"))?
+            }
+            Err(err) => return Err(err).with_context(|| format!("opening {name}")),
+        };
+    }
+    chown::chown_recursive_at(dir.as_raw_fd(), app_identity).context("chown contents")?;
+    nix::unistd::fchown(
+        dir.as_raw_fd(),
+        Some(nix::unistd::Uid::from_raw(app_identity.uid)),
+        Some(nix::unistd::Gid::from_raw(app_identity.gid)),
+    )
+    .context("chown directory")?;
     Ok(())
 }
 
@@ -2098,15 +2630,6 @@ where
     Ok(())
 }
 
-fn seed_caddy_runtime_handoff(cfg: &Config) -> Result<()> {
-    let persistent = caddy_tls_bind_dir(Path::new(&cfg.tls_state.mount_path));
-    let runtime = Path::new(CADDY_RUNTIME_HANDOFF_PATH);
-    let caddy_identity = numeric_identity(cfg.caddy_uid, cfg.caddy_gid);
-    seed_caddy_runtime_handoff_at(&persistent, runtime, caddy_identity, |path, identity| {
-        chown::chown_recursive(path, identity).map_err(Into::into)
-    })
-}
-
 fn seed_caddy_runtime_handoff_at<F>(
     persistent: &Path,
     runtime: &Path,
@@ -2119,6 +2642,34 @@ where
     sync_dir_contents(persistent, runtime)
         .with_context(|| format!("copying {} to {}", persistent.display(), runtime.display()))?;
     chown_runtime(runtime, caddy_identity).with_context(|| format!("chown {}", runtime.display()))
+}
+
+/// The certificate work a boot does before it binds storage and sets
+/// ready.
+///
+/// A first boot has no ingress yet and needs a certificate before one can
+/// start, so it waits for one, through a rate-limit cooldown if it has to.
+///
+/// A worker that resumes after an earlier one had reached ready finds an
+/// ingress that is serving, and workloads that may be waiting for their
+/// storage. It does no certificate work here at all: a check can wait on
+/// the broker for minutes, and none of that may stand between this worker
+/// and the bindings, the rebind watcher and ready. The certificate is
+/// checked once those are back ([`first_tls_check_delay`]), by the
+/// stay-alive loop and without waiting on a cooldown, as every later check
+/// is. Whether the served certificate is usable stays the readiness
+/// watch's question, as on every boot.
+fn provision_tls_for_boot(
+    ingress_may_be_live: bool,
+    provision_waiting: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if ingress_may_be_live {
+        tracing::info!(
+            "the ingress is serving; the workload certificate is checked once storage is bound"
+        );
+        return Ok(());
+    }
+    provision_waiting()
 }
 
 fn provision_static_tls_certificate(cfg: &Config) -> Result<()> {
@@ -2613,6 +3164,13 @@ fn bind_log_spool_to_state(
         );
     }
     let source = format!("/proc/self/fd/{}", spool_dir.as_raw_fd());
+    // A restarted worker in the same container finds the spool bound
+    // already; binding again would stack one more mount on every restart.
+    use std::os::unix::fs::MetadataExt;
+    let spool_meta = fs::metadata(&source).with_context(|| format!("stating {source}"))?;
+    if target_meta.dev() == spool_meta.dev() && target_meta.ino() == spool_meta.ino() {
+        return Ok(());
+    }
     nix::mount::mount(
         Some(source.as_str()),
         target,

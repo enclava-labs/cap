@@ -548,11 +548,11 @@ fn verify_stacked_integrity_mapper(
     // JSON payload offset actually lives for the stacked layout.
     let dif = sysfs_dm_by_name(&dif_name)?;
     let dif_uuid = read_sysfs_trim(&format!("{}/uuid", dif.display()))?;
-    let expected_dif = format!("CRYPT-INTEGRITY-{expected_uuid}-{dif_name}");
-    if dif_uuid != expected_dif {
+    if !integrity_subdevice_uuid_matches(&dif_uuid, &expected_uuid, &dif_name) {
         return Err(InitError::Luks(format!(
-            "integrity sub-mapper {dif_name} dm UUID {dif_uuid:?} != expected \
-             {expected_dif:?}; refusing to reuse the mapper"
+            "integrity sub-mapper {dif_name} dm UUID {dif_uuid:?} is not \
+             CRYPT-INTEGRITY-{expected_uuid}-{dif_name} or \
+             CRYPT-SUBDEV-{expected_uuid}-{dif_name}; refusing to reuse the mapper"
         )));
     }
     let dif_slaves = read_sysfs_dir(&format!("{}/../slaves", dif.display()))?;
@@ -568,7 +568,8 @@ fn verify_stacked_integrity_mapper(
     // container-local bind mount of the same node (e.g. /dev/csi0). Both
     // resolve to the same major:minor in sysfs, which is the identity the
     // kernel actually uses (cap#244 review).
-    if !same_block_device(&dif_slaves[0], device) {
+    let slaves_dir = PathBuf::from(format!("{}/../slaves", dif.display()));
+    if !slave_is_device(&slaves_dir, &dif_slaves[0], dev_number(device)) {
         return Err(InitError::Luks(format!(
             "integrity sub-mapper {dif_name} is backed by kernel device {}, which is not \
              the device opened as {} (major/minor mismatch)",
@@ -583,6 +584,22 @@ fn verify_stacked_integrity_mapper(
         "existing stacked integrity mapper bound to authenticated header via kernel dm state"
     );
     Ok(())
+}
+
+/// dm UUID types cryptsetup has given the integrity sub-device of a LUKS2
+/// volume: `INTEGRITY` in older releases, `SUBDEV` (its marker for private
+/// sub-devices) in newer ones. A guest can meet either, depending on the
+/// cryptsetup that activated the mapper.
+const INTEGRITY_SUBDEVICE_UUID_TYPES: [&str; 2] = ["INTEGRITY", "SUBDEV"];
+
+/// Whether `dif_uuid` is the kernel dm UUID cryptsetup assigns to the
+/// `<name>_dif` sub-device of the LUKS2 header `luks_uuid_hex` (the header
+/// UUID without hyphens). The match is exact apart from the type: the UUID
+/// still binds the sub-device to the MAC-verified header and to its name.
+fn integrity_subdevice_uuid_matches(dif_uuid: &str, luks_uuid_hex: &str, dif_name: &str) -> bool {
+    INTEGRITY_SUBDEVICE_UUID_TYPES
+        .iter()
+        .any(|kind| dif_uuid == format!("CRYPT-{kind}-{luks_uuid_hex}-{dif_name}"))
 }
 
 /// Resolve the sysfs `/sys/block/dm-N` directory of an active mapper by its
@@ -1256,17 +1273,19 @@ fn dev_number(path: &Path) -> Option<(u64, u64)> {
     Some((major, minor))
 }
 
-/// Kernel-identity block-device comparison: two paths name the same device
-/// when their `stat` device numbers (major:minor) match — independent of
-/// the path spelling (kernel name vs container-local bind mount).
-fn same_block_device(kernel_name: &str, device: &Path) -> bool {
-    let slave = PathBuf::from("/dev").join(kernel_name);
-    match (dev_number(&slave), dev_number(device)) {
-        (Some(a), Some(b)) => a == b,
-        // If either side cannot be stat'ed as a block device (unexpected),
-        // fall back to path equivalence rather than silently passing.
-        _ => paths_equivalent(&slave, device),
-    }
+/// Whether the block device a dm table lists as `<slaves_dir>/<kernel_name>`
+/// is the one numbered `given`. The slave's number is read from sysfs, never
+/// from `/dev/<kernel_name>`: a confidential guest's container has nodes for
+/// the devices its spec lists, under the spec's names, and none under the
+/// kernel's. A number that cannot be read is no match.
+fn slave_is_device(slaves_dir: &Path, kernel_name: &str, given: Option<(u64, u64)>) -> bool {
+    let slave = std::fs::read_to_string(slaves_dir.join(kernel_name).join("dev"))
+        .ok()
+        .and_then(|numbers| {
+            let (major, minor) = numbers.trim().split_once(':')?;
+            Some((major.parse::<u64>().ok()?, minor.parse::<u64>().ok()?))
+        });
+    slave.is_some() && slave == given
 }
 
 fn paths_equivalent(left: &Path, right: &Path) -> bool {
@@ -1581,6 +1600,41 @@ fn truncate_output(value: &str) -> String {
     }
 }
 
+/// Whether `mount_point` already shows the filesystem on `mapper_path`.
+///
+/// "No" is an answer only when it was seen: the mount point does not
+/// exist, the mapper is no block device, or the mount point is on another
+/// device. A mapper or mount point that cannot be looked at is an error,
+/// and is never taken for "not mounted".
+pub fn mounted_from(mapper_path: &Path, mount_point: &Path) -> Result<bool> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let mapper = std::fs::metadata(mapper_path)
+        .map_err(|e| InitError::Luks(format!("stat {}: {e}", mapper_path.display())))?;
+    if !mapper.file_type().is_block_device() {
+        return Ok(false);
+    }
+    match std::fs::metadata(mount_point) {
+        Ok(mount) => Ok(mapper.rdev() == mount.dev()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(InitError::Luks(format!(
+            "stat {}: {e}",
+            mount_point.display()
+        ))),
+    }
+}
+
+/// [`mount`], unless `mount_point` already shows that filesystem. A
+/// restarted enclava-init worker finds its volumes mounted; mounting again
+/// would stack one more copy in every container on each restart. Returns
+/// whether a mount was made.
+pub fn mount_once(mapper_path: &Path, mount_point: &Path) -> Result<bool> {
+    if mounted_from(mapper_path, mount_point)? {
+        return Ok(false);
+    }
+    mount(mapper_path, mount_point)?;
+    Ok(true)
+}
+
 /// Mount `mapper_path` (a filesystem) at `mount_point`.
 pub fn mount(mapper_path: &Path, mount_point: &Path) -> Result<()> {
     use nix::mount::{MsFlags, mount as nix_mount};
@@ -1602,9 +1656,93 @@ pub fn mount(mapper_path: &Path, mount_point: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Unmount the filesystem at `mount_point`. Fails while it is in use.
+pub fn unmount(mount_point: &Path) -> Result<()> {
+    nix::mount::umount(mount_point)
+        .map_err(|e| InitError::Luks(format!("umount {}: {e}", mount_point.display())))
+}
+
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn integrity_subdevice_uuid_accepts_both_cryptsetup_types() {
+        let uuid = "0123456789abcdef0123456789abcdef";
+        for kind in ["INTEGRITY", "SUBDEV"] {
+            assert!(
+                integrity_subdevice_uuid_matches(
+                    &format!("CRYPT-{kind}-{uuid}-cap-state_dif"),
+                    uuid,
+                    "cap-state_dif"
+                ),
+                "{kind}"
+            );
+        }
+        for other in [
+            // Another header, another name, another type, a prefix match.
+            "CRYPT-SUBDEV-ffffffffffffffffffffffffffffffff-cap-state_dif".to_string(),
+            format!("CRYPT-SUBDEV-{uuid}-cap-tls-state_dif"),
+            format!("CRYPT-INTEGRITY-{uuid}-cap-state"),
+            format!("CRYPT-LUKS2-{uuid}-cap-state_dif"),
+            format!("CRYPT-SUBDEV-{uuid}-cap-state_dif-extra"),
+            format!("SUBDEV-{uuid}-cap-state_dif"),
+            String::new(),
+        ] {
+            assert!(
+                !integrity_subdevice_uuid_matches(&other, uuid, "cap-state_dif"),
+                "{other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stacked_mapper_slave_is_identified_without_a_dev_node() {
+        let slaves = tempfile::tempdir().unwrap();
+        let slave = slaves.path().join("no-such-node");
+        std::fs::create_dir(&slave).unwrap();
+        std::fs::write(slave.join("dev"), "8:16\n").unwrap();
+        let is = |name, given| slave_is_device(slaves.path(), name, given);
+        assert!(is("no-such-node", Some((8, 16))));
+        assert!(!is("no-such-node", Some((8, 0))));
+        assert!(!is("no-such-node", None));
+        assert!(!is("absent", Some((8, 16))));
+        assert!(!is("absent", None));
+    }
+
+    #[test]
+    fn mounted_from_needs_a_block_device_backing_the_mount_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_device = dir.path().join("mapper");
+        std::fs::write(&not_a_device, b"").unwrap();
+        assert!(!mounted_from(&not_a_device, dir.path()).unwrap());
+        assert!(!mounted_from(&not_a_device, &dir.path().join("absent")).unwrap());
+    }
+
+    #[test]
+    fn mounted_from_does_not_answer_when_it_cannot_look() {
+        let dir = tempfile::tempdir().unwrap();
+        // A mapper that cannot be looked at.
+        assert!(mounted_from(&dir.path().join("absent"), dir.path()).is_err());
+        // A mount point that cannot be looked at, under a real block
+        // device where this machine has one to stat.
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let Some(device) = std::fs::read_dir("/sys/class/block")
+            .ok()
+            .and_then(|mut entries| entries.next())
+            .and_then(|entry| entry.ok())
+            .map(|entry| Path::new("/dev").join(entry.file_name()))
+            .filter(|device| std::fs::metadata(device).is_ok())
+        else {
+            return;
+        };
+        // No such mount point is seen: an answer. A path through a file is
+        // not: the lookup itself fails.
+        assert!(!mounted_from(&device, &dir.path().join("absent")).unwrap());
+        assert!(mounted_from(&device, &file.join("below")).is_err());
+        assert!(mount_once(&device, &file.join("below")).is_err());
+    }
 
     struct WipeAbort {
         profile: VolumeProfile,
@@ -2141,9 +2279,12 @@ mod tests {
         format(&device, &keys, &mut VolumeProfile::default()).expect("format+seal");
 
         // Flip one byte inside the keyslots area (host-tamper simulation).
-        let mut f = OpenOptions::new().write(true).open(&device)?;
+        // Flip it: a fixed value is what is there already once in 256 runs.
+        let mut f = OpenOptions::new().read(true).write(true).open(&device)?;
+        let mut byte = [0u8; 1];
+        f.read_exact_at(&mut byte, 0x80000)?;
         f.seek(SeekFrom::Start(0x80000))?;
-        f.write_all(&[0xAA])?;
+        f.write_all(&[!byte[0]])?;
         drop(f);
 
         let err = open(&device, "enclava-init-test-tamper", &keys)
@@ -2219,6 +2360,13 @@ mod tests {
         let (_dir, img) = make_backing_file(64)?;
         let device = attach_loop_device(&img);
         let keys = volume_keys();
+        // A desktop storage daemon (udisks) probes a block device each time
+        // a writer closes it. Its header load repairs a copy whose checksum
+        // fails from the other one, which erases that copy's MAC slot: the
+        // state this test sets up on purpose. udev leaves a block device
+        // alone while it is locked, so the device stays locked to the end.
+        let probe_lock = File::open(&device)?;
+        probe_lock.lock()?;
         close_mapper("enclava-init-test-interrupted");
         format(&device, &keys, &mut VolumeProfile::default()).expect("format+seal");
 
@@ -2274,6 +2422,48 @@ mod tests {
         detach_loop_device(&device);
         Ok(())
     }
+    /// As in a confidential guest: the container has a node for the device
+    /// its spec lists, under the spec's name, and none under the kernel's.
+    #[test]
+    fn existing_mapper_is_reused_without_a_kernel_named_node() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        if !can_write_run_enclava() {
+            eprintln!("skipping: cannot write /run/enclava (needs root)");
+            return Ok(());
+        }
+        const MAPPER: &str = "enclava-init-test-alias";
+        let (_dir, img) = make_backing_file(64)?;
+        let device = attach_loop_device(&img);
+        let keys = volume_keys();
+        close_mapper(MAPPER);
+        format(&device, &keys, &mut VolumeProfile::default()).expect("format+seal");
+
+        let numbers = std::fs::metadata(&device).expect("stat loop node").rdev();
+        let alias = PathBuf::from("/dev/enclava-init-test-csi0");
+        let mknod = |node: &Path| {
+            let _ = std::fs::remove_file(node);
+            nix::sys::stat::mknod(
+                node,
+                nix::sys::stat::SFlag::S_IFBLK,
+                nix::sys::stat::Mode::from_bits_truncate(0o600),
+                numbers,
+            )
+            .expect("mknod")
+        };
+        mknod(&alias);
+        std::fs::remove_file(&device).expect("remove the kernel-named node");
+        let opened = open(&alias, MAPPER, &keys);
+        let reopened = open(&alias, MAPPER, &keys);
+        // Put the host's node back before judging the result.
+        mknod(&device);
+        close_mapper(MAPPER);
+        detach_loop_device(&device);
+        std::fs::remove_file(&alias).expect("remove the alias node");
+        opened.expect("open through the alias");
+        reopened.expect("the live mapper is reused through the alias");
+        Ok(())
+    }
+
     /// Rollout gate (cap#242 review): with the signed policy requiring the
     /// seal, an unsealed header (host restored a pre-seal header / zeroed
     /// both MAC slots) must be rejected instead of re-adopted.
