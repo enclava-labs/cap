@@ -1066,8 +1066,9 @@ fn unmarked_target_is_unresolved(
 const SWEEP_DELETE_RETRIES: usize = 3;
 
 /// VCT names the CAP manifest renders (`manifest::volumes`): the sweep's
-/// claim-name shape and the controller's claim set are these two templates.
-const CAP_VCT_NAMES: [&str; 2] = ["state", "tls-state"];
+/// claim-name shape and the controller's claim set are these templates.
+/// `image-store` exists only on the small shape.
+const CAP_VCT_NAMES: [&str; 3] = ["state", "tls-state", "image-store"];
 
 /// Durably record a server-reported StatefulSet provenance (uid +
 /// creationTimestamp) for a deployment row. Every proven UID accumulates in
@@ -2940,6 +2941,22 @@ async fn wait_for_namespace_absence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_claim_names_cover_every_rendered_claim_template() {
+        // Mirrors the engine's list: the small shape adds `image-store`.
+        assert_eq!(
+            CAP_VCT_NAMES,
+            enclava_engine::manifest::volumes::CAP_VCT_NAMES
+        );
+        for claim in ["state-demo-0", "tls-state-demo-0", "image-store-demo-0"] {
+            assert!(is_cap_claim_name(claim, "demo", &CAP_VCT_NAMES), "{claim}");
+        }
+        // Another StatefulSet's claims, and non-canonical ordinals, are not ours.
+        for claim in ["image-store-other-0", "store-demo-0", "image-store-demo-00"] {
+            assert!(!is_cap_claim_name(claim, "demo", &CAP_VCT_NAMES), "{claim}");
+        }
+    }
     use sqlx::PgPool;
     use uuid::Uuid;
 

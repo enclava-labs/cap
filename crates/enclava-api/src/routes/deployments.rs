@@ -1512,22 +1512,22 @@ async fn deploy_app_candidate(
                         ));
                     }
                 }
-                // Volumes keep the keyslot they were formatted with, at the
-                // app's first rendered deployment. If that one was on the
-                // standard shape they may carry the 256-MiB Argon2id keyslot,
-                // which the small shape's 128Mi enclava-init cannot open; the
-                // keyslot profile is not visible outside the TEE, so the move
-                // is refused for every such app, before the serving pod is
-                // replaced by one that cannot unlock its storage. An app
-                // first rendered on the small shape can change shape freely.
-                // The limit comes from that deployment's own snapshot, not
-                // from the mutable resource row; a snapshot without the
-                // resolved limit predates the small shape.
-                let requests_small = resources
-                    .memory
-                    .as_deref()
-                    .is_some_and(crate::shape_admission::is_small_shape);
-                let downsizes_to_small = requests_small && {
+                // An app keeps the shape of its first rendered deployment,
+                // for two reasons. Volumes keep the keyslot they were
+                // formatted with: if that deployment was on the standard
+                // shape they may carry the 256-MiB Argon2id keyslot, which
+                // the small shape's 128Mi enclava-init cannot open, and the
+                // keyslot profile is not visible outside the TEE. And the
+                // StatefulSet's volumeClaimTemplates are immutable: the small
+                // shape has a third one (the image store), so a change of
+                // shape in either direction is refused by Kubernetes at the
+                // apply, after the deployment was accepted. Both are refused
+                // here, before anything is written. The limit comes from
+                // that deployment's own snapshot, not from the mutable
+                // resource row; a snapshot without the resolved limit
+                // predates the small shape.
+                if let Some(requested_memory) = resources.memory.as_deref() {
+                    let requests_small = crate::shape_admission::is_small_shape(requested_memory);
                     let first_rendered_limit: Option<Option<String>> = sqlx::query_scalar(
                         "SELECT spec_snapshot->'resolved_resources'->>'memory'
                            FROM deployments
@@ -1541,21 +1541,34 @@ async fn deploy_app_candidate(
                     .fetch_optional(&state.db)
                     .await
                     .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
-                    first_rendered_limit.is_some_and(|limit| {
-                        !limit
+                    let first_rendered_small = first_rendered_limit.map(|limit| {
+                        limit
                             .as_deref()
                             .is_some_and(crate::shape_admission::is_small_shape)
-                    })
-                };
-                if downsizes_to_small {
-                    return Err(deploy_blocked_response(
-                        StatusCode::CONFLICT,
-                        "small_shape_downsize_unsupported",
-                        format!(
-                            "this app's storage was provisioned with a memory limit of {} or more; lowering it below that would start its storage sidecar with too little memory to open volumes formatted before the PBKDF2 keyslot; create a new app instead",
-                            enclava_engine::manifest::shape::STANDARD_APP_MEMORY_REQUEST
-                        ),
-                    ));
+                    });
+                    match (first_rendered_small, requests_small) {
+                        (Some(false), true) => {
+                            return Err(deploy_blocked_response(
+                                StatusCode::CONFLICT,
+                                "small_shape_downsize_unsupported",
+                                format!(
+                                    "this app's storage was provisioned with a memory limit of {} or more; lowering it below that would start its storage sidecar with too little memory to open volumes formatted before the PBKDF2 keyslot; create a new app instead",
+                                    enclava_engine::manifest::shape::STANDARD_APP_MEMORY_REQUEST
+                                ),
+                            ));
+                        }
+                        (Some(true), false) => {
+                            return Err(deploy_blocked_response(
+                                StatusCode::CONFLICT,
+                                "small_shape_upsize_unsupported",
+                                format!(
+                                    "this app's storage layout was provisioned for the small shape (a memory limit below {}); raising the limit to that or more needs a different set of volumes, which cannot be changed on an existing app; recreate the app instead",
+                                    enclava_engine::manifest::shape::STANDARD_APP_MEMORY_REQUEST
+                                ),
+                            ));
+                        }
+                        _ => {}
+                    }
                 }
             }
         }

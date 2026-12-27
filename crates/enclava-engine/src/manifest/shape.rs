@@ -14,9 +14,12 @@
 //!   (baseline + every container limit), so this shape keeps each of those
 //!   terms as small as the measurements allow and requests exactly what it
 //!   pins: every container request equals its limit, 128Mi for each platform
-//!   container, a 704Mi Kata baseline via the allow-listed `default_memory`
+//!   container, a 384Mi Kata baseline via the allow-listed `default_memory`
 //!   annotation, the dedicated small RuntimeClass, and that class's
-//!   704Mi/500m overhead in the quota.
+//!   384Mi/500m overhead in the quota. Guest-pulled images live on an
+//!   encrypted block device, not in guest RAM: a third volume claim
+//!   (`image-store`) held by a native sidecar listed first in
+//!   `initContainers` (see [`renders_image_store`]).
 //!   The class is installed per cluster: the API admits this shape, at
 //!   deploy time, only where the cluster lists it (`kata-qemu-snp-small`).
 //!
@@ -38,20 +41,18 @@ pub const SMALL_RUNTIME_CLASS: &str = "kata-qemu-snp-small";
 /// Kata `default_memory` annotation (MiB) for small-shape pods. Matches the
 /// RuntimeClass podFixed overhead carried in the tenant quota so accounting
 /// stays exact. The baseline pays for the guest kernel and agent (about
-/// 190 MiB is never visible to the guest at this size) and for every
-/// unpacked image layer: with guest pull the layers sit on a guest tmpfs
-/// capped at half of guest RAM. The three platform images and a small app
-/// image measure about 250 MiB there (DEV, Kata 4.3.1, 22 December 2026:
-/// enclava-init 32, tenant-ingress 64, attestation-proxy 13, the canary app
-/// 127). With every container at its limit the guest keeps about 125 MiB
-/// free at this baseline; at 64 MiB less it keeps almost none.
-pub const SMALL_VM_BASELINE_MIB: u32 = 704;
+/// 190 MiB is never visible to the guest at this size). Unpacked image
+/// layers are not in it: they sit on the encrypted image store
+/// ([`IMAGE_STORE_NAME`]). With the image store on disk, guest tmpfs use was
+/// 23 MiB and a 1,024 MiB VM kept about 140 MiB free with every limit in use
+/// (DEV, Kata 4.3.1, 21–22 December 2026).
+pub const SMALL_VM_BASELINE_MIB: u32 = 384;
 
 /// RuntimeClass podFixed overhead carried in the tenant ResourceQuota.
 pub const STANDARD_RC_OVERHEAD_CPU: &str = "1";
 pub const STANDARD_RC_OVERHEAD_MEMORY: &str = "4Gi";
 pub const SMALL_RC_OVERHEAD_CPU: &str = "500m";
-pub const SMALL_RC_OVERHEAD_MEMORY: &str = "704Mi";
+pub const SMALL_RC_OVERHEAD_MEMORY: &str = "384Mi";
 
 /// Fixed app/sidecar request and limit values.
 pub const APP_CPU_REQUEST: &str = "250m";
@@ -81,6 +82,32 @@ pub const SIDECAR_CPU_LIMIT: &str = "500m";
 pub const TENANT_INGRESS_HEADROOM_CPU_LIMIT: &str = "1";
 pub const INIT_CPU_REQUEST: &str = "50m";
 pub const INIT_CPU_LIMIT: &str = "500m";
+/// enclava-init CPU limit where the pod also carries the image-store sidecar:
+/// the two together keep [`INIT_CPU_LIMIT`], so the platform CPU-limit sum the
+/// vCPU model is built on does not move.
+pub const IMAGE_STORE_INIT_CPU_LIMIT: &str = "450m";
+
+/// Name of the small shape's image-store volume claim template (and of the
+/// pod volume Kubernetes derives from it). Volume names are CAP's own:
+/// a tenant names containers, never volumes.
+pub const IMAGE_STORE_NAME: &str = "image-store";
+/// Name of the native sidecar that holds the image-store device. Prefixed
+/// like `enclava-init` and `enclava-tools`, so it does not take an ordinary
+/// name a tenant would give a container of their own.
+pub const IMAGE_STORE_CONTAINER_NAME: &str = "enclava-image-store";
+/// Guest device path Kata's agent recognises: when a container is created
+/// with a block device here, the agent formats it as LUKS2 with integrity
+/// under a key generated in the guest and mounts it as the image store.
+pub const IMAGE_STORE_DEVICE_PATH: &str = "/dev/trusted_store";
+/// Size of the image-store volume. It holds the unpacked images and the
+/// container write layers, and is reformatted with a fresh in-guest key at
+/// every boot: nothing on it outlives the VM, so it is platform overhead,
+/// not tenant storage.
+pub const IMAGE_STORE_SIZE: &str = "4Gi";
+/// The image-store sidecar only sleeps; request equals limit like every
+/// small-shape container. Kata adds its CPU limit to the VM's vCPU sum.
+pub const IMAGE_STORE_MEMORY: &str = "16Mi";
+pub const IMAGE_STORE_CPU: &str = "50m";
 pub const TOOLS_MEMORY_REQUEST: &str = "16Mi";
 pub const TOOLS_MEMORY_LIMIT: &str = "64Mi";
 pub const TOOLS_CPU_REQUEST: &str = "10m";
@@ -206,6 +233,31 @@ pub fn init_memory(shape: WorkloadShape) -> (&'static str, &'static str) {
     match shape {
         WorkloadShape::Standard => (STANDARD_INIT_MEMORY_REQUEST, STANDARD_INIT_MEMORY_LIMIT),
         WorkloadShape::Small => (SMALL_INIT_MEMORY_REQUEST, SMALL_INIT_MEMORY_LIMIT),
+    }
+}
+
+/// Whether the pod keeps guest-pulled images on an encrypted block device
+/// (Kata's trusted image storage) instead of guest RAM: the small shape,
+/// outside the legacy bootstrap layout (which has no init containers and no
+/// enclava-init sidecar to give up CPU limit for the holder).
+///
+/// Kata mounts the store when a container carrying the device at
+/// [`IMAGE_STORE_DEVICE_PATH`] is created, so exactly one container holds it,
+/// that container is created before every other one, and it keeps running: a
+/// native sidecar (`restartPolicy: Always`) listed first in `initContainers`.
+/// If that sidecar is killed the store cannot be mounted again and the pod
+/// has to be replaced.
+pub fn renders_image_store(shape: WorkloadShape, legacy_bootstrap: bool) -> bool {
+    shape == WorkloadShape::Small && !legacy_bootstrap
+}
+
+/// enclava-init CPU limit: lowered by the image-store sidecar's limit where
+/// the pod carries one, so both together cost what enclava-init costs alone.
+pub fn init_cpu_limit(shape: WorkloadShape, legacy_bootstrap: bool) -> &'static str {
+    if renders_image_store(shape, legacy_bootstrap) {
+        IMAGE_STORE_INIT_CPU_LIMIT
+    } else {
+        INIT_CPU_LIMIT
     }
 }
 
@@ -770,15 +822,30 @@ mod tests {
     }
 
     #[test]
+    fn image_store_sidecar_takes_its_cpu_limit_from_enclava_init() {
+        let millis = |q: &str| cpu_quantity_millis(q).unwrap();
+        assert!(renders_image_store(WorkloadShape::Small, false));
+        assert!(!renders_image_store(WorkloadShape::Small, true));
+        assert!(!renders_image_store(WorkloadShape::Standard, false));
+        assert_eq!(init_cpu_limit(WorkloadShape::Standard, false), "500m");
+        assert_eq!(init_cpu_limit(WorkloadShape::Small, true), "500m");
+        assert_eq!(init_cpu_limit(WorkloadShape::Small, false), "450m");
+        assert_eq!(
+            millis(init_cpu_limit(WorkloadShape::Small, false)) + millis(IMAGE_STORE_CPU),
+            millis(INIT_CPU_LIMIT)
+        );
+    }
+
+    #[test]
     fn small_shape_uses_dedicated_class() {
         assert_eq!(
             runtime_class_for("128Mi", "kata-qemu-snp"),
             SMALL_RUNTIME_CLASS
         );
         assert_eq!(runtime_class_for("1Gi", "kata-qemu-snp"), "kata-qemu-snp");
-        assert_eq!(vm_baseline_annotation("128Mi"), Some("704".to_string()));
+        assert_eq!(vm_baseline_annotation("128Mi"), Some("384".to_string()));
         assert_eq!(vm_baseline_annotation("1Gi"), None);
-        assert_eq!(rc_overhead(WorkloadShape::Small), ("500m", "704Mi"));
+        assert_eq!(rc_overhead(WorkloadShape::Small), ("500m", "384Mi"));
         assert_eq!(rc_overhead(WorkloadShape::Standard), ("1", "4Gi"));
     }
 }

@@ -83,7 +83,7 @@ fn small_app_renders_small_pod_shape() {
         annotations
             .get("io.katacontainers.config.hypervisor.default_memory")
             .map(String::as_str),
-        Some("704")
+        Some("384")
     );
     assert_eq!(
         annotations
@@ -114,6 +114,179 @@ fn small_app_renders_small_pod_shape() {
         memory_of(container(spec, "enclava-init")),
         ("128Mi".into(), "128Mi".into())
     );
+}
+
+fn resource(container: &Container, kind: &str, name: &str) -> String {
+    let resources = container.resources.as_ref().expect("container resources");
+    let map = match kind {
+        "requests" => resources.requests.as_ref(),
+        _ => resources.limits.as_ref(),
+    };
+    map.and_then(|m| m.get(name))
+        .unwrap_or_else(|| panic!("{} {kind}.{name}", container.name))
+        .0
+        .clone()
+}
+
+/// The small shape keeps guest-pulled images on an encrypted block device.
+/// Kata mounts that store when the container holding `/dev/trusted_store` is
+/// created, so the holder is a native sidecar listed before every other
+/// container and is the only one with the device.
+#[test]
+fn small_app_holds_the_image_store_in_a_first_native_sidecar() {
+    let manifests = generate_all_manifests(&small_app());
+    let spec = pod_spec(&manifests.statefulset);
+
+    let init_names: Vec<&str> = spec
+        .init_containers
+        .iter()
+        .flatten()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(init_names, ["enclava-image-store", "enclava-tools"]);
+
+    let tools = &spec.init_containers.as_ref().unwrap()[1];
+    let sidecar = &spec.init_containers.as_ref().unwrap()[0];
+    assert_eq!(sidecar.restart_policy.as_deref(), Some("Always"));
+    assert_eq!(tools.restart_policy, None);
+    assert_eq!(sidecar.image, tools.image);
+    assert_eq!(
+        sidecar.command.as_deref(),
+        Some(
+            &[
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "while true; do sleep 3600; done".to_string()
+            ][..]
+        )
+    );
+    let devices = sidecar.volume_devices.as_ref().expect("volumeDevices");
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].name, "image-store");
+    assert_eq!(devices[0].device_path, "/dev/trusted_store");
+    assert!(sidecar.volume_mounts.is_none());
+    for (kind, name, expected) in [
+        ("requests", "memory", "16Mi"),
+        ("limits", "memory", "16Mi"),
+        ("requests", "cpu", "50m"),
+        ("limits", "cpu", "50m"),
+    ] {
+        assert_eq!(resource(sidecar, kind, name), expected, "{kind}.{name}");
+    }
+    let security = sidecar.security_context.as_ref().expect("securityContext");
+    assert_eq!(security, tools.security_context.as_ref().unwrap());
+    assert_eq!(security.allow_privilege_escalation, Some(false));
+    assert_eq!(security.read_only_root_filesystem, Some(true));
+    assert_eq!(security.run_as_user, Some(0));
+    assert_eq!(security.run_as_group, Some(0));
+    assert_eq!(
+        security.capabilities.as_ref().and_then(|c| c.drop.clone()),
+        Some(vec!["ALL".to_string()])
+    );
+
+    // Exactly one container in the whole pod carries the device.
+    let holders = spec
+        .init_containers
+        .iter()
+        .flatten()
+        .chain(spec.containers.iter())
+        .filter(|c| {
+            c.volume_devices
+                .iter()
+                .flatten()
+                .any(|d| d.name == "image-store" || d.device_path == "/dev/trusted_store")
+        })
+        .count();
+    assert_eq!(holders, 1);
+
+    // enclava-init gives up the sidecar's 50m, so the two together still
+    // cost the 500m the vCPU model counts for enclava-init.
+    let init = container(spec, "enclava-init");
+    assert_eq!(resource(init, "limits", "cpu"), "450m");
+    assert_eq!(resource(init, "requests", "cpu"), "50m");
+
+    // A third Block claim template, fixed size, same class as the others.
+    let vcts = manifests
+        .statefulset
+        .spec
+        .as_ref()
+        .and_then(|s| s.volume_claim_templates.as_ref())
+        .expect("volumeClaimTemplates");
+    let names: Vec<&str> = vcts
+        .iter()
+        .map(|v| v.metadata.name.as_deref().unwrap())
+        .collect();
+    assert_eq!(names, ["state", "tls-state", "image-store"]);
+    let store = vcts[2].spec.as_ref().unwrap();
+    assert_eq!(store.volume_mode.as_deref(), Some("Block"));
+    assert_eq!(
+        store.storage_class_name,
+        vcts[0].spec.as_ref().unwrap().storage_class_name
+    );
+    assert_eq!(
+        store.resources.as_ref().unwrap().requests.as_ref().unwrap()["storage"].0,
+        "4Gi"
+    );
+
+    // Quota: the tenant volumes (10Gi + 2Gi in the sample app) plus the store.
+    let hard = manifests
+        .resource_quota
+        .spec
+        .as_ref()
+        .and_then(|s| s.hard.as_ref())
+        .expect("quota hard limits");
+    assert_eq!(hard["requests.storage"].0, "16Gi");
+    // 250 app + 100 + 100 sidecars + 50 init + 50 image store + 500 overhead.
+    assert_eq!(hard["requests.cpu"].0, "1050m");
+    // 1 app + 500 + 1000 sidecars + 450 init + 50 image store + 500 overhead:
+    // what it was before the image store.
+    assert_eq!(hard["limits.cpu"].0, "3500m");
+}
+
+#[test]
+fn standard_app_has_no_image_store() {
+    let manifests = generate_all_manifests(&sample_app());
+    let spec = pod_spec(&manifests.statefulset);
+    let init_names: Vec<&str> = spec
+        .init_containers
+        .iter()
+        .flatten()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(init_names, ["enclava-tools"]);
+    assert!(
+        spec.init_containers
+            .iter()
+            .flatten()
+            .chain(spec.containers.iter())
+            .all(|c| c.restart_policy.is_none()
+                && c.volume_devices
+                    .iter()
+                    .flatten()
+                    .all(|d| d.name != "image-store"))
+    );
+    assert_eq!(
+        resource(container(spec, "enclava-init"), "limits", "cpu"),
+        "500m"
+    );
+    let vcts = manifests
+        .statefulset
+        .spec
+        .as_ref()
+        .and_then(|s| s.volume_claim_templates.as_ref())
+        .expect("volumeClaimTemplates");
+    let names: Vec<&str> = vcts
+        .iter()
+        .map(|v| v.metadata.name.as_deref().unwrap())
+        .collect();
+    assert_eq!(names, ["state", "tls-state"]);
+    let hard = manifests
+        .resource_quota
+        .spec
+        .as_ref()
+        .and_then(|s| s.hard.as_ref())
+        .expect("quota hard limits");
+    assert_eq!(hard["requests.storage"].0, "12Gi");
 }
 
 #[test]
@@ -149,16 +322,16 @@ fn small_app_cross_artifact_agreement() {
         .expect("small app must bind runtime class");
 
     // ResourceQuota agrees with the small shape, and requests equal limits:
-    // app 128 + sidecars 128+128 + init 128 + RuntimeClass overhead 704 =
-    // 1216Mi, the size of the VM.
+    // app 128 + sidecars 128+128 + init 128 + image store 16 + RuntimeClass
+    // overhead 384 = 912Mi, the size of the VM.
     let hard = manifests
         .resource_quota
         .spec
         .as_ref()
         .and_then(|s| s.hard.as_ref())
         .expect("quota hard limits");
-    assert_eq!(hard.get("requests.memory").unwrap().0, "1216Mi");
-    assert_eq!(hard.get("limits.memory").unwrap().0, "1216Mi");
+    assert_eq!(hard.get("requests.memory").unwrap().0, "912Mi");
+    assert_eq!(hard.get("limits.memory").unwrap().0, "912Mi");
 }
 
 #[test]
@@ -214,15 +387,15 @@ fn fractional_small_limit_quota_rounds_up() {
         .as_ref()
         .and_then(|s| s.hard.as_ref())
         .expect("quota hard limits");
-    // 128.5 + 128 + 128 + 128 + 704 = 1216.5Mi -> 1217Mi.
-    assert_eq!(hard.get("requests.memory").unwrap().0, "1217Mi");
+    // 128.5 + 128 + 128 + 128 + 16 + 384 = 912.5Mi -> 913Mi.
+    assert_eq!(hard.get("requests.memory").unwrap().0, "913Mi");
 }
 
 #[test]
 fn mixed_unit_storage_quota_covers_both_claims() {
     // "512Mi" TLS storage + "10Gi" app storage must not collapse to 10Gi:
     // the quota has to admit both PVCs or the second claim is rejected.
-    let mut app = small_app();
+    let mut app = sample_app();
     app.storage.tls_data.size = "512Mi".to_string();
     let manifests = generate_all_manifests(&app);
     let hard = manifests
@@ -232,6 +405,18 @@ fn mixed_unit_storage_quota_covers_both_claims() {
         .and_then(|s| s.hard.as_ref())
         .expect("quota hard limits");
     assert_eq!(hard.get("requests.storage").unwrap().0, "10752Mi");
+
+    // The small shape adds its 4Gi image-store claim to the same sum.
+    let mut app = small_app();
+    app.storage.tls_data.size = "512Mi".to_string();
+    let manifests = generate_all_manifests(&app);
+    let hard = manifests
+        .resource_quota
+        .spec
+        .as_ref()
+        .and_then(|s| s.hard.as_ref())
+        .expect("quota hard limits");
+    assert_eq!(hard.get("requests.storage").unwrap().0, "14848Mi");
 }
 
 #[test]
@@ -329,7 +514,29 @@ fn vm_vcpu_model_matches_rendered_pod_cpu_limits() {
                 ingress_limit,
                 "{case}"
             );
-            let rendered_millis: u64 = spec.containers.iter().map(|c| millis(&cpu_limit(c))).sum();
+            // Restartable init containers (native sidecars) run for the pod's
+            // whole life, so their limits add to the pod's and to the sum
+            // Kata sizes the VM from.
+            let is_native_sidecar = |c: &&Container| c.restart_policy.as_deref() == Some("Always");
+            let native_sidecars: Vec<&Container> = spec
+                .init_containers
+                .iter()
+                .flatten()
+                .filter(is_native_sidecar)
+                .collect();
+            let sidecar_names: Vec<&str> =
+                native_sidecars.iter().map(|c| c.name.as_str()).collect();
+            if memory == "128Mi" {
+                assert_eq!(sidecar_names, ["enclava-image-store"], "{case}");
+            } else {
+                assert!(sidecar_names.is_empty(), "{case}");
+            }
+            let rendered_millis: u64 = spec
+                .containers
+                .iter()
+                .chain(native_sidecars.iter().copied())
+                .map(|c| millis(&cpu_limit(c)))
+                .sum();
             let modelled_millis =
                 shape::platform_container_cpu_limit_millis(cpu, false) + millis(cpu);
             assert_eq!(rendered_millis, modelled_millis, "{case}");
@@ -349,9 +556,16 @@ fn vm_vcpu_model_matches_rendered_pod_cpu_limits() {
                 "{case}"
             );
 
-            // Regular init containers run before the long-running set and only
-            // raise the pod limit when one exceeds that set's sum.
-            for init in spec.init_containers.iter().flatten() {
+            // Regular init containers run before the long-running set (but
+            // alongside the native sidecars started before them) and only
+            // raise the pod limit when that exceeds the long-running sum.
+            let sidecar_millis: u64 = native_sidecars.iter().map(|c| millis(&cpu_limit(c))).sum();
+            for init in spec
+                .init_containers
+                .iter()
+                .flatten()
+                .filter(|c| !is_native_sidecar(c))
+            {
                 let limit = init
                     .resources
                     .as_ref()
@@ -359,11 +573,10 @@ fn vm_vcpu_model_matches_rendered_pod_cpu_limits() {
                     .and_then(|l| l.get("cpu"))
                     .map(|q| millis(&q.0))
                     .unwrap_or(0);
-                assert!(limit <= rendered_millis, "init container {}", init.name);
-                assert_ne!(
-                    init.restart_policy.as_deref(),
-                    Some("Always"),
-                    "a restartable init container adds to the pod CPU limit"
+                assert!(
+                    limit + sidecar_millis <= rendered_millis,
+                    "init container {}",
+                    init.name
                 );
             }
 

@@ -12,7 +12,8 @@ use std::collections::BTreeMap;
 use crate::manifest::cc_init_data;
 use crate::manifest::containers::{
     build_app_container, build_attestation_proxy_container, build_caddy_container,
-    build_enclava_init_container, build_enclava_tools_init_container, legacy_bootstrap_enabled,
+    build_enclava_init_container, build_enclava_tools_init_container, build_image_store_container,
+    legacy_bootstrap_enabled,
 };
 use crate::manifest::volumes::{build_volume_claim_templates, build_volumes, logs_volume_included};
 use crate::types::ConfidentialApp;
@@ -120,12 +121,19 @@ pub fn generate_statefulset(app: &ConfidentialApp) -> StatefulSet {
             build_caddy_container(app),
             build_enclava_init_container(app),
         ];
-        (
-            Some(vec![build_enclava_tools_init_container(
-                logs_volume_included(app),
-            )]),
-            containers,
-        )
+        let mut init_containers = Vec::new();
+        // First, before enclava-tools: every image has to be pulled after
+        // the image store is mounted, or the store hides it.
+        if crate::manifest::shape::renders_image_store(
+            crate::manifest::shape::shape_for_app(app),
+            legacy,
+        ) {
+            init_containers.push(build_image_store_container());
+        }
+        init_containers.push(build_enclava_tools_init_container(logs_volume_included(
+            app,
+        )));
+        (Some(init_containers), containers)
     };
 
     let volumes = build_volumes(app);

@@ -25,34 +25,53 @@ pub fn generate_resource_quota(app: &ConfidentialApp) -> ResourceQuota {
         crate::manifest::containers::legacy_bootstrap_enabled(),
     );
 
-    let request_cpu = vec![
+    let legacy = crate::manifest::containers::legacy_bootstrap_enabled();
+    let image_store = shape::renders_image_store(ws, legacy);
+    let init_cpu_lim = shape::init_cpu_limit(ws, legacy);
+
+    let mut request_cpu = vec![
         app_cpu_req.as_str(),       // workload
         shape::SIDECAR_CPU_REQUEST, // attestation-proxy
         shape::SIDECAR_CPU_REQUEST, // tenant-ingress
         shape::INIT_CPU_REQUEST,    // enclava-init sidecar
         rc_cpu,                     // RuntimeClass overhead
     ];
-    let limit_cpu = vec![
+    let mut limit_cpu = vec![
         app.resources.cpu.as_str(), // workload
         shape::SIDECAR_CPU_LIMIT,   // attestation-proxy
         ingress_cpu_lim,            // tenant-ingress
-        shape::INIT_CPU_LIMIT,      // enclava-init sidecar
+        init_cpu_lim,               // enclava-init sidecar
         rc_cpu,                     // RuntimeClass overhead
     ];
-    let request_memory = vec![
+    let mut request_memory = vec![
         app_mem_req.as_str(), // workload
         sidecar_req,          // attestation-proxy
         sidecar_req,          // tenant-ingress
         init_req,             // enclava-init sidecar
         rc_mem,               // RuntimeClass overhead
     ];
-    let limit_memory = vec![
+    let mut limit_memory = vec![
         app.resources.memory.as_str(), // workload
         sidecar_lim,                   // attestation-proxy
         sidecar_lim,                   // tenant-ingress
         init_lim,                      // enclava-init sidecar
         rc_mem,                        // RuntimeClass overhead
     ];
+
+    let mut storage = vec![
+        app.storage.app_data.size.as_str(),
+        app.storage.tls_data.size.as_str(),
+    ];
+    if image_store {
+        // The image-store native sidecar runs for the pod's whole life, so
+        // Kubernetes charges it like a regular container, and its claim
+        // counts against requests.storage like the other two.
+        request_cpu.push(shape::IMAGE_STORE_CPU);
+        limit_cpu.push(shape::IMAGE_STORE_CPU);
+        request_memory.push(shape::IMAGE_STORE_MEMORY);
+        limit_memory.push(shape::IMAGE_STORE_MEMORY);
+        storage.push(shape::IMAGE_STORE_SIZE);
+    }
 
     hard.insert(
         "requests.cpu".to_string(),
@@ -73,14 +92,11 @@ pub fn generate_resource_quota(app: &ConfidentialApp) -> ResourceQuota {
         Quantity(sum_memory_quantities(&limit_memory)),
     );
 
-    // Storage must cover both StatefulSet volumeClaimTemplates. If this is too
-    // low, Kubernetes creates the first PVC and then blocks the second one.
+    // Storage must cover every StatefulSet volumeClaimTemplate. If this is too
+    // low, Kubernetes creates the first PVC and then blocks the next one.
     hard.insert(
         "requests.storage".to_string(),
-        Quantity(sum_storage_quantities(
-            &app.storage.app_data.size,
-            &app.storage.tls_data.size,
-        )),
+        Quantity(sum_storage_quantities(&storage)),
     );
     hard.insert(
         "persistentvolumeclaims".to_string(),
@@ -186,31 +202,42 @@ fn storage_mib(value: &str) -> Option<f64> {
     }
 }
 
-fn sum_storage_quantities(a: &str, b: &str) -> String {
-    let (a_num, a_suffix) = split_quantity(a);
-    let (b_num, b_suffix) = split_quantity(b);
+fn sum_storage_quantities(values: &[&str]) -> String {
+    let first = values.first().copied().unwrap_or("0");
+    let (_, suffix) = split_quantity(first);
 
-    if a_suffix == b_suffix
-        && let (Ok(a), Ok(b)) = (a_num.parse::<f64>(), b_num.parse::<f64>())
-    {
-        let total = a + b;
+    // Same unit throughout: keep it, so "10Gi" + "2Gi" stays "12Gi".
+    let same_unit: Option<Vec<f64>> = values
+        .iter()
+        .map(|value| {
+            let (num, value_suffix) = split_quantity(value);
+            (value_suffix == suffix)
+                .then(|| num.parse::<f64>().ok())
+                .flatten()
+        })
+        .collect();
+    if let Some(numbers) = same_unit {
+        let total: f64 = numbers.iter().sum();
         if total == total.floor() {
-            return format!("{}{a_suffix}", total as i64);
+            return format!("{}{suffix}", total as i64);
         }
-        return format!("{total}{a_suffix}");
+        return format!("{total}{suffix}");
     }
 
     // Mixed units: normalize to MiB so e.g. "5Gi" + "512Mi" yields "5632Mi"
-    // instead of silently dropping the TLS volume's request.
-    match (storage_mib(a), storage_mib(b)) {
-        (Some(a_mib), Some(b_mib)) => {
-            let total = a_mib + b_mib;
+    // instead of silently dropping a volume's request.
+    match values
+        .iter()
+        .map(|value| storage_mib(value))
+        .sum::<Option<f64>>()
+    {
+        Some(total) => {
             if total % 1024.0 == 0.0 {
                 format!("{}Gi", (total / 1024.0) as i64)
             } else {
                 format!("{}Mi", total.ceil() as i64)
             }
         }
-        _ => a.to_string(),
+        None => first.to_string(),
     }
 }
