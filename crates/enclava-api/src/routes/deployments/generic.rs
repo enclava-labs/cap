@@ -281,6 +281,36 @@ pub async fn generate_agent_policy(
         ));
     }
 
+    // The CLI removes auto-unlock inside the guest after this call and only
+    // then asks for the mode change, which keeps the deployed resources. A
+    // descriptor signed for another VM size would be refused too late there.
+    if app.unlock_mode == crate::models::UnlockMode::Auto && descriptor.unlock_mode == "password" {
+        let resources: AppResources =
+            sqlx::query_as("SELECT * FROM app_resources WHERE app_id = $1")
+                .bind(app.id)
+                .fetch_one(&state.db)
+                .await
+                .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+        crate::signing_service::descriptor_platform_binding_for(
+            &state,
+            &crate::deploy::RenderSource::Legacy
+                .descriptor_runtime_class(&state, &resources.memory_limit),
+            &resources.cpu_limit,
+        )
+        .and_then(|platform| platform.validate_vm(&descriptor))
+        .map_err(|error| {
+            json_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "an unlock-mode change keeps the deployed resources (cpu {}, memory {}), \
+                     but the descriptor was signed for another VM size: {error}. Set \
+                     [resources] in enclava.toml back to the deployed values and retry",
+                    resources.cpu_limit, resources.memory_limit
+                ),
+            )
+        })?;
+    }
+
     let signing_service = state.signing_service.as_ref().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         Json(serde_json::json!({"error": "platform signing service is not configured"})),

@@ -212,9 +212,10 @@ To approve the large VM on an installation, in this order:
    to the existing one.
 3. Deploy a signing service that renders the large VM's `default_vcpus`
    annotation.
-4. Sign the platform release with `--large-vm-measurement` (see
-   `crates/enclava-cli/examples/platform-release.rs`) and roll it out with an
-   API that knows the size.
+4. Roll out an API that knows the size, and let every older API pod stop: an
+   older one can pick up a large app's apply job and fails it for good.
+5. Sign the platform release with `--large-vm-measurement` (see
+   `crates/enclava-cli/examples/platform-release.rs`) and roll it out.
 
 The approval is a signed field of the envelope next to the payload, and is valid
 for that payload only. CLIs older than it ignore it and keep deploying apps that

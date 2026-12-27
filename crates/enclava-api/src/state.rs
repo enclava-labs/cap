@@ -279,8 +279,9 @@ pub struct AppState {
     /// Sidecar/runtime settings used when generating Kubernetes manifests.
     pub attestation: Option<AttestationConfig>,
     /// Signed public platform release envelope used to derive
-    /// runtime-sensitive descriptor inputs for this API instance.
-    pub platform_release_envelope: Option<PlatformReleaseEnvelope>,
+    /// runtime-sensitive descriptor inputs for this API instance. Shared: the
+    /// state is copied for every request, and by value through the handlers.
+    pub platform_release_envelope: Option<Arc<PlatformReleaseEnvelope>>,
     /// Cloudflare DNS settings for CAP-managed tenant host records.
     pub dns: Option<DnsConfig>,
     /// ACME settings for the workload-attested DNS-01 certificate broker.

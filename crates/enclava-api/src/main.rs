@@ -1099,7 +1099,7 @@ async fn main() {
             enclava_api::state::TeeProbeFailureCache::default(),
         )),
         attestation,
-        platform_release_envelope,
+        platform_release_envelope: platform_release_envelope.map(Arc::new),
         dns,
         acme,
         kbs_policy,

@@ -44,6 +44,9 @@ pub struct DescriptorPlatformBinding {
     pub expected_runtime_class: Option<String>,
     pub attestation_proxy_digest: Option<String>,
     pub caddy_digest: Option<String>,
+    /// The app's effective CPU limit, which the pod is rendered from. The
+    /// descriptor's own limit must give the same VM.
+    pub cpu_limit: Option<String>,
     /// Whether the release approves the large VM at all. Not a descriptor
     /// field: admission reads it to check an app's CPU limit.
     pub large_vm_approved: bool,
@@ -62,6 +65,7 @@ impl DescriptorPlatformBinding {
         expected_runtime_class: None,
         attestation_proxy_digest: None,
         caddy_digest: None,
+        cpu_limit: None,
         large_vm_approved: false,
     };
 
@@ -107,6 +111,7 @@ impl DescriptorPlatformBinding {
             attestation_proxy_digest: attestation
                 .map(|config| config.proxy_image.digest().to_string()),
             caddy_digest: attestation.map(|config| config.caddy_image.digest().to_string()),
+            cpu_limit: release.map(|_| cpu_limit.to_string()),
             large_vm_approved: release
                 .is_some_and(|release| release.large_vm_measurement.is_some()),
         })
@@ -131,6 +136,50 @@ pub fn legacy_descriptor_runtime_class(
             |release| release.expected_runtime_class.as_str(),
         ),
     )
+}
+
+impl DescriptorPlatformBinding {
+    /// Whether the descriptor was signed for the VM this app's pod boots:
+    /// its launch measurement, its RuntimeClass and its `default_vcpus`
+    /// annotation. The signing service derives that annotation from the
+    /// descriptor's CPU limit while the pod gets it from the app's, and the
+    /// agent policy refuses a pod whose annotation differs.
+    pub(crate) fn validate_vm(
+        &self,
+        descriptor: &DeploymentDescriptor,
+    ) -> Result<(), SigningServiceError> {
+        use enclava_engine::manifest::{cc_init_data::COCO_DEV_RUNTIME_CLASS, containers, shape};
+        let mismatch = |field: &'static str| SigningServiceError::Mismatch(field.into());
+        if let Some(expected) = self.expected_firmware_measurement
+            && descriptor.expected_firmware_measurement.as_bytes() != expected.as_slice()
+        {
+            return Err(mismatch("expected_firmware_measurement"));
+        }
+        if let Some(expected) = self.expected_runtime_class.as_deref()
+            && descriptor.expected_runtime_class != expected
+        {
+            return Err(mismatch("expected_runtime_class"));
+        }
+        if let Some(cpu_limit) = self.cpu_limit.as_deref()
+            && descriptor.expected_runtime_class != COCO_DEV_RUNTIME_CLASS
+        {
+            // A descriptor without a CPU limit gets no annotation.
+            let signed = descriptor
+                .oci_runtime_spec
+                .resources
+                .limits
+                .iter()
+                .find(|limit| limit.name == "cpu")
+                .map_or("", |limit| limit.value.as_str());
+            let annotation = |cpu: &str| {
+                shape::vm_vcpu_baseline_annotation(cpu, containers::legacy_bootstrap_enabled())
+            };
+            if annotation(signed) != annotation(cpu_limit) {
+                return Err(mismatch("oci_runtime_spec.resources.limits.cpu"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Build the platform binding for descriptor validation from the API runtime
@@ -695,16 +744,7 @@ impl DeploymentSigningArtifacts {
         {
             return Err(mismatch("policy_template_sha256"));
         }
-        if let Some(expected) = platform.expected_firmware_measurement
-            && self.descriptor.expected_firmware_measurement.as_bytes() != expected.as_slice()
-        {
-            return Err(mismatch("expected_firmware_measurement"));
-        }
-        if let Some(expected) = platform.expected_runtime_class.as_deref()
-            && self.descriptor.expected_runtime_class != expected
-        {
-            return Err(mismatch("expected_runtime_class"));
-        }
+        platform.validate_vm(&self.descriptor)?;
         if let Some(expected) = platform.attestation_proxy_digest.as_deref()
             && self.descriptor.sidecars.attestation_proxy_digest != expected
         {
