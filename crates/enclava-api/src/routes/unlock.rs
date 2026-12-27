@@ -1004,6 +1004,7 @@ async fn commit_unlock_mode_transition(
         // exists), a missing/terminating one is a fresh format and must
         // meet the floor.
         request.fresh_volume_claims,
+        request.descriptor_platform_binding.large_vm_approved,
     )
     .await?;
 
@@ -2065,6 +2066,7 @@ pub async fn update_unlock_mode(
                     &state,
                     &crate::deploy::RenderSource::Legacy
                         .descriptor_runtime_class(&state, &observed_resources.memory_limit),
+                    &observed_resources.cpu_limit,
                 )
                 .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?,
             )
@@ -2139,6 +2141,7 @@ pub async fn update_unlock_mode(
         &state,
         &crate::deploy::RenderSource::Legacy
             .descriptor_runtime_class(&state, &observed_resources.memory_limit),
+        &observed_resources.cpu_limit,
     )
     .map_err(|e| crate::routes::deployments::signing_error_response(e, None))?;
     let receipt_json = serde_json::to_value(receipt).map_err(|_| {

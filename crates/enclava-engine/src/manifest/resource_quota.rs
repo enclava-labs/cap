@@ -26,10 +26,10 @@ pub fn generate_resource_quota(app: &ConfidentialApp) -> ResourceQuota {
         render.rc_overhead.cpu.as_str(),
         render.rc_overhead.memory.as_str(),
     );
-    let ingress_cpu_lim = shape::tenant_ingress_cpu_limit(
-        &app.resources.cpu,
-        crate::manifest::containers::legacy_bootstrap_enabled(),
-    );
+    let legacy = crate::manifest::containers::legacy_bootstrap_enabled();
+    let ingress_cpu_lim = shape::tenant_ingress_cpu_limit(&app.resources.cpu, legacy);
+    let ingress_mem_lim =
+        shape::tenant_ingress_memory_limit(&app.resources.cpu, legacy, sidecar_lim);
 
     let request_cpu = vec![
         app_cpu_req.as_str(),       // workload
@@ -55,7 +55,7 @@ pub fn generate_resource_quota(app: &ConfidentialApp) -> ResourceQuota {
     let limit_memory = vec![
         app.resources.memory.as_str(), // workload
         sidecar_lim,                   // attestation-proxy
-        sidecar_lim,                   // tenant-ingress
+        ingress_mem_lim.as_str(),      // tenant-ingress
         init_lim,                      // enclava-init sidecar
         rc_mem,                        // RuntimeClass overhead
     ];

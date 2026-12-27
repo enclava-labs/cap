@@ -324,6 +324,14 @@ impl AppState {
         self.startup_ready.store(true, Ordering::Release);
     }
 
+    /// Whether the signed platform release approves the large confidential VM,
+    /// which application CPU limits above the standard VM's room need.
+    pub fn large_vm_approved(&self) -> bool {
+        self.platform_release_envelope
+            .as_ref()
+            .is_some_and(|envelope| envelope.payload.large_vm_measurement.is_some())
+    }
+
     /// Whether workload mutations are currently admitted (see
     /// [`AppState::deployment_dispatch_enabled`]).
     pub fn deployment_dispatch_is_enabled(&self) -> bool {

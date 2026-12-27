@@ -127,6 +127,7 @@ fn platform_binding() -> DescriptorPlatformBinding {
         caddy_digest: Some(
             "sha256:2222222222222222222222222222222222222222222222222222222222222222".to_string(),
         ),
+        large_vm_approved: false,
     }
 }
 
@@ -626,6 +627,7 @@ fn from_runtime_resolves_sidecar_and_release_fields() {
         Some(&release),
         Some(&attestation),
         &legacy_descriptor_runtime_class(Some(&release), "1Gi"),
+        "1",
     )
     .unwrap();
     assert_eq!(
@@ -658,6 +660,7 @@ fn from_runtime_small_memory_limit_selects_small_runtime_class() {
         Some(&release),
         None,
         &legacy_descriptor_runtime_class(Some(&release), "256Mi"),
+        "1",
     )
     .unwrap();
     assert_eq!(
@@ -673,16 +676,59 @@ fn from_runtime_small_memory_limit_selects_small_runtime_class() {
     );
 }
 
+/// cap#586: the descriptor must name the measurement of the VM size its CPU
+/// limit boots, so a standard measurement signed for a large app is refused.
+#[test]
+fn from_runtime_binds_the_measurement_of_the_apps_vm_size() {
+    let class = "kata-qemu-snp";
+    let mut release = test_platform_release();
+    let standard = release.expected_firmware_measurement_bytes().unwrap();
+    let bind = |release: &crate::platform_release::PlatformRelease, cpu: &str| {
+        DescriptorPlatformBinding::from_runtime(Some(release), None, class, cpu)
+    };
+
+    assert!(!bind(&release, "1.5").unwrap().large_vm_approved);
+    assert!(matches!(
+        bind(&release, "2"),
+        Err(SigningServiceError::Blob(message)) if message.contains("approves no 8-vCPU VM")
+    ));
+
+    release.large_vm_measurement = Some([8; 32]);
+    let small = bind(&release, "1.5").unwrap();
+    assert_eq!(small.expected_firmware_measurement, Some(standard));
+    let large = bind(&release, "2").unwrap();
+    assert_eq!(large.expected_firmware_measurement, Some([8; 32]));
+    assert!(large.large_vm_approved);
+
+    let mut platform = platform_binding();
+    platform.expected_firmware_measurement = Some([8; 32]);
+    let descriptor = descriptor();
+    let app = api_app_for_descriptor(&descriptor, crate::models::UnlockMode::Password);
+    let err = signing_artifacts(descriptor.clone())
+        .validate_deployment_inputs(
+            &app,
+            &descriptor.image_digest,
+            &descriptor.api_signing_pubkey,
+            &platform,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, SigningServiceError::Mismatch(field) if field == "expected_firmware_measurement"),
+        "{err:?}"
+    );
+}
+
 /// The binding names the class it is given, whatever any memory limit would
 /// select, and only enforces it when a release is configured.
 #[test]
 fn from_runtime_binds_the_class_it_is_given() {
     let release = test_platform_release();
     let small = enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS;
-    let binding = DescriptorPlatformBinding::from_runtime(Some(&release), None, small).unwrap();
+    let binding =
+        DescriptorPlatformBinding::from_runtime(Some(&release), None, small, "1").unwrap();
     assert_eq!(binding.expected_runtime_class.as_deref(), Some(small));
 
-    let unbound = DescriptorPlatformBinding::from_runtime(None, None, small).unwrap();
+    let unbound = DescriptorPlatformBinding::from_runtime(None, None, small, "1").unwrap();
     assert_eq!(unbound.expected_runtime_class, None);
 
     // Formula 0 stays total without a release; its value is then unused.

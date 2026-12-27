@@ -38,10 +38,15 @@ pub struct DescriptorPlatformBinding {
     pub platform_release_version: Option<String>,
     pub policy_template_id: Option<String>,
     pub policy_template_sha256: Option<[u8; 32]>,
+    /// The measurement the app's own VM size reports: the release's standard
+    /// one, or its large-VM one for a CPU limit that needs that VM.
     pub expected_firmware_measurement: Option<[u8; 32]>,
     pub expected_runtime_class: Option<String>,
     pub attestation_proxy_digest: Option<String>,
     pub caddy_digest: Option<String>,
+    /// Whether the release approves the large VM at all. Not a descriptor
+    /// field: admission reads it to check an app's CPU limit.
+    pub large_vm_approved: bool,
 }
 
 impl DescriptorPlatformBinding {
@@ -57,17 +62,21 @@ impl DescriptorPlatformBinding {
         expected_runtime_class: None,
         attestation_proxy_digest: None,
         caddy_digest: None,
+        large_vm_approved: false,
     };
 
     /// Derive the binding from the API runtime: the verified platform release
     /// (when enabled) plus the attestation sidecar configuration.
     /// `runtime_class` is the class the pod is rendered with; the caller
-    /// resolves it the same way the renderer does. Like every release-backed
-    /// field it is only enforced when a release is configured.
+    /// resolves it the same way the renderer does. Together with `cpu_limit`
+    /// it decides which VM size, and so which approved measurement, the
+    /// descriptor must name. Like every release-backed field both are only
+    /// enforced when a release is configured.
     pub fn from_runtime(
         release: Option<&PlatformRelease>,
         attestation: Option<&AttestationConfig>,
         runtime_class: &str,
+        cpu_limit: &str,
     ) -> Result<Self, SigningServiceError> {
         let decode = |field: &'static str, value: Result<[u8; 32], _>| {
             value.map_err(|err| SigningServiceError::Blob(format!("{field}: {err}")))
@@ -86,7 +95,11 @@ impl DescriptorPlatformBinding {
             expected_firmware_measurement: match release {
                 Some(release) => Some(decode(
                     "platform_release.expected_firmware_measurement",
-                    release.expected_firmware_measurement_bytes(),
+                    release.app_firmware_measurement_bytes(
+                        cpu_limit,
+                        runtime_class,
+                        enclava_engine::manifest::containers::legacy_bootstrap_enabled(),
+                    ),
                 )?),
                 None => None,
             },
@@ -94,6 +107,8 @@ impl DescriptorPlatformBinding {
             attestation_proxy_digest: attestation
                 .map(|config| config.proxy_image.digest().to_string()),
             caddy_digest: attestation.map(|config| config.caddy_image.digest().to_string()),
+            large_vm_approved: release
+                .is_some_and(|release| release.large_vm_measurement.is_some()),
         })
     }
 }
@@ -119,11 +134,13 @@ pub fn legacy_descriptor_runtime_class(
 }
 
 /// Build the platform binding for descriptor validation from the API runtime
-/// state and the RuntimeClass the deployment renders with
-/// ([`crate::deploy::RenderSource::descriptor_runtime_class`]).
+/// state, the RuntimeClass the deployment renders with
+/// ([`crate::deploy::RenderSource::descriptor_runtime_class`]) and the app's
+/// CPU limit.
 pub fn descriptor_platform_binding_for(
     state: &crate::state::AppState,
     runtime_class: &str,
+    cpu_limit: &str,
 ) -> Result<DescriptorPlatformBinding, SigningServiceError> {
     DescriptorPlatformBinding::from_runtime(
         state
@@ -132,6 +149,7 @@ pub fn descriptor_platform_binding_for(
             .map(|envelope| &envelope.payload),
         state.attestation.as_ref(),
         runtime_class,
+        cpu_limit,
     )
 }
 

@@ -180,23 +180,51 @@ pods are not resized in place.
 
 Kata sizes each confidential VM statically from the pod's CPU limits: a
 baseline (`default_vcpus`, one by default) plus the summed container limits,
-rounded up. Every vCPU is part of the SNP launch measurement, and Trustee and
-the signed platform release approve the measurement of one vCPU count (four).
-CAP therefore keeps every guest at four vCPUs:
+rounded up. Every vCPU is part of the SNP launch measurement, so each VM size
+needs its own approved measurement in Trustee and in the signed platform
+release. CAP renders two sizes, chosen by the application's CPU limit:
 
-- An application CPU limit that would boot fewer is padded: the pod carries
+| | Standard VM, 4 vCPUs | Large VM, 8 vCPUs |
+| --- | --- | --- |
+| Application CPU limit | up to `1500m` | above `1500m`, up to `4` |
+| `tenant-ingress` limits | `500m`, or `1` where the VM has a core free; `256Mi` | `2`; `512Mi` |
+| Approved | always | when the release envelope carries `large_vm` |
+
+- A pod whose limits would boot fewer vCPUs than its size is padded: it carries
   `io.katacontainers.config.hypervisor.default_vcpus` so baseline plus limits
-  totals 3.5, which Kata rounds to four. The limit still applies inside the
-  guest. The application CPU request follows a limit below `250m` down.
-- A limit that would boot more (above `1500m` with the sidecar limits above)
-  is rejected at admission with `400 unsupported_cpu_shape`. Without the
-  rejection such a workload attests successfully and is then denied every key
-  release by the KBS resource policy.
+  totals half a vCPU less than the size (3.5 or 7.5), which Kata rounds up. The
+  limit still applies inside the guest. The application CPU request follows a
+  limit below `250m` down.
+- A limit without an approved size is rejected at admission with
+  `400 unsupported_cpu_shape`; `max_cpu` names the highest limit accepted.
+  Without the rejection such a workload attests successfully and is then denied
+  every key release by the KBS resource policy.
+- Apps with less than `512Mi` of memory bind the small RuntimeClass, which runs
+  on the standard VM only.
+
+To approve the large VM on an installation, in this order:
+
+1. Compute its launch measurement from the installed guest firmware, kernel and
+   kernel command line, for example with `sev-snp-measure --mode snp --vcpus 8
+   --vcpu-type EPYC-v4`. Run it with `--vcpus 4` first: that must print the
+   measurement already approved.
+2. Add the result to Trustee's `snp_launch_measurement` reference values, next
+   to the existing one.
+3. Deploy a signing service that renders the large VM's `default_vcpus`
+   annotation.
+4. Sign the platform release with `--large-vm-measurement` (see
+   `crates/enclava-cli/examples/platform-release.rs`) and roll it out with an
+   API that knows the size.
+
+The approval is a signed field of the envelope next to the payload, and is valid
+for that payload only. CLIs older than it ignore it and keep deploying apps that
+fit the standard VM; a larger app needs a CLI that knows the approval. A changed
+guest firmware, kernel or command line changes both measurements.
 
 The Kata handler must allow-list the `default_vcpus` annotation, and the
 signing service must render the same annotation into the pod it generates the
 agent policy from: the policy rejects annotations it did not see. Changing a
-sidecar CPU limit moves both thresholds.
+sidecar CPU limit moves these thresholds.
 
 Image verification uses the upstream Sigstore verifier with the guarded OCI
 transport and the existing pinned trust root. Legacy `.sig` layers require a
