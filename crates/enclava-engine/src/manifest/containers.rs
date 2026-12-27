@@ -1131,7 +1131,12 @@ pub fn build_caddy_container(app: &ConfidentialApp) -> Container {
         volume_mounts: Some(volume_mounts),
         security_context: Some(security_context),
         resources: Some({
-            let (mem_req, mem_lim) = app.render_inputs().sidecar_memory;
+            let (mem_req, sidecar_mem_lim) = app.render_inputs().sidecar_memory;
+            let mem_lim = crate::manifest::shape::tenant_ingress_memory_limit(
+                &app.resources.cpu,
+                legacy,
+                &sidecar_mem_lim,
+            );
             k8s_openapi::api::core::v1::ResourceRequirements {
                 requests: Some({
                     let mut m = std::collections::BTreeMap::new();

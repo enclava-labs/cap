@@ -279,8 +279,9 @@ pub struct AppState {
     /// Sidecar/runtime settings used when generating Kubernetes manifests.
     pub attestation: Option<AttestationConfig>,
     /// Signed public platform release envelope used to derive
-    /// runtime-sensitive descriptor inputs for this API instance.
-    pub platform_release_envelope: Option<PlatformReleaseEnvelope>,
+    /// runtime-sensitive descriptor inputs for this API instance. Shared: the
+    /// state is copied for every request, and by value through the handlers.
+    pub platform_release_envelope: Option<Arc<PlatformReleaseEnvelope>>,
     /// Cloudflare DNS settings for CAP-managed tenant host records.
     pub dns: Option<DnsConfig>,
     /// ACME settings for the workload-attested DNS-01 certificate broker.
@@ -322,6 +323,14 @@ impl AppState {
 
     pub fn mark_startup_ready(&self) {
         self.startup_ready.store(true, Ordering::Release);
+    }
+
+    /// Whether the signed platform release approves the large confidential VM,
+    /// which application CPU limits above the standard VM's room need.
+    pub fn large_vm_approved(&self) -> bool {
+        self.platform_release_envelope
+            .as_ref()
+            .is_some_and(|envelope| envelope.payload.large_vm_measurement.is_some())
     }
 
     /// Whether workload mutations are currently admitted (see

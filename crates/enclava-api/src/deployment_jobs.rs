@@ -3664,6 +3664,7 @@ async fn acquire_apply_permit_and_revalidate(
                 .render
                 .as_ref()
                 .map(|render| render.runtime_class.as_str()),
+            state.large_vm_approved(),
         )
         .await
         .map_err(|_| DeploymentJobError::Authority)?;
@@ -3789,6 +3790,7 @@ async fn validate_apply_artifacts(
                 state,
                 &crate::deploy::RenderSource::from_snapshot(&payload.snapshot)
                     .descriptor_runtime_class(state, &payload.snapshot.resources.memory_limit),
+                &payload.snapshot.resources.cpu_limit,
             )
             .map_err(|_| DeploymentJobError::Artifact)?,
         )

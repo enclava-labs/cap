@@ -515,6 +515,7 @@ pub(crate) async fn rollback_with_operation_id(
             .render
             .as_ref()
             .map(|render| render.runtime_class.as_str()),
+        state.large_vm_approved(),
     )
     .await?;
     if let Some(artifacts) = rollback_artifacts.as_ref() {
@@ -539,6 +540,7 @@ pub(crate) async fn rollback_with_operation_id(
                     &state,
                     &crate::deploy::RenderSource::from_snapshot(&target_authority.payload.snapshot)
                         .descriptor_runtime_class(&state, &target_resources.memory_limit),
+                    &target_resources.cpu_limit,
                 )
                 .map_err(|e| signing_error_response(e, operation_id))?,
             )

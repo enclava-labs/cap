@@ -7,7 +7,7 @@ use enclava_engine::manifest::generate_all_manifests;
 use enclava_engine::manifest::shape;
 use enclava_engine::testutil::sample_app;
 use k8s_openapi::api::apps::v1::StatefulSet;
-use k8s_openapi::api::core::v1::Container;
+use k8s_openapi::api::core::v1::{Container, PodSpec};
 
 fn small_app() -> enclava_engine::types::ConfidentialApp {
     let mut app = sample_app();
@@ -314,9 +314,15 @@ fn vm_vcpu_model_matches_rendered_pod_cpu_limits() {
     };
 
     for memory in ["1Gi", "128Mi"] {
-        // A padded pod, one where tenant-ingress has a spare core, and the
-        // largest admissible application limit.
-        for (cpu, ingress_limit) in [("100m", "500m"), ("1", "1"), ("1.5", "500m")] {
+        // A padded pod, one where tenant-ingress has a spare core, the largest
+        // limit the standard VM holds, and both ends of the large VM.
+        for (cpu, ingress_limit, vcpus) in [
+            ("100m", "500m", shape::APPROVED_SNP_VM_VCPUS),
+            ("1", "1", shape::APPROVED_SNP_VM_VCPUS),
+            ("1.5", "500m", shape::APPROVED_SNP_VM_VCPUS),
+            ("1501m", "2", shape::LARGE_SNP_VM_VCPUS),
+            ("4", "2", shape::LARGE_SNP_VM_VCPUS),
+        ] {
             let mut app = sample_app();
             app.resources.memory = memory.to_string();
             app.resources.cpu = cpu.to_string();
@@ -368,13 +374,53 @@ fn vm_vcpu_model_matches_rendered_pod_cpu_limits() {
                 );
             }
 
-            assert_eq!(
-                shape::snp_vm_vcpus(cpu, false),
-                Some(shape::APPROVED_SNP_VM_VCPUS),
-                "{case}"
-            );
+            assert_eq!(shape::snp_vm_vcpus(cpu, false), Some(vcpus), "{case}");
         }
     }
+}
+
+/// cap#586: above what the standard VM holds, the pod is sized for eight vCPUs
+/// and tenant-ingress gets two cores and 512Mi. The quota follows, and the
+/// other sidecars do not change.
+#[test]
+fn large_vm_app_renders_padded_vm_and_larger_ingress() {
+    let limit = |spec: &PodSpec, name: &str, resource: &str| {
+        container(spec, name)
+            .resources
+            .as_ref()
+            .and_then(|r| r.limits.as_ref())
+            .expect("container limits")[resource]
+            .0
+            .clone()
+    };
+    let mut standard = sample_app();
+    standard.resources.cpu = "1.5".to_string();
+    let mut large = sample_app();
+    large.resources.cpu = "2".to_string();
+
+    let manifests = generate_all_manifests(&large);
+    let annotations = manifests
+        .statefulset
+        .spec
+        .as_ref()
+        .and_then(|s| s.template.metadata.as_ref())
+        .and_then(|m| m.annotations.as_ref())
+        .expect("pod template annotations");
+    // 2.5 baseline + (2 app + 3 platform) = 7.5, which Kata rounds to 8.
+    assert_eq!(annotations[shape::KATA_DEFAULT_VCPUS_ANNOTATION], "2.5");
+
+    let spec = pod_spec(&manifests.statefulset);
+    assert_eq!(limit(spec, "tenant-ingress", "cpu"), "2");
+    assert_eq!(limit(spec, "tenant-ingress", "memory"), "512Mi");
+    assert_eq!(limit(spec, "attestation-proxy", "cpu"), "500m");
+    assert_eq!(limit(spec, "attestation-proxy", "memory"), "256Mi");
+
+    let memory_quota = |app| {
+        let quota = generate_all_manifests(app).resource_quota;
+        let hard = quota.spec.unwrap().hard.unwrap();
+        shape::memory_limit_mib(&hard["limits.memory"].0).unwrap()
+    };
+    assert_eq!(memory_quota(&large) - memory_quota(&standard), 256.0);
 }
 
 /// cap#392: a low application CPU limit keeps the guest at the approved vCPU
