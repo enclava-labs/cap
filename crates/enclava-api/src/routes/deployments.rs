@@ -94,14 +94,17 @@ fn resource_limit_error_response(
 /// SNP launch measurement (cap#392).
 ///
 /// Kata sizes the guest from the pod's CPU limits, and the platform approves
-/// the launch measurement of exactly one vCPU count. Outside it the workload
-/// still attests, but the KBS resource policy denies every key release with a
-/// bare `PolicyDeny`, so the deploy wedges at the first owner-seed fetch with
-/// no named cause. Refuse the shape at admission instead.
+/// the launch measurement of one vCPU count, or of two when the signed release
+/// approves the large VM as well (`large_vm_approved`). Outside them the
+/// workload still attests, but the KBS resource policy denies every key
+/// release with a bare `PolicyDeny`, so the deploy wedges at the first
+/// owner-seed fetch with no named cause. Refuse the shape at admission
+/// instead.
 pub(crate) fn validate_vm_cpu_shape(
     resources: &AppResources,
+    large_vm_approved: bool,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    validate_vm_cpu_shape_for(resources, None)
+    validate_vm_cpu_shape_for(resources, None, large_vm_approved)
 }
 
 /// [`validate_vm_cpu_shape`] for a deployment that may have recorded its pod
@@ -110,12 +113,14 @@ pub(crate) fn validate_vm_cpu_shape(
 pub(crate) fn validate_vm_cpu_shape_for(
     resources: &AppResources,
     recorded_runtime_class: Option<&str>,
+    large_vm_approved: bool,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     if let Some(runtime_class) = recorded_runtime_class {
         return enclava_engine::manifest::shape::check_vm_cpu_shape(
             &resources.cpu_limit,
             runtime_class,
             enclava_engine::manifest::containers::legacy_bootstrap_enabled(),
+            large_vm_approved,
         )
         .map_err(vm_cpu_shape_error_response);
     }
@@ -129,6 +134,7 @@ pub(crate) fn validate_vm_cpu_shape_for(
         resources,
         &default_runtime_class,
         enclava_engine::manifest::containers::legacy_bootstrap_enabled(),
+        large_vm_approved,
     )
     .map_err(vm_cpu_shape_error_response)
 }
@@ -141,6 +147,7 @@ fn vm_cpu_shape_for_default_class(
     resources: &AppResources,
     default_runtime_class: &str,
     legacy_bootstrap: bool,
+    large_vm_approved: bool,
 ) -> Result<(), enclava_engine::manifest::shape::UnapprovedVmCpuShape> {
     let bound_runtime_class = enclava_engine::manifest::shape::runtime_class_for(
         &resources.memory_limit,
@@ -150,6 +157,7 @@ fn vm_cpu_shape_for_default_class(
         &resources.cpu_limit,
         &bound_runtime_class,
         legacy_bootstrap,
+        large_vm_approved,
     )
 }
 
@@ -175,6 +183,7 @@ pub(crate) async fn enforce_authoritative_entitlement(
     resources: &AppResources,
     creating_app: bool,
     fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims,
+    large_vm_approved: bool,
 ) -> Result<crate::entitlements::AuthoritativeEntitlement, (StatusCode, Json<serde_json::Value>)> {
     enforce_authoritative_entitlement_for(
         tx,
@@ -183,6 +192,7 @@ pub(crate) async fn enforce_authoritative_entitlement(
         creating_app,
         fresh_volume_claims,
         None,
+        large_vm_approved,
     )
     .await
 }
@@ -197,6 +207,7 @@ pub(crate) async fn enforce_authoritative_entitlement_for(
     creating_app: bool,
     fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims,
     recorded_runtime_class: Option<&str>,
+    large_vm_approved: bool,
 ) -> Result<crate::entitlements::AuthoritativeEntitlement, (StatusCode, Json<serde_json::Value>)> {
     let authority = crate::entitlements::authoritative_entitlement_in_tx(tx, org_id)
         .await
@@ -220,7 +231,7 @@ pub(crate) async fn enforce_authoritative_entitlement_for(
     })?;
     crate::entitlements::validate_resource_limits(resources, limits)
         .map_err(resource_limit_error_response)?;
-    validate_vm_cpu_shape_for(resources, recorded_runtime_class)?;
+    validate_vm_cpu_shape_for(resources, recorded_runtime_class, large_vm_approved)?;
     // The 32 MiB LUKS2 fresh-format floor (shared with enclava-init's
     // MIN_VOLUME_BYTES), enforced per claim: only sizes that would
     // provision a NEW PVC are checked. Surviving sub-floor claims are
@@ -1658,7 +1669,7 @@ async fn deploy_app_candidate(
     })?;
     crate::entitlements::validate_resource_limits(&candidate_resources, early_limits)
         .map_err(resource_limit_error_response)?;
-    validate_vm_cpu_shape(&candidate_resources)?;
+    validate_vm_cpu_shape(&candidate_resources, state.large_vm_approved())?;
     let candidate_container = if let Some(container) = candidate_containers
         .iter_mut()
         .find(|row| row.name == container_name)
@@ -1727,6 +1738,7 @@ async fn deploy_app_candidate(
                     &state,
                     &crate::deploy::RenderSource::Legacy
                         .descriptor_runtime_class(&state, &candidate_resources.memory_limit),
+                    &candidate_resources.cpu_limit,
                 )
                 .map_err(|e| signing_error_response(e, operation_id))?,
             )
@@ -2038,6 +2050,7 @@ async fn deploy_app_candidate(
         &candidate_resources,
         app_mutation == AppMutation::Insert,
         fresh_volume_claims,
+        state.large_vm_approved(),
     )
     .await?;
     if let Some(artifacts) = signing_artifacts.as_ref() {
@@ -3599,22 +3612,29 @@ mod tests {
 
         // On a simulated-CoCo deployment a standard-memory app binds the
         // unmeasured dev class, so any CPU limit is fine.
-        super::vm_cpu_shape_for_default_class(&resources("2", "1Gi"), dev, false)
+        super::vm_cpu_shape_for_default_class(&resources("2", "1Gi"), dev, false, false)
             .expect("the simulated dev class has no launch measurement");
 
         // A small-memory app binds kata-qemu-snp-small regardless of the
         // deployment default, so it is measured and must be checked.
-        let rejected = super::vm_cpu_shape_for_default_class(&resources("2", "128Mi"), dev, false)
-            .expect_err("a small-shape app binds the measured small SNP class");
-        assert_eq!(rejected.vm_vcpus, Some(5));
-        super::vm_cpu_shape_for_default_class(&resources("1", "128Mi"), dev, false)
+        let rejected =
+            super::vm_cpu_shape_for_default_class(&resources("2", "128Mi"), dev, false, false)
+                .expect_err("a small-shape app binds the measured small SNP class");
+        assert_eq!(rejected.vm_vcpus, Some(8));
+        super::vm_cpu_shape_for_default_class(&resources("1", "128Mi"), dev, false, false)
             .expect("the approved vCPU count passes under the small class");
 
         // The measured default is checked for both shapes.
         for memory in ["1Gi", "128Mi"] {
-            super::vm_cpu_shape_for_default_class(&resources("2", memory), snp, false)
+            super::vm_cpu_shape_for_default_class(&resources("2", memory), snp, false, false)
                 .expect_err("SNP classes are always checked");
         }
+
+        // An approved large VM covers the standard class, not the small one.
+        super::vm_cpu_shape_for_default_class(&resources("2", "1Gi"), snp, false, true)
+            .expect("the release approves the large VM");
+        super::vm_cpu_shape_for_default_class(&resources("2", "128Mi"), snp, false, true)
+            .expect_err("the small class keeps the standard VM");
     }
 
     /// A recorded class is the one the pod binds, so it decides the check
@@ -3631,20 +3651,21 @@ mod tests {
         let dev = enclava_engine::manifest::cc_init_data::COCO_DEV_RUNTIME_CLASS;
 
         // Derived from 1Gi on a simulated-CoCo default this is the dev class
-        // and passes; recorded on the small SNP class it boots five vCPUs.
-        super::vm_cpu_shape_for_default_class(&resources, dev, false)
+        // and passes; recorded on the small SNP class it needs eight vCPUs.
+        super::vm_cpu_shape_for_default_class(&resources, dev, false, true)
             .expect("the derived dev class is exempt");
         let (status, Json(body)) = super::validate_vm_cpu_shape_for(
             &resources,
             Some(enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS),
+            true,
         )
         .expect_err("the recorded small SNP class is measured");
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "unsupported_cpu_shape");
-        assert_eq!(body["vm_vcpus"], 5);
+        assert_eq!(body["vm_vcpus"], 8);
 
         // The recorded dev class keeps its exemption.
-        super::validate_vm_cpu_shape_for(&resources, Some(dev))
+        super::validate_vm_cpu_shape_for(&resources, Some(dev), false)
             .expect("the recorded dev class has no launch measurement");
     }
 
@@ -3662,19 +3683,19 @@ mod tests {
         // baseline; lower limits are padded up to it (cap#392: hello-tee
         // ships cpu = "0.5").
         for cpu in ["1", "1.5", "0.5", "250m", "50m"] {
-            super::validate_vm_cpu_shape(&resources(cpu))
+            super::validate_vm_cpu_shape(&resources(cpu), false)
                 .unwrap_or_else(|_| panic!("cpu {cpu} boots the approved vCPU count"));
         }
 
         // A limit that needs more vCPUs than the approved measurement covers
         // would attest and then be denied its keys; refuse it by name before
         // anything is signed or applied.
-        let (status, Json(body)) = super::validate_vm_cpu_shape(&resources("2"))
+        let (status, Json(body)) = super::validate_vm_cpu_shape(&resources("2"), false)
             .expect_err("a high cpu limit boots an unapproved vCPU count");
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "unsupported_cpu_shape");
         assert_eq!(body["cpu"], "2");
-        assert_eq!(body["vm_vcpus"], 5);
+        assert_eq!(body["vm_vcpus"], 8);
         assert_eq!(body["approved_vm_vcpus"], 4);
         assert_eq!(body["max_cpu"], "1500m");
         assert!(
@@ -3683,6 +3704,18 @@ mod tests {
                 .is_some_and(|message| message.contains("at most 1500m")),
             "{body}"
         );
+
+        // cap#586: a release that approves the large VM moves the bound.
+        for cpu in ["2", "4"] {
+            super::validate_vm_cpu_shape(&resources(cpu), true)
+                .unwrap_or_else(|_| panic!("cpu {cpu} boots the approved large VM"));
+        }
+        let (_, Json(body)) = super::validate_vm_cpu_shape(&resources("4001m"), true)
+            .expect_err("no measurement covers nine vCPUs");
+        assert_eq!(body["error"], "unsupported_cpu_shape");
+        assert_eq!(body["vm_vcpus"], 9);
+        assert_eq!(body["approved_vm_vcpus"], 8);
+        assert_eq!(body["max_cpu"], "4000m");
     }
 
     #[tokio::test]
@@ -3709,6 +3742,7 @@ mod tests {
             &sub_floor,
             true,
             enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+            false,
         )
         .await
         .expect_err("fresh sub-floor volume size must be rejected at admission");
@@ -3734,6 +3768,7 @@ mod tests {
             &sub_floor,
             false,
             enclava_engine::apply::orchestrator::FreshVolumeClaims::NONE,
+            false,
         )
         .await
         .expect("provisioned pre-floor size must keep operating on apply paths");
@@ -3758,6 +3793,7 @@ mod tests {
                 app_data: true,
                 tls_data: false,
             },
+            false,
         )
         .await
         .expect("a provisioned sub-floor tls claim must be waived");
@@ -3778,6 +3814,7 @@ mod tests {
             &at_floor,
             true,
             enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+            false,
         )
         .await
         .expect("32Mi must be accepted for fresh provisioning");

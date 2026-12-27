@@ -87,6 +87,11 @@ pub const SIDECAR_CPU_REQUEST: &str = "100m";
 pub const SIDECAR_CPU_LIMIT: &str = "500m";
 /// tenant-ingress limit where [`tenant_ingress_cpu_limit`] finds a spare core.
 pub const TENANT_INGRESS_HEADROOM_CPU_LIMIT: &str = "1";
+/// tenant-ingress limits on the large VM ([`LARGE_SNP_VM_VCPUS`]). The proxy
+/// needs about one core per 1,000 open streams, and 2,000 of them used 235 MiB
+/// of the standard 256Mi (cap#586).
+pub const LARGE_VM_TENANT_INGRESS_CPU_LIMIT: &str = "2";
+pub const LARGE_VM_TENANT_INGRESS_MEMORY_LIMIT: &str = "512Mi";
 pub const INIT_CPU_REQUEST: &str = "50m";
 pub const INIT_CPU_LIMIT: &str = "500m";
 pub const TOOLS_MEMORY_REQUEST: &str = "16Mi";
@@ -555,16 +560,22 @@ impl RenderInputs {
 /// `ceil(default_vcpus + sum of container CPU limits)` vCPUs.
 pub const KATA_BASELINE_VCPU_MILLIS: u64 = 1000;
 
-/// The vCPU count whose SNP launch measurement the platform approves.
+/// The vCPU count whose SNP launch measurement every platform release
+/// approves.
 ///
 /// Every vCPU contributes a measured VMSA, so a guest booted with any other
 /// count reports a different launch measurement. Trustee's reference values
-/// and the signed platform release (`expected_firmware_measurement`) carry
-/// exactly one measurement, computed for this count; a guest outside it gets
+/// and the signed platform release (`expected_firmware_measurement`) carry the
+/// measurement computed for this count; a guest without an approved one gets
 /// a successful attestation token whose appraisal is not affirming, and the
 /// KBS resource policy then denies every key release with a bare
 /// `PolicyDeny` (cap#392).
 pub const APPROVED_SNP_VM_VCPUS: u64 = 4;
+
+/// The larger vCPU count a platform release may approve as well (`large_vm`
+/// in its envelope), for application CPU limits the standard VM cannot hold
+/// (cap#586). Without that approval such a limit is refused at admission.
+pub const LARGE_SNP_VM_VCPUS: u64 = 8;
 
 /// A CPU quantity (`250m`, `1`, `1.5`) in millicores, rounded up to the next
 /// whole millicore exactly as Kubernetes rounds a container limit. `None` for
@@ -643,11 +654,40 @@ fn standard_platform_container_cpu_limit_millis(legacy_bootstrap: bool) -> u64 {
     }
 }
 
+/// Whether an application CPU limit is above what the standard VM holds, so
+/// that its pod renders the large layout: a [`LARGE_SNP_VM_VCPUS`] guest and
+/// the larger tenant-ingress limits.
+pub fn needs_large_vm(app_cpu_limit: &str, legacy_bootstrap: bool) -> bool {
+    cpu_quantity_millis(app_cpu_limit)
+        .is_some_and(|app| app > max_app_cpu_limit_millis(legacy_bootstrap))
+}
+
+/// Whether the guest of an app reports the large VM's launch measurement. The
+/// simulated dev class has no measurement of its own.
+pub fn boots_large_snp_vm(
+    app_cpu_limit: &str,
+    runtime_class: &str,
+    legacy_bootstrap: bool,
+) -> bool {
+    runtime_class != crate::manifest::cc_init_data::COCO_DEV_RUNTIME_CLASS
+        && needs_large_vm(app_cpu_limit, legacy_bootstrap)
+}
+
+/// vCPU count the pod of an application CPU limit is sized for.
+fn target_vm_vcpus(app_cpu_limit: &str, legacy_bootstrap: bool) -> u64 {
+    if needs_large_vm(app_cpu_limit, legacy_bootstrap) {
+        LARGE_SNP_VM_VCPUS
+    } else {
+        APPROVED_SNP_VM_VCPUS
+    }
+}
+
 /// CPU limit of the tenant-ingress container for an application CPU limit.
 ///
 /// tenant-ingress serves every tenant connection, so its limit caps what the
-/// pod can answer; it takes a whole core where the approved VM has one free.
-/// Two bands keep the standard limit:
+/// pod can answer. On the large VM it takes two cores; on the standard one it
+/// takes a whole core where the VM has one free. Two bands keep the standard
+/// limit:
 ///
 /// - an application limit that leaves no room for the larger one within
 ///   [`APPROVED_SNP_VM_VCPUS`];
@@ -655,6 +695,9 @@ fn standard_platform_container_cpu_limit_millis(legacy_bootstrap: bool) -> u64 {
 ///   that annotation from the standard platform sum (see the mirrored golden
 ///   vectors), so the sum must not move where the annotation is rendered.
 pub fn tenant_ingress_cpu_limit(app_cpu_limit: &str, legacy_bootstrap: bool) -> &'static str {
+    if needs_large_vm(app_cpu_limit, legacy_bootstrap) {
+        return LARGE_VM_TENANT_INGRESS_CPU_LIMIT;
+    }
     let boots_approved_count = |millis: u64| millis.div_ceil(1000) == APPROVED_SNP_VM_VCPUS;
     let headroom = platform_cpu_limit_millis(TENANT_INGRESS_HEADROOM_CPU_LIMIT)
         - platform_cpu_limit_millis(SIDECAR_CPU_LIMIT);
@@ -672,6 +715,21 @@ pub fn tenant_ingress_cpu_limit(app_cpu_limit: &str, legacy_bootstrap: bool) -> 
             TENANT_INGRESS_HEADROOM_CPU_LIMIT
         }
         _ => SIDECAR_CPU_LIMIT,
+    }
+}
+
+/// Memory limit of the tenant-ingress container: the sidecar limit of the
+/// app's render inputs, raised on the large VM, where the proxy is meant to
+/// hold more open connections.
+pub fn tenant_ingress_memory_limit(
+    app_cpu_limit: &str,
+    legacy_bootstrap: bool,
+    sidecar_limit: &str,
+) -> String {
+    if needs_large_vm(app_cpu_limit, legacy_bootstrap) {
+        LARGE_VM_TENANT_INGRESS_MEMORY_LIMIT.to_string()
+    } else {
+        sidecar_limit.to_string()
     }
 }
 
@@ -694,11 +752,13 @@ fn pod_cpu_limit_millis(app_cpu_limit: &str, legacy_bootstrap: bool) -> Option<u
 }
 
 /// VM baseline, in millicores, that CAP pins for a pod whose CPU limits would
-/// otherwise boot fewer vCPUs than [`APPROVED_SNP_VM_VCPUS`].
+/// otherwise boot fewer vCPUs than the approved count it is sized for:
+/// [`APPROVED_SNP_VM_VCPUS`], or [`LARGE_SNP_VM_VCPUS`] for a limit the
+/// standard VM cannot hold.
 ///
-/// A low application CPU limit is a scheduling and cgroup budget, not a
-/// reason to boot a smaller guest: the limit still applies inside the VM, and
-/// only the approved vCPU count has an approved launch measurement. The
+/// An application CPU limit is a scheduling and cgroup budget, not a reason to
+/// boot a guest of any other size: the limit still applies inside the VM, and
+/// only the approved vCPU counts have an approved launch measurement. The
 /// baseline is chosen so the VM total lands half a vCPU below the approved
 /// count, which Kata rounds up; aiming at the exact count would let its
 /// `f32` sum of baseline and workload round up to one vCPU too many.
@@ -708,10 +768,11 @@ fn pod_cpu_limit_millis(app_cpu_limit: &str, legacy_bootstrap: bool) -> Option<u
 pub fn vm_vcpu_baseline_millis(app_cpu_limit: &str, legacy_bootstrap: bool) -> Option<u64> {
     let pod = pod_cpu_limit_millis(app_cpu_limit, legacy_bootstrap)?;
     let unpadded_vcpus = KATA_BASELINE_VCPU_MILLIS.checked_add(pod)?.div_ceil(1000);
-    if unpadded_vcpus >= APPROVED_SNP_VM_VCPUS {
+    let target = target_vm_vcpus(app_cpu_limit, legacy_bootstrap);
+    if unpadded_vcpus >= target {
         return None;
     }
-    Some(APPROVED_SNP_VM_VCPUS * 1000 - 500 - pod)
+    Some(target * 1000 - 500 - pod)
 }
 
 /// Value for [`KATA_DEFAULT_VCPUS_ANNOTATION`] (cores, e.g. `1.9`), or `None`
@@ -737,12 +798,22 @@ pub fn snp_vm_vcpus(app_cpu_limit: &str, legacy_bootstrap: bool) -> Option<u64> 
     Some(total.div_ceil(1000))
 }
 
-/// Largest application CPU limit, in millicores, that still boots the
-/// approved vCPU count. Lower limits are padded up to it.
+/// Largest application CPU limit, in millicores, that still boots
+/// [`APPROVED_SNP_VM_VCPUS`]. Lower limits are padded up to it.
 pub fn max_app_cpu_limit_millis(legacy_bootstrap: bool) -> u64 {
     let fixed =
         KATA_BASELINE_VCPU_MILLIS + standard_platform_container_cpu_limit_millis(legacy_bootstrap);
     (APPROVED_SNP_VM_VCPUS * 1000).saturating_sub(fixed)
+}
+
+/// Largest application CPU limit, in millicores, that still boots
+/// [`LARGE_SNP_VM_VCPUS`].
+pub fn max_large_vm_app_cpu_limit_millis(legacy_bootstrap: bool) -> u64 {
+    let fixed = KATA_BASELINE_VCPU_MILLIS
+        + standard_platform_container_cpu_limit_millis(legacy_bootstrap)
+        - platform_cpu_limit_millis(SIDECAR_CPU_LIMIT)
+        + platform_cpu_limit_millis(LARGE_VM_TENANT_INGRESS_CPU_LIMIT);
+    (LARGE_SNP_VM_VCPUS * 1000).saturating_sub(fixed)
 }
 
 /// Application container CPU request: the standard 250m, or the limit itself
@@ -769,8 +840,11 @@ pub struct UnapprovedVmCpuShape {
     pub cpu_limit: String,
     /// vCPU count the limit would boot; `None` when it cannot be computed.
     pub vm_vcpus: Option<u64>,
+    /// Largest vCPU count approved for this app.
     pub approved_vm_vcpus: u64,
     pub max_cpu_inclusive_millis: u64,
+    /// The large VM is approved, but not for the small class this app binds.
+    pub small_class_only: bool,
 }
 
 impl std::fmt::Display for UnapprovedVmCpuShape {
@@ -778,44 +852,72 @@ impl std::fmt::Display for UnapprovedVmCpuShape {
         match self.vm_vcpus {
             Some(vcpus) => write!(
                 f,
-                "cpu limit {} boots a {vcpus}-vCPU confidential VM",
+                "cpu limit {} needs a confidential VM with {vcpus} vCPUs",
                 self.cpu_limit
             )?,
             None => write!(f, "cpu limit {} is not supported", self.cpu_limit)?,
         }
         write!(
             f,
-            "; only the {}-vCPU launch measurement is approved, so its keys would never be \
+            "; the largest size approved for this app has {} vCPUs, so its keys would never be \
              released. Use a cpu limit of at most {}m",
             self.approved_vm_vcpus, self.max_cpu_inclusive_millis
-        )
+        )?;
+        if self.small_class_only {
+            write!(
+                f,
+                ", or a memory limit of at least {APP_REQUEST_CEILING_MIB}Mi"
+            )?;
+        }
+        Ok(())
     }
 }
 
-/// Reject an application CPU limit that boots a vCPU count other than
-/// [`APPROVED_SNP_VM_VCPUS`]. Applies only to SNP runtime classes: the
-/// simulated CoCo dev class has no launch measurement to appraise.
+/// Reject an application CPU limit whose VM has no approved launch
+/// measurement. [`APPROVED_SNP_VM_VCPUS`] is always approved;
+/// [`LARGE_SNP_VM_VCPUS`] only when the signed platform release says so
+/// (`large_vm_approved`). Applies only to SNP runtime classes: the simulated
+/// CoCo dev class has no launch measurement to appraise.
 ///
 /// `runtime_class` is the class the pod binds ([`runtime_class_for`]), not the
 /// deployment default: small-memory apps bind the measured small SNP class
-/// whatever the default is.
+/// whatever the default is. That class keeps the standard VM only: its
+/// [`SMALL_VM_BASELINE_MIB`] was measured with four vCPUs and leaves little
+/// room.
 pub fn check_vm_cpu_shape(
     app_cpu_limit: &str,
     runtime_class: &str,
     legacy_bootstrap: bool,
+    large_vm_approved: bool,
 ) -> Result<(), UnapprovedVmCpuShape> {
     if runtime_class == crate::manifest::cc_init_data::COCO_DEV_RUNTIME_CLASS {
         return Ok(());
     }
-    let vm_vcpus = snp_vm_vcpus(app_cpu_limit, legacy_bootstrap);
-    if vm_vcpus == Some(APPROVED_SNP_VM_VCPUS) {
+    let small_class = runtime_class == SMALL_RUNTIME_CLASS;
+    let (approved_vm_vcpus, max_cpu_inclusive_millis) = if large_vm_approved && !small_class {
+        (
+            LARGE_SNP_VM_VCPUS,
+            max_large_vm_app_cpu_limit_millis(legacy_bootstrap),
+        )
+    } else {
+        (
+            APPROVED_SNP_VM_VCPUS,
+            max_app_cpu_limit_millis(legacy_bootstrap),
+        )
+    };
+    let app_cpu_millis = cpu_quantity_millis(app_cpu_limit);
+    if app_cpu_millis.is_some_and(|app| app <= max_cpu_inclusive_millis) {
         return Ok(());
     }
     Err(UnapprovedVmCpuShape {
         cpu_limit: app_cpu_limit.to_string(),
-        vm_vcpus,
-        approved_vm_vcpus: APPROVED_SNP_VM_VCPUS,
-        max_cpu_inclusive_millis: max_app_cpu_limit_millis(legacy_bootstrap),
+        vm_vcpus: snp_vm_vcpus(app_cpu_limit, legacy_bootstrap),
+        approved_vm_vcpus,
+        max_cpu_inclusive_millis,
+        small_class_only: large_vm_approved
+            && small_class
+            && app_cpu_millis
+                .is_some_and(|app| app <= max_large_vm_app_cpu_limit_millis(legacy_bootstrap)),
     })
 }
 
@@ -873,28 +975,105 @@ mod tests {
         assert_eq!(snp_vm_vcpus("1", false), Some(4));
         assert_eq!(snp_vm_vcpus("501m", false), Some(4));
         assert_eq!(snp_vm_vcpus("1500m", false), Some(4));
-        assert_eq!(snp_vm_vcpus("1501m", false), Some(5));
+        assert_eq!(snp_vm_vcpus("1501m", false), Some(8));
         assert_eq!(max_app_cpu_limit_millis(false), 1500);
 
-        assert!(check_vm_cpu_shape("1", snp, false).is_ok());
-        assert!(check_vm_cpu_shape("1.5", snp, false).is_ok());
-        assert!(check_vm_cpu_shape("1", SMALL_RUNTIME_CLASS, false).is_ok());
+        assert!(check_vm_cpu_shape("1", snp, false, false).is_ok());
+        assert!(check_vm_cpu_shape("1.5", snp, false, false).is_ok());
+        assert!(check_vm_cpu_shape("1", SMALL_RUNTIME_CLASS, false, false).is_ok());
 
-        let high = check_vm_cpu_shape("2", snp, false).unwrap_err();
-        assert_eq!(high.vm_vcpus, Some(5));
+        let high = check_vm_cpu_shape("2", snp, false, false).unwrap_err();
+        assert_eq!(high.vm_vcpus, Some(8));
         assert_eq!(high.approved_vm_vcpus, 4);
         assert_eq!(
             high.to_string(),
-            "cpu limit 2 boots a 5-vCPU confidential VM; only the 4-vCPU launch \
-             measurement is approved, so its keys would never be released. Use a cpu limit \
-             of at most 1500m"
+            "cpu limit 2 needs a confidential VM with 8 vCPUs; the largest size approved for \
+             this app has 4 vCPUs, so its keys would never be released. Use a cpu limit of at \
+             most 1500m"
         );
         assert_eq!(
-            check_vm_cpu_shape("bogus", snp, false)
+            check_vm_cpu_shape("bogus", snp, false, true)
                 .unwrap_err()
                 .vm_vcpus,
             None
         );
+    }
+
+    #[test]
+    fn an_approved_large_vm_admits_up_to_four_cpus() {
+        let snp = "kata-qemu-snp";
+        // baseline 1 + proxy 0.5 + ingress 2 + init 0.5 + app
+        assert_eq!(max_large_vm_app_cpu_limit_millis(false), 4000);
+        for cpu in ["1", "1.5", "1501m", "1.5005", "2", "3", "3001m", "4"] {
+            assert!(
+                check_vm_cpu_shape(cpu, snp, false, true).is_ok(),
+                "cpu={cpu}"
+            );
+        }
+
+        // 5 would fit eight vCPUs beside the standard ingress limit; the
+        // large layout never renders that one.
+        for (cpu, vcpus) in [("4001m", 9), ("5", 9), ("8", 12)] {
+            let high = check_vm_cpu_shape(cpu, snp, false, true).unwrap_err();
+            assert_eq!(high.vm_vcpus, Some(vcpus), "cpu={cpu}");
+            assert_eq!(high.approved_vm_vcpus, 8, "cpu={cpu}");
+            assert_eq!(high.max_cpu_inclusive_millis, 4000, "cpu={cpu}");
+        }
+
+        // The small class is approved for the standard VM only, and says
+        // what would lift the limit.
+        assert!(check_vm_cpu_shape("1.5", SMALL_RUNTIME_CLASS, false, true).is_ok());
+        let small = check_vm_cpu_shape("2", SMALL_RUNTIME_CLASS, false, true).unwrap_err();
+        assert_eq!(small.approved_vm_vcpus, 4);
+        assert!(
+            small
+                .to_string()
+                .ends_with("at most 1500m, or a memory limit of at least 512Mi"),
+            "{small}"
+        );
+        // More memory would not make this one fit.
+        let both = check_vm_cpu_shape("5", SMALL_RUNTIME_CLASS, false, true).unwrap_err();
+        assert!(both.to_string().ends_with("at most 1500m"), "{both}");
+    }
+
+    #[test]
+    fn large_vm_pods_are_padded_to_eight_vcpus() {
+        for (cpu, baseline) in [
+            ("1501m", Some("2.999")),
+            ("1.5005", Some("2.999")),
+            ("2", Some("2.5")),
+            ("2.5", Some("2")),
+            ("3", Some("1.5")),
+            ("3001m", None),
+            ("4", None),
+            ("4001m", None),
+        ] {
+            assert_eq!(
+                vm_vcpu_baseline_annotation(cpu, false).as_deref(),
+                baseline,
+                "cpu={cpu}"
+            );
+        }
+        for cpu in ["1501m", "2", "4", "5"] {
+            assert_eq!(
+                tenant_ingress_cpu_limit(cpu, false),
+                LARGE_VM_TENANT_INGRESS_CPU_LIMIT,
+                "cpu={cpu}"
+            );
+            assert_eq!(tenant_ingress_memory_limit(cpu, false, "256Mi"), "512Mi");
+        }
+        for cpu in ["500m", "1", "1.5", "bogus"] {
+            assert_eq!(tenant_ingress_memory_limit(cpu, false, "256Mi"), "256Mi");
+        }
+    }
+
+    #[test]
+    fn only_a_measured_class_reports_the_large_measurement() {
+        let dev = crate::manifest::cc_init_data::COCO_DEV_RUNTIME_CLASS;
+        assert!(boots_large_snp_vm("2", "kata-qemu-snp", false));
+        assert!(!boots_large_snp_vm("1.5", "kata-qemu-snp", false));
+        assert!(!boots_large_snp_vm("2", dev, false));
+        assert!(!boots_large_snp_vm("bogus", "kata-qemu-snp", false));
     }
 
     #[test]
@@ -904,7 +1083,10 @@ mod tests {
         // 1 + 1.5 + 0.5 = 3 vCPUs; the pinned baseline lifts it to 4.
         for cpu in ["1m", "50m", "100m", "250m", "0.5", "500m"] {
             assert_eq!(snp_vm_vcpus(cpu, false), Some(4), "cpu={cpu}");
-            assert!(check_vm_cpu_shape(cpu, snp, false).is_ok(), "cpu={cpu}");
+            assert!(
+                check_vm_cpu_shape(cpu, snp, false, false).is_ok(),
+                "cpu={cpu}"
+            );
         }
         // baseline + pod limits always lands on 3.5 vCPUs, half a vCPU clear
         // of both neighbours.
@@ -929,8 +1111,6 @@ mod tests {
         for cpu in ["501m", "1", "1.5"] {
             assert_eq!(vm_vcpu_baseline_annotation(cpu, false), None, "cpu={cpu}");
         }
-        // Padding never applies above the approved count.
-        assert_eq!(vm_vcpu_baseline_annotation("2", false), None);
         assert_eq!(vm_vcpu_baseline_annotation("bogus", false), None);
     }
 
@@ -939,8 +1119,13 @@ mod tests {
         // Kata computes ceil(f32(default_vcpus) + f32(quota) / f32(period)).
         // Replay that arithmetic for every millicore the padding covers.
         for legacy in [false, true] {
-            for app_millis in 1..=max_app_cpu_limit_millis(legacy) {
+            for app_millis in 1..=max_large_vm_app_cpu_limit_millis(legacy) {
                 let cpu = format!("{app_millis}m");
+                let approved = if app_millis <= max_app_cpu_limit_millis(legacy) {
+                    APPROVED_SNP_VM_VCPUS
+                } else {
+                    LARGE_SNP_VM_VCPUS
+                };
                 let pod_millis = platform_container_cpu_limit_millis(&cpu, legacy) + app_millis;
                 let baseline: f32 = match vm_vcpu_baseline_annotation(&cpu, legacy) {
                     Some(value) => value.parse().unwrap(),
@@ -948,14 +1133,25 @@ mod tests {
                 };
                 let quota = (pod_millis * 100) as f32;
                 let kata_vcpus = (baseline + quota / 100_000.0_f32).ceil() as u64;
-                assert_eq!(kata_vcpus, 4, "legacy={legacy} cpu={cpu}");
-                assert_eq!(snp_vm_vcpus(&cpu, legacy), Some(4));
+                assert_eq!(kata_vcpus, approved, "legacy={legacy} cpu={cpu}");
+                assert_eq!(snp_vm_vcpus(&cpu, legacy), Some(approved));
             }
         }
 
         // Sub-millicore limits: the kubelet rounds the pod's summed limit up
         // to a whole millicore before deriving the quota Kata reads.
-        for cpu in ["0.0001", "0.1005", "249.5m", "499.5m", "500.5m", "1.0005"] {
+        for (cpu, approved) in [
+            ("0.0001", 4),
+            ("0.1005", 4),
+            ("249.5m", 4),
+            ("499.5m", 4),
+            ("500.5m", 4),
+            ("1.0005", 4),
+            ("1.5005", 8),
+            ("2999.5m", 8),
+            ("3.0005", 8),
+            ("3999.5m", 8),
+        ] {
             let pod_millis =
                 platform_container_cpu_limit_millis(cpu, false) + cpu_quantity_millis(cpu).unwrap();
             let baseline: f32 = match vm_vcpu_baseline_annotation(cpu, false) {
@@ -964,8 +1160,8 @@ mod tests {
             };
             let quota = (pod_millis * 100) as f32;
             let kata_vcpus = (baseline + quota / 100_000.0_f32).ceil() as u64;
-            assert_eq!(kata_vcpus, 4, "cpu={cpu}");
-            assert_eq!(snp_vm_vcpus(cpu, false), Some(4), "cpu={cpu}");
+            assert_eq!(kata_vcpus, approved, "cpu={cpu}");
+            assert_eq!(snp_vm_vcpus(cpu, false), Some(approved), "cpu={cpu}");
         }
     }
 
@@ -998,8 +1194,9 @@ mod tests {
             Some("1.5".to_string())
         );
         assert_eq!(vm_vcpu_baseline_annotation("1001m", true), None);
-        assert!(check_vm_cpu_shape("2", "kata-qemu-snp", true).is_ok());
-        assert!(check_vm_cpu_shape("2001m", "kata-qemu-snp", true).is_err());
+        assert!(check_vm_cpu_shape("2", "kata-qemu-snp", true, false).is_ok());
+        assert!(check_vm_cpu_shape("2001m", "kata-qemu-snp", true, false).is_err());
+        assert_eq!(max_large_vm_app_cpu_limit_millis(true), 4500);
     }
 
     #[test]
@@ -1023,6 +1220,7 @@ mod tests {
             ("1001m", true, headroom),
             ("1.5", true, headroom),
             ("1501m", true, standard),
+            ("2", true, standard),
         ] {
             assert_eq!(
                 tenant_ingress_cpu_limit(cpu, legacy),
@@ -1053,8 +1251,8 @@ mod tests {
     #[test]
     fn simulated_dev_runtime_class_is_not_measured() {
         let dev = crate::manifest::cc_init_data::COCO_DEV_RUNTIME_CLASS;
-        assert!(check_vm_cpu_shape("250m", dev, false).is_ok());
-        assert!(check_vm_cpu_shape("8", dev, false).is_ok());
+        assert!(check_vm_cpu_shape("250m", dev, false, false).is_ok());
+        assert!(check_vm_cpu_shape("8", dev, false, false).is_ok());
     }
 
     #[test]

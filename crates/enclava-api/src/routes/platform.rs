@@ -230,7 +230,7 @@ pub(crate) fn deployment_context_response(
             .platform_release_envelope
             .as_ref()
             .map(|envelope| envelope.payload.platform_release_version.clone()),
-        platform_release_envelope: state.platform_release_envelope.clone(),
+        platform_release_envelope: state.platform_release_envelope.as_deref().cloned(),
         custom_domain_swaps,
     }
 }
@@ -480,8 +480,9 @@ mod tests {
     #[tokio::test]
     async fn deployment_context_returns_signed_platform_release_envelope_when_loaded() {
         let mut state = lazy_state();
-        state.platform_release_envelope =
-            Some(PlatformReleaseEnvelope::load_verified().expect("test platform release"));
+        state.platform_release_envelope = Some(std::sync::Arc::new(
+            PlatformReleaseEnvelope::load_verified().expect("test platform release"),
+        ));
 
         let Json(response) = deployment_context(auth_context(Role::Admin, &[]), State(state))
             .await

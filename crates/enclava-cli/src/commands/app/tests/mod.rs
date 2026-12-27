@@ -96,6 +96,7 @@ fn test_release() -> PlatformRelease {
             genpolicy_version: "test-genpolicy".to_string(),
             luks2_header_seal: "adopt".to_string(),
             created_at: "2026-05-09T00:00:00Z".to_string(),
+            large_vm_measurement: None,
         }
 }
 
@@ -241,6 +242,7 @@ fn deployment_context_platform_release_is_verified_and_selected() {
         payload: test_release(),
         signature: "33".repeat(64),
         signing_pubkey: "44".repeat(32),
+        large_vm: None,
     };
     let expected_release_id = envelope.payload.platform_release_version.clone();
     let deployment_context = DeploymentContextResponse {
@@ -271,6 +273,7 @@ fn deployment_context_platform_release_tampering_fails_closed() {
         payload: test_release(),
         signature: "33".repeat(64),
         signing_pubkey: "44".repeat(32),
+        large_vm: None,
     };
     let deployment_context = DeploymentContextResponse {
         custom_domain_swaps: Vec::new(),

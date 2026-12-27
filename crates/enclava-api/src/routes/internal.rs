@@ -4086,6 +4086,7 @@ pub async fn create_paas_app(
             crate::routes::apps::CreateAppInput {
                 app: &app,
                 resource_overrides: body.resources.as_ref(),
+                large_vm_approved: state.large_vm_approved(),
             },
         )
         .await

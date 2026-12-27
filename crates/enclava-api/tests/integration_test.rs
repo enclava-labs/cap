@@ -3309,7 +3309,14 @@ async fn rejected_signed_deployments_leave_existing_and_candidate_container_rows
 
 #[tokio::test]
 async fn paas_internal_agent_policy_route_reaches_cap_policy_broker() {
-    let (state, pool) = setup_paas_managed_test_state().await;
+    let (mut state, pool) = setup_paas_managed_test_state().await;
+    let release = enclava_api::platform_release::PlatformReleaseEnvelope::load_verified()
+        .expect("bundled test release");
+    let standard_measurement = release
+        .payload
+        .expected_firmware_measurement_bytes()
+        .expect("release measurement");
+    state.platform_release_envelope = Some(std::sync::Arc::new(release));
     let app = test_router(state);
     let server = axum_test::TestServer::builder().http_transport().build(app);
     let suffix = Uuid::new_v4().simple().to_string();
@@ -3446,6 +3453,51 @@ async fn paas_internal_agent_policy_route_reaches_cap_policy_broker() {
     response.assert_status(StatusCode::SERVICE_UNAVAILABLE);
     let body: Value = response.json();
     assert_eq!(body["error"], "platform signing service is not configured");
+
+    // cap#586 review: `enclava auto-unlock disable` removes auto-unlock in the
+    // guest right after this call, so a conversion descriptor signed for
+    // another VM than the deployed resources boot has to be refused here.
+    let mut descriptor = descriptor;
+    descriptor.expected_firmware_measurement = standard_measurement.into();
+    let mut answers = Vec::new();
+    for (step, app_mode, signed_cpu) in [
+        ("conversion", "auto", "1"),
+        ("edited-conversion", "auto", "250m"),
+        ("deploy", "password", "250m"),
+    ] {
+        sqlx::query("UPDATE apps SET unlock_mode = $2::unlock_enum WHERE id = $1")
+            .bind(cap_app_id)
+            .bind(app_mode)
+            .execute(&pool)
+            .await
+            .expect("set the app's unlock mode");
+        descriptor.oci_runtime_spec.resources.limits = vec![EnvVar {
+            name: "cpu".to_string(),
+            value: signed_cpu.to_string(),
+        }];
+        let response = add_internal_actor_headers(
+            server.post(&format!(
+                "/internal/paas/orgs/{paas_org_id}/apps/{app_name}/agent-policy"
+            )),
+            &format!("hosted-agent-policy-{step}-{suffix}"),
+            &paas_user_id,
+        )
+        .json(&serde_json::json!({ "descriptor": descriptor }))
+        .await;
+        let status = response.status_code();
+        let body: Value = response.json();
+        answers.push((step, status, body["error"].as_str().unwrap().to_string()));
+    }
+    // Past the check, both others stop at the missing signing service.
+    assert_eq!(answers[0].1, StatusCode::SERVICE_UNAVAILABLE, "{answers:?}");
+    assert_eq!(answers[1].1, StatusCode::BAD_REQUEST, "{answers:?}");
+    assert!(
+        answers[1]
+            .2
+            .contains("keeps the deployed resources (cpu 1, "),
+        "{answers:?}"
+    );
+    assert_eq!(answers[2].1, StatusCode::SERVICE_UNAVAILABLE, "{answers:?}");
 }
 
 #[tokio::test]

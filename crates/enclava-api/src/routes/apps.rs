@@ -1495,6 +1495,8 @@ pub(crate) enum CreateAppActor {
 pub(crate) struct CreateAppInput<'a> {
     pub app: &'a App,
     pub resource_overrides: Option<&'a crate::routes::deployments::DeployResources>,
+    /// [`crate::state::AppState::large_vm_approved`].
+    pub large_vm_approved: bool,
 }
 
 /// Failure of the shared create write core, before caller-specific error
@@ -1558,6 +1560,7 @@ pub(crate) async fn create_app_inner(
         // App creation provisions fresh volumes for these sizes; enforce the
         // 32 MiB LUKS2 floor synchronously (defaults 5Gi/2Gi always pass).
         enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+        input.large_vm_approved,
     )
     .await
     .map_err(CreateAppError::Response)?;
@@ -1639,6 +1642,7 @@ pub async fn create_app(
         CreateAppInput {
             app: &app_candidate,
             resource_overrides: None,
+            large_vm_approved: state.large_vm_approved(),
         },
     )
     .await

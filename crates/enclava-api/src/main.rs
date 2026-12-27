@@ -1099,7 +1099,7 @@ async fn main() {
             enclava_api::state::TeeProbeFailureCache::default(),
         )),
         attestation,
-        platform_release_envelope,
+        platform_release_envelope: platform_release_envelope.map(Arc::new),
         dns,
         acme,
         kbs_policy,
@@ -1579,6 +1579,7 @@ mod tests {
             genpolicy_version: "test".into(),
             luks2_header_seal: String::new(),
             created_at: "2026-01-01T00:00:00Z".into(),
+            large_vm_measurement: None,
         };
         let (trustee, signing) =
             load_policy_authority_pubkeys(Some(&release)).expect("distinct keys load");
