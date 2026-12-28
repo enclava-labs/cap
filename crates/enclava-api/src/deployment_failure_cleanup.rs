@@ -3487,6 +3487,7 @@ mod tests {
         let org_id = Uuid::new_v4();
         let app_id = Uuid::new_v4();
         let app = crate::models::App {
+            health_check: None,
             id: app_id,
             org_id,
             name: "demo".to_string(),

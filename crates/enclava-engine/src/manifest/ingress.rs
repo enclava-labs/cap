@@ -12,6 +12,7 @@
 //! `format!("{user_input}")` of caller-supplied strings; that closes the
 //! Caddyfile-injection vector flagged in the security review.
 
+use enclava_common::app_health::{APP_HEALTH_REPORT_PATH, APP_HEALTH_REPORT_SOCKET};
 use enclava_common::validate::{ValidateError, validate_fqdn};
 use k8s_openapi::api::core::v1::ConfigMap;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -43,6 +44,7 @@ struct CaddyfileSpec {
     acme_ca: String,
     tls_mode: CaddyTlsMode,
     contact_email: String,
+    app_health_route: bool,
 }
 
 impl CaddyfileSpec {
@@ -103,6 +105,11 @@ impl CaddyfileSpec {
             acme_ca,
             tls_mode: app.attestation.caddy_tls_mode,
             contact_email,
+            app_health_route: app.health_check.is_some()
+                && !app
+                    .workload_artifact_binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.omit_app_health_claim),
         })
     }
 }
@@ -317,6 +324,16 @@ fn render_caddyfile_from_spec(spec: &CaddyfileSpec) -> String {
     out.push_str(&ENCLAVA_LOG_RELAY_PORT.to_string());
     out.push('\n');
     out.push_str("  }\n");
+    if spec.app_health_route {
+        out.push_str("  @app-health path ");
+        out.push_str(APP_HEALTH_REPORT_PATH);
+        out.push('\n');
+        out.push_str("  handle @app-health {\n");
+        out.push_str("    reverse_proxy unix/");
+        out.push_str(APP_HEALTH_REPORT_SOCKET);
+        out.push('\n');
+        out.push_str("  }\n");
+    }
     out.push_str("  @confidential path /.well-known/confidential/*\n");
     out.push_str("  handle @confidential {\n");
     out.push_str("    reverse_proxy 127.0.0.1:8081\n");
@@ -368,6 +385,7 @@ mod tests {
             (CaddyTlsMode::Internal, false),
         ] {
             let spec = CaddyfileSpec {
+                app_health_route: false,
                 hosts: vec!["app.example.com".to_string()],
                 app_port: 8080,
                 acme_ca: "https://acme-v02.api.letsencrypt.org/directory".to_string(),

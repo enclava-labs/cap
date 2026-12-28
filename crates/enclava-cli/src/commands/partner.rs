@@ -1034,6 +1034,24 @@ mod tests {
         }
     }
 
+    /// The stored check and the catalogue default both come from the
+    /// platform, so neither is signed.
+    #[test]
+    fn partner_signing_adds_no_health_claim() {
+        let keys = KeysDir::new();
+        let request = request_of(round(&keys, inputs_json()).unwrap());
+        let signed = |mut inputs: serde_json::Value| {
+            inputs["agent_policy_request"] = request.clone();
+            inputs["agent_policy"] = policy_answer(POLICY);
+            signed_of(round(&keys, inputs).unwrap())
+        };
+        let mut with_health = inputs_json();
+        with_health["app"]["health_check"] =
+            json!({"path": "/healthz", "interval_seconds": 30, "timeout_seconds": 5});
+        with_health["template"]["health_path"] = json!("/healthz");
+        assert_eq!(signed(with_health).0, signed(inputs_json()).0);
+    }
+
     #[test]
     fn signed_artifacts_verify_and_match_the_interactive_path_byte_for_byte() {
         let keys = KeysDir::new();

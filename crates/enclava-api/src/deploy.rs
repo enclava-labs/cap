@@ -6703,6 +6703,7 @@ pub(crate) fn build_confidential_app_from_rows(
             }),
         egress_allowlist: app.egress_allowlist.0.clone(),
         log_encryption: None,
+        health_check: app.health_check.as_ref().map(|check| check.0.clone()),
         workload_artifact_binding: None,
         generated_agent_policy: None,
         render: render.recorded().cloned(),
@@ -7344,7 +7345,7 @@ pub async fn reapply_tenant_ingress(
     let deployment_id = latest_deployment_id_for_app(pool, app.id).await?;
     // Only the ingress ConfigMap is rendered from this spec, and it reads
     // nothing of the pod shape.
-    let app_spec = build_confidential_app(
+    let mut app_spec = build_confidential_app(
         pool,
         app,
         deployment_id,
@@ -7352,6 +7353,23 @@ pub async fn reapply_tenant_ingress(
         api_signing_pubkey,
         api_url,
         RenderSource::Legacy,
+    )
+    .await?;
+    keep_active_health_route(
+        client,
+        &app_spec.namespace,
+        &app_spec.name,
+        &mut app_spec.health_check,
+        async {
+            // The report is advisory: a lookup failure must not block the
+            // domain change.
+            crate::deployment_jobs::deployment_signed_health_claim(pool, deployment_id, app)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(app_id = %app.id, %error, "health claim lookup failed");
+                    false
+                })
+        },
     )
     .await?;
     enclava_engine::validate::validate_app(&app_spec)
@@ -7408,6 +7426,40 @@ pub async fn reapply_tenant_ingress(
     // that cannot converge (F-C). The annotation patch above is
     // generation-pinned, so the restart happens exactly once; convergence
     // is observed by the app's normal readiness path.
+    Ok(())
+}
+
+/// This render has no signed artifacts, so it cannot tell whether the active
+/// deployment's signer included the health check. The ingress config that
+/// deployment runs with can: keep the report route only if it has one. If
+/// that config is missing, `signed` answers from the deployment's artifacts.
+async fn keep_active_health_route(
+    client: &kube::Client,
+    namespace: &str,
+    name: &str,
+    health_check: &mut Option<enclava_common::app_health::HealthCheck>,
+    signed: impl std::future::Future<Output = bool>,
+) -> Result<(), DeployError> {
+    if health_check.is_none() {
+        return Ok(());
+    }
+    let live =
+        kube::Api::<k8s_openapi::api::core::v1::ConfigMap>::namespaced(client.clone(), namespace)
+            .get_opt(&format!("{name}-tenant-ingress"))
+            .await
+            .map_err(enclava_engine::apply::engine::ApplyError::Kube)?;
+    let routed = match live {
+        Some(config) => config
+            .data
+            .and_then(|mut data| data.remove("Caddyfile"))
+            .is_some_and(|caddyfile| {
+                caddyfile.contains(enclava_common::app_health::APP_HEALTH_REPORT_PATH)
+            }),
+        None => signed.await,
+    };
+    if !routed {
+        *health_check = None;
+    }
     Ok(())
 }
 

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
+use enclava_common::app_health::APP_HEALTH_REPORT_SOCKET;
 use enclava_common::log_encryption::is_log_rotation_temp_name;
 use enclava_common::types::TENANT_INGRESS_TLS_PORT;
 use enclava_init::chown::{self, ExecIdentity, IdentityKind};
@@ -18,8 +19,8 @@ use enclava_init::guest_flush::{self, FlushReason};
 use enclava_init::safe_diagnostics::{InitFailedStep, InitStepError, SafeBootstrapDiagnostic};
 use enclava_init::secrets::{DerivedSeed, OwnerSeed};
 use enclava_init::{
-    dev_no_luks_override, env_override, log_relay, luks, luks2_seal, seeds, served_certificate,
-    socket, tls_certificate, trustee_verify, writes,
+    app_health, dev_no_luks_override, env_override, log_relay, luks, luks2_seal, seeds,
+    served_certificate, socket, tls_certificate, trustee_verify, writes,
 };
 use serde::Deserialize;
 
@@ -306,6 +307,8 @@ fn run_with_stats(
     let phase = stats.elapsed_ms();
     run_in_tee_verification(&cfg, cc_init_data.as_deref())?;
     stats.record_tee_verify(phase);
+    // From the same bytes the verification above authenticated.
+    let app_health = prepare_app_health(&cfg, cc_init_data.as_deref());
 
     record_stage("waiting for owner seed").ok();
     let phase = stats.elapsed_ms();
@@ -377,6 +380,12 @@ fn run_with_stats(
 
     if stay_alive {
         serve_storage_and_mark_ready(&cfg, &ready_file, storage_plan, &mut link)?;
+        // Only now: this worker has marked storage ready.
+        if let Some(reporter) = app_health
+            && let Err(error) = reporter.start()
+        {
+            tracing::warn!(%error, "app health check not started");
+        }
         tracing::info!(
             ready_file = %ready_file.display(),
             "enclava-init: seeds released; keeping mounter sidecar alive"
@@ -585,6 +594,33 @@ fn start_log_relay_if_configured() -> Result<Option<std::thread::JoinHandle<()>>
         "starting encrypted log relay"
     );
     Ok(Some(log_relay::spawn(config)?))
+}
+
+/// Read the app health check from the signed cc_init_data and bind its report
+/// socket. Observation only, so a failure is logged and never fails init.
+fn prepare_app_health(cfg: &Config, cc_init_data: Option<&[u8]>) -> Option<app_health::Reporter> {
+    // Without the policy read nothing has authenticated these bytes.
+    if !cfg.trustee_policy_read_available {
+        return None;
+    }
+    // The same environment `start_log_relay_if_configured` binds from.
+    let log_relay_port = log_relay::LogRelayConfig::from_env_optional()
+        .ok()
+        .flatten()
+        .map(|relay| relay.bind.port());
+    let prepared = app_health::signed_check(cc_init_data?, log_relay_port).and_then(|check| {
+        let Some(check) = check else {
+            return Ok(None);
+        };
+        let deployment_id = cfg.app_health_deployment_id.clone().unwrap_or_default();
+        app_health::Reporter::bind(check, deployment_id, Path::new(APP_HEALTH_REPORT_SOCKET))
+            .map(Some)
+            .map_err(|error| error.to_string())
+    });
+    prepared.unwrap_or_else(|error| {
+        tracing::warn!(%error, "app health check not started");
+        None
+    })
 }
 
 fn ready_file_path() -> PathBuf {

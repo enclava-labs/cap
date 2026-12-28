@@ -897,6 +897,21 @@ Roll out and recover as follows:
    compatibility.
 
 
+## Rollout Compatibility: health checks
+
+The database migration that adds the stored check is the rollback boundary: the
+previous API build does not start against it in verification mode. Have every
+API replica and deployment worker on this build before enabling job dispatch,
+and before releasing (tagging) any CLI that asks for a check.
+
+A check is stored only when a create request opts in (`health_check_enabled`),
+which older CLIs do not send, so their creates behave as before. A deployment
+of an app with a stored check uses job payload version 3 and, when the CLI
+signed it, `cc_init_data` with the `app_health_json` claim; the previous build
+can neither claim that job, roll back to it nor re-render it. An older API
+omits the stored check from the app lookup, and the CLI then signs without it:
+the app has no check, and nothing fails.
+
 ## TEE Teardown Authentication
 
 The TEE leaf is self-signed and boot-scoped. Before minting a teardown bearer

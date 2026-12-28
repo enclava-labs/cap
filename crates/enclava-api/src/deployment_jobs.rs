@@ -287,13 +287,19 @@ const JOB_PAYLOAD_VERSION: i32 = 1;
 /// one (the claim filters on the supported range), so it cannot render such
 /// a deployment with the wrong shape.
 const JOB_PAYLOAD_VERSION_WITH_RENDER: i32 = 2;
+/// Version 3: the accepted app carries a health check, with or without render
+/// inputs. An older worker would deploy it without the check, so it must not
+/// claim the job.
+const JOB_PAYLOAD_VERSION_WITH_HEALTH_CHECK: i32 = 3;
 const MIN_SUPPORTED_JOB_PAYLOAD_VERSION: i32 = JOB_PAYLOAD_VERSION;
-const MAX_SUPPORTED_JOB_PAYLOAD_VERSION: i32 = JOB_PAYLOAD_VERSION_WITH_RENDER;
+const MAX_SUPPORTED_JOB_PAYLOAD_VERSION: i32 = JOB_PAYLOAD_VERSION_WITH_HEALTH_CHECK;
 
-/// The version a payload is written and validated with: decided by whether
-/// its snapshot recorded render inputs, never chosen independently of it.
-fn job_payload_version_for(snapshot: &DeploymentApplySnapshot) -> i32 {
-    if snapshot.render.is_some() {
+/// The version a payload is written and validated with: decided by what it
+/// carries, never chosen independently of it.
+fn job_payload_version_for(app: &App, snapshot: &DeploymentApplySnapshot) -> i32 {
+    if app.health_check.is_some() {
+        JOB_PAYLOAD_VERSION_WITH_HEALTH_CHECK
+    } else if snapshot.render.is_some() {
         JOB_PAYLOAD_VERSION_WITH_RENDER
     } else {
         JOB_PAYLOAD_VERSION
@@ -396,7 +402,7 @@ impl DeploymentApplyJobPayload {
         delete_app_on_setup_failure: bool,
     ) -> Self {
         Self {
-            version: job_payload_version_for(&snapshot),
+            version: job_payload_version_for(&app, &snapshot),
             app,
             snapshot,
             attestation_config,
@@ -418,12 +424,12 @@ impl DeploymentApplyJobPayload {
         render: Option<enclava_engine::manifest::shape::RenderInputs>,
     ) -> Self {
         self.snapshot.render = render;
-        self.version = job_payload_version_for(&self.snapshot);
+        self.version = job_payload_version_for(&self.app, &self.snapshot);
         self
     }
 
     fn validate_for_app(&self, app_id: Uuid, org_id: Uuid) -> Result<(), DeploymentJobError> {
-        if self.version != job_payload_version_for(&self.snapshot) {
+        if self.version != job_payload_version_for(&self.app, &self.snapshot) {
             return Err(DeploymentJobError::InvalidPayload);
         }
         // Recorded inputs are rendered verbatim, so inputs the engine cannot
@@ -3827,7 +3833,13 @@ async fn validate_apply_artifacts(
         crate::deploy::retiring_hosts_for_deployment(&state.db, payload.app.id, job.deployment_id)
             .await
             .map_err(|_| DeploymentJobError::Artifact)?;
-    validate_signed_render(job, payload, &loaded, &mut binding, retiring_hosts)?;
+    validate_signed_render(
+        job.deployment_id,
+        payload,
+        &loaded,
+        &mut binding,
+        retiring_hosts,
+    )?;
     Ok(ValidatedApplyArtifacts {
         workload_artifact_binding: Some(binding),
         signed_policy_artifact: Some(loaded.signed_policy_artifact),
@@ -3933,8 +3945,46 @@ async fn validate_canonical_source_snapshot(
     Ok(primary_digest)
 }
 
+/// Whether the cc_init_data this deployment's signer hashed carries the
+/// app's health check.
+pub(crate) async fn deployment_signed_health_claim(
+    pool: &PgPool,
+    deployment_id: Uuid,
+    app: &App,
+) -> Result<bool, DeploymentJobError> {
+    let authority =
+        load_stored_deployment_apply_authority(pool, deployment_id, app.id, app.org_id).await?;
+    let (Some(artifact_deployment_id), Some(core_hash)) = (
+        authority.artifact_deployment_id,
+        authority.artifact_descriptor_core_hash,
+    ) else {
+        return Ok(false);
+    };
+    let loaded = crate::signing_service::load_workload_artifacts_exact(
+        pool,
+        app.id,
+        artifact_deployment_id,
+        core_hash,
+    )
+    .await
+    .map_err(|_| DeploymentJobError::Artifact)?
+    .ok_or(DeploymentJobError::Artifact)?;
+    let retiring_hosts = crate::deploy::retiring_hosts_for_deployment(pool, app.id, deployment_id)
+        .await
+        .map_err(|_| DeploymentJobError::Artifact)?;
+    let mut binding = loaded.binding.clone();
+    validate_signed_render(
+        deployment_id,
+        &authority.payload,
+        &loaded,
+        &mut binding,
+        retiring_hosts,
+    )?;
+    Ok(authority.payload.app.health_check.is_some() && !binding.omit_app_health_claim)
+}
+
 fn validate_signed_render(
-    job: &ClaimedJob,
+    deployment_id: Uuid,
     payload: &DeploymentApplyJobPayload,
     loaded: &crate::signing_service::LoadedWorkloadArtifacts,
     binding: &mut enclava_engine::types::WorkloadArtifactBinding,
@@ -3946,7 +3996,7 @@ fn validate_signed_render(
         .ok_or(DeploymentJobError::Artifact)?;
     let mut app_spec = crate::deploy::build_confidential_app_from_rows(
         &payload.app,
-        job.deployment_id,
+        deployment_id,
         attestation,
         &payload.api_signing_pubkey,
         &payload.api_url,
@@ -5135,6 +5185,7 @@ pub(crate) mod tests {
         let now = chrono::Utc::now();
         let suffix = app_id.simple().to_string();
         App {
+            health_check: None,
             id: app_id,
             org_id,
             name: format!("durable-{}", &suffix[..12]),
@@ -5740,6 +5791,7 @@ pub(crate) mod tests {
         )
         .expect("build signed fixture runtime");
         app_spec.workload_artifact_binding = Some(WorkloadArtifactBinding {
+            omit_app_health_claim: false,
             descriptor_core_hash: binding.descriptor_core_hash,
             descriptor_signing_pubkey: binding.descriptor_signing_pubkey,
             org_keyring_fingerprint: binding.org_keyring_fingerprint,
@@ -5876,6 +5928,7 @@ pub(crate) mod tests {
         let now = chrono::Utc::now();
         let app_id = Uuid::new_v4();
         let app = App {
+            health_check: None,
             id: app_id,
             org_id: Uuid::new_v4(),
             name: "durable-app".to_string(),
@@ -6191,6 +6244,32 @@ pub(crate) mod tests {
             future.decode_payload(),
             Err(DeploymentJobError::UnsupportedPayloadVersion)
         ));
+    }
+
+    /// An older worker claims versions 1 and 2 only, so a job whose app has a
+    /// health check must be neither.
+    #[test]
+    fn a_job_with_a_health_check_is_version_3() {
+        let mut app = test_app(Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(test_payload(&app).version, 1);
+        app.health_check = Some(sqlx::types::Json(enclava_common::app_health::HealthCheck {
+            path: "/readyz".to_string(),
+            interval_seconds: 30,
+            timeout_seconds: 5,
+        }));
+        let payload = test_payload(&app);
+        assert_eq!(payload.version, 3);
+        let job = stored_job(&payload);
+        let decoded = job.decode_payload().expect("this worker decodes version 3");
+        assert_eq!(decoded.app.health_check, app.health_check);
+        for older in [1, 2] {
+            let mut relabelled = payload.clone();
+            relabelled.version = older;
+            assert!(matches!(
+                stored_job(&relabelled).decode_payload(),
+                Err(DeploymentJobError::InvalidPayload)
+            ));
+        }
     }
 
     #[test]
@@ -9162,7 +9241,7 @@ pub(crate) mod tests {
             "kata-qemu-snp",
         );
         payload.snapshot.render = Some(render.clone());
-        payload.version = job_payload_version_for(&payload.snapshot);
+        payload.version = job_payload_version_for(&payload.app, &payload.snapshot);
         assert_eq!(payload.version, JOB_PAYLOAD_VERSION_WITH_RENDER);
         replace_job_with_raw_payload(
             &pool,
@@ -10263,6 +10342,39 @@ pub(crate) mod tests {
             .execute(&pool)
             .await
             .expect("delete signed immutability fixture");
+    }
+
+    /// The custom-domain re-render asks this when the live ingress config is
+    /// gone.
+    #[tokio::test]
+    async fn the_signed_deployment_tells_whether_it_carries_the_health_claim() {
+        let _kbs_fence_guard = KBS_FENCE_TEST_LOCK.lock().await;
+        // A signed binding left in the shared database switches later tests
+        // into signed-policy mode.
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap588_health_claim").await;
+        let (app, deployment_id, _setup_handle, mut payload) = insert_job_fixture(&pool).await;
+        assert!(
+            !deployment_signed_health_claim(&pool, deployment_id, &app)
+                .await
+                .expect("unsigned deployment")
+        );
+        payload.app.health_check =
+            Some(sqlx::types::Json(enclava_common::app_health::HealthCheck {
+                path: "/readyz".to_string(),
+                interval_seconds: 30,
+                timeout_seconds: 5,
+            }));
+        payload.version = JOB_PAYLOAD_VERSION_WITH_HEALTH_CHECK;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        replace_job_with_valid_signed_binding(&pool, deployment_id, payload, &mut state).await;
+        assert!(
+            deployment_signed_health_claim(&pool, deployment_id, &app)
+                .await
+                .expect("signed deployment")
+        );
+        crate::test_support::drop_isolated_database("cap588_health_claim", pool).await;
     }
 
     #[tokio::test]

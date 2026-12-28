@@ -1,5 +1,7 @@
 use super::*;
-use crate::commands::app::signing::platform_release_from_deployment_context_with_verifier;
+use crate::commands::app::signing::{
+    health_check_to_sign, platform_release_from_deployment_context_with_verifier,
+};
 use enclava_cli::app_config::{AppSection, ResourcesSection, StorageSection, UnlockSection};
 use enclava_cli::platform_release::PlatformReleaseEnvelope;
 #[tokio::test]
@@ -102,6 +104,7 @@ fn test_release() -> PlatformRelease {
 
 fn test_app_response() -> AppResponse {
     AppResponse {
+        health_check: None,
         id: "22222222-2222-2222-2222-222222222222".to_string(),
         name: "demo".to_string(),
         namespace: "cap-org-demo".to_string(),
@@ -315,7 +318,7 @@ fn cc_hash_refuses_published_engine_contract_skew_with_a_named_remedy() {
             .unwrap(),
             deployment_id: uuid::Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap(),
             release: &test_release(),
-            workload_artifact_binding: WorkloadArtifactBinding {
+            workload_artifact_binding: WorkloadArtifactBinding { omit_app_health_claim: false,
                 descriptor_core_hash: [1; 32],
                 descriptor_signing_pubkey: [2; 32],
                 org_keyring_fingerprint: [3; 32],
@@ -366,7 +369,7 @@ fn signed_cc_hash_app_uses_local_artifact_urls_like_live_apply() {
                 deployment_id: uuid::Uuid::parse_str("11111111-2222-3333-4444-555555555555")
                     .unwrap(),
                 release: &test_release(),
-                workload_artifact_binding: WorkloadArtifactBinding {
+                workload_artifact_binding: WorkloadArtifactBinding { omit_app_health_claim: false,
                     descriptor_core_hash: [1; 32],
                     descriptor_signing_pubkey: [2; 32],
                     org_keyring_fingerprint: [3; 32],
@@ -449,7 +452,7 @@ fn signed_cc_hash_app_uses_api_deployment_context_without_env_exports() {
                 deployment_id: uuid::Uuid::parse_str("11111111-2222-3333-4444-555555555555")
                     .unwrap(),
                 release: &release,
-                workload_artifact_binding: WorkloadArtifactBinding {
+                workload_artifact_binding: WorkloadArtifactBinding { omit_app_health_claim: false,
                     descriptor_core_hash: [1; 32],
                     descriptor_signing_pubkey: [2; 32],
                     org_keyring_fingerprint: [3; 32],
@@ -490,6 +493,59 @@ fn signed_cc_hash_app_uses_api_deployment_context_without_env_exports() {
             "tls_certificate_broker_url = \"http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate\""
         ));
     assert!(cc_toml.contains("tls_certificate_hostnames = \"[\\\"demo.org.enclava.dev\\\"]\""));
+}
+
+#[test]
+fn only_a_check_that_enclava_toml_asks_for_is_signed() {
+    use enclava_common::app_health::HealthCheck;
+    let stored = HealthCheck {
+        path: "/readyz".to_string(),
+        interval_seconds: 30,
+        timeout_seconds: 5,
+    };
+    let config = |health: &str| {
+        AppConfig::parse(&format!("[app]\nname = \"demo\"\nport = 3000\n{health}"))
+            .expect("config parses")
+    };
+    let asked = config("[health]\npath = \"/readyz\"\n");
+    let none = config("");
+    let mut response = test_app_response();
+
+    // An API that does not report the field at all.
+    let (check, notice) = health_check_to_sign(&response, &asked);
+    assert_eq!(check, None);
+    assert!(notice.unwrap().contains("does not support it yet"));
+    assert_eq!(health_check_to_sign(&response, &none), (None, None));
+
+    response.health_check = Some(None);
+    let (check, notice) = health_check_to_sign(&response, &asked);
+    assert_eq!(check, None);
+    assert!(notice.unwrap().contains("differs"));
+
+    response.health_check = Some(Some(stored.clone()));
+    assert_eq!(
+        health_check_to_sign(&response, &asked),
+        (Some(stored), None)
+    );
+    assert_eq!(health_check_to_sign(&response, &none), (None, None));
+    for other in [
+        config("[health]\npath = \"/other\"\n"),
+        config("[health]\npath = \"/readyz\"\ninterval = 60\n"),
+    ] {
+        assert_eq!(health_check_to_sign(&response, &other).0, None);
+    }
+
+    // `null` and a missing field stay distinct through the wire format.
+    let app = |extra: &str| -> AppResponse {
+        serde_json::from_str(&format!(
+            "{{\"id\":\"i\",\"name\":\"n\",\"namespace\":\"s\",\"instance_id\":\"x\",\
+             \"domain\":\"d\",\"custom_domain\":null,\"status\":\"running\",\
+             \"unlock_mode\":\"password\",\"created_at\":\"now\"{extra}}}"
+        ))
+        .expect("app response parses")
+    };
+    assert_eq!(app("").health_check, None);
+    assert_eq!(app(",\"health_check\":null").health_check, Some(None));
 }
 
 #[test]
@@ -618,6 +674,7 @@ fn status_projects_ready_frp_stable_ssh_endpoint() {
         failed_step: None,
         observation: None,
         deployment: None,
+        app_health: None,
     };
     let payload = status_json_payload(&status, &state, None, None).expect("serializes");
     assert_eq!(payload["stable_ssh_endpoint"]["state"], "ready");
@@ -2590,6 +2647,7 @@ fn status_json_names_the_unlock_action_for_locked() {
         failed_step: None,
         observation: None,
         deployment: None,
+        app_health: None,
     };
     let payload = status_json_payload(&status, &state, None, None).expect("serializes");
     assert_eq!(payload["status"], "locked");
@@ -6168,6 +6226,7 @@ fn status_json_payload_carries_diagnostics_with_stable_shape() {
         failed_step: None,
         observation: None,
         deployment: None,
+        app_health: None,
     };
 
     let missing = vec!["DEBIAN_SSH_AUTHORIZED_KEYS".to_string()];

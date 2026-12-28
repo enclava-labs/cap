@@ -87,6 +87,10 @@ pub struct ConfidentialApp {
     /// never be passed to CAP, enclava-init, Kubernetes, or GitOps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_encryption: Option<LogEncryptionConfig>,
+    /// The app's HTTP health check, observed in the guest. Reaches the guest
+    /// only through signed cc_init_data; absent by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check: Option<enclava_common::app_health::HealthCheck>,
     /// Customer-signed descriptor/keyring values that must be carried in
     /// cc_init_data so enclava-init can fetch and verify workload artifacts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,6 +157,11 @@ pub struct WorkloadArtifactBinding {
     /// artifacts boot exactly as they did pre-change.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub omit_log_spool_bind_claim: bool,
+    /// The signer did not put the app's health check into cc_init_data (an
+    /// older CLI, or enclava.toml did not ask for the stored check): render
+    /// neither the claim nor the report route.
+    #[serde(default)]
+    pub omit_app_health_claim: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -467,6 +476,15 @@ pub struct DomainSpec {
 }
 
 impl ConfidentialApp {
+    /// The health check the customer-signed cc_init_data of this render
+    /// carries. `None` without signed artifacts: nothing authorizes one.
+    pub fn signed_health_check(&self) -> Option<&enclava_common::app_health::HealthCheck> {
+        self.workload_artifact_binding
+            .as_ref()
+            .filter(|binding| !binding.omit_app_health_claim)?;
+        self.health_check.as_ref()
+    }
+
     /// The one place a manifest reads its shape from: the inputs this
     /// deployment recorded, or formula 0 when it recorded none.
     pub fn render_inputs(&self) -> crate::manifest::shape::RenderInputs {

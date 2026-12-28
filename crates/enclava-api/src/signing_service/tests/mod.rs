@@ -168,6 +168,7 @@ fn api_app_for_descriptor(
     unlock_mode: crate::models::UnlockMode,
 ) -> App {
     App {
+        health_check: None,
         id: descriptor.app_id,
         org_id: descriptor.org_id,
         name: descriptor.app_name.clone(),
@@ -1680,6 +1681,7 @@ fn rejects_rendered_cc_init_data_hash_mismatch() {
 fn confidential_app_for_descriptor(descriptor: &DeploymentDescriptor) -> ConfidentialApp {
     let image = format!("ghcr.io/enclava-labs/demo@{}", descriptor.image_digest);
     ConfidentialApp {
+        health_check: None,
         render: None,
         pod_supplemental_groups: None,
         app_id: descriptor.app_id,
@@ -1785,6 +1787,7 @@ fn pinned_app_for_descriptor(descriptor: &DeploymentDescriptor) -> ConfidentialA
     let mut app = confidential_app_for_descriptor(descriptor);
     app.log_encryption = Some(log_encryption_config());
     app.workload_artifact_binding = Some(WorkloadArtifactBinding {
+        omit_app_health_claim: false,
         descriptor_core_hash: [1; 32],
         descriptor_signing_pubkey: [2; 32],
         org_keyring_fingerprint: [3; 32],
@@ -2178,6 +2181,42 @@ fn required_seal_policy_still_accepts_modern_render() {
     let binding = app.workload_artifact_binding.as_ref().unwrap();
     assert!(!binding.omit_luks2_header_seal_claim);
     assert!(!binding.omit_log_encryption_claim);
+}
+
+#[test]
+fn the_signed_init_data_decides_whether_a_health_check_is_rendered() {
+    use enclava_common::app_health::HealthCheck;
+    let descriptor = descriptor();
+    let mut stored = pinned_app_for_descriptor(&descriptor);
+    stored.health_check = Some(HealthCheck {
+        path: "/readyz".to_string(),
+        interval_seconds: 30,
+        timeout_seconds: 5,
+    });
+    let hash =
+        |app: &ConfidentialApp| enclava_engine::manifest::cc_init_data::compute_cc_init_data(app).1;
+    let pin = |app: &mut ConfidentialApp, expected: &str| {
+        crate::signing_service::pin_matching_cc_init_data_render(app, expected, false, true)
+    };
+
+    // Signed with the claim: it is rendered.
+    let mut app = stored.clone();
+    pin(&mut app, &hash(&stored)).expect("claim-bearing render");
+    assert_eq!(app.signed_health_check(), stored.health_check.as_ref());
+
+    // Signed without it (an older CLI): the deployment has no check.
+    let mut without = stored.clone();
+    without.health_check = None;
+    let mut app = stored.clone();
+    pin(&mut app, &hash(&without)).expect("render without the claim");
+    assert_eq!(app.signed_health_check(), None);
+    assert_eq!(hash(&app), hash(&without));
+
+    // The customer signed another path than the one stored: refused.
+    let mut other = stored.clone();
+    other.health_check.as_mut().unwrap().path = "/other".to_string();
+    let mut app = stored.clone();
+    pin(&mut app, &hash(&other)).expect_err("stored and signed checks differ");
 }
 
 async fn insert_acceptance_test_deployment(pool: &sqlx::PgPool, descriptor: &DeploymentDescriptor) {

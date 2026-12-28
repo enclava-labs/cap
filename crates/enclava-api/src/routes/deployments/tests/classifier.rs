@@ -6,6 +6,7 @@ use enclava_engine::types::AttestationConfig;
 
 fn idempotency_app() -> App {
     App {
+        health_check: None,
         id: Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap(),
         org_id: Uuid::parse_str("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap(),
         name: "customer-app".to_string(),

@@ -174,6 +174,7 @@ fn v2_layout_with_omit_spool_bind_pin_keeps_memory_mountpoint() {
     // keep the Memory mountpoint; only the guest-side state bind is off.
     let mut app = v2_app_with_logs();
     app.workload_artifact_binding = Some(enclava_engine::types::WorkloadArtifactBinding {
+        omit_app_health_claim: false,
         descriptor_core_hash: [0u8; 32],
         descriptor_signing_pubkey: [0u8; 32],
         org_keyring_fingerprint: [0u8; 32],

@@ -133,6 +133,10 @@ pub struct CreateAppRequest {
     pub cpu: String,
     pub memory: String,
     pub services: Vec<ServiceSpec>,
+    /// Ask the platform to store the health settings. Set only from the
+    /// customer's own enclava.toml.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub health_check_enabled: bool,
     pub health_path: Option<String>,
     pub health_interval: Option<u32>,
     pub health_timeout: Option<u32>,
@@ -174,6 +178,15 @@ pub struct ServiceSpec {
     pub storage_paths: Vec<String>,
 }
 
+/// A field that was present, even as `null`.
+fn reported<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AppResponse {
     pub id: String,
@@ -204,6 +217,10 @@ pub struct AppResponse {
     pub template_version: Option<String>,
     #[serde(default)]
     pub template_expected: TemplateExpected,
+    /// The health check the platform stored at create: `Some(None)` when it
+    /// stored none, `None` when an older API does not report it.
+    #[serde(default, deserialize_with = "reported")]
+    pub health_check: Option<Option<enclava_common::app_health::HealthCheck>>,
     pub created_at: String,
 }
 
@@ -670,6 +687,28 @@ pub struct AppStatus {
     /// Additive; older API instances do not send it.
     #[serde(default)]
     pub deployment: Option<DeploymentDiagnostics>,
+    /// The app's own HTTP health check, separate from `status`. Absent when
+    /// the app has none or the API does not report it.
+    #[serde(default)]
+    pub app_health: Option<AppHealth>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppHealthState {
+    Passing,
+    Failing,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppHealth {
+    pub state: AppHealthState,
+    #[serde(default)]
+    pub status_code: Option<u16>,
+    #[serde(default)]
+    pub checked_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Owner-facing lifecycle projection of the active deployment (#90):

@@ -72,6 +72,7 @@ fn captured_log_text(logs: &Arc<Mutex<Vec<u8>>>) -> String {
 
 fn teardown_test_app(auth: &AuthContext, status: AppStatus, domain: &str) -> App {
     App {
+        health_check: None,
         id: uuid::Uuid::new_v4(),
         org_id: auth.org_id,
         name: "secret-app-name-sentinel".to_string(),
@@ -295,6 +296,7 @@ fn whitespace_only_token_is_treated_as_absent_by_handler_logic() {
 #[test]
 fn teardown_token_instance_id_matches_attestation_proxy_owner_instance_id() {
     let app = App {
+        health_check: None,
         id: uuid::Uuid::new_v4(),
         org_id: uuid::Uuid::new_v4(),
         name: "demo".to_string(),
@@ -445,6 +447,7 @@ async fn unreachable_running_workload_teardown_blocks_deletion_and_diagnostics_a
         .unwrap();
     let auth = crate::test_support::auth_context(Role::Admin, &["apps:write"]);
     let app = App {
+        health_check: None,
         id: uuid::Uuid::new_v4(),
         org_id: auth.org_id,
         name: SECRET_APP_NAME.to_string(),
@@ -862,6 +865,10 @@ async fn create_app_rejects_member_before_database_access() {
         crate::test_support::auth_context(Role::Member, &[]),
         State(crate::test_support::lazy_state()),
         Json(CreateAppRequest {
+            health_check_enabled: false,
+            health_interval: None,
+            health_path: None,
+            health_timeout: None,
             name: "demo".to_string(),
             unlock_mode: "password".to_string(),
             bootstrap_pubkey_hash: None,

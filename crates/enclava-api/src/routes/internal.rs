@@ -5,6 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose};
+use enclava_common::app_health::HealthCheck;
 use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -15,7 +16,9 @@ use crate::auth::middleware::{AuthContext, ManagementOrigin};
 use crate::models::Role;
 use crate::routes::deployments::public_deployment_error_message;
 use crate::routes::platform::{DeploymentContextResponse, deployment_context_response};
-use crate::routes::status::observe_app_status_fields_for_deployment;
+use crate::routes::status::{
+    classify_app_health, fetch_app_health_sample, observe_app_status_fields_for_deployment,
+};
 use crate::state::AppState;
 
 type InternalRouteError = (StatusCode, Json<serde_json::Value>);
@@ -763,6 +766,18 @@ pub struct InternalCreateAppRequest {
     /// idempotency fingerprint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<crate::routes::deployments::DeployResources>,
+    /// Same meaning as on `POST /apps`. Skipped when false for the same
+    /// idempotency-fingerprint reason as `resources`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub health_check_enabled: bool,
+    /// Same meaning as on `POST /apps`. Skipped when absent for the same
+    /// idempotency-fingerprint reason as `resources`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_interval: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_timeout: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -3810,6 +3825,7 @@ struct InternalCreateAppIdentity<'a> {
     egress_mode: &'a str,
     app_host: &'a str,
     tee_host: &'a str,
+    health_check: Option<&'a HealthCheck>,
     resources: &'a crate::models::AppResources,
 }
 
@@ -3834,6 +3850,7 @@ struct InternalAppIdentityRow {
     memory_limit: Option<String>,
     app_data_size: Option<String>,
     tls_data_size: Option<String>,
+    health_check: Option<sqlx::types::Json<HealthCheck>>,
 }
 
 async fn adopt_exact_internal_app(
@@ -3856,6 +3873,7 @@ async fn adopt_exact_internal_app(
                 a.egress_allowlist,
                 a.egress_mode,
                 a.signer_identity_issuer,
+                a.health_check,
                 r.cpu_limit,
                 r.memory_limit,
                 r.app_data_size,
@@ -3904,6 +3922,7 @@ async fn adopt_exact_internal_app(
         && row.egress_allowlist == expected_egress
         && row.egress_mode == expected.egress_mode
         && row.signer_identity_issuer == expected.body.signer_identity_issuer
+        && row.health_check.as_ref().map(|check| &check.0) == expected.health_check
         && row.cpu_limit.as_deref() == Some(expected.resources.cpu_limit.as_str())
         && row.memory_limit.as_deref() == Some(expected.resources.memory_limit.as_str())
         && row.app_data_size.as_deref() == Some(expected.resources.app_data_size.as_str())
@@ -3926,6 +3945,7 @@ async fn adopt_exact_internal_app(
         "tee_domain": row.tee_domain,
         "signer_identity_subject": row.signer_identity_subject,
         "signer_identity_issuer": row.signer_identity_issuer,
+        "health_check": expected.health_check,
     })))
 }
 
@@ -4002,7 +4022,16 @@ pub async fn create_paas_app(
         let resources = crate::routes::apps::hosted_app_resources(app_id, body.resources.as_ref());
 
         if idempotency.reclaimed() {
+            let health_check = crate::routes::apps::requested_health_check(
+                body.health_path
+                    .as_deref()
+                    .filter(|_| body.health_check_enabled),
+                body.health_interval,
+                body.health_timeout,
+            )
+            .map_err(|error| json_error(StatusCode::BAD_REQUEST, error))?;
             let expected = InternalCreateAppIdentity {
+                health_check: health_check.as_ref(),
                 app_id,
                 org_id: cap_org_id,
                 org_name: &org_name,
@@ -4053,6 +4082,10 @@ pub async fn create_paas_app(
             source_repository: None,
             egress_allowlist: body.egress_allowlist.clone(),
             egress_mode: body.egress_mode.clone(),
+            health_check_enabled: body.health_check_enabled,
+            health_path: body.health_path.clone(),
+            health_interval: body.health_interval,
+            health_timeout: body.health_timeout,
         };
         let app = crate::routes::apps::build_app_candidate(
             &state, app_id, cap_org_id, &org_name, &org_slug, &create,
@@ -4108,6 +4141,7 @@ pub async fn create_paas_app(
             "tee_domain": tee_host,
             "signer_identity_subject": body.signer_identity_subject,
             "signer_identity_issuer": body.signer_identity_issuer,
+            "health_check": app.health_check.as_ref().map(|check| &check.0),
         });
         Ok((StatusCode::CREATED, response))
     }
@@ -4306,8 +4340,17 @@ pub async fn get_paas_app(
     crate::routes::apps::validate_app_name_for_existing(&app_name)
         .map_err(|error| json_error(StatusCode::BAD_REQUEST, error))?;
     let (cap_org_id, _org_name, _org_slug) = mapped_cap_org(&state, &paas_org_id).await?;
-    let row: Option<(Uuid, String, String, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, name, status::text, domain, tee_domain, custom_domain
+    type Row = (
+        Uuid,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<sqlx::types::Json<HealthCheck>>,
+    );
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT id, name, status::text, domain, tee_domain, custom_domain, health_check
            FROM apps
           WHERE org_id = $1
             AND name = $2",
@@ -4317,7 +4360,7 @@ pub async fn get_paas_app(
     .fetch_optional(&state.db)
     .await
     .map_err(|_| db_error())?;
-    let (id, name, status, domain, tee_domain, custom_domain) =
+    let (id, name, status, domain, tee_domain, custom_domain, health_check) =
         row.ok_or_else(|| json_error(StatusCode::NOT_FOUND, "app not found"))?;
     Ok(Json(serde_json::json!({
         "cap_app_id": id,
@@ -4326,6 +4369,7 @@ pub async fn get_paas_app(
         "domain": domain,
         "tee_domain": tee_domain,
         "custom_domain": custom_domain,
+        "health_check": health_check.map(|check| check.0),
     })))
 }
 
@@ -4684,17 +4728,33 @@ async fn observed_internal_status_item(
     recorded_deployment_status: Option<String>,
     image_digest: Option<String>,
     recorded_error_message: Option<String>,
+    health_check: Option<HealthCheck>,
 ) -> serde_json::Value {
-    let observed = observe_app_status_fields_for_deployment(
-        state,
-        cap_app_id,
-        &namespace,
-        &app_name,
-        &domain,
-        tee_domain.as_deref(),
-        cap_deployment_id,
-    )
-    .await;
+    let (observed, health_sample) = tokio::join!(
+        observe_app_status_fields_for_deployment(
+            state,
+            cap_app_id,
+            &namespace,
+            &app_name,
+            &domain,
+            tee_domain.as_deref(),
+            cap_deployment_id,
+        ),
+        async {
+            match health_check {
+                Some(_) => fetch_app_health_sample(state, &app_name, &namespace, &domain).await,
+                None => None,
+            }
+        }
+    );
+    let app_health = health_check.map(|check| {
+        classify_app_health(
+            &check,
+            health_sample,
+            observed.observation.deployment_id,
+            observed.observation.observed_at,
+        )
+    });
     let app_status = observed.effective_status(&recorded_app_status);
     let runtime_failure_applies = cap_deployment_id
         .is_some_and(|deployment_id| observed.runtime_failure_applies_to_latest(deployment_id));
@@ -4718,7 +4778,7 @@ async fn observed_internal_status_item(
             "observation": &observed.observation,
         })
     });
-    serde_json::json!({
+    let mut item = serde_json::json!({
         "cap_app_id": cap_app_id,
         "app_name": app_name,
         "status": app_status,
@@ -4727,7 +4787,13 @@ async fn observed_internal_status_item(
         "tee_domain": tee_domain,
         "latest_deployment": latest_deployment,
         "observation": observed.observation,
-    })
+    });
+    // Same rule as `GET /apps/{name}/status`: absent without a check, and
+    // never an input to any status above.
+    if let Some(app_health) = app_health {
+        item["app_health"] = serde_json::json!(app_health);
+    }
+    item
 }
 
 fn project_internal_deployment_error(
@@ -4762,6 +4828,7 @@ pub async fn list_paas_status(
                 row.deployment_status,
                 row.image_digest,
                 row.error_message,
+                row.health_check.map(|check| check.0),
             )
             .await
         }
@@ -4795,6 +4862,7 @@ pub async fn list_paas_cluster_status(
                 row.deployment_status,
                 row.image_digest,
                 row.error_message,
+                row.health_check.map(|check| check.0),
             )
             .await;
             let object = item

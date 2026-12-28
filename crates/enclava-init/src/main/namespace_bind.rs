@@ -1731,6 +1731,7 @@ mod tests {
 
     fn test_config() -> Config {
         Config {
+            app_health_deployment_id: None,
             mode: Mode::Autounlock,
             state: VolumeConfig {
                 device: "/dev/csi0".to_string(),

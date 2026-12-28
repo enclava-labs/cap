@@ -461,6 +461,7 @@ pub(crate) async fn create_generic_deployment_inner(
         ),
         None if body.app.create_if_missing => {
             let create = crate::routes::apps::CreateAppRequest {
+                health_check_enabled: false,
                 name: body.app.name.clone(),
                 unlock_mode: body.app.unlock_mode.clone(),
                 bootstrap_pubkey_hash: body.app.bootstrap_pubkey_hash.clone(),
@@ -479,6 +480,9 @@ pub(crate) async fn create_generic_deployment_inner(
                     .unwrap_or_default()
                     .as_str()
                     .to_string(),
+                health_path: None,
+                health_interval: None,
+                health_timeout: None,
             };
             (
                 crate::routes::apps::prepare_app_candidate(&state, &auth, &create).await?,

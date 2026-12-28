@@ -122,6 +122,15 @@ fn render_config_toml(app: &ConfidentialApp) -> String {
     out.push_str(&format!("caddy-uid = {CADDY_UID}\n"));
     out.push_str(&format!("caddy-gid = {CADDY_GID}\n"));
     out.push_str(&format!("argon2-salt-hex = \"{}\"\n", argon2_salt_hex(app)));
+    // Only a label for the health sample. What is requested comes from the
+    // signed cc_init_data; the deployment id is not part of it because one
+    // signed artifact serves several deployments.
+    if app.signed_health_check().is_some() {
+        out.push_str(&format!(
+            "app-health-deployment-id = \"{}\"\n",
+            app.deployment_id
+        ));
+    }
 
     if app.attestation.trustee_policy_read_available {
         out.push_str("trustee-policy-read-available = true\n");

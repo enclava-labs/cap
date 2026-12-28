@@ -52,6 +52,7 @@ fn broker_mode_attestation_config() -> AttestationConfig {
 fn queued_apply_app() -> App {
     let now = chrono::Utc::now();
     App {
+        health_check: None,
         id: uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
         org_id: uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap(),
         name: "queued-app".to_string(),
@@ -1168,7 +1169,7 @@ fn signed_descriptor_runtime_fields_match_descriptor_expectations() {
 #[test]
 fn descriptor_runtime_overrides_stale_primary_container_fields() {
     let descriptor = customer_app_descriptor();
-    let mut app = ConfidentialApp {
+    let mut app = ConfidentialApp { health_check: None,
         render: None,
         pod_supplemental_groups: None,
             app_id: descriptor.app_id,
@@ -1256,7 +1257,7 @@ fn signed_descriptor_without_subpath_mounts_clears_stale_storage_paths() {
         .oci_runtime_spec
         .mounts
         .retain(|mount| mount.destination == "/state");
-    let mut app = ConfidentialApp {
+    let mut app = ConfidentialApp { health_check: None,
         render: None,
         pod_supplemental_groups: None,
             app_id: descriptor.app_id,
@@ -12188,4 +12189,58 @@ async fn a_second_recovery_leaves_the_published_stamp_byte_identical() {
         .execute(&pool)
         .await
         .expect("delete the double-write fixture");
+}
+
+#[tokio::test]
+async fn ingress_reapply_keeps_the_health_route_only_if_the_live_config_has_it() {
+    let kube_answering = |status: u16, caddyfile: &str| {
+        let body = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": if status == 200 { "ConfigMap" } else { "Status" },
+            "metadata": {"name": "test-app-tenant-ingress"},
+            "data": {"Caddyfile": caddyfile},
+            "code": status,
+            "reason": "NotFound",
+        })
+        .to_string();
+        let service = tower::service_fn(move |_: http::Request<kube::client::Body>| {
+            let response = http::Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(kube::client::Body::from(body.clone().into_bytes()));
+            async move { response }
+        });
+        kube::Client::new(service, "default")
+    };
+    let routed = format!(
+        "handle {} {{}}",
+        enclava_common::app_health::APP_HEALTH_REPORT_PATH
+    );
+    // (answer, live Caddyfile, signed deployment carries the claim, kept)
+    for (status, caddyfile, signed, kept) in [
+        (200, routed.as_str(), false, true),
+        (200, "handle /health {}", true, false),
+        (404, "", true, true),
+        (404, "", false, false),
+    ] {
+        let mut health_check = Some(enclava_common::app_health::HealthCheck {
+            path: "/readyz".to_string(),
+            interval_seconds: 30,
+            timeout_seconds: 5,
+        });
+        super::keep_active_health_route(
+            &kube_answering(status, caddyfile),
+            "cap-acme-demo",
+            "test-app",
+            &mut health_check,
+            async move { signed },
+        )
+        .await
+        .expect("live ingress config read");
+        assert_eq!(
+            health_check.is_some(),
+            kept,
+            "{status} {caddyfile} {signed}"
+        );
+    }
 }

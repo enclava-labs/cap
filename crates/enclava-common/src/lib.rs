@@ -1,3 +1,5 @@
+#[cfg(feature = "runtime")]
+pub mod app_health;
 pub mod canonical;
 pub mod crypto;
 #[cfg(feature = "descriptor")]

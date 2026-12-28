@@ -2246,6 +2246,7 @@ mod tests {
 
     fn test_app() -> App {
         App {
+            health_check: None,
             id: Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
             org_id: Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap(),
             name: "demo".to_string(),
@@ -6047,8 +6048,12 @@ mod tests {
     ///   resurrects a cleared pin."
     #[tokio::test]
     async fn pin_clear_and_signer_rotation_cannot_interleave_in_either_order() {
-        let pool = database_test_pool().await;
-        let rotation_pool = rotation_pool_with_application_name().await;
+        // The rotation is refused while signed-policy mode is active, and
+        // that mode lives in a singleton row every test sharing a database
+        // sees: run on a database of this test's own.
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap468_pin_rotation").await;
+        let rotation_pool = rotation_pool_with_application_name(&pool).await;
 
         // Arm 1 — the clear's lanes first, the rotation racing it: the
         // rotation is spawned once the membership row is held, measurably
@@ -6158,18 +6163,19 @@ mod tests {
             assert_interleave_final_state(&pool, &fixture).await;
             delete_unlock_test_org(&pool, fixture.app.org_id).await;
         }
+        rotation_pool.close().await;
+        crate::test_support::drop_isolated_database("cap468_pin_rotation", pool).await;
     }
 
     /// The rotation's own pool, with a distinct application_name so the
     /// harness can pick its backend out of pg_stat_activity.
-    async fn rotation_pool_with_application_name() -> sqlx::PgPool {
-        let base = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgresql://test:test@localhost:5432/test".to_string());
-        let separator = if base.contains('?') { '&' } else { '?' };
-        let url = format!("{base}{separator}application_name=cap468_f2_rotation");
+    async fn rotation_pool_with_application_name(pool: &sqlx::PgPool) -> sqlx::PgPool {
+        let options = (*pool.connect_options())
+            .clone()
+            .application_name("cap468_f2_rotation");
         sqlx::postgres::PgPoolOptions::new()
             .max_connections(2)
-            .connect(&url)
+            .connect_with(options)
             .await
             .expect("connect the rotation pool")
     }

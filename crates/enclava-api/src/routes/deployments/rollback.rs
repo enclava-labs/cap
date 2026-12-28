@@ -1327,6 +1327,7 @@ mod exact_snapshot_tests {
         )
         .expect("build cap424 signed fixture runtime");
         app_spec.workload_artifact_binding = Some(WorkloadArtifactBinding {
+            omit_app_health_claim: false,
             descriptor_core_hash: binding.descriptor_core_hash,
             descriptor_signing_pubkey: binding.descriptor_signing_pubkey,
             org_keyring_fingerprint: binding.org_keyring_fingerprint,

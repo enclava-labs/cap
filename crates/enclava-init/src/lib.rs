@@ -44,6 +44,7 @@ fn env_override_for(raw: Option<&str>) -> Option<String> {
     raw.map(str::to_string)
 }
 
+pub mod app_health;
 pub mod chown;
 pub mod config;
 pub mod errors;
