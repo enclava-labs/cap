@@ -109,6 +109,7 @@ fn cli_step_vocabulary_matches_the_status_path_reuse() {
 
 fn test_status() -> AppStatus {
     AppStatus {
+        operation: None, // cap#525: additive field, today's value
         app_name: "demo".to_string(),
         status: "creating".to_string(),
         pod_phase: None,
