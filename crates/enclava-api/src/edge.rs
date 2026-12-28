@@ -1,9 +1,10 @@
 use enclava_common::validate::{
     ValidateError, validate_app_name_legacy, validate_fqdn, validate_org_slug,
 };
+use futures::StreamExt;
 use k8s_openapi::api::{
-    apps::v1::DaemonSet,
-    core::v1::{ConfigMap, Pod, Service},
+    apps::v1::{DaemonSet, StatefulSet},
+    core::v1::{ConfigMap, Pod, PodSpec, Service},
 };
 use kube::{
     Api, Client,
@@ -167,6 +168,9 @@ pub struct SniRoute {
     pub backend_name: String,
     /// Backend target `ip_or_hostname:port` -- not user input.
     pub target: String,
+    /// Prepend a PROXY protocol v2 header carrying the client address. Only
+    /// for app backends whose running ingress accepts it.
+    pub proxy_protocol: bool,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -213,6 +217,7 @@ impl SniRoute {
             host: host.to_string(),
             backend_name: backend_name.to_string(),
             target: target.to_string(),
+            proxy_protocol: false,
         })
     }
 }
@@ -295,7 +300,7 @@ async fn reconcile_all_haproxy_routes_for_generation(
 ) -> Result<(), EdgeRouteError> {
     let client = state.kube_client.clone();
     let config = EdgeRouteConfig::from_env();
-    let routes = load_desired_haproxy_routes(&state.db, client.clone()).await?;
+    let routes = load_desired_haproxy_routes(state, client.clone()).await?;
     // This full rebuild owns the global fence and reloads authoritative state
     // on every claim, so reset authority must survive a failed first lease.
     reconcile_haproxy_config(client.clone(), &config, Some(generation), true, |current| {
@@ -610,7 +615,7 @@ fn swap_settlement_verdict(verdict: Result<Option<bool>, crate::deploy::DeployEr
 async fn haproxy_routes_need_reconciliation(state: &AppState) -> Result<bool, EdgeRouteError> {
     let client = state.kube_client.clone();
     let config = EdgeRouteConfig::from_env();
-    let routes = load_desired_haproxy_routes(&state.db, client.clone()).await?;
+    let routes = load_desired_haproxy_routes(state, client.clone()).await?;
     let cm_api: Api<ConfigMap> = Api::namespaced(client.clone(), &config.namespace);
     let cm = cm_api.get(&config.configmap_name).await?;
     let current = cm
@@ -643,11 +648,16 @@ async fn haproxy_routes_need_reconciliation(state: &AppState) -> Result<bool, Ed
 }
 
 async fn load_desired_haproxy_routes(
-    pool: &PgPool,
+    state: &AppState,
     client: Client,
 ) -> Result<Vec<SniRoute>, EdgeRouteError> {
-    let apps = load_desired_edge_apps(pool).await?;
+    let apps = load_desired_edge_apps(&state.db).await?;
+    let send_proxy_protocol = state
+        .attestation
+        .as_ref()
+        .is_some_and(|config| config.ingress_proxy_protocol.accept().is_some());
     let mut routes = Vec::new();
+    let mut lookups = Vec::new();
     for app in apps {
         let Some(address) =
             resolve_existing_service_address(client.clone(), &app.name, &app.namespace).await?
@@ -660,6 +670,7 @@ async fn load_desired_haproxy_routes(
         };
         let app_backend = backend_name_for(&app.org_slug, &app.name, BackendTag::App)?;
         let tee_backend = backend_name_for(&app.org_slug, &app.name, BackendTag::Tee)?;
+        let first_route = routes.len();
         routes.push(SniRoute::new(
             &app.domain,
             &app_backend,
@@ -689,6 +700,38 @@ async fn load_desired_haproxy_routes(
                 &format!("{address}:443"),
             )?);
         }
+        if send_proxy_protocol {
+            lookups.push((
+                first_route..routes.len(),
+                app_backend,
+                app.name,
+                app.namespace,
+            ));
+        }
+    }
+    // Together and under one deadline: the rebuild holds the global edge fence.
+    let deadline = tokio::time::Instant::now() + PROXY_LISTENER_LOOKUP_DEADLINE;
+    let mut reads = Vec::with_capacity(lookups.len());
+    for (_, _, name, namespace) in &lookups {
+        let (client, name, namespace) = (client.clone(), name.clone(), namespace.clone());
+        reads.push(async move {
+            // Its own limit, from when it starts: silent apps free their
+            // slots while the shared deadline still has time for the rest.
+            let own = tokio::time::Instant::now() + PROXY_LISTENER_APP_DEADLINE;
+            pods_accept_proxy_protocol(client, name, namespace, deadline.min(own)).await
+        });
+    }
+    // Unordered, so a silent lookup holds one slot and not the answers behind it.
+    let mut answers = futures::stream::iter(
+        reads
+            .into_iter()
+            .enumerate()
+            .map(|(index, read)| async move { (index, read.await) }),
+    )
+    .buffer_unordered(16);
+    while let Some((index, accepts)) = answers.next().await {
+        let (range, app_backend, _, _) = &lookups[index];
+        set_proxy_protocol(&mut routes[range.clone()], app_backend, accepts);
     }
     Ok(routes)
 }
@@ -1358,6 +1401,187 @@ async fn resolve_existing_service_address(
     ))
 }
 
+pub(crate) const PROXY_LISTENER_LOOKUP_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(5);
+const PROXY_LISTENER_APP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a pod spec takes its Caddyfile from the ConfigMap that accepts the
+/// PROXY protocol: the volume behind the ingress container's `/etc/caddy`.
+fn caddy_mounts_proxy_listener(pod: &PodSpec, app_name: &str) -> bool {
+    let accepting = enclava_engine::manifest::ingress::configmap_name(app_name, true);
+    let Some(mount) = pod
+        .containers
+        .iter()
+        .find(|container| container.name == "tenant-ingress")
+        .and_then(|container| container.volume_mounts.as_ref())
+        .and_then(|mounts| mounts.iter().find(|mount| mount.mount_path == "/etc/caddy"))
+    else {
+        return false;
+    };
+    pod.volumes.as_ref().is_some_and(|volumes| {
+        volumes.iter().any(|volume| {
+            volume.name == mount.name
+                && volume
+                    .config_map
+                    .as_ref()
+                    .is_some_and(|source| source.name == accepting)
+        })
+    })
+}
+
+/// Whether the app's live pod template mounts the accepting listener. A read
+/// that outlives the deadline is an error: the caller holds fences.
+pub(crate) async fn mounts_proxy_listener(
+    client: &Client,
+    app_name: &str,
+    namespace: &str,
+) -> Result<bool, kube::Error> {
+    let api: Api<StatefulSet> = Api::namespaced(client.clone(), namespace);
+    match tokio::time::timeout(PROXY_LISTENER_LOOKUP_DEADLINE, api.get(app_name)).await {
+        Ok(Ok(statefulset)) => Ok(template_mounts_proxy_listener(&statefulset, app_name)),
+        Ok(Err(kube::Error::Api(error))) if error.code == 404 => Ok(false),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(kube::Error::Service(
+            "StatefulSet read exceeded its deadline".into(),
+        )),
+    }
+}
+
+/// Whether a pod created from this template would accept the header.
+pub(crate) fn template_mounts_proxy_listener(statefulset: &StatefulSet, app_name: &str) -> bool {
+    statefulset
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.template.spec.as_ref())
+        .is_some_and(|pod| caddy_mounts_proxy_listener(pod, app_name))
+}
+
+/// The template accepts, and so does every pod the app's Service selects,
+/// ready or not. No pod is no answer.
+async fn read_proxy_protocol_acceptance(
+    client: Client,
+    app_name: &str,
+    namespace: &str,
+) -> Result<bool, kube::Error> {
+    let statefulsets: Api<StatefulSet> = Api::namespaced(client.clone(), namespace);
+    let statefulset = statefulsets.get(app_name).await?;
+    if !template_mounts_proxy_listener(&statefulset, app_name) {
+        return Ok(false);
+    }
+    let services: Api<Service> = Api::namespaced(client.clone(), namespace);
+    let selector = services
+        .get(app_name)
+        .await?
+        .spec
+        .and_then(|spec| spec.selector)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    if selector.is_empty() {
+        return Ok(false);
+    }
+    // A list, like every pod read here: CAP has no pod GET.
+    let pods: Api<Pod> = Api::namespaced(client, namespace);
+    let pods = pods.list(&ListParams::default().labels(&selector)).await?;
+    Ok(!pods.items.is_empty()
+        && pods.items.iter().all(|pod| {
+            pod.spec
+                .as_ref()
+                .is_some_and(|spec| caddy_mounts_proxy_listener(spec, app_name))
+        }))
+}
+
+/// The one answer to "may the edge send this app the header", for full
+/// rebuilds and single route writes alike. A read that fails or outlives the
+/// deadline answers no; the reconciler asks again.
+async fn pods_accept_proxy_protocol(
+    client: Client,
+    app_name: String,
+    namespace: String,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let read = read_proxy_protocol_acceptance(client, &app_name, &namespace);
+    let error = match tokio::time::timeout_at(deadline, read).await {
+        Ok(Ok(accepts)) => return accepts,
+        Ok(Err(kube::Error::Api(error))) if error.code == 404 => return false,
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "deadline exceeded".to_string(),
+    };
+    tracing::warn!(
+        app = %app_name,
+        %namespace,
+        %error,
+        "could not read the workload; routing it without the PROXY protocol for now"
+    );
+    false
+}
+
+/// Only the app backend takes the header. The TEE route ends at the
+/// attestation proxy.
+fn set_proxy_protocol(routes: &mut [SniRoute], app_backend: &str, accepts: bool) {
+    for route in routes {
+        route.proxy_protocol = accepts && route.backend_name == app_backend;
+    }
+}
+
+pub(crate) async fn mark_proxy_protocol(
+    client: &Client,
+    routes: &mut [SniRoute],
+    app_backend: &str,
+    app_name: &str,
+    namespace: &str,
+) {
+    let accepts = pods_accept_proxy_protocol(
+        client.clone(),
+        app_name.to_string(),
+        namespace.to_string(),
+        tokio::time::Instant::now() + PROXY_LISTENER_LOOKUP_DEADLINE,
+    )
+    .await;
+    set_proxy_protocol(routes, app_backend, accepts);
+}
+
+fn without_send_proxy(config: &str, backend_name: &str) -> String {
+    let header = format!("backend {backend_name}");
+    let mut in_backend = false;
+    config
+        .split_inclusive('\n')
+        .map(|line| {
+            if is_haproxy_section_header(line.trim_end()) {
+                in_backend = line.trim_end() == header;
+            }
+            if in_backend {
+                line.replacen(" send-proxy-v2", "", 1)
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Remove the header from one backend and look once whether every edge pod
+/// runs the config without it. The caller holds the edge fence of `generation`
+/// and, on `false`, releases it and comes back later.
+pub(crate) async fn withdraw_proxy_protocol(
+    client: &Client,
+    config: &EdgeRouteConfig,
+    generation: i64,
+    backend_name: &str,
+) -> Result<bool, EdgeRouteError> {
+    reconcile_haproxy_config(client.clone(), config, Some(generation), false, |current| {
+        without_send_proxy(current, backend_name)
+    })
+    .await?;
+    let expected = current_haproxy_config_generation(client.clone(), config).await?;
+    Ok(
+        haproxy_daemonset_rollout_complete(client.clone(), config, &expected)
+            .await?
+            .complete,
+    )
+}
+
 fn gateway_api_resource() -> ApiResource {
     ApiResource {
         group: "gateway.networking.k8s.io".to_string(),
@@ -1412,6 +1636,7 @@ fn render_route_into(config: &str, route: &SniRoute) -> String {
         host,
         backend_name,
         target,
+        proxy_protocol,
     } = route;
     let cleaned =
         remove_backend_block(&remove_route_from(config, backend_name, host), backend_name);
@@ -1421,7 +1646,12 @@ fn render_route_into(config: &str, route: &SniRoute) -> String {
     } else {
         ("", "")
     };
-    let server = format!("  server tenant {target} check{server_options}");
+    let send_proxy = if *proxy_protocol {
+        " send-proxy-v2"
+    } else {
+        ""
+    };
+    let server = format!("  server tenant {target} check{server_options}{send_proxy}");
     let backend = format!(
         "backend {backend_name}\n  # Generated from CAP caddy-sni-route ConfigMap.\n{inactivity}{server}\n"
     );

@@ -22,7 +22,7 @@ use crate::deploy::{
 use crate::models::{App, AppStatus, DeployStatus};
 use crate::state::AppState;
 use enclava_engine::apply::{engine::ApplyEngine, types::ApplyConfig};
-use enclava_engine::types::{AttestationConfig, LogEncryptionConfig};
+use enclava_engine::types::{AttestationConfig, LogEncryptionConfig, ProxyProtocol};
 
 pub const DEPLOYMENT_SETUP_STATE: &str = "setup_state";
 pub const DEPLOYMENT_SETUP_DNS_PENDING: &str = "dns_pending";
@@ -646,6 +646,8 @@ pub enum DeploymentJobError {
     Apply(#[from] crate::deploy::DeployError),
     #[error("pre-apply volume inspection was transiently unavailable")]
     PreflightVolumeEvidenceUnavailable,
+    #[error("the ingress listener switch could not be confirmed yet")]
+    ProxyListenerUnsettled,
     #[error("KBS policy authority update failed: {0}")]
     Kbs(#[from] crate::kbs::KbsPolicyError),
     #[error("deployment apply limiter closed")]
@@ -673,6 +675,7 @@ impl DeploymentJobError {
             Self::Apply(error) => error.public_code(),
             Self::Kbs(error) => error.public_code(),
             Self::PreflightVolumeEvidenceUnavailable => "volume_evidence_unavailable",
+            Self::ProxyListenerUnsettled => "proxy_listener_unsettled",
             Self::ApplyLimiterClosed => "apply_limiter_closed",
             Self::SideEffectAdmissionClosed => "side_effect_admission_closed",
             Self::Mutation(error) => match error {
@@ -711,6 +714,7 @@ impl DeploymentJobError {
                 | Self::ApplyLimiterClosed
                 | Self::SideEffectAdmissionClosed
                 | Self::PreflightVolumeEvidenceUnavailable
+                | Self::ProxyListenerUnsettled
                 | Self::Mutation(_)
         )
     }
@@ -3180,6 +3184,165 @@ enum JobApplyOutcome {
     AlreadyTerminal,
 }
 
+const LISTENER_PREFLIGHT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A transaction for one preflight statement. PostgreSQL itself gives up on a
+/// lock or a slow statement, so the connection is free again; a client-side
+/// timeout alone leaves the server waiting on it.
+async fn listener_transaction(
+    pool: &PgPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL statement_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// PostgreSQL's lock_not_available and query_canceled are those two limits.
+fn listener_query_error(error: sqlx::Error) -> DeploymentJobError {
+    match error.as_database_error().and_then(|error| error.code()) {
+        Some(code) if code == "55P03" || code == "57014" => {
+            DeploymentJobError::ProxyListenerUnsettled
+        }
+        _ => error.into(),
+    }
+}
+
+/// The deadline for what the server limits do not cover: getting a connection
+/// and a database that does not answer.
+const LISTENER_QUERY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
+
+async fn listener_query<T>(
+    query: impl std::future::Future<Output = Result<T, sqlx::Error>>,
+) -> Result<T, DeploymentJobError> {
+    match tokio::time::timeout(LISTENER_QUERY_DEADLINE, query).await {
+        Ok(result) => result.map_err(listener_query_error),
+        Err(_) => Err(DeploymentJobError::ProxyListenerUnsettled),
+    }
+}
+
+async fn record_proxy_listener(pool: &PgPool, app_id: Uuid) -> Result<(), sqlx::Error> {
+    let mut tx = listener_transaction(pool).await?;
+    sqlx::query("INSERT INTO app_proxy_listeners (app_id) VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(app_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+async fn proxy_listener_recorded(pool: &PgPool, app_id: Uuid) -> Result<bool, sqlx::Error> {
+    let mut tx = listener_transaction(pool).await?;
+    let recorded =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM app_proxy_listeners WHERE app_id = $1)")
+            .bind(app_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    Ok(recorded)
+}
+
+async fn organization_slug(pool: &PgPool, org_id: Uuid) -> Result<String, sqlx::Error> {
+    let mut tx = listener_transaction(pool).await?;
+    let slug = sqlx::query_scalar("SELECT cust_slug FROM organizations WHERE id = $1")
+        .bind(org_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(slug)
+}
+
+/// Under-fence preflight for the ingress listener this apply is about to mount.
+///
+/// Unset: nothing is read or written.
+/// Accepting: record that the app gets that listener. No cluster call.
+/// Withdrawing: only for an app with that record, and only while its template
+/// still mounts it, take the header off the edge before the template changes.
+/// Every wait has a deadline; anything inconclusive is an error the job
+/// requeues on, with the fences released.
+pub(crate) async fn settle_proxy_listener(
+    pool: &PgPool,
+    client: &kube::Client,
+    app: &App,
+    live: Option<&AttestationConfig>,
+    edge_config_generation: i64,
+) -> Result<(), DeploymentJobError> {
+    match live.map(|config| &config.ingress_proxy_protocol) {
+        None | Some(ProxyProtocol::Unset) => return Ok(()),
+        Some(ProxyProtocol::Accept(_)) => {
+            return listener_query(record_proxy_listener(pool, app.id)).await;
+        }
+        Some(ProxyProtocol::Withdraw) => {}
+    }
+    let recorded = listener_query(proxy_listener_recorded(pool, app.id)).await?;
+    if !recorded {
+        return Ok(());
+    }
+    let statefulsets: kube::Api<k8s_openapi::api::apps::v1::StatefulSet> =
+        kube::Api::namespaced(client.clone(), &app.namespace);
+    let mounted = match tokio::time::timeout(
+        crate::edge::PROXY_LISTENER_LOOKUP_DEADLINE,
+        statefulsets.get(&app.name),
+    )
+    .await
+    {
+        Ok(Ok(statefulset)) => crate::edge::template_mounts_proxy_listener(&statefulset, &app.name),
+        Ok(Err(kube::Error::Api(error))) if error.code == 404 => false,
+        Ok(Err(error)) if !kube_error_is_transient(&error) => {
+            return Err(DeploymentJobError::Apply(
+                enclava_engine::apply::engine::ApplyError::Kube(error).into(),
+            ));
+        }
+        Ok(Err(_)) | Err(_) => return Err(DeploymentJobError::ProxyListenerUnsettled),
+    };
+    if !mounted {
+        return Ok(());
+    }
+    let org_slug = listener_query(organization_slug(pool, app.org_id)).await?;
+    let backend = crate::edge::backend_name_for(&org_slug, &app.name, crate::edge::BackendTag::App)
+        .map_err(|error| DeploymentJobError::Apply(error.into()))?;
+    // Cancelling is safe: both edge writes carry the resourceVersion they read.
+    let withdrawn = tokio::time::timeout(
+        LISTENER_PREFLIGHT_DEADLINE,
+        crate::edge::withdraw_proxy_protocol(
+            client,
+            &crate::edge::EdgeRouteConfig::from_env(),
+            edge_config_generation,
+            &backend,
+        ),
+    )
+    .await;
+    match withdrawn {
+        Ok(Ok(true)) => Ok(()),
+        outcome => {
+            tracing::warn!(
+                app_id = %app.id,
+                ?outcome,
+                "the edge has not confirmed dropping the PROXY protocol; retrying later"
+            );
+            Err(DeploymentJobError::ProxyListenerUnsettled)
+        }
+    }
+}
+
+/// The job carries the attestation configuration accepted with it, except the
+/// ingress listener: that is the installation's answer now, so a queued or held
+/// job cannot bring back an earlier setting.
+pub(crate) fn attestation_for_apply(
+    stored: Option<AttestationConfig>,
+    live: Option<&AttestationConfig>,
+) -> Option<AttestationConfig> {
+    stored.map(|mut config| {
+        config.ingress_proxy_protocol = live
+            .map(|live| live.ingress_proxy_protocol.clone())
+            .unwrap_or_default();
+        config
+    })
+}
+
 async fn apply_claimed_job(
     state: &AppState,
     job: &ClaimedJob,
@@ -3256,7 +3419,10 @@ async fn apply_claimed_job(
                 // source/artifact deployment used by rollback signatures. Manifests
                 // and encrypted log frame metadata report this new operation ID.
                 deployment_id: job.deployment_id,
-                attestation_config: payload.attestation_config.clone(),
+                attestation_config: attestation_for_apply(
+                    payload.attestation_config.clone(),
+                    state.attestation.as_ref(),
+                ),
                 kbs_policy_config: state.kbs_policy.clone(),
                 edge_config_generation,
                 kubernetes_mutation_generation,
@@ -3676,9 +3842,19 @@ async fn acquire_apply_permit_and_revalidate(
         .map_err(|_| DeploymentJobError::Authority)?;
         let primary_image_digest =
             validate_canonical_source_snapshot(&state.db, job, payload).await?;
-        validate_apply_artifacts(state, job, payload, &primary_image_digest)
-            .await
-            .map(|artifacts| Some((artifacts, fresh_volume_claims)))
+        let artifacts =
+            validate_apply_artifacts(state, job, payload, &primary_image_digest).await?;
+        settle_proxy_listener(
+            &state.db,
+            &state.kube_client,
+            &payload.app,
+            state.attestation.as_ref(),
+            mutation
+                .resource_generation(&crate::mutation_leases::ResourceFence::edge_config())
+                .ok_or(DeploymentJobError::Authority)?,
+        )
+        .await?;
+        Ok(Some((artifacts, fresh_volume_claims)))
     }
     .await;
     let (validated, fresh_volume_claims) = match validation {
@@ -3690,10 +3866,12 @@ async fn acquire_apply_permit_and_revalidate(
             return Ok(None);
         }
         Err(error) => {
-            // No provider future has been polled yet, so releasing this claim
-            // is safe and avoids quarantining KBS/namespace resources for a
-            // stale job, a transient final evidence read, or a deterministic
-            // authority rejection.
+            // No provider write can still be in flight (the only one before
+            // this point, the listener preflight's, is resourceVersion
+            // guarded), so releasing this claim is safe and avoids
+            // quarantining KBS/namespace resources for a stale job, a
+            // transient final evidence read, or a deterministic authority
+            // rejection.
             mutation.finish_in_tx(&mut authority_lane).await?;
             authority_lane.commit().await?;
             drop(apply_permit);
@@ -5994,6 +6172,7 @@ pub(crate) mod tests {
 
     fn render_fixture_attestation() -> AttestationConfig {
         AttestationConfig {
+            ingress_proxy_protocol: Default::default(),
             proxy_image: enclava_common::image::ImageRef::parse(&format!(
                 "ghcr.io/enclava-labs/attestation-proxy@sha256:{}",
                 "bb".repeat(32)
@@ -9853,6 +10032,106 @@ pub(crate) mod tests {
                 .execute(&pool)
                 .await
                 .expect("delete semantic payload fixture");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_listener_lookup_requeues_the_apply_and_holds_no_fence() {
+        let _kbs_fence_guard = KBS_FENCE_TEST_LOCK.lock().await;
+        let pool = database_test_pool().await;
+        let (app, deployment_id, _, payload) = insert_job_fixture(&pool).await;
+        // A job that passes every other preflight check.
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.side_effect_admission = Arc::new(tokio::sync::Semaphore::new(2));
+        replace_job_with_valid_signed_binding(&pool, deployment_id, payload, &mut state).await;
+        state
+            .attestation
+            .as_mut()
+            .expect("attestation config")
+            .ingress_proxy_protocol = ProxyProtocol::Withdraw;
+        let setup = claim_job(&pool, "setup_pending", "setting_up", Some(deployment_id))
+            .await
+            .expect("claim setup")
+            .expect("setup exists");
+        mark_setup_accepted(&pool, deployment_id, setup.lock_token)
+            .await
+            .expect("accept setup");
+        sqlx::query("INSERT INTO app_proxy_listeners (app_id) VALUES ($1)")
+            .bind(app.id)
+            .execute(&pool)
+            .await
+            .expect("record the accepting listener");
+        let claimed = claim_job(&pool, "pending", "running", Some(deployment_id))
+            .await
+            .expect("claim apply")
+            .expect("apply exists");
+        let worker_slot = Arc::new(tokio::sync::Semaphore::new(1))
+            .acquire_owned()
+            .await
+            .expect("acquire test worker slot");
+        state.kube_client = kube::Client::new(
+            tower::service_fn(|request: http::Request<kube::client::Body>| async move {
+                let code = if request.uri().path().contains("/statefulsets/") {
+                    503
+                } else {
+                    404
+                };
+                let status = serde_json::json!({"apiVersion": "v1", "kind": "Status",
+                    "status": "Failure", "reason": if code == 404 { "NotFound" } else { "x" },
+                    "message": "x", "code": code});
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(code)
+                        .body(kube::client::Body::from(status.to_string().into_bytes()))
+                        .unwrap(),
+                )
+            }),
+            "default",
+        );
+        process_apply_job(state, claimed, worker_slot).await;
+
+        let (deploy_status, job_state): (String, String) = sqlx::query_as(
+            "SELECT d.status::text, j.state
+               FROM deployments d JOIN deployment_apply_jobs j ON j.deployment_id = d.id
+              WHERE d.id = $1",
+        )
+        .bind(deployment_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read outcome");
+        assert_eq!(job_state, "pending");
+        assert_ne!(deploy_status, "failed");
+        let held: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM app_mutation_leases
+                      WHERE app_id = $1 AND owner_token IS NOT NULL)
+                  + (SELECT count(*) FROM external_resource_mutation_leases
+                      WHERE owner_token IS NOT NULL
+                        AND (resource_scope = 'edge_config'
+                             OR resource_key = $2))",
+        )
+        .bind(app.id)
+        .bind(&app.namespace)
+        .fetch_one(&pool)
+        .await
+        .expect("read fences");
+        assert_eq!(held, 0);
+
+        // The suite shares this database: leave no signed pending job behind.
+        for (table, id) in [
+            ("app_proxy_listeners", app.id),
+            ("organizations", app.org_id),
+        ] {
+            let column = if table == "organizations" {
+                "id"
+            } else {
+                "app_id"
+            };
+            sqlx::query(&format!("DELETE FROM {table} WHERE {column} = $1"))
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect("remove the fixture");
         }
     }
 

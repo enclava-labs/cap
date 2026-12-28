@@ -1413,7 +1413,7 @@ mod tests {
         assert!(!error.to_string().is_empty(), "{error}");
     }
 
-    /// T9, fresh leg: the embedded migrator (max 0097) builds the table from
+    /// T9, fresh leg: the embedded migrator (max 0098) builds the table from
     /// an empty database — the shape every isolated test database already
     /// proves; assert the ledger explicitly.
     #[tokio::test]
@@ -1423,7 +1423,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(max_version, 97, "the fresh database is at 0097");
+        assert_eq!(max_version, 98, "the fresh database is at 0098");
         let index_count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_indexes
               WHERE indexname = 'unresolved_post_create_compensations_due_idx'",
@@ -1485,7 +1485,8 @@ mod tests {
         for entry in std::fs::read_dir(&migrations_dir).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("0096_") || name.starts_with("0097_") {
+            // Main's list as it was before 0096: nothing numbered later.
+            if name.split('_').next().is_some_and(|v| v > "0095") {
                 continue;
             }
             if name.ends_with(".sql") {
@@ -1539,7 +1540,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(appended, 97);
+        assert_eq!(appended, 98);
         let table: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM information_schema.tables
               WHERE table_name = 'unresolved_post_create_compensations'",

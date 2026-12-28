@@ -2,6 +2,10 @@ mod creation_ledger_regressions {
     use super::*;
     include!("creation_ledger_regressions.rs");
 }
+mod proxy_protocol_rollout {
+    use super::*;
+    include!("proxy_protocol_rollout.rs");
+}
 use super::*;
 use chrono::TimeZone;
 use enclava_common::descriptor::{
@@ -12,6 +16,7 @@ use std::sync::{Arc, Mutex};
 
 fn test_attestation_config() -> AttestationConfig {
     AttestationConfig {
+            ingress_proxy_protocol: Default::default(),
             proxy_image: ImageRef::parse(
                 "ghcr.io/enclava-labs/attestation-proxy@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             )
@@ -1209,6 +1214,7 @@ fn descriptor_runtime_overrides_stale_primary_container_fields() {
                 memory: "1Gi".to_string(),
             },
             attestation: AttestationConfig {
+                ingress_proxy_protocol: Default::default(),
                 proxy_image: ImageRef::parse(
                     "ghcr.io/enclava-labs/attestation-proxy@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 )
@@ -1297,6 +1303,7 @@ fn signed_descriptor_without_subpath_mounts_clears_stale_storage_paths() {
                 memory: "1Gi".to_string(),
             },
             attestation: AttestationConfig {
+                ingress_proxy_protocol: Default::default(),
                 proxy_image: ImageRef::parse(
                     "ghcr.io/enclava-labs/attestation-proxy@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 )
@@ -12231,7 +12238,7 @@ async fn ingress_reapply_keeps_the_health_route_only_if_the_live_config_has_it()
         super::keep_active_health_route(
             &kube_answering(status, caddyfile),
             "cap-acme-demo",
-            "test-app",
+            "test-app-tenant-ingress",
             &mut health_check,
             async move { signed },
         )

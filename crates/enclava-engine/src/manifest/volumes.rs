@@ -177,7 +177,10 @@ pub fn build_volumes(app: &ConfidentialApp) -> Vec<Volume> {
         Volume {
             name: "tenant-ingress-caddyfile".to_string(),
             config_map: Some(ConfigMapVolumeSource {
-                name: format!("{}-tenant-ingress", app.name),
+                name: super::ingress::configmap_name(
+                    &app.name,
+                    app.attestation.ingress_proxy_protocol.accept().is_some(),
+                ),
                 default_mode: Some(0o444),
                 ..Default::default()
             }),

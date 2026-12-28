@@ -598,6 +598,7 @@ fn test_platform_release() -> crate::platform_release::PlatformRelease {
 
 fn test_attestation_config() -> AttestationConfig {
     AttestationConfig {
+        ingress_proxy_protocol: Default::default(),
         proxy_image: ImageRef::parse(
             "ghcr.io/enclava-labs/attestation-proxy@sha256:1111111111111111111111111111111111111111111111111111111111111111",
         )
@@ -1741,6 +1742,7 @@ fn confidential_app_for_descriptor(descriptor: &DeploymentDescriptor) -> Confide
             memory: "512Mi".to_string(),
         },
         attestation: AttestationConfig {
+            ingress_proxy_protocol: Default::default(),
             proxy_image: ImageRef::parse(&format!(
                 "ghcr.io/enclava-labs/attestation-proxy@{}",
                 descriptor.sidecars.attestation_proxy_digest

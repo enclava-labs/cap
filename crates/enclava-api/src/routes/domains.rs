@@ -216,7 +216,7 @@ fn internal_error() -> (StatusCode, Json<serde_json::Value>) {
 /// — the server may still apply the replacement — and must quarantine
 /// like a renewal loss, while every other failure is a settled,
 /// provider-RETURNED outcome and releases exactly as before.
-enum RoutePublishError {
+pub(crate) enum RoutePublishError {
     /// The shared edge write exceeded its 30 s client deadline — the
     /// outcome is indeterminate, so the fences must stay.
     ProviderWriteTimeout((StatusCode, Json<serde_json::Value>)),
@@ -225,7 +225,7 @@ enum RoutePublishError {
     Settled((StatusCode, Json<serde_json::Value>)),
 }
 
-async fn ensure_custom_domain_haproxy_route(
+pub(crate) async fn ensure_custom_domain_haproxy_route(
     state: &AppState,
     org_id: Uuid,
     app: &App,
@@ -255,12 +255,28 @@ async fn ensure_custom_domain_haproxy_route(
                 tracing::error!(error = %e, "backend resolution failed for custom domain route");
                 RoutePublishError::Settled(edge_route_unavailable())
             })?;
-    let route = crate::edge::SniRoute::new(domain, &app_backend, &app_target).map_err(|e| {
+    let mut route = crate::edge::SniRoute::new(domain, &app_backend, &app_target).map_err(|e| {
         RoutePublishError::Settled((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": format!("sni route: {e}")})),
         ))
     })?;
+    // The backend is shared by every hostname of the app, so this write must
+    // carry the same PROXY protocol answer as a full rebuild would.
+    if state
+        .attestation
+        .as_ref()
+        .is_some_and(|config| config.ingress_proxy_protocol.accept().is_some())
+    {
+        crate::edge::mark_proxy_protocol(
+            &state.kube_client,
+            std::slice::from_mut(&mut route),
+            &app_backend,
+            &app.name,
+            &app.namespace,
+        )
+        .await;
+    }
     crate::edge::ensure_haproxy_routes(
         &state.kube_client,
         &state.db,

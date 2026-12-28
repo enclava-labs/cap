@@ -4,7 +4,7 @@ use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::DecodePrivateKey;
 use enclava_common::image::ImageRef;
 use enclava_engine::apply::{engine::ApplyEngine, types::ApplyConfig};
-use enclava_engine::types::{AttestationConfig, CaddyTlsMode};
+use enclava_engine::types::{AttestationConfig, CaddyTlsMode, ProxyProtocol};
 use rand::TryRng;
 use rand::rngs::SysRng;
 use std::sync::Arc;
@@ -489,6 +489,35 @@ fn load_policy_authority_pubkeys(
     ))
 }
 
+/// `TENANT_INGRESS_PROXY_PROTOCOL_FROM`: comma-separated CIDRs the edge proxy
+/// connects from, or `withdraw` to turn the header off again. Unset or empty
+/// leaves the PROXY protocol alone.
+fn proxy_protocol_from_env() -> anyhow::Result<ProxyProtocol> {
+    parse_proxy_protocol_from(
+        &std::env::var("TENANT_INGRESS_PROXY_PROTOCOL_FROM").unwrap_or_default(),
+    )
+}
+
+fn parse_proxy_protocol_from(value: &str) -> anyhow::Result<ProxyProtocol> {
+    if value.trim() == "withdraw" {
+        return Ok(ProxyProtocol::Withdraw);
+    }
+    let ranges = value
+        .split(',')
+        .map(str::trim)
+        .filter(|range| !range.is_empty())
+        .map(|range| {
+            enclava_engine::manifest::ingress::validate_proxy_source_cidr(range)?;
+            Ok(range.to_string())
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(if ranges.is_empty() {
+        ProxyProtocol::Unset
+    } else {
+        ProxyProtocol::Accept(ranges)
+    })
+}
+
 fn load_attestation_config(
     platform_release: Option<&PlatformRelease>,
 ) -> anyhow::Result<Option<AttestationConfig>> {
@@ -555,6 +584,7 @@ fn load_attestation_config(
         load_policy_authority_pubkeys(platform_release)?;
 
     Ok(AttestationConfig {
+        ingress_proxy_protocol: proxy_protocol_from_env()?,
         proxy_image: parse_image_ref("ATTESTATION_PROXY_IMAGE", &proxy_image_ref)?,
         caddy_image: parse_image_ref("CADDY_INGRESS_IMAGE", &caddy_image_ref)?,
         acme_ca_url,
@@ -1333,6 +1363,20 @@ fn spawn_pull_secret_sweep_reconciler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_protocol_ranges_parse_and_refuse_bad_entries() {
+        let parse = super::parse_proxy_protocol_from;
+        assert_eq!(parse(" , ").unwrap(), ProxyProtocol::Unset);
+        assert_eq!(parse(" withdraw ").unwrap(), ProxyProtocol::Withdraw);
+        assert_eq!(
+            parse(" 10.0.0.7/32, ,fd00::/64 ").unwrap(),
+            ProxyProtocol::Accept(vec!["10.0.0.7/32".into(), "fd00::/64".into()])
+        );
+        assert!(parse("10.0.0.7/32,0.0.0.0/0").is_err());
+        assert!(parse("10.0.0.7/32,withdraw").is_err());
+        assert!(parse("10.0.0.7").is_err());
+    }
 
     #[test]
     fn kubernetes_is_optional_only_in_compose_mode() {

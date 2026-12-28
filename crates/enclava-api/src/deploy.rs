@@ -17,7 +17,8 @@ use enclava_engine::apply::{
 use enclava_engine::manifest::generate_all_manifests;
 use enclava_engine::types::{
     AttestationConfig, BindMount, ConfidentialApp, Container, DomainSpec, EgressMode,
-    LogEncryptionConfig, StorageSpec, WorkloadArtifactBinding, WorkloadSecurityProfile,
+    LogEncryptionConfig, ProxyProtocol, StorageSpec, WorkloadArtifactBinding,
+    WorkloadSecurityProfile,
 };
 use k8s_openapi::api::core::v1::{Namespace, Secret, ServiceAccount};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -7355,10 +7356,23 @@ pub async fn reapply_tenant_ingress(
         RenderSource::Legacy,
     )
     .await?;
+    // This path leaves the pod template alone, so it writes the listener the
+    // template mounts. Only a deployment changes the listener; the address
+    // ranges are the current ones (none once turned off).
+    let mounts_listener = attestation_config.ingress_proxy_protocol != ProxyProtocol::Unset
+        && crate::edge::mounts_proxy_listener(client, &app_spec.name, &app_spec.namespace)
+            .await
+            .map_err(enclava_engine::apply::engine::ApplyError::Kube)?;
+    app_spec.attestation.ingress_proxy_protocol = if mounts_listener {
+        let ranges = app_spec.attestation.ingress_proxy_protocol.accept();
+        ProxyProtocol::Accept(ranges.unwrap_or_default().to_vec())
+    } else {
+        ProxyProtocol::Unset
+    };
     keep_active_health_route(
         client,
         &app_spec.namespace,
-        &app_spec.name,
+        &enclava_engine::manifest::ingress::configmap_name(&app_spec.name, mounts_listener),
         &mut app_spec.health_check,
         async {
             // The report is advisory: a lookup failure must not block the
@@ -7436,7 +7450,7 @@ pub async fn reapply_tenant_ingress(
 async fn keep_active_health_route(
     client: &kube::Client,
     namespace: &str,
-    name: &str,
+    configmap: &str,
     health_check: &mut Option<enclava_common::app_health::HealthCheck>,
     signed: impl std::future::Future<Output = bool>,
 ) -> Result<(), DeployError> {
@@ -7445,7 +7459,7 @@ async fn keep_active_health_route(
     }
     let live =
         kube::Api::<k8s_openapi::api::core::v1::ConfigMap>::namespaced(client.clone(), namespace)
-            .get_opt(&format!("{name}-tenant-ingress"))
+            .get_opt(configmap)
             .await
             .map_err(enclava_engine::apply::engine::ApplyError::Kube)?;
     let routed = match live {
@@ -8763,6 +8777,20 @@ pub async fn apply_deployment_manifests(
             crate::edge::BackendTag::Tee => &tee_target,
         };
         routes.push(crate::edge::SniRoute::new(&host, &backend, target)?);
+    }
+    if attestation_config.ingress_proxy_protocol.accept().is_some() {
+        crate::edge::mark_proxy_protocol(
+            client,
+            &mut routes,
+            &crate::edge::backend_name_for(
+                &org_slug,
+                &app_spec.name,
+                crate::edge::BackendTag::App,
+            )?,
+            &app_spec.name,
+            &app_spec.namespace,
+        )
+        .await;
     }
     crate::edge::ensure_haproxy_routes(
         client,

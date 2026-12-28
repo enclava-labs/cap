@@ -269,6 +269,31 @@ impl std::str::FromStr for CaddyTlsMode {
     }
 }
 
+/// Whether tenant ingress takes the client address from a PROXY protocol
+/// header.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ProxyProtocol {
+    /// Unset: plain TLS listener, and CAP reads and writes nothing about it.
+    #[default]
+    Unset,
+    /// Turned off again after having been on: deployments go back to the plain
+    /// listener, after taking the header off the edge.
+    Withdraw,
+    /// The listener also accepts a header, and uses its client address when
+    /// the peer is in these CIDRs (none: from nobody).
+    Accept(Vec<String>),
+}
+
+impl ProxyProtocol {
+    /// The trusted ranges, if the listener accepts the header.
+    pub fn accept(&self) -> Option<&[String]> {
+        match self {
+            Self::Accept(ranges) => Some(ranges),
+            Self::Unset | Self::Withdraw => None,
+        }
+    }
+}
+
 /// Attestation proxy configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttestationConfig {
@@ -282,6 +307,10 @@ pub struct AttestationConfig {
     /// TLS issuer mode for tenant Caddy.
     #[serde(default, skip_serializing_if = "CaddyTlsMode::is_default")]
     pub caddy_tls_mode: CaddyTlsMode,
+    /// The installation's PROXY protocol setting. Resolved when a manifest is
+    /// applied, so it is never stored with a job.
+    #[serde(skip)]
+    pub ingress_proxy_protocol: ProxyProtocol,
     /// Enables in-TEE Trustee policy verification once the Trustee workload
     /// policy-read and CAP workload-artifact endpoints are deployed.
     #[serde(default)]
