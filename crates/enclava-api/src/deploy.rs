@@ -7357,10 +7357,13 @@ pub async fn reapply_tenant_ingress(
     .await?;
     // This path leaves the pod template alone, so it writes the listener the
     // template mounts. Only a deployment changes the listener; the address
-    // ranges are the current ones (none once the setting is unset).
+    // ranges are the current ones (none once the setting is unset). The read
+    // is the one that tells whether the app is deployed at all.
+    let statefulset = read_statefulset(client, &app_spec.namespace, &app_spec.name).await?;
     let ranges = app_spec.attestation.ingress_proxy_protocol.take();
-    let mounts_listener =
-        crate::edge::mounts_proxy_listener(client, &app_spec.name, &app_spec.namespace).await?;
+    let mounts_listener = statefulset.as_ref().is_some_and(|statefulset| {
+        crate::edge::template_mounts_proxy_listener(statefulset, &app_spec.name)
+    });
     if mounts_listener {
         app_spec.attestation.ingress_proxy_protocol = Some(ranges.unwrap_or_default());
     }
@@ -7400,7 +7403,12 @@ pub async fn reapply_tenant_ingress(
     let engine = ApplyEngine::new(client.clone(), ApplyConfig::default())
         .with_creation_ledger(ledger)
         .with_compensation_sink(sink);
-    ensure_statefulset_exists(&engine, &app_spec.namespace, &app_spec.name).await?;
+    if statefulset.is_none() {
+        return Err(DeployError::NotDeployed(format!(
+            "StatefulSet {}/{} not found",
+            app_spec.namespace, app_spec.name
+        )));
+    }
     let generation = MutationGeneration::new(kubernetes_mutation_generation)?;
     // No infinite namespace fence here, unlike a real deployment apply.
     // This domain-only reapply never deletes the namespace and its only
@@ -7472,20 +7480,30 @@ async fn keep_active_health_route(
     Ok(())
 }
 
+async fn read_statefulset(
+    client: &kube::Client,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<k8s_openapi::api::apps::v1::StatefulSet>, DeployError> {
+    use k8s_openapi::api::apps::v1::StatefulSet;
+    use kube::Api;
+
+    let api: Api<StatefulSet> = Api::namespaced(client.clone(), namespace);
+    match api.get(name).await {
+        Ok(statefulset) => Ok(Some(statefulset)),
+        Err(kube::Error::Api(ae)) if ae.code == 404 => Ok(None),
+        Err(e) => Err(enclava_engine::apply::engine::ApplyError::Kube(e).into()),
+    }
+}
+
 async fn statefulset_exists(
     engine: &ApplyEngine,
     namespace: &str,
     name: &str,
 ) -> Result<bool, DeployError> {
-    use k8s_openapi::api::apps::v1::StatefulSet;
-    use kube::Api;
-
-    let api: Api<StatefulSet> = Api::namespaced(engine.client().clone(), namespace);
-    match api.get(name).await {
-        Ok(_) => Ok(true),
-        Err(kube::Error::Api(ae)) if ae.code == 404 => Ok(false),
-        Err(e) => Err(enclava_engine::apply::engine::ApplyError::Kube(e).into()),
-    }
+    Ok(read_statefulset(engine.client(), namespace, name)
+        .await?
+        .is_some())
 }
 
 /// Probe under the app deployment lane: terminal SQL rows cannot prove a
@@ -7538,20 +7556,6 @@ pub fn statefulset_rollout_settled(sts: &k8s_openapi::api::apps::v1::StatefulSet
         && ready >= desired
         && current >= desired
         && updated >= desired
-}
-
-async fn ensure_statefulset_exists(
-    engine: &ApplyEngine,
-    namespace: &str,
-    name: &str,
-) -> Result<(), DeployError> {
-    if statefulset_exists(engine, namespace, name).await? {
-        Ok(())
-    } else {
-        Err(DeployError::NotDeployed(format!(
-            "StatefulSet {namespace}/{name} not found"
-        )))
-    }
 }
 
 async fn restart_statefulset_for_ingress(
@@ -8728,28 +8732,6 @@ pub async fn apply_deployment_manifests(
             .with_creation_ledger(ledger)
             .with_compensation_sink(sink)
     };
-    // Replacing a listener that takes the header with one that does not: the
-    // edge stops sending it, and every edge pod confirms, first.
-    if app_spec.attestation.ingress_proxy_protocol.is_none()
-        && crate::edge::mounts_proxy_listener(client, &app_spec.name, &app_spec.namespace).await?
-    {
-        let org_slug: String =
-            sqlx::query_scalar("SELECT cust_slug FROM organizations WHERE id = $1")
-                .bind(app.org_id)
-                .fetch_one(&pool)
-                .await?;
-        crate::edge::withdraw_proxy_protocol(
-            client,
-            &crate::edge::EdgeRouteConfig::from_env(),
-            edge_config_generation,
-            &crate::edge::backend_name_for(
-                &org_slug,
-                &app_spec.name,
-                crate::edge::BackendTag::App,
-            )?,
-        )
-        .await?;
-    }
     mutation
         .arm_resource_scope_until_reconciled("kubernetes_namespace")
         .await?;

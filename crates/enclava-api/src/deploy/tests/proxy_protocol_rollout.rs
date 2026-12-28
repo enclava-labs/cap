@@ -7,6 +7,10 @@ use serde_json::{Value, json};
 use sha2::Digest;
 use std::collections::BTreeMap;
 
+/// StatefulSet and pod reads of a deployment and of a domain change with the
+/// setting unset.
+const DEPLOY_READS: u64 = 2;
+const DOMAIN_READS: u64 = 2;
 const HAPROXY_CM: &str = "/api/v1/namespaces/tenant-envoy/configmaps/haproxy-tenant";
 const HAPROXY_DS: &str = "/apis/apps/v1/namespaces/tenant-envoy/daemonsets/haproxy-tenant";
 
@@ -22,6 +26,12 @@ struct Cluster {
     fail_statefulset_writes: bool,
     hang_statefulset_reads: bool,
     fail_statefulset_reads: bool,
+    /// Every StatefulSet and pod read asked of the API server.
+    workload_reads: u64,
+    /// Silence the first StatefulSet read that arrives; delay the others.
+    hang_first_statefulset_read: bool,
+    /// The edge watcher has not stamped the current config.
+    edge_stamp_stale: bool,
     violations: Vec<String>,
 }
 
@@ -57,6 +67,18 @@ impl Cluster {
             "/apis/apps/v1/namespaces/{}/statefulsets/{}",
             self.namespace, self.app
         )
+    }
+
+    /// The app's one pod, as the API server lists it.
+    fn set_pod(&mut self, spec: Value) {
+        let path = format!("/api/v1/namespaces/{}/pods", self.namespace);
+        let pod = json!({"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": format!("{}-0", self.app)}, "spec": spec});
+        self.objects.insert(
+            path,
+            json!({"apiVersion": "v1", "kind": "PodList",
+                   "metadata": {"resourceVersion": "1"}, "items": [pod]}),
+        );
     }
 
     fn template_mounts(&self) -> Option<String> {
@@ -124,11 +146,15 @@ impl Cluster {
             )
         };
         if method == http::Method::GET {
+            if path.contains("/statefulsets") || path.ends_with("/pods") && !path.contains("tenant-envoy")
+            {
+                self.workload_reads += 1;
+            }
             if self.fail_statefulset_reads && path.contains("/statefulsets/") {
                 return (
-                    500,
+                    503,
                     json!({"apiVersion": "v1", "kind": "Status", "status": "Failure",
-                           "reason": "InternalError", "message": "injected", "code": 500}),
+                           "reason": "ServiceUnavailable", "message": "injected", "code": 503}),
                 );
             }
             if path == "/api/v1/namespaces/tenant-envoy/pods" {
@@ -195,7 +221,9 @@ impl Cluster {
             "metadata": {
                 "name": "haproxy-0", "namespace": "tenant-envoy",
                 "annotations": {"config.enclava.dev/haproxy-sha256-applied":
-                    daemonset["metadata"]["annotations"]["config.enclava.dev/haproxy-sha256"]},
+                    if self.edge_stamp_stale { json!("stale") } else {
+                        daemonset["metadata"]["annotations"]["config.enclava.dev/haproxy-sha256"].clone()
+                    }},
                 "ownerReferences": [{"apiVersion": "apps/v1", "kind": "DaemonSet",
                     "name": "haproxy-tenant", "uid": "edge", "controller": true}],
             },
@@ -348,7 +376,7 @@ impl Harness {
             format!("/api/v1/namespaces/{}/services/{}", app.namespace, app.name),
             json!({"apiVersion": "v1", "kind": "Service",
                    "metadata": {"name": app.name, "resourceVersion": "1", "uid": "svc"},
-                   "spec": {"clusterIP": "10.43.1.2"}}),
+                   "spec": {"clusterIP": "10.43.1.2", "selector": {"app": app.name}}}),
         );
         let cluster = Arc::new(Mutex::new(cluster));
         let served = cluster.clone();
@@ -362,8 +390,14 @@ impl Harness {
                     let hang = method == http::Method::GET
                         && path.contains("/statefulsets/")
                         && cluster.lock().unwrap().hang_statefulset_reads;
-                    if hang {
+                    let first = method == http::Method::GET
+                        && path.contains("/statefulsets/")
+                        && std::mem::take(&mut cluster.lock().unwrap().hang_first_statefulset_read);
+                    if hang || first {
                         std::future::pending::<()>().await;
+                    }
+                    if method == http::Method::GET && path.contains("/statefulsets/") {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                     }
                     let (code, value) = {
                         let mut cluster = cluster.lock().unwrap();
@@ -484,6 +518,10 @@ impl Harness {
             .unwrap();
         let kubernetes_mutation_generation =
             generation("kubernetes_namespace", &self.app.namespace);
+        if let Err(error) = self.preflight(edge_config_generation).await {
+            mutation.finish().await.expect("release after a preflight refusal");
+            panic!("preflight refused: {error}");
+        }
         let engine = ApplyEngine::new(self.client.clone(), ApplyConfig::default());
         let result = apply_deployment_manifests(
             ApplyDeploymentManifestsRequest {
@@ -576,11 +614,31 @@ impl Harness {
         result
     }
 
+    async fn preflight(
+        &self,
+        edge_config_generation: i64,
+    ) -> Result<(), crate::deployment_jobs::DeploymentJobError> {
+        crate::deployment_jobs::settle_proxy_listener(
+            &self.state.db,
+            &self.client,
+            &self.app,
+            self.state.attestation.as_ref(),
+            edge_config_generation,
+        )
+        .await
+    }
+
+    fn workload_reads(&self) -> u64 {
+        self.cluster.lock().unwrap().workload_reads
+    }
+
     /// The StatefulSet controller replaces the pod.
     fn roll_out(&self) {
         let mut cluster = self.cluster.lock().unwrap();
         cluster.pod_mounts = cluster.template_mounts();
         let path = cluster.sts_path();
+        let spec = cluster.objects[&path]["spec"]["template"]["spec"].clone();
+        cluster.set_pod(spec);
         let statefulset = cluster.objects.get_mut(&path).unwrap();
         statefulset["status"] = json!({"replicas": 1, "updatedReplicas": 1,
             "observedGeneration": statefulset["metadata"]["generation"]});
@@ -847,5 +905,192 @@ async fn ordinary_route_writes_keep_the_header_for_an_accepting_app() {
     // A worker repeating the apply writes the routes again.
     h.apply(deployment_id, stored_with(true)).await.unwrap();
     assert_eq!(h.observed(), (true, true, true));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn an_unset_setting_reads_no_more_of_the_cluster() {
+    let h = Harness::new().await;
+    let deployment_id = Uuid::new_v4();
+    h.accept(deployment_id).await;
+    let before = h.workload_reads();
+    h.preflight(1).await.unwrap();
+    assert_eq!(h.workload_reads(), before, "the preflight asks the cluster nothing");
+    h.apply(deployment_id, stored_with(true)).await.unwrap();
+    let deploy = h.workload_reads() - before;
+    h.roll_out();
+
+    let before = h.workload_reads();
+    h.rebuild().await;
+    let rebuild = h.workload_reads() - before;
+
+    let before = h.workload_reads();
+    h.domain_change().await;
+    let domain = h.workload_reads() - before;
+
+    assert_eq!((deploy, rebuild, domain), (DEPLOY_READS, 0, DOMAIN_READS));
+    {
+        let cluster = h.cluster.lock().unwrap();
+        let config = cluster.objects[HAPROXY_CM]["data"]["haproxy.cfg"]
+            .as_str()
+            .unwrap();
+        assert!(
+            config.contains("server tenant 10.43.1.2:443 check\n"),
+            "{config}"
+        );
+        assert_eq!(
+            cluster.template_mounts().as_deref(),
+            Some("queued-app-tenant-ingress")
+        );
+        assert!(
+            !cluster
+                .caddyfile("queued-app-tenant-ingress")
+                .contains("proxy_protocol")
+        );
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_failed_lookup_or_an_unconfirmed_withdrawal_asks_for_a_retry() {
+    let mut h = Harness::new().await;
+    h.setting(true);
+    h.deploy(stored_with(true)).await.unwrap();
+    h.roll_out();
+    h.rebuild().await;
+    h.setting(false);
+    let retried = |result: Result<(), crate::deployment_jobs::DeploymentJobError>| {
+        assert!(
+            matches!(
+                result,
+                Err(crate::deployment_jobs::DeploymentJobError::ProxyListenerUnsettled)
+            ),
+            "{result:?}"
+        );
+    };
+
+    h.cluster.lock().unwrap().fail_statefulset_reads = true;
+    retried(h.preflight(100).await);
+    assert!(h.observed().0, "nothing was written");
+    h.cluster.lock().unwrap().fail_statefulset_reads = false;
+
+    // One look at the edge pods, not a wait for them.
+    h.cluster.lock().unwrap().edge_stamp_stale = true;
+    let started = std::time::Instant::now();
+    retried(h.preflight(100).await);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(h.observed(), (false, true, true));
+    h.cluster.lock().unwrap().edge_stamp_stale = false;
+    h.preflight(100).await.unwrap();
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn the_pods_decide_not_the_template() {
+    let mut h = Harness::new().await;
+    h.setting(true);
+    h.deploy(stored_with(true)).await.unwrap();
+    h.roll_out();
+    h.rebuild().await;
+    assert!(h.observed().0);
+
+    // Unready, mounting the plain ConfigMap in Caddy. A volume naming the
+    // accepting one is not enough.
+    {
+        let mut cluster = h.cluster.lock().unwrap();
+        let path = cluster.sts_path();
+        let mut spec = cluster.objects[&path]["spec"]["template"]["spec"].clone();
+        let volumes = spec["volumes"].as_array_mut().unwrap();
+        volumes.push(json!({"name": "spare",
+            "configMap": {"name": "queued-app-tenant-ingress-proxy"}}));
+        for volume in volumes {
+            if volume["name"] == "tenant-ingress-caddyfile" {
+                volume["configMap"]["name"] = "queued-app-tenant-ingress".into();
+            }
+        }
+        cluster.pod_mounts = Some("queued-app-tenant-ingress".to_string());
+        cluster.set_pod(spec);
+    }
+    h.rebuild().await;
+    assert!(!h.observed().0);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn one_silent_lookup_does_not_starve_the_others() {
+    let mut h = Harness::new().await;
+    h.setting(true);
+    h.deploy(stored_with(true)).await.unwrap();
+    h.roll_out();
+    let sts_path = h.cluster.lock().unwrap().sts_path();
+    for index in 0..16 {
+        let id = Uuid::new_v4();
+        let name = format!("extra-{index}");
+        sqlx::query(
+            "INSERT INTO apps (id, org_id, name, namespace, instance_id, tenant_id,
+                 service_account, bootstrap_owner_pubkey_hash,
+                 tenant_instance_identity_hash, domain, tee_domain, status)
+             SELECT $1, org_id, $2, $2, $2, tenant_id, service_account,
+                    bootstrap_owner_pubkey_hash, tenant_instance_identity_hash,
+                    $2 || '.example.com', $2 || '.tee.example.com', 'running'
+               FROM apps WHERE id = $3",
+        )
+        .bind(id)
+        .bind(&name)
+        .bind(h.app.id)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO deployments (id, org_id, app_id, status, spec_snapshot)
+             VALUES ($1, $2, $3, 'healthy', '{}'::jsonb)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(h.app.org_id)
+        .bind(id)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+        let mut cluster = h.cluster.lock().unwrap();
+        let accepting = format!("{name}-tenant-ingress-proxy");
+        let mut statefulset = cluster.objects[&sts_path].clone();
+        for volume in statefulset["spec"]["template"]["spec"]["volumes"]
+            .as_array_mut()
+            .unwrap()
+        {
+            if volume["name"] == "tenant-ingress-caddyfile" {
+                volume["configMap"]["name"] = accepting.clone().into();
+            }
+        }
+        let spec = statefulset["spec"]["template"]["spec"].clone();
+        for (path, object) in [
+            (
+                format!("/apis/apps/v1/namespaces/{name}/statefulsets/{name}"),
+                statefulset,
+            ),
+            (
+                format!("/api/v1/namespaces/{name}/services/{name}"),
+                json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": name},
+                       "spec": {"clusterIP": "10.43.2.1", "selector": {"app": name}}}),
+            ),
+            (
+                format!("/api/v1/namespaces/{name}/pods"),
+                json!({"apiVersion": "v1", "kind": "PodList",
+                       "metadata": {"resourceVersion": "1"},
+                       "items": [{"apiVersion": "v1", "kind": "Pod",
+                                  "metadata": {"name": "pod"}, "spec": spec}]}),
+            ),
+        ] {
+            cluster.objects.insert(path, object);
+        }
+    }
+    h.cluster.lock().unwrap().hang_first_statefulset_read = true;
+    h.rebuild().await;
+    let sent = h.cluster.lock().unwrap().objects[HAPROXY_CM]["data"]["haproxy.cfg"]
+        .as_str()
+        .unwrap()
+        .matches(" send-proxy-v2")
+        .count();
+    assert_eq!(sent, 16, "every app but the silent one");
     h.finish().await;
 }

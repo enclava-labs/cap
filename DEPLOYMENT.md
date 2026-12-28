@@ -610,6 +610,15 @@ remain an operator path; see
 With `TENANT_INGRESS_PROXY_PROTOCOL_FROM` set, apps receive the caller's address
 in `X-Forwarded-For`, carried from the edge by the PROXY protocol.
 
+**Do not set it yet.** Turning the header off again relies on every edge pod
+reporting that it reloaded its configuration. The edge's reload sidecar
+(`haproxy-tenant` role in enclava-infra) has a crash-recovery defect: after a
+crash it can report a configuration as applied although HAProxy is still running
+the previous one. CAP cannot tell the two apart, and an app whose ingress was
+switched back while the edge still sends the header would not be reachable. Leave
+the variable unset until that defect is fixed in the infrastructure repository
+and the fixed edge is deployed on the installation.
+
 ### What the ranges mean
 
 The listed ranges are the addresses a tenant ingress trusts to name the client.
@@ -629,16 +638,21 @@ never as input to anything confidentiality or attestation depends on.
 - A deployment applies the setting as it is when the deployment is applied, also
   for queued or held deployments. The accepting ingress configuration has its own
   ConfigMap (`<app>-tenant-ingress-proxy`); the edge adds `send-proxy-v2` to an
-  app's backend only once the StatefulSet's pods were created from a template
-  that mounts it. Apps that were not deployed since are unchanged. TEE hostnames
-  never get the header.
+  app's backend only while the StatefulSet template and the ingress container of
+  every pod the app's Service selects mount it. Apps that were not deployed since
+  are unchanged. TEE hostnames never get the header.
+- After the variable is unset, the next deployment of an app that had the
+  accepting configuration first takes the header off the edge. Until every edge
+  pod confirms, or while the StatefulSet cannot be read, the deployment is
+  requeued with backoff and holds no lock; like other transient conditions it
+  fails only once the retry window is exhausted.
 - Unsetting the variable and restarting CAP removes `send-proxy-v2` from every
   backend at startup. It does **not** yet revoke trust inside running guests:
   each app keeps trusting the old ranges until its next deployment (or
   custom-domain change).
 - A custom-domain change does not switch an app between the two configurations;
   only a deployment does.
-- If CAP cannot read an app's StatefulSet, that app is routed without the header
+- If CAP cannot read an app's StatefulSet, Service or pods, that app is routed without the header
   until a later reconcile pass succeeds.
 - After rolling CAP back to a release without this setting, redeploy apps that
   accept the header before changing their custom domains: the older release does

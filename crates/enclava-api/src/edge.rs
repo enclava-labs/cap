@@ -4,7 +4,7 @@ use enclava_common::validate::{
 use futures::StreamExt;
 use k8s_openapi::api::{
     apps::v1::{DaemonSet, StatefulSet},
-    core::v1::{ConfigMap, Pod, Service},
+    core::v1::{ConfigMap, Pod, PodSpec, Service},
 };
 use kube::{
     Api, Client,
@@ -720,9 +720,17 @@ async fn load_desired_haproxy_routes(
             deadline,
         ));
     }
-    let answers: Vec<bool> = futures::stream::iter(reads).buffered(16).collect().await;
-    for ((range, app_backend, _, _), accepts) in lookups.into_iter().zip(answers) {
-        set_proxy_protocol(&mut routes[range], &app_backend, accepts);
+    // Unordered, so a silent lookup holds one slot and not the answers behind it.
+    let mut answers = futures::stream::iter(
+        reads
+            .into_iter()
+            .enumerate()
+            .map(|(index, read)| async move { (index, read.await) }),
+    )
+    .buffer_unordered(16);
+    while let Some((index, accepts)) = answers.next().await {
+        let (range, app_backend, _, _) = &lookups[index];
+        set_proxy_protocol(&mut routes[range.clone()], app_backend, accepts);
     }
     Ok(routes)
 }
@@ -1392,52 +1400,77 @@ async fn resolve_existing_service_address(
     ))
 }
 
-const PROXY_LISTENER_LOOKUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const PROXY_LISTENER_LOOKUP_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(5);
 
-/// Whether the app's live pod template mounts the Caddyfile that accepts the
-/// PROXY protocol.
-pub(crate) async fn mounts_proxy_listener(
-    client: &Client,
-    app_name: &str,
-    namespace: &str,
-) -> Result<bool, EdgeRouteError> {
-    let api: Api<StatefulSet> = Api::namespaced(client.clone(), namespace);
-    match api.get(app_name).await {
-        Ok(statefulset) => Ok(template_mounts_proxy_listener(&statefulset, app_name)),
-        Err(kube::Error::Api(error)) if error.code == 404 => Ok(false),
-        Err(error) => Err(error.into()),
-    }
+/// Whether a pod spec takes its Caddyfile from the ConfigMap that accepts the
+/// PROXY protocol: the volume behind the ingress container's `/etc/caddy`.
+fn caddy_mounts_proxy_listener(pod: &PodSpec, app_name: &str) -> bool {
+    let accepting = enclava_engine::manifest::ingress::configmap_name(app_name, true);
+    let Some(mount) = pod
+        .containers
+        .iter()
+        .find(|container| container.name == "tenant-ingress")
+        .and_then(|container| container.volume_mounts.as_ref())
+        .and_then(|mounts| mounts.iter().find(|mount| mount.mount_path == "/etc/caddy"))
+    else {
+        return false;
+    };
+    pod.volumes.as_ref().is_some_and(|volumes| {
+        volumes.iter().any(|volume| {
+            volume.name == mount.name
+                && volume
+                    .config_map
+                    .as_ref()
+                    .is_some_and(|source| source.name == accepting)
+        })
+    })
 }
 
-fn template_mounts_proxy_listener(statefulset: &StatefulSet, app_name: &str) -> bool {
-    let accepting = enclava_engine::manifest::ingress::configmap_name(app_name, true);
+/// Whether a pod created from this template would accept the header.
+pub(crate) fn template_mounts_proxy_listener(statefulset: &StatefulSet, app_name: &str) -> bool {
     statefulset
         .spec
         .as_ref()
         .and_then(|spec| spec.template.spec.as_ref())
-        .and_then(|pod| pod.volumes.as_ref())
-        .is_some_and(|volumes| {
-            volumes.iter().any(|volume| {
-                volume
-                    .config_map
-                    .as_ref()
-                    .is_some_and(|source| source.name == accepting)
-            })
-        })
+        .is_some_and(|pod| caddy_mounts_proxy_listener(pod, app_name))
 }
 
-/// True once every pod of the app's StatefulSet was created from a template
-/// that mounts the accepting listener.
-fn statefulset_accepts_proxy_protocol(statefulset: &StatefulSet, app_name: &str) -> bool {
-    let (Some(spec), Some(status)) = (&statefulset.spec, &statefulset.status) else {
-        return false;
-    };
-    let replicas = spec.replicas.unwrap_or(1);
-    template_mounts_proxy_listener(statefulset, app_name)
-        && status.observed_generation >= statefulset.metadata.generation
-        && replicas > 0
-        && status.replicas == replicas
-        && status.updated_replicas == Some(replicas)
+/// The template accepts, and so does every pod the app's Service selects,
+/// ready or not. No pod is no answer.
+async fn read_proxy_protocol_acceptance(
+    client: Client,
+    app_name: &str,
+    namespace: &str,
+) -> Result<bool, kube::Error> {
+    let statefulsets: Api<StatefulSet> = Api::namespaced(client.clone(), namespace);
+    let statefulset = statefulsets.get(app_name).await?;
+    if !template_mounts_proxy_listener(&statefulset, app_name) {
+        return Ok(false);
+    }
+    let services: Api<Service> = Api::namespaced(client.clone(), namespace);
+    let selector = services
+        .get(app_name)
+        .await?
+        .spec
+        .and_then(|spec| spec.selector)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    if selector.is_empty() {
+        return Ok(false);
+    }
+    // A list, like every pod read here: CAP has no pod GET.
+    let pods: Api<Pod> = Api::namespaced(client, namespace);
+    let pods = pods.list(&ListParams::default().labels(&selector)).await?;
+    Ok(!pods.items.is_empty()
+        && pods.items.iter().all(|pod| {
+            pod.spec
+                .as_ref()
+                .is_some_and(|spec| caddy_mounts_proxy_listener(spec, app_name))
+        }))
 }
 
 /// The one answer to "may the edge send this app the header", for full
@@ -1449,11 +1482,9 @@ async fn pods_accept_proxy_protocol(
     namespace: String,
     deadline: tokio::time::Instant,
 ) -> bool {
-    let api: Api<StatefulSet> = Api::namespaced(client, &namespace);
-    let error = match tokio::time::timeout_at(deadline, api.get(&app_name)).await {
-        Ok(Ok(statefulset)) => {
-            return statefulset_accepts_proxy_protocol(&statefulset, &app_name);
-        }
+    let read = read_proxy_protocol_acceptance(client, &app_name, &namespace);
+    let error = match tokio::time::timeout_at(deadline, read).await {
+        Ok(Ok(accepts)) => return accepts,
         Ok(Err(kube::Error::Api(error))) if error.code == 404 => return false,
         Ok(Err(error)) => error.to_string(),
         Err(_) => "deadline exceeded".to_string(),
@@ -1510,20 +1541,25 @@ fn without_send_proxy(config: &str, backend_name: &str) -> String {
         .collect()
 }
 
-/// Remove the header from one backend and wait until every edge pod runs the
-/// config without it. The caller holds the edge fence of `generation`.
+/// Remove the header from one backend and look once whether every edge pod
+/// runs the config without it. The caller holds the edge fence of `generation`
+/// and, on `false`, releases it and comes back later.
 pub(crate) async fn withdraw_proxy_protocol(
     client: &Client,
     config: &EdgeRouteConfig,
     generation: i64,
     backend_name: &str,
-) -> Result<(), EdgeRouteError> {
+) -> Result<bool, EdgeRouteError> {
     reconcile_haproxy_config(client.clone(), config, Some(generation), false, |current| {
         without_send_proxy(current, backend_name)
     })
     .await?;
     let expected = current_haproxy_config_generation(client.clone(), config).await?;
-    wait_for_haproxy_daemonset_rollout(client.clone(), config, &expected).await
+    Ok(
+        haproxy_daemonset_rollout_complete(client.clone(), config, &expected)
+            .await?
+            .complete,
+    )
 }
 
 fn gateway_api_resource() -> ApiResource {
