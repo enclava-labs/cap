@@ -47,6 +47,7 @@ struct Cluster {
     fail_statefulset_writes: bool,
     hang_statefulset_reads: bool,
     fail_statefulset_reads: bool,
+    fail_daemonset_reads: bool,
     /// Every StatefulSet and pod read asked of the API server.
     workload_reads: u64,
     /// Every request made of the API server.
@@ -428,8 +429,18 @@ impl Harness {
                     let (code, value) = {
                         let mut cluster = cluster.lock().unwrap();
                         cluster.requests.push(format!("{method} {path}"));
-                        if method == http::Method::GET && path == HAPROXY_DS {
+                        if method == http::Method::GET
+                            && path == HAPROXY_DS
+                            && !cluster.fail_daemonset_reads
+                        {
                             (200, cluster.daemonset())
+                        } else if method == http::Method::GET && path == HAPROXY_DS {
+                            (
+                                503,
+                                json!({"apiVersion": "v1", "kind": "Status", "status": "Failure",
+                                       "reason": "ServiceUnavailable", "message": "injected",
+                                       "code": 503}),
+                            )
                         } else {
                             cluster.handle(&method, &path, &body)
                         }
@@ -1167,8 +1178,14 @@ async fn silent_lookups_do_not_starve_the_others() {
             .matches(" send-proxy-v2")
             .count()
     };
+    // A pass says how many apps it left without the header, and only then.
+    let summaries = || crate::edge::UNANSWERED_SUMMARIES.with_borrow_mut(std::mem::take);
+    summaries();
+    h.rebuild().await;
+    assert_eq!(summaries(), [] as [usize; 0]);
     h.cluster.lock().unwrap().hang_next_statefulset_reads = 1;
     h.rebuild().await;
+    assert_eq!(summaries(), [1]);
     assert_eq!(sent(&h), 16, "every app but the silent one");
 
     // As many silent apps as there are lookups at once, ahead of the last one
@@ -1178,5 +1195,17 @@ async fn silent_lookups_do_not_starve_the_others() {
         h.rebuild().await;
         assert_eq!(sent(&h), 1, "the app behind the silent ones");
     }
+
+    // The count is out once the config is written, whatever the DaemonSet says.
+    summaries();
+    {
+        let mut cluster = h.cluster.lock().unwrap();
+        cluster.hang_next_statefulset_reads = 1;
+        cluster.fail_daemonset_reads = true;
+    }
+    crate::edge::reconcile_all_haproxy_routes(&h.state, Uuid::new_v4())
+        .await
+        .expect_err("the DaemonSet cannot be read");
+    assert_eq!(summaries(), [1]);
     h.finish().await;
 }
