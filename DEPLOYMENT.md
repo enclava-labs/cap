@@ -997,9 +997,12 @@ sent when a reload marker is involved.
 - Older CAP, new signing service: the field is absent and the service uses its
   own setting, as before.
 
-Set `TENANT_INGRESS_RELOAD_MARKER=1` only once every CAP API runs a build that
-renders the reload script and every signing service reads the field. It can then
-be switched at any time.
+Before setting `TENANT_INGRESS_RELOAD_MARKER=1`, **every CAP instance** must run
+a release that states the artifact's variant to the signing service. A release
+that only renders the reload script is not enough: it asks for no variant, so it
+rejects artifacts signed with the other setting. Order: first all signing-service
+and all CAP instances, then the setting. After that it can be switched at any
+time, and rollback builds must keep both behaviours.
 
 ## TEE Teardown Authentication
 

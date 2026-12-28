@@ -376,6 +376,14 @@ pub(crate) fn signing_error_response(
             (StatusCode::BAD_REQUEST, "signed_artifacts_incomplete")
         }
         SigningServiceError::Blob(_) => (StatusCode::BAD_REQUEST, "signed_artifact_invalid"),
+        SigningServiceError::Mismatch(field)
+            if field.starts_with("tenant_ingress_reload_not_supported:") =>
+        {
+            (
+                StatusCode::BAD_REQUEST,
+                "tenant_ingress_reload_not_supported",
+            )
+        }
         SigningServiceError::Mismatch(_) => (StatusCode::BAD_REQUEST, "signed_artifact_mismatch"),
         SigningServiceError::AuthorityStatus(_) => {
             (StatusCode::BAD_GATEWAY, "signing_authority_status_invalid")
@@ -549,8 +557,12 @@ pub(crate) async fn resolve_signed_policy_artifact(
     // to regenerate. Its decode errors are still reported after generation.
     let provided_artifact = provided_artifact
         .map(|artifact| crate::signing_service::decode_optional_policy_artifact(Some(artifact)));
-    let submitted_policy_text = match &provided_artifact {
-        Some(Ok(Some(artifact))) => Some(artifact.agent_policy_text.as_str()),
+    let submitted_reload = match &provided_artifact {
+        Some(Ok(Some(artifact))) => Some(
+            enclava_engine::manifest::volumes::policy_selects_tenant_ingress_reload(
+                &artifact.agent_policy_text,
+            ),
+        ),
         _ => None,
     };
     // The hosted preflight carries no CLI capability signal (the CLI
@@ -564,7 +576,7 @@ pub(crate) async fn resolve_signed_policy_artifact(
         tenant_ingress_reload: None,
     };
     let generated = signing_service
-        .agent_policy_for_artifact(&mut agent_policy_request, submitted_policy_text)
+        .agent_policy_for_artifact(&mut agent_policy_request, submitted_reload)
         .await
         .map_err(|e| signing_error_response(e, operation_id))?;
 
@@ -607,7 +619,7 @@ pub(crate) async fn resolve_signed_policy_artifact(
     let mut sign_request = artifacts.sign_request(log_encryption);
     sign_request.tenant_ingress_reload = agent_policy_request.tenant_ingress_reload;
     let mut artifact = signing_service
-        .sign(&sign_request)
+        .sign_for_artifact(&mut sign_request, submitted_reload)
         .await
         .map_err(|e| signing_error_response(e, operation_id))?;
     artifacts

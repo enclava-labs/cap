@@ -281,6 +281,11 @@ pub enum SigningServiceError {
     Serde(#[from] serde_json::Error),
 }
 
+/// The signing service's `/sign` refusal when the policy it generated is not the
+/// one the descriptor was signed over (400, plain text). Nothing was signed.
+const AGENT_POLICY_HASH_REFUSAL: &str =
+    "descriptor expected_agent_policy_hash does not match generated agent policy";
+
 #[derive(Clone)]
 pub struct SigningServiceClient {
     base_url: Url,
@@ -384,8 +389,8 @@ impl SigningServiceClient {
     }
 
     /// Regenerate the policy to compare a deploy's artifact with, asking for
-    /// the variant the submitted artifact carries. `request` is left stating
-    /// what was asked for, for the matching `/sign` call.
+    /// the variant the submitted artifact carries (`submitted_reload`).
+    /// `request` is left stating what was asked for, for [`Self::sign_for_artifact`].
     ///
     /// The variant is stated only when a reload marker is involved: a marked
     /// artifact asks for it, and an unmarked one asks again without it when
@@ -394,18 +399,40 @@ impl SigningServiceClient {
     pub async fn agent_policy_for_artifact(
         &self,
         request: &mut AgentPolicyRequest,
-        submitted_policy_text: Option<&str>,
+        submitted_reload: Option<bool>,
     ) -> Result<AgentPolicyResponse, SigningServiceError> {
-        let submitted = submitted_policy_text.map(policy_selects_tenant_ingress_reload);
-        request.tenant_ingress_reload = submitted.filter(|reload| *reload);
+        request.tenant_ingress_reload = submitted_reload.filter(|reload| *reload);
         let generated = self.agent_policy(request).await?;
-        if submitted != Some(false)
+        if submitted_reload != Some(false)
             || !policy_selects_tenant_ingress_reload(&generated.agent_policy_text)
         {
             return Ok(generated);
         }
         request.tenant_ingress_reload = Some(false);
         self.agent_policy(request).await
+    }
+
+    /// `/sign` for the same artifact. An unmarked one whose request stated no
+    /// variant is signed again, once, stating `false` when the service refuses
+    /// the descriptor's policy hash: during a rollout the signing replica may
+    /// have the setting on where the generating one had it off.
+    pub async fn sign_for_artifact(
+        &self,
+        request: &mut SignRequest,
+        submitted_reload: Option<bool>,
+    ) -> Result<SignedPolicyArtifact, SigningServiceError> {
+        match self.sign(request).await {
+            Err(SigningServiceError::Upstream { status, body })
+                if submitted_reload == Some(false)
+                    && request.tenant_ingress_reload.is_none()
+                    && status == reqwest::StatusCode::BAD_REQUEST
+                    && body == AGENT_POLICY_HASH_REFUSAL =>
+            {
+                request.tenant_ingress_reload = Some(false);
+                self.sign(request).await
+            }
+            result => result,
+        }
     }
 
     pub async fn bootstrap_org(
@@ -871,6 +898,13 @@ impl DeploymentSigningArtifacts {
         &self,
         app: &mut enclava_engine::types::ConfidentialApp,
     ) -> Result<(), SigningServiceError> {
+        // Every accept and stored re-render passes here with the artifact's
+        // policy and this API's renderer settings on `app`.
+        if enclava_engine::manifest::containers::reload_selection_is_not_rendered(app) {
+            return Err(SigningServiceError::Mismatch(
+                enclava_engine::validate::ValidationError::ReloadSelectionNotRendered.to_string(),
+            ));
+        }
         let expected = hex::encode(self.descriptor.expected_cc_init_data_hash);
         // cap#244 review: the claim-less seal renders exist ONLY for
         // artifacts signed before the `luks2_header_seal` claim existed,

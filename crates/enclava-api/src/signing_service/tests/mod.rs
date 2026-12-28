@@ -2374,23 +2374,61 @@ fn reload_variant_policy_text(reload: bool) -> String {
     )
 }
 
-/// A signing service with its own reload setting. `honors_request` is the
-/// service that reads `tenant_ingress_reload`; without it, an older one.
+/// A signing service whose two routes each have their own reload setting, as
+/// two replicas during a rollout do. `/sign` checks the descriptor envelope as
+/// the real one does. `honors_request` is the service that reads
+/// `tenant_ingress_reload`; without it, an older one.
 #[derive(Clone)]
 struct ReloadSigner {
-    setting: bool,
+    generation_setting: bool,
+    signing_setting: bool,
     honors_request: bool,
     artifacts: DeploymentSigningArtifacts,
     requests: std::sync::Arc<std::sync::Mutex<Vec<(&'static str, serde_json::Value)>>>,
 }
 
 impl ReloadSigner {
-    fn generate(&self, path: &'static str, request: serde_json::Value) -> bool {
+    fn generate(&self, path: &'static str, request: serde_json::Value) -> String {
         let requested = request["tenant_ingress_reload"].as_bool();
         self.requests.lock().unwrap().push((path, request));
-        requested
-            .filter(|_| self.honors_request)
-            .unwrap_or(self.setting)
+        let setting = if path == "/sign" {
+            self.signing_setting
+        } else {
+            self.generation_setting
+        };
+        reload_variant_policy_text(requested.filter(|_| self.honors_request).unwrap_or(setting))
+    }
+
+    fn sign(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<axum::Json<SignedPolicyArtifact>, (axum::http::StatusCode, String)> {
+        let envelope: serde_json::Value =
+            serde_json::from_str(request["customer_descriptor_blob"].as_str().unwrap())
+                .expect("a descriptor envelope");
+        let descriptor: DeploymentDescriptor =
+            serde_json::from_value(envelope["descriptor"].clone()).unwrap();
+        let field = |name: &str| hex::decode(envelope[name].as_str().unwrap()).unwrap();
+        VerifyingKey::from_bytes(&field("signing_pubkey").try_into().unwrap())
+            .unwrap()
+            .verify_strict(
+                &enclava_common::descriptor::descriptor_canonical_bytes(&descriptor),
+                &ed25519_dalek::Signature::from_slice(&field("signature")).unwrap(),
+            )
+            .expect("descriptor signature");
+        let text = self.generate("/sign", request);
+        if descriptor.expected_agent_policy_hash != <[u8; 32]>::from(Sha256::digest(&text)) {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                "descriptor expected_agent_policy_hash does not match generated agent policy"
+                    .to_string(),
+            ));
+        }
+        Ok(axum::Json(signed_policy_artifact_with(
+            &self.artifacts,
+            &SigningKey::from_bytes(&[0x52; 32]),
+            text,
+        )))
     }
 
     async fn spawn(self) -> SigningServiceClient {
@@ -2402,9 +2440,7 @@ impl ReloadSigner {
                     post(
                         |State(signer): State<ReloadSigner>,
                          Json(request): Json<serde_json::Value>| async move {
-                            let text = reload_variant_policy_text(
-                                signer.generate("/agent-policy", request),
-                            );
+                            let text = signer.generate("/agent-policy", request);
                             Json(AgentPolicyResponse {
                                 agent_policy_sha256: hex::encode(Sha256::digest(text.as_bytes())),
                                 agent_policy_text: text,
@@ -2421,13 +2457,7 @@ impl ReloadSigner {
                     post(
                         |State(signer): State<ReloadSigner>,
                          Json(request): Json<serde_json::Value>| async move {
-                            let text =
-                                reload_variant_policy_text(signer.generate("/sign", request));
-                            Json(signed_policy_artifact_with(
-                                &signer.artifacts,
-                                &SigningKey::from_bytes(&[0x52; 32]),
-                                text,
-                            ))
+                            signer.sign(request)
                         },
                     ),
                 )
@@ -2470,19 +2500,29 @@ async fn submitted_artifact_selects_the_reload_variant_across_the_signer_setting
             .to_bytes(),
     );
 
-    // (artifact marked, signer setting, signer reads the field,
-    //  accepted, what each request states)
+    // (artifact marked, generation setting, signing setting, signer reads the
+    //  field, accepted, what each request states)
     let (yes, no) = (Some(true), Some(false));
-    for (marked, setting, honors_request, accepted, stated) in [
-        (false, false, true, true, &[None, None][..]),
-        (false, false, false, true, &[None, None]),
-        (true, false, true, true, &[yes, yes]),
-        (true, true, true, true, &[yes, yes]),
-        (false, true, true, true, &[None, no, no]),
-        (true, false, false, false, &[yes, yes]),
-        (false, true, false, false, &[None, no, no]),
+    for (marked, generation_setting, signing_setting, honors_request, accepted, stated) in [
+        (false, false, false, true, true, &[None, None][..]),
+        (false, false, false, false, true, &[None, None]),
+        (true, false, false, true, true, &[yes, yes]),
+        (true, true, true, true, true, &[yes, yes]),
+        (true, true, false, true, true, &[yes, yes]),
+        (true, false, true, true, true, &[yes, yes]),
+        (false, true, true, true, true, &[None, no, no]),
+        // The setting toggles between generation and signing, both ways.
+        (false, false, true, true, true, &[None, None, no]),
+        (false, true, false, true, true, &[None, no, no]),
+        // An older service ignores the field: at most one retry, then refusal.
+        (true, false, false, false, false, &[yes, yes]),
+        (false, true, true, false, false, &[None, no, no]),
+        (false, false, true, false, false, &[None, None, no]),
     ] {
-        let case = format!("marked={marked} setting={setting} honors={honors_request}");
+        let case = format!(
+            "marked={marked} generation={generation_setting} signing={signing_setting} \
+             honors={honors_request}"
+        );
         let text = reload_variant_policy_text(marked);
         let mut artifacts = stored.clone();
         artifacts.descriptor.expected_agent_policy_hash = Sha256::digest(text.as_bytes()).into();
@@ -2492,10 +2532,18 @@ async fn submitted_artifact_selects_the_reload_variant_across_the_signer_setting
                 &artifacts.descriptor,
             ))
             .to_bytes();
+        artifacts.customer_descriptor_blob = serde_json::json!({
+            "descriptor": artifacts.descriptor,
+            "signature": hex::encode(artifacts.descriptor_signature),
+            "signing_key_id": "durable-owner",
+            "signing_pubkey": hex::encode(deployer.verifying_key().to_bytes()),
+        })
+        .to_string();
         // Signed by the customer, so CAP has the platform sign its own copy.
         let submitted = signed_policy_artifact_with(&artifacts, &deployer, text.clone());
         let signer = ReloadSigner {
-            setting,
+            generation_setting,
+            signing_setting,
             honors_request,
             artifacts: artifacts.clone(),
             requests: Default::default(),
@@ -2533,4 +2581,65 @@ async fn submitted_artifact_selects_the_reload_variant_across_the_signer_setting
         assert_eq!(requests.last().unwrap().0, "/sign", "{case}");
     }
     crate::test_support::drop_isolated_database("cap_reload_variant", pool).await;
+}
+
+/// Only the descriptor-hash refusal is retried.
+#[tokio::test]
+async fn sign_for_artifact_does_not_retry_other_refusals() {
+    use axum::{Router, http::StatusCode, routing::post};
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = calls.clone();
+    let router = Router::new().route(
+        "/sign",
+        post(move || async move {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (
+                StatusCode::BAD_REQUEST,
+                "descriptor signature verification failed",
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = SigningServiceClient::new(url, None).unwrap();
+    let mut request = signing_artifacts(descriptor()).sign_request(None);
+
+    assert!(
+        client
+            .sign_for_artifact(&mut request, Some(false))
+            .await
+            .is_err()
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(request.tenant_ingress_reload, None);
+}
+
+/// A marked policy is refused when this API's renderer would not run the reload
+/// script, both at acceptance (and stored re-render) and before an apply.
+#[test]
+fn marked_policy_is_refused_unless_the_renderer_takes_the_reload_script() {
+    use enclava_engine::types::CaddyTlsMode;
+    let mut app = confidential_app_for_descriptor(&descriptor());
+    let text = reload_variant_policy_text(true);
+    app.generated_agent_policy = Some(GeneratedAgentPolicy {
+        policy_sha256: Sha256::digest(text.as_bytes()).into(),
+        policy_text: text,
+        genpolicy_version_pin: "kata-containers/genpolicy@3.28.0+test".to_string(),
+    });
+
+    app.attestation.caddy_tls_mode = CaddyTlsMode::Acme;
+    let error = signing_artifacts(descriptor())
+        .validate_and_pin_cc_init_data_render(&mut app)
+        .unwrap_err();
+    let (status, body) = crate::routes::deployments::signing_error_response(error, None);
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(body.0["error"], "tenant_ingress_reload_not_supported");
+    assert!(matches!(
+        enclava_engine::validate::validate_app(&app),
+        Err(enclava_engine::validate::ValidationError::ReloadSelectionNotRendered)
+    ));
+
+    app.attestation.caddy_tls_mode = CaddyTlsMode::Dns01Broker;
+    assert!(!enclava_engine::manifest::containers::reload_selection_is_not_rendered(&app));
 }
