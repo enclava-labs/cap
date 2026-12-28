@@ -33,6 +33,24 @@ const HAPROXY_ROLLOUT_POLL_INTERVAL: std::time::Duration = std::time::Duration::
 /// pods all lack it never writes the stamps the rollout wait polls. Pinned
 /// by test against the template's name; never read from the environment.
 const WATCHER_CONTAINER: &str = "haproxy-config-watcher";
+/// Inactivity limits of an app backend (cap#587). The edge's shared 60 s
+/// cut every request whose answer takes longer: nothing moves on the
+/// connection until the app responds. 1860 s is a 30-minute app deadline
+/// plus a minute, so the app's own deadline fires first.
+///
+/// The probes, with `tcp-ut` on the server line, keep what the 60 s also
+/// did: drop the connection about a minute after a VM vanishes without a
+/// FIN. Probes cover a connection waiting for its answer; `tcp-ut` covers
+/// one with unacknowledged data, on which the kernel sends no probes.
+///
+/// App backends only. In-VM Caddy closes idle connections (5 min) and
+/// unfinished handshakes and headers (60 s) itself; attestation-proxy,
+/// behind the TEE backend, has no idle timeout and relies on the edge's 60 s.
+const APP_BACKEND_INACTIVITY: &str = "  timeout tunnel 1860s
+  option srvtcpka
+  srvtcpka-idle 30s
+  srvtcpka-intvl 10s
+";
 
 #[derive(Debug, thiserror::Error)]
 pub enum EdgeRouteError {
@@ -1398,9 +1416,14 @@ fn render_route_into(config: &str, route: &SniRoute) -> String {
     let cleaned =
         remove_backend_block(&remove_route_from(config, backend_name, host), backend_name);
     let use_backend = format!("  use_backend {backend_name} if {{ req.ssl_sni -i {host} }}");
-    let server = format!("  server tenant {target} check");
+    let (inactivity, server_options) = if backend_name.ends_with("_app") {
+        (APP_BACKEND_INACTIVITY, " tcp-ut 60s")
+    } else {
+        ("", "")
+    };
+    let server = format!("  server tenant {target} check{server_options}");
     let backend = format!(
-        "backend {backend_name}\n  # Generated from CAP caddy-sni-route ConfigMap.\n  # TLS termination remains inside the confidential workload.\n{server}\n"
+        "backend {backend_name}\n  # Generated from CAP caddy-sni-route ConfigMap.\n{inactivity}{server}\n"
     );
 
     let mut out = cleaned;
@@ -3305,6 +3328,36 @@ mod tests {
         ));
         assert!(out.contains("server tenant 10.0.0.1:443 check"));
         assert!(out.contains("server tenant 10.0.0.1:8081 check"));
+    }
+
+    #[test]
+    fn rebuild_gives_existing_app_backends_the_long_inactivity_limit() {
+        // The shape every edge carries before this change: the reconciler
+        // must see a difference and rewrite it without a redeploy.
+        let current = "frontend fe_443\n  bind :443\n  use_backend be_cap_abcd1234_api_app if { req.ssl_sni -i api.example.test }\n  use_backend be_cap_abcd1234_api_app if { req.ssl_sni -i custom.example.test }\n  use_backend be_cap_abcd1234_api_tee if { req.ssl_sni -i api.tee.example.test }\n  default_backend be_reject\n\nbackend be_reject\n  tcp-request content reject\n\nbackend be_cap_abcd1234_api_app\n  # Generated from CAP caddy-sni-route ConfigMap.\n  # TLS termination remains inside the confidential workload.\n  server tenant 10.0.0.1:443 check\n\nbackend be_cap_abcd1234_api_tee\n  # Generated from CAP caddy-sni-route ConfigMap.\n  # TLS termination remains inside the confidential workload.\n  server tenant 10.0.0.1:8081 check\n";
+        let name = |tag| backend_name_for("abcd1234", "api", tag);
+        let routes = [
+            (BackendTag::App, "api.example.test", "10.0.0.1:443"),
+            (BackendTag::App, "custom.example.test", "10.0.0.1:443"),
+            (BackendTag::Tee, "api.tee.example.test", "10.0.0.1:8081"),
+        ]
+        .map(|(tag, host, target)| SniRoute::new(host, &name(tag).unwrap(), target).unwrap());
+
+        let rebuilt = render_authoritative_haproxy_config(current, &routes);
+
+        let expected = current
+            .replace("  # TLS termination remains inside the confidential workload.\n", "")
+            .replace(
+            "  server tenant 10.0.0.1:443 check",
+            "  timeout tunnel 1860s\n  option srvtcpka\n  srvtcpka-idle 30s\n  srvtcpka-intvl 10s\n  server tenant 10.0.0.1:443 check tcp-ut 60s",
+        );
+        assert_eq!(rebuilt, expected);
+        // An edge near the ConfigMap size budget must still start this API.
+        assert!(rebuilt.len() < current.len());
+        assert_eq!(
+            render_authoritative_haproxy_config(&rebuilt, &routes),
+            rebuilt
+        );
     }
 
     #[test]
