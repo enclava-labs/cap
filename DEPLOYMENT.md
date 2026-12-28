@@ -330,6 +330,19 @@ reclaimable about 9 minutes after the refusal (LEASE_SECONDS 180 s +
 RECLAIM_QUARANTINE_SECONDS 360 s = 540 s from the holder's last renewal).
 While it waits, startup logs one INFO line and names the holder at WARN at
 most every 30 s.
+
+The edge closes an app connection after 1860 s without a byte in either
+direction (`timeout tunnel`, written by CAP into every app backend). This is
+an inactivity limit, not a guaranteed request time. TEE backends keep the base
+config's 60 s. The base config (`global` and `defaults`, from enclava-infra)
+needs two settings BEFORE this CAP image rolls:
+
+- `timeout client-fin 30s` in `defaults`: without it a client that never
+  closes its side holds a `maxconn` slot for the 1860 s.
+- `hard-stop-after`, if set, at 1860 s or more: a route change reloads
+  HAProxy, and connections open at that time end when it expires. HAProxy
+  also ends them after 50 further reloads (`mworker-max-reloads`).
+
 Unknown origins, missing/unknown production profiles, and credential-bearing
 URLs fail closed.
 
