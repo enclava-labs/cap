@@ -964,14 +964,17 @@ mod generic;
 pub(crate) use generic::create_generic_deployment_inner;
 pub(crate) use generic::generic_config_token_for_issuance;
 use generic::json_error;
+#[cfg(test)]
+use generic::{
+    GenericAppMetadata, ensure_generic_app_metadata, ensure_idempotent_retry_matches,
+    requested_egress, validate_external_id,
+};
 pub use generic::{
     GenericConfigTokenResponse, GenericDeploymentApp, GenericDeploymentRequest,
     GenericDeploymentResponse, GenericDeploymentSecurity, GenericDeploymentSigning,
     GenericDeploymentSource, GenericDeploymentWorkload, create_generic_deployment,
     generate_agent_policy, generic_config_token, get_generic_deployment,
 };
-#[cfg(test)]
-use generic::{ensure_idempotent_retry_matches, validate_external_id};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppMutation {

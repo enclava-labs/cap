@@ -27,10 +27,13 @@ pub struct GenericDeploymentApp {
     pub unlock_mode: String,
     #[serde(default)]
     pub bootstrap_pubkey_hash: Option<String>,
+    /// Outbound access, per field: absent keeps what an existing app has (a
+    /// new app takes the restricted default with an empty allowlist), present
+    /// replaces it and is applied by this deployment.
     #[serde(default)]
-    pub egress_allowlist: Vec<crate::routes::apps::CreateEgressAllowRule>,
-    #[serde(default = "crate::routes::apps::default_egress_mode")]
-    pub egress_mode: String,
+    pub egress_allowlist: Option<Vec<crate::routes::apps::CreateEgressAllowRule>>,
+    #[serde(default)]
+    pub egress_mode: Option<String>,
 }
 
 fn default_generic_unlock_mode() -> String {
@@ -423,11 +426,7 @@ pub(crate) async fn create_generic_deployment_inner(
         return Ok((StatusCode::OK, Json(response)));
     }
 
-    let normalized_egress_allowlist =
-        crate::routes::apps::validate_egress_allowlist(&body.app.egress_allowlist)
-            .map_err(|e| json_error(StatusCode::BAD_REQUEST, e))?;
-    let normalized_egress_mode = crate::routes::apps::validate_egress_mode(&body.app.egress_mode)
-        .map_err(|e| json_error(StatusCode::BAD_REQUEST, e))?;
+    let egress = requested_egress(&body.app)?;
 
     let (app, app_mutation) = match fetch_app_by_name(&state, auth.org_id, &body.app.name).await? {
         Some(app) => (
@@ -438,8 +437,7 @@ pub(crate) async fn create_generic_deployment_inner(
                     repository: &body.source.repository,
                     subject: &body.signing.subject,
                     issuer: &body.signing.issuer,
-                    egress_allowlist: &normalized_egress_allowlist,
-                    egress_mode: normalized_egress_mode,
+                    egress: &egress,
                 },
             )?,
             super::AppMutation::UpdateGenericMetadata,
@@ -453,8 +451,8 @@ pub(crate) async fn create_generic_deployment_inner(
                 signer_identity_issuer: Some(body.signing.issuer.clone()),
                 source_provider: Some(body.source.provider),
                 source_repository: Some(body.source.repository.clone()),
-                egress_allowlist: body.app.egress_allowlist.clone(),
-                egress_mode: normalized_egress_mode.as_str().to_string(),
+                egress_allowlist: body.app.egress_allowlist.clone().unwrap_or_default(),
+                egress_mode: egress.mode.unwrap_or_default().as_str().to_string(),
             };
             (
                 crate::routes::apps::prepare_app_candidate(&state, &auth, &create).await?,
@@ -749,16 +747,19 @@ pub(super) fn ensure_idempotent_retry_matches(
     if app.signer_identity_issuer.as_deref() != Some(body.signing.issuer.as_str()) {
         return Err(idempotency_conflict("signing.issuer"));
     }
-    let requested_egress =
-        crate::routes::apps::validate_egress_allowlist(&body.app.egress_allowlist)
+    if let Some(rules) = body.app.egress_allowlist.as_deref() {
+        let requested = crate::routes::apps::validate_egress_allowlist(rules)
             .map_err(|_| idempotency_conflict("app.egress_allowlist"))?;
-    if app.egress_allowlist.0 != requested_egress {
-        return Err(idempotency_conflict("app.egress_allowlist"));
+        if app.egress_allowlist.0 != requested {
+            return Err(idempotency_conflict("app.egress_allowlist"));
+        }
     }
-    let requested_egress_mode = crate::routes::apps::validate_egress_mode(&body.app.egress_mode)
-        .map_err(|_| idempotency_conflict("app.egress_mode"))?;
-    if app.egress_mode != requested_egress_mode.as_str() {
-        return Err(idempotency_conflict("app.egress_mode"));
+    if let Some(mode) = body.app.egress_mode.as_deref() {
+        let requested = crate::routes::apps::validate_egress_mode(mode)
+            .map_err(|_| idempotency_conflict("app.egress_mode"))?;
+        if app.egress_mode != requested.as_str() {
+            return Err(idempotency_conflict("app.egress_mode"));
+        }
     }
     if deployment
         .spec_snapshot
@@ -858,16 +859,42 @@ fn idempotency_conflict(field: &'static str) -> (StatusCode, Json<serde_json::Va
     )
 }
 
-struct GenericAppMetadata<'a> {
-    provider: SourceProvider,
-    repository: &'a str,
-    subject: &'a str,
-    issuer: &'a str,
-    egress_allowlist: &'a [enclava_engine::types::EgressRule],
-    egress_mode: enclava_engine::types::EgressMode,
+/// The egress settings a deployment request states, validated. `None` is a
+/// field the request does not send.
+pub(super) struct RequestedEgress {
+    pub(super) allowlist: Option<Vec<enclava_engine::types::EgressRule>>,
+    pub(super) mode: Option<enclava_engine::types::EgressMode>,
 }
 
-fn ensure_generic_app_metadata(
+pub(super) fn requested_egress(
+    app: &GenericDeploymentApp,
+) -> Result<RequestedEgress, (StatusCode, Json<serde_json::Value>)> {
+    let bad_request = |e: String| json_error(StatusCode::BAD_REQUEST, e);
+    Ok(RequestedEgress {
+        allowlist: app
+            .egress_allowlist
+            .as_deref()
+            .map(crate::routes::apps::validate_egress_allowlist)
+            .transpose()
+            .map_err(bad_request)?,
+        mode: app
+            .egress_mode
+            .as_deref()
+            .map(crate::routes::apps::validate_egress_mode)
+            .transpose()
+            .map_err(bad_request)?,
+    })
+}
+
+pub(super) struct GenericAppMetadata<'a> {
+    pub(super) provider: SourceProvider,
+    pub(super) repository: &'a str,
+    pub(super) subject: &'a str,
+    pub(super) issuer: &'a str,
+    pub(super) egress: &'a RequestedEgress,
+}
+
+pub(super) fn ensure_generic_app_metadata(
     mut app: App,
     metadata: GenericAppMetadata<'_>,
 ) -> Result<App, (StatusCode, Json<serde_json::Value>)> {
@@ -907,7 +934,11 @@ fn ensure_generic_app_metadata(
     app.source_repository = Some(metadata.repository.to_string());
     app.signer_identity_subject = Some(metadata.subject.to_string());
     app.signer_identity_issuer = Some(metadata.issuer.to_string());
-    app.egress_allowlist = sqlx::types::Json(metadata.egress_allowlist.to_vec());
-    app.egress_mode = metadata.egress_mode.as_str().to_string();
+    if let Some(rules) = metadata.egress.allowlist.as_deref() {
+        app.egress_allowlist = sqlx::types::Json(rules.to_vec());
+    }
+    if let Some(mode) = metadata.egress.mode {
+        app.egress_mode = mode.as_str().to_string();
+    }
     Ok(app)
 }

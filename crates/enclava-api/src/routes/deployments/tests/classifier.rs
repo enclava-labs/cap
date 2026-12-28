@@ -289,8 +289,8 @@ fn idempotency_request(app_name: &str) -> GenericDeploymentRequest {
                 create_if_missing: true,
                 unlock_mode: "auto".to_string(),
                 bootstrap_pubkey_hash: None,
-                egress_allowlist: Vec::new(),
-                egress_mode: "restricted".to_string(),
+                egress_allowlist: Some(Vec::new()),
+                egress_mode: Some("restricted".to_string()),
             },
             source: GenericDeploymentSource {
                 provider: SourceProvider::GitHub,
@@ -768,8 +768,8 @@ fn generic_roll_hold_boundary_request() -> GenericDeploymentRequest {
             create_if_missing: false,
             unlock_mode: "password".to_string(),
             bootstrap_pubkey_hash: None,
-            egress_allowlist: Vec::new(),
-            egress_mode: "restricted".to_string(),
+            egress_allowlist: Some(Vec::new()),
+            egress_mode: Some("restricted".to_string()),
         },
         source: GenericDeploymentSource {
             provider: SourceProvider::GitHub,
@@ -943,5 +943,87 @@ async fn public_error_codes_are_persistable_job_codes() {
              deployment_apply_jobs_last_error_code_check constraint; widen \
              migrations/0082_widen_deployment_apply_jobs_last_error_code.sql",
         );
+    }
+}
+
+/// cap#595: the app row a deployment writes keeps every egress field the
+/// request does not send, and takes every field it does.
+#[test]
+fn generic_deployment_changes_egress_only_for_fields_it_sends() {
+    use enclava_engine::types::EgressRule;
+
+    let rule = |host: &str| EgressRule {
+        host: host.to_string(),
+        ports: vec![443],
+    };
+    let stored = vec![rule("api.stripe.com")];
+    let other = serde_json::json!([{"host": "relay.enclava.me"}]);
+    // (stored mode, fields sent, expected mode, expected allowlist)
+    let cases = [
+        (
+            "public_internet",
+            serde_json::json!({}),
+            "public_internet",
+            stored.clone(),
+        ),
+        (
+            "restricted",
+            serde_json::json!({}),
+            "restricted",
+            stored.clone(),
+        ),
+        (
+            "public_internet",
+            serde_json::json!({
+                "egress_mode": "public_internet",
+                "egress_allowlist": [{"host": "api.stripe.com", "ports": [443]}]
+            }),
+            "public_internet",
+            stored.clone(),
+        ),
+        (
+            "public_internet",
+            serde_json::json!({"egress_mode": "restricted", "egress_allowlist": other}),
+            "restricted",
+            vec![rule("relay.enclava.me")],
+        ),
+        (
+            "public_internet",
+            serde_json::json!({"egress_allowlist": []}),
+            "public_internet",
+            Vec::new(),
+        ),
+        (
+            "public_internet",
+            serde_json::json!({"egress_mode": "restricted"}),
+            "restricted",
+            stored.clone(),
+        ),
+    ];
+
+    for (stored_mode, mut sent, mode, allowlist) in cases {
+        let case = sent.to_string();
+        sent["name"] = serde_json::json!("customer-app");
+        let requested: GenericDeploymentApp = serde_json::from_value(sent).expect("decode app");
+        let mut app = idempotency_app();
+        app.egress_mode = stored_mode.to_string();
+        app.egress_allowlist = sqlx::types::Json(stored.clone());
+        let subject = app.signer_identity_subject.clone().unwrap();
+        let issuer = app.signer_identity_issuer.clone().unwrap();
+
+        let updated = ensure_generic_app_metadata(
+            app,
+            GenericAppMetadata {
+                provider: SourceProvider::GitHub,
+                repository: "acme/confidential-app",
+                subject: &subject,
+                issuer: &issuer,
+                egress: &requested_egress(&requested).expect("valid egress"),
+            },
+        )
+        .expect("metadata matches the app");
+
+        assert_eq!(updated.egress_mode, mode, "{case}");
+        assert_eq!(updated.egress_allowlist.0, allowlist, "{case}");
     }
 }

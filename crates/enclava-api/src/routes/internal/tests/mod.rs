@@ -11166,3 +11166,116 @@ async fn teardown_locked_deferral_copies_the_unclaimed_key_and_never_fabricates_
     assert_eq!(unclaimed.1.0["unclaimed"], true);
     crate::test_support::drop_isolated_database("cap_unclaimed_deferral", pool).await;
 }
+
+/// cap#595: retrying a hosted generic deployment without the egress fields is
+/// a replay whatever the app has; sending a different value is still refused.
+#[tokio::test]
+async fn generic_deployment_retry_without_egress_fields_matches_the_app() {
+    let pool = database_test_pool().await;
+    let org_id = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let app_id = Uuid::new_v4();
+    let suffix = org_id.simple().to_string();
+    let org_name = format!("egress{}", &suffix[..8]);
+    let paas_org_id = format!("paas-egress-{suffix}");
+    let paas_user_id = format!("paas-egress-user-{suffix}");
+    let app_name = format!("egress{}", &suffix[..8]);
+    let external_id = format!("egress-{suffix}");
+    let image = format!("ghcr.io/acme/confidential-app@sha256:{}", "a".repeat(64));
+    let subject =
+        "https://github.com/acme/confidential-app/.github/workflows/build.yml@refs/heads/main";
+    let issuer = "https://token.actions.githubusercontent.com";
+    insert_config_token_test_actor(
+        &pool,
+        org_id,
+        &org_name,
+        &paas_org_id,
+        user_id,
+        &paas_user_id,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO organization_entitlements (org_id, version, deploy_allowed, limits)
+         VALUES ($1, 1, true, $2)",
+    )
+    .bind(org_id)
+    .bind(serde_json::json!({"max_apps": 10}))
+    .execute(&pool)
+    .await
+    .expect("insert egress entitlement");
+    sqlx::query(
+        "INSERT INTO apps (
+             id, org_id, name, namespace, instance_id, tenant_id,
+             service_account, bootstrap_owner_pubkey_hash,
+             tenant_instance_identity_hash, domain, signer_identity_subject,
+             signer_identity_issuer, source_provider, source_repository,
+             egress_allowlist, egress_mode
+         ) VALUES (
+             $1, $2, $3, $3, $3, $4, $3, $5, $6, $3, $7, $8, 'github',
+             'acme/confidential-app', '[]'::jsonb, 'public_internet'
+         )",
+    )
+    .bind(app_id)
+    .bind(org_id)
+    .bind(&app_name)
+    .bind(&org_name)
+    .bind("11".repeat(32))
+    .bind("22".repeat(32))
+    .bind(subject)
+    .bind(issuer)
+    .execute(&pool)
+    .await
+    .expect("insert egress app");
+    sqlx::query(
+        "INSERT INTO deployments (
+             id, org_id, app_id, trigger, status, spec_snapshot, external_id,
+             source_provider, source_repository
+         ) VALUES (
+             $1, $2, $3, 'api', 'healthy', $4, $5, 'github', 'acme/confidential-app'
+         )",
+    )
+    .bind(Uuid::new_v4())
+    .bind(org_id)
+    .bind(app_id)
+    .bind(serde_json::json!({"image": image}))
+    .bind(&external_id)
+    .execute(&pool)
+    .await
+    .expect("insert accepted deployment");
+    let mut state = idempotency_test_state(pool.clone());
+    state.management_mode = crate::state::CapManagementMode::PaasManaged;
+
+    for (key, egress_mode, expected) in [
+        ("omitted", None, StatusCode::OK),
+        ("equal", Some("public_internet"), StatusCode::OK),
+        ("different", Some("restricted"), StatusCode::CONFLICT),
+    ] {
+        let mut body = serde_json::json!({
+            "external_id": external_id,
+            "app": {"name": app_name},
+            "source": {"provider": "github", "repository": "acme/confidential-app"},
+            "workload": {"image": image},
+            "signing": {"subject": subject, "issuer": issuer}
+        });
+        if let Some(mode) = egress_mode {
+            body["app"]["egress_mode"] = serde_json::json!(mode);
+        }
+        let mut headers = idempotency_headers(&format!("egress-{key}-{suffix}"));
+        headers.insert(
+            "x-enclava-paas-user-id",
+            HeaderValue::from_str(&paas_user_id).expect("valid actor header"),
+        );
+        let status = create_paas_generic_deployment(
+            InternalAuth {
+                client_san: "spiffe://paas.example.test/enclava-paas".to_string(),
+            },
+            State(state.clone()),
+            Path(paas_org_id.clone()),
+            headers,
+            Json(body),
+        )
+        .await
+        .map_or_else(|error| error.0, |response| response.0);
+        assert_eq!(status, expected, "{key}");
+    }
+}
