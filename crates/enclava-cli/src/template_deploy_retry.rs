@@ -191,11 +191,10 @@ pub struct StoredTemplateDeployAttempt {
     #[serde(default)]
     custom_domain: Option<String>,
     /// Whether `custom_domain` reflects what was actually signed. Absent on
-    /// files written before this field: their domain is UNKNOWN, not None,
-    /// so the retry selector skips the domain comparison for them and keeps
-    /// the pre-fix resume semantics (a legacy file replays exactly as the
-    /// old CLI replayed it; cap's own descriptor-vs-app check still guards
-    /// the wire). Always `true` on files this CLI writes.
+    /// files written before this field: a missing `custom_domain` there
+    /// does not mean None, so the retry selector compares the domains in the
+    /// stored signed descriptor instead. Always `true` on files this CLI
+    /// writes.
     #[serde(default)]
     custom_domain_recorded: bool,
     customer_descriptor_blob: String,
@@ -257,14 +256,24 @@ impl StoredTemplateDeployAttempt {
             && self.instance_name == stable.instance_name
             && self.config == stable.config
             && self.bootstrap_pubkey_hash == stable.bootstrap_pubkey_hash
-            // cap#419 rework, ruling (b): the domain is a stable input only
-            // for files that RECORDED it. A legacy file (marker false, no
-            // `custom_domain` key) has an unknown domain — skip the
-            // comparison and keep the legacy resume semantics. Deliberately
-            // not gated on `custom_domain.is_none()`: a NEW file stored with
-            // None (signed without a domain) must still refuse when the app
-            // has a domain now (a domain was added since signing).
-            && (!self.custom_domain_recorded || self.custom_domain == stable.custom_domain)
+            // cap#419: the domain the request was signed with is a stable
+            // input. A legacy file (marker false) has no `custom_domain`
+            // key to compare, so read what was signed from the stored
+            // descriptor (cap#466). Deliberately not gated on
+            // `custom_domain.is_none()`: a NEW file stored with None (signed
+            // without a domain) must still refuse when the app has a domain
+            // now (a domain was added since signing).
+            && self.signed_domain_matches(stable.custom_domain.as_deref())
+    }
+
+    fn signed_domain_matches(&self, current: Option<&str>) -> bool {
+        if self.custom_domain_recorded {
+            return self.custom_domain.as_deref() == current;
+        }
+        // A descriptor that cannot be read says nothing about the domain;
+        // the resume path reports it when it parses the same blob.
+        crate::descriptor::custom_domains_from_descriptor_blob(&self.customer_descriptor_blob)
+            .map_or(true, |signed| signed.iter().map(String::as_str).eq(current))
     }
 
     /// Whether every stable input except the custom domain matches, used to
@@ -3541,27 +3550,64 @@ mod tests {
     fn a_stored_file_without_the_domain_field_loads_as_none() {
         // (6) Files written by older CLIs have neither `custom_domain` nor
         // `custom_domain_recorded`; they must deserialize, load the domain
-        // as `None`, and NOT be domain-compared (ruling (b): their domain
-        // is unknown, not None — the legacy selector semantics are kept).
+        // as `None`, and not be compared against that `None`. With a
+        // descriptor that cannot be read, the domain stays unknown.
         let legacy = legacy_file(stored(&stable(), "deploy-1"));
         assert_eq!(legacy.custom_domain, None);
         assert!(!legacy.custom_domain_recorded);
         assert!(
             legacy.matches_inputs(&with_domain_stable()),
-            "a legacy file must not be domain-compared: the domain is unknown, not None"
+            "a missing domain field must not be read as None"
         );
         assert!(legacy.matches_inputs(&stable()));
     }
 
     #[test]
+    fn a_legacy_file_is_compared_on_its_signed_domain() {
+        // cap#466: a file without the domain fields still carries the signed
+        // descriptor, so a domain swap since signing is visible there.
+        let envelope = |domains: &[&str]| {
+            let mut descriptor = crate::descriptor::tests::fixed_descriptor();
+            descriptor.custom_domains = domains.iter().map(|d| d.to_string()).collect();
+            let key = crate::keys::UserSigningKey::from_seed(uuid::Uuid::nil(), [1; 32]);
+            serde_json::to_string(&crate::descriptor::sign(&key, descriptor, "k".to_string()))
+                .unwrap()
+        };
+        let run = |signed: &[&str], app: &StableTemplateDeployInputs| {
+            let mut file = legacy_file(stored(&stable(), "deploy-1"));
+            file.customer_descriptor_blob = envelope(signed);
+            select(
+                LoadedTemplateDeployAttempt::Ready(Box::new(file)),
+                app,
+                &listed(vec![row("deploy-1", "watching", Some("watching"))]),
+            )
+        };
+        let app = with_domain_stable();
+        for (signed, now) in [
+            (&["old.example.com"][..], &app),
+            (&[][..], &app),
+            (&["app.example.com"][..], &stable()),
+        ] {
+            let TemplateDeployAttempt::Refuse(message) = run(signed, now) else {
+                panic!("signed {signed:?}: a domain change must not replay");
+            };
+            assert!(message.contains("custom domain changed"), "{message}");
+        }
+        assert!(matches!(
+            run(&["app.example.com"], &app),
+            TemplateDeployAttempt::Replay { .. }
+        ));
+        assert!(matches!(
+            run(&[], &stable()),
+            TemplateDeployAttempt::Replay { .. }
+        ));
+    }
+
+    #[test]
     fn a_legacy_file_with_a_domain_on_the_app_replays() {
-        // (7) Ruling (b): a file written before this PR (no domain fields)
-        // replayed under the old CLI even when the app has a domain now —
-        // the domain was simply not a stable input then. Keeping that
-        // semantics for legacy files avoids refusing a mid-rollout CLI
-        // upgrade with a misleading "custom domain changed" message; cap's
-        // own descriptor-vs-app check still guards the wire exactly as
-        // before this PR.
+        // The stored descriptor here cannot be read, so the domain it was
+        // signed with is unknown and the file keeps the legacy resume
+        // semantics rather than reporting a domain change.
         let legacy = legacy_file(stored(&stable(), "deploy-1"));
         let attempt = select(
             LoadedTemplateDeployAttempt::Ready(Box::new(legacy)),
