@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
 use enclava_common::log_encryption::{
-    LogEncryptionPublicKey, LogFrameContext, encrypt_log_frame, validate_public_key,
+    LogEncryptionPublicKey, LogFrameContext, encrypt_log_frame, is_log_rotation_temp_name,
+    log_rotation_fallback_temp_name, log_rotation_temp_name, validate_public_key,
 };
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 
@@ -864,7 +865,7 @@ fn open_log_spool(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-/// Remove this spool's rotation temps (`<spool>.rotate.*`) left by an earlier
+/// Remove this spool's rotation temps left by an earlier
 /// wrapper that was killed between creating one and renaming it over the spool
 /// (up to `LOG_SPOOL_KEEP_BYTES` each). Runs at wrapper start, before this
 /// process rotates. enclava-init's boot cleanup keeps current-generation temps
@@ -875,14 +876,16 @@ fn remove_leftover_rotation_temps(spool_path: &Path) {
     let (Some(dir), Some(name)) = (spool_path.parent(), spool_path.file_name()) else {
         return;
     };
-    let mut prefix = name.as_encoded_bytes().to_vec();
-    prefix.extend_from_slice(b".rotate.");
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if entry.file_name().as_encoded_bytes().starts_with(&prefix) {
-            // Unlinks a file, FIFO or symlink itself; fails on a directory.
+        // Regular files only: `file_type` does not follow a symlink.
+        if is_log_rotation_temp_name(
+            entry.file_name().as_encoded_bytes(),
+            name.as_encoded_bytes(),
+        ) && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -1489,21 +1492,22 @@ fn read_capped_record<R: BufRead>(
 /// If the reopen fails after a successful rename, the old handle keeps
 /// absorbing appends on the unlinked inode and the next call retries —
 /// writes stay lossless-visible once a reopen succeeds.
-/// Random component for rotation temp names (round-19 review P2): hex
-/// from /dev/urandom (32 random bits per attempt — a racing workload must
-/// guess among ~4 billion names per try, and create_new still enforces
-/// exclusivity with retry on collision), falling back to pid + nanos if
-/// the read fails. Only uniqueness and unpredictability matter.
-fn random_suffix() -> String {
+/// A fresh name for a rotation temp of `spool_path`: 32 random bits from
+/// /dev/urandom per attempt, falling back to pid + nanos if the read fails
+/// (create_new still enforces exclusivity, with retry on collision). Only
+/// uniqueness and unpredictability matter. The formats are shared with the
+/// cleanup of leftovers, here and in enclava-init.
+fn rotation_temp_path(spool_path: &Path) -> PathBuf {
+    let spool = spool_path.display().to_string();
     let mut buf = [0u8; 4];
     let ok = std::fs::File::open("/dev/urandom")
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf))
         .is_ok();
-    if ok {
-        format!("{:08x}", u32::from_ne_bytes(buf))
+    PathBuf::from(if ok {
+        log_rotation_temp_name(&spool, buf)
     } else {
-        format!("{}-{}", process::id(), monotonic_nanos())
-    }
+        log_rotation_fallback_temp_name(&spool, process::id(), monotonic_nanos())
+    })
 }
 
 /// Monotonic-ish nanosecond timestamp for the urandom-failure fallback.
@@ -1513,6 +1517,11 @@ fn monotonic_nanos() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+thread_local! {
+    static INTERRUPT_BEFORE_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn rotate_spool_if_needed(spool: &mut File, incoming: u64, path: &Path) -> std::io::Result<()> {
@@ -1559,7 +1568,7 @@ fn rotate_spool_if_needed(spool: &mut File, incoming: u64, path: &Path) -> std::
     // fresh name.
     let mut rotate_tmp: Option<(PathBuf, File)> = None;
     for _ in 0..8 {
-        let candidate = PathBuf::from(format!("{}.rotate.{}", path.display(), random_suffix()));
+        let candidate = rotation_temp_path(path);
         match OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -1593,6 +1602,11 @@ fn rotate_spool_if_needed(spool: &mut File, incoming: u64, path: &Path) -> std::
     // longer refers to our temp — abort (the leaked temp is inert; later
     // rotations use fresh names) and let the next rotation call retry.
     // The fd staying open also keeps our inode alive across the rename.
+    // Stands in for a kill here: the temp is written and never renamed.
+    #[cfg(test)]
+    if INTERRUPT_BEFORE_RENAME.take() {
+        return Err(io::Error::other("rotation interrupted by test"));
+    }
     use std::os::unix::fs::MetadataExt as _;
     let fd_meta = tmp.metadata()?;
     let path_meta = fs::metadata(&rotate_tmp).map_err(|err| {
@@ -3711,6 +3725,71 @@ mod tests {
 mod round19_tests {
     use super::*;
     use std::fs::OpenOptions;
+
+    #[test]
+    fn restart_after_an_interrupted_rotation_keeps_frames_and_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("web.jsonl");
+        let pad = "x".repeat(1024 * 1024);
+        let old: String = (1..=33)
+            .map(|n| format!("{{\"sequence\":{n},\"pad\":\"{pad}\"}}\n"))
+            .collect();
+        fs::write(&path, &old).unwrap();
+
+        let mut spool = open_log_spool(&path).unwrap();
+        INTERRUPT_BEFORE_RENAME.set(true);
+        rotate_spool_if_needed(&mut spool, 0, &path).unwrap_err();
+        drop(spool);
+        let temps = || {
+            fs::read_dir(dir.path())
+                .unwrap()
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    is_log_rotation_temp_name(name.as_encoded_bytes(), b"web.jsonl")
+                })
+                .count()
+        };
+        assert_eq!(temps(), 1);
+        assert!(fs::read_to_string(&path).unwrap() == old);
+
+        // The restart: the next wrapper's whole run over the same spool.
+        let keypair =
+            enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
+        let recipient = enclava_common::log_encryption::validate_public_key(
+            "test-key".to_string(),
+            keypair.public_key_base64url,
+            keypair.public_key_sha256,
+        )
+        .unwrap();
+        let logs = EncryptedLogConfig {
+            recipient,
+            context: LogFrameContext {
+                org_id: "org".to_string(),
+                app_name: "app".to_string(),
+                deployment_id: "deployment".to_string(),
+            },
+            spool_path: path.clone(),
+            container: "web".to_string(),
+        };
+        let code = run_with_encrypted_logs(
+            OsString::from("/bin/sh"),
+            vec![OsString::from("-c"), OsString::from("echo line")],
+            logs,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(temps(), 0);
+
+        // Its one frame rotated the spool: the newest old frames, unchanged,
+        // and then that frame under a later sequence.
+        let after = fs::read_to_string(&path).unwrap();
+        let (retained, new_frame) = after.trim_end().rsplit_once('\n').unwrap();
+        assert!(after.len() < old.len());
+        assert!(old.ends_with(&format!("{retained}\n")));
+        assert!(retained.starts_with("{\"sequence\":"));
+        let frame: serde_json::Value = serde_json::from_str(new_frame).unwrap();
+        assert!(frame["sequence"].as_u64().unwrap() > 33);
+    }
 
     /// Round-19 review P2: rotation temps must be unpredictable AND
     /// exclusive — the old predictable `<spool>.rotate.<pid>` path let a

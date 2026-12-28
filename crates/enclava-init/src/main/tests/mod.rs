@@ -1468,6 +1468,7 @@ fn prepare_spool(state_root: &Path, keep_file_name: &str) -> Result<std::os::fd:
         uid,
         gid,
         keep_file_name,
+        Resume::AfterReady,
     )
 }
 
@@ -1528,6 +1529,60 @@ fn log_spool_dir_rejects_symlinked_log_spool_component() {
     std::os::unix::fs::symlink(&elsewhere, state_root.join(".enclava/log-spool")).unwrap();
 
     assert!(prepare_spool(&state_root, "web-abc.jsonl").is_err());
+}
+
+/// Before any worker reached ready no wrapper can be rotating: the current
+/// generation's rotation temps go. After ready one may be, so they stay.
+#[test]
+fn log_spool_prepare_removes_leftover_rotation_temps_only_before_ready() {
+    let keep = "web-abc.jsonl";
+    let temps = [
+        format!("{keep}.rotate.0000abcd"),
+        format!("{keep}.rotate.12-3456"),
+    ];
+    for resume in [Resume::No, Resume::BeforeReady, Resume::AfterReady] {
+        let dir = tempdir().unwrap();
+        let state_root = dir.path().join("state");
+        let spool_path = state_root.join(".enclava").join("log-spool");
+        std::fs::create_dir_all(&spool_path).unwrap();
+        let near_misses = [
+            keep.to_string(),
+            format!("{keep}.seq"),
+            format!("{keep}.rotate."),
+            format!("{keep}.rotate.backup"),
+            format!("{keep}.rotate.0000ABCD"),
+        ];
+        for name in temps.iter().chain(&near_misses) {
+            std::fs::write(spool_path.join(name), b"x").unwrap();
+        }
+        let link = format!("{keep}.rotate.11111111");
+        std::os::unix::fs::symlink(keep, spool_path.join(&link)).unwrap();
+        let subdir = format!("{keep}.rotate.22222222");
+        std::fs::create_dir(spool_path.join(&subdir)).unwrap();
+
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let gid = nix::unistd::Gid::effective().as_raw();
+        let identity = ExecIdentity {
+            uid,
+            gid,
+            kind: IdentityKind::Numeric,
+        };
+        prepare_log_spool_dir_at(&state_root, identity, uid, gid, keep, resume).unwrap();
+
+        for name in &temps {
+            assert_eq!(
+                spool_path.join(name).exists(),
+                resume == Resume::AfterReady,
+                "{resume:?} {name}"
+            );
+        }
+        for name in near_misses.iter().chain([&link, &subdir]) {
+            assert!(
+                spool_path.join(name).symlink_metadata().is_ok(),
+                "{resume:?} {name}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -18,11 +18,25 @@ fn restarted_wrapper_removes_leftover_rotation_temps() {
     // Another container shares the directory and may be rotating right now.
     let other = "other.jsonl.rotate.00000000";
     fs::write(spools.join(other), b"x").unwrap();
+    // Names like a temp's that the rotation never generates are not its temps.
+    let near_misses = [
+        "web.jsonl.rotate.",
+        "web.jsonl.rotate.0000ABCD",
+        "web.jsonl.rotate.backup",
+    ];
+    for name in near_misses {
+        fs::write(spools.join(name), b"x").unwrap();
+    }
+    let link = "web.jsonl.rotate.11111111";
+    std::os::unix::fs::symlink(other, spools.join(link)).unwrap();
+    let subdir = "web.jsonl.rotate.22222222";
+    fs::create_dir(spools.join(subdir)).unwrap();
     let keypair =
         enclava_common::log_encryption::generate_log_keypair().expect("log keypair entropy");
 
     for restart in 0..3 {
         fs::write(spools.join(format!("web.jsonl.rotate.{restart:08x}")), b"x").unwrap();
+        fs::write(spools.join(format!("web.jsonl.rotate.7-{restart}")), b"x").unwrap();
         let status = Command::new(env!("CARGO_BIN_EXE_enclava-wait-exec"))
             .args(["/bin/sh", "-c", "echo line"])
             .env("ENCLAVA_CONTAINER_NAME", "web")
@@ -50,6 +64,9 @@ fn restarted_wrapper_removes_leftover_rotation_temps() {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
-        assert_eq!(names, [other, "web.jsonl", "web.jsonl.seq"]);
+        let mut expected = vec![other, link, subdir, "web.jsonl", "web.jsonl.seq"];
+        expected.extend(near_misses);
+        expected.sort();
+        assert_eq!(names, expected);
     }
 }

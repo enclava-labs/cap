@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
+use enclava_common::log_encryption::is_log_rotation_temp_name;
 use enclava_common::types::TENANT_INGRESS_TLS_PORT;
 use enclava_init::chown::{self, ExecIdentity, IdentityKind};
 use enclava_init::config::{
@@ -334,7 +335,7 @@ fn run_with_stats(
     // .enclava or log-spool fails closed) and the bind pins the verified
     // inode via /proc/self/fd rather than a re-resolved path (cap#290
     // round-2 review).
-    let spool_dir = prepare_log_spool_dir(&cfg, &log_encryption_handoff)
+    let spool_dir = prepare_log_spool_dir(&cfg, &log_encryption_handoff, resume)
         .context("preparing log spool directory on encrypted state")?;
     bind_log_spool_to_state(&cfg, &log_encryption_handoff, spool_dir.as_ref())
         .context("binding log spool to encrypted state")?;
@@ -2863,6 +2864,7 @@ fn log_spool_capacity_sufficient(total_bytes: u64) -> bool {
 fn prepare_log_spool_dir(
     cfg: &Config,
     handoff: &LogEncryptionHandoffFile,
+    resume: Resume,
 ) -> Result<Option<std::os::fd::OwnedFd>> {
     let LogEncryptionHandoffFile::Enabled(handoff) = handoff else {
         return Ok(None);
@@ -2876,6 +2878,7 @@ fn prepare_log_spool_dir(
         0,
         cfg.app_gid,
         &log_spool_keep_file_name(&handoff.public_key_sha256),
+        resume,
     )
     .map(Some)
 }
@@ -2895,6 +2898,7 @@ fn prepare_log_spool_dir_at(
     dir_uid: u32,
     dir_gid: u32,
     keep_file_name: &str,
+    resume: Resume,
 ) -> Result<std::os::fd::OwnedFd> {
     use std::os::fd::{AsRawFd, FromRawFd};
 
@@ -2948,6 +2952,12 @@ fn prepare_log_spool_dir_at(
     // `.rotate.` temp copies) not belonging to the current generation are
     // unlinked fd-relatively — files/symlinks only, directories are never
     // removed (cap#290 round-2 review).
+    //
+    // Until a worker has reached ready no launcher has been released, so a
+    // rotation temp of the current generation is a leftover of a killed
+    // wrapper. It goes here, before this boot writes to the state volume: the
+    // wrapper's own cleanup only runs once readiness is set, which a volume
+    // left full by such temps would prevent.
     {
         let keep = keep_file_name.as_bytes();
         let mut stale = Vec::new();
@@ -2965,10 +2975,18 @@ fn prepare_log_spool_dir_at(
                 continue;
             }
             let keep_seq = [keep, b".seq".as_slice()].concat();
+            let leftover = resume != Resume::AfterReady
+                && is_log_rotation_temp_name(name, keep)
+                && nix::sys::stat::fstatat(
+                    Some(spool.as_raw_fd()),
+                    entry.file_name(),
+                    nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+                )
+                .is_ok_and(|stat| (stat.st_mode & nix::libc::S_IFMT) == nix::libc::S_IFREG);
             let kept = name == keep
                 || name == keep_seq.as_slice()
                 || (name.starts_with(keep) && name[keep.len()..].starts_with(b".rotate."));
-            if kept {
+            if kept && !leftover {
                 continue;
             }
             let looks_like_spool = name.ends_with(b".jsonl")
@@ -2987,7 +3005,7 @@ fn prepare_log_spool_dir_at(
                 .map(|stat| (stat.st_mode & nix::libc::S_IFMT) == nix::libc::S_IFDIR)
                 .unwrap_or(false),
             };
-            if looks_like_spool && !is_dir {
+            if leftover || (looks_like_spool && !is_dir) {
                 stale.push(entry.file_name().to_owned());
             }
         }
