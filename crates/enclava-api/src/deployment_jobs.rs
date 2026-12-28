@@ -10349,7 +10349,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_signed_deployment_tells_whether_it_carries_the_health_claim() {
         let _kbs_fence_guard = KBS_FENCE_TEST_LOCK.lock().await;
-        let pool = database_test_pool().await;
+        // A signed binding left in the shared database switches later tests
+        // into signed-policy mode.
+        let (_db_cleanup, pool) =
+            crate::test_support::isolated_database_test_pool("cap588_health_claim").await;
         let (app, deployment_id, _setup_handle, mut payload) = insert_job_fixture(&pool).await;
         assert!(
             !deployment_signed_health_claim(&pool, deployment_id, &app)
@@ -10371,6 +10374,7 @@ pub(crate) mod tests {
                 .await
                 .expect("signed deployment")
         );
+        crate::test_support::drop_isolated_database("cap588_health_claim", pool).await;
     }
 
     #[tokio::test]

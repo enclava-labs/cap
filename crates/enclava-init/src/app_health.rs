@@ -17,8 +17,8 @@ use enclava_common::app_health::{
     APP_HEALTH_CLAIM, APP_HEALTH_REPORT_PATH, HealthSample, SignedHealthCheck,
 };
 
-/// Loopback ports of platform components, never an app port.
-const PLATFORM_PORTS: [u16; 5] = [2019, 8006, 8081, 8082, 8443];
+/// Loopback ports platform components always hold, never an app port.
+const PLATFORM_PORTS: [u16; 4] = [2019, 8006, 8081, 8443];
 /// Sent as `X-Forwarded-For` (a documentation address) so the app handles the
 /// check like a request arriving through ingress, not like a local one.
 const FORWARDED_FOR: &str = "192.0.2.1";
@@ -36,8 +36,12 @@ struct Observation {
 type Latest = Arc<Mutex<Option<Observation>>>;
 
 /// The health check in cc_init_data, `None` when it carries none. The caller
-/// passes bytes it has authenticated.
-pub fn signed_check(cc_init_data: &[u8]) -> Result<Option<SignedHealthCheck>, String> {
+/// passes bytes it has authenticated, and the port of the log relay when this
+/// deployment runs one.
+pub fn signed_check(
+    cc_init_data: &[u8],
+    log_relay_port: Option<u16>,
+) -> Result<Option<SignedHealthCheck>, String> {
     let invalid = || "invalid app health claim".to_string();
     let document: toml::Value = std::str::from_utf8(cc_init_data)
         .ok()
@@ -54,7 +58,7 @@ pub fn signed_check(cc_init_data: &[u8]) -> Result<Option<SignedHealthCheck>, St
         .and_then(|json| serde_json::from_str(json).ok())
         .ok_or_else(invalid)?;
     check.check().validate()?;
-    if PLATFORM_PORTS.contains(&check.port) {
+    if PLATFORM_PORTS.contains(&check.port) || log_relay_port == Some(check.port) {
         return Err("health port belongs to a platform component".to_string());
     }
     if check.host.is_empty() || !check.host.bytes().all(|b| b.is_ascii_graphic()) {
@@ -398,17 +402,21 @@ mod tests {
             format!("[data]\n{APP_HEALTH_CLAIM} = {claim}\n").into_bytes()
         };
         assert_eq!(
-            signed_check(b"[data]\nmode = \"password\"\n").unwrap(),
+            signed_check(b"[data]\nmode = \"password\"\n", None).unwrap(),
             None
         );
         assert_eq!(
-            signed_check(&init_data(3000, "/readyz"))
+            signed_check(&init_data(3000, "/readyz"), None)
                 .unwrap()
                 .unwrap()
                 .port,
             3000
         );
-        assert!(signed_check(&init_data(8081, "/readyz")).is_err());
-        assert!(signed_check(&init_data(3000, "readyz")).is_err());
+        assert!(signed_check(&init_data(8081, "/readyz"), None).is_err());
+        assert!(signed_check(&init_data(3000, "readyz"), None).is_err());
+        // 8082 is taken only while the log relay runs.
+        assert!(signed_check(&init_data(8082, "/readyz"), None).is_ok());
+        assert!(signed_check(&init_data(8082, "/readyz"), Some(8082)).is_err());
+        assert!(signed_check(&init_data(3000, "/readyz"), Some(8082)).is_ok());
     }
 }

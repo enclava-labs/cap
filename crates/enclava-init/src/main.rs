@@ -603,7 +603,12 @@ fn prepare_app_health(cfg: &Config, cc_init_data: Option<&[u8]>) -> Option<app_h
     if !cfg.trustee_policy_read_available {
         return None;
     }
-    let prepared = app_health::signed_check(cc_init_data?).and_then(|check| {
+    // The same environment `start_log_relay_if_configured` binds from.
+    let log_relay_port = log_relay::LogRelayConfig::from_env_optional()
+        .ok()
+        .flatten()
+        .map(|relay| relay.bind.port());
+    let prepared = app_health::signed_check(cc_init_data?, log_relay_port).and_then(|check| {
         let Some(check) = check else {
             return Ok(None);
         };
