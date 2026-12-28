@@ -137,14 +137,6 @@ pub fn parse_role(role: &str) -> AuthzResult<Role> {
     }
 }
 
-pub fn role_name(role: Role) -> &'static str {
-    match role {
-        Role::Owner => "owner",
-        Role::Admin => "admin",
-        Role::Member => "member",
-    }
-}
-
 /// Privileged-role membership changes (admin or owner) are owner-gated: an
 /// admin must not promote another member to admin, change another admin's
 /// role, or remove an existing admin — only owners manage privileged roles.

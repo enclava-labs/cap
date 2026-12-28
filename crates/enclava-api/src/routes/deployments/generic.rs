@@ -178,8 +178,8 @@ impl GenericDeploymentResponse {
             source_repository: deployment
                 .source_repository
                 .or_else(|| app.source_repository.clone()),
-            status: format!("{:?}", deployment.status).to_lowercase(),
-            app_status: format!("{:?}", app.status).to_lowercase(),
+            status: deployment.status.as_str().to_string(),
+            app_status: app.status.as_str().to_string(),
             error_message,
             created_at: deployment.created_at,
             completed_at: deployment.completed_at,
