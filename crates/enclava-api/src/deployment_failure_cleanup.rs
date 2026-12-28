@@ -140,7 +140,8 @@ fn adopted_namespace_sweep_targets(app: &App) -> Vec<AdoptedNamespaceSweep> {
     for name in [
         "secure-pv-bootstrap-script".to_string(),
         format!("{}-startup", app.name),
-        format!("{}-tenant-ingress", app.name),
+        enclava_engine::manifest::ingress::configmap_name(&app.name, false),
+        enclava_engine::manifest::ingress::configmap_name(&app.name, true),
         enclava_engine::manifest::enclava_init_config::configmap_name(&app.name),
         enclava_engine::manifest::verification_material::configmap_name(&app.name),
         format!("{}-sni-route", app.name),

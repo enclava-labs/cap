@@ -610,18 +610,39 @@ remain an operator path; see
 With `TENANT_INGRESS_PROXY_PROTOCOL_FROM` set, apps receive the caller's address
 in `X-Forwarded-For`, carried from the edge by the PROXY protocol.
 
-- An app picks it up at its next deployment (or custom-domain re-apply). Its
-  tenant ingress then accepts the header, and once the rollout has created the
-  new pod CAP adds `send-proxy-v2` to that app's edge backend. Apps that were not
-  redeployed are unchanged. TEE hostnames never get the header.
-- List only the addresses the edge connects from (check the `X-Forwarded-For` an
-  app sees before turning this on). The ingress discards the address from any
-  other peer, and always discards a caller-supplied `X-Forwarded-For`.
+### What the ranges mean
+
+The listed ranges are the addresses a tenant ingress trusts to name the client.
+The edge proxy runs with host networking, so the address the ingress sees for it
+may be a node address that other host-network processes on that node also use.
+Before choosing ranges, measure the source address the ingress actually sees for
+edge traffic from the same node and from another node (with the setting unset, an
+app behind the ingress shows it in `X-Forwarded-For`). List only those.
+
+The ingress uses no address from any other peer, and always discards a
+caller-supplied `X-Forwarded-For`. The value is the edge's claim, not an attested
+fact: the edge is outside the TEE. Use it for rate limiting and abuse handling,
+never as input to anything confidentiality or attestation depends on.
+
+### Turning it on and off
+
+- A deployment applies the setting as it is when the deployment is applied, also
+  for queued or held deployments. The accepting ingress configuration has its own
+  ConfigMap (`<app>-tenant-ingress-proxy`); the edge adds `send-proxy-v2` to an
+  app's backend only once the StatefulSet's pods were created from a template
+  that mounts it. Apps that were not deployed since are unchanged. TEE hostnames
+  never get the header.
 - Unsetting the variable and restarting CAP removes `send-proxy-v2` from every
-  backend at startup. Ingresses still accept connections without the header.
-- The value is the edge's claim, not an attested fact. The edge is outside the
-  TEE. Use it for rate limiting and abuse handling, never as input to anything
-  confidentiality or attestation depends on.
+  backend at startup. It does **not** yet revoke trust inside running guests:
+  each app keeps trusting the old ranges until its next deployment (or
+  custom-domain change).
+- A custom-domain change does not switch an app between the two configurations;
+  only a deployment does.
+- If CAP cannot read an app's StatefulSet, that app is routed without the header
+  until a later reconcile pass succeeds.
+- After rolling CAP back to a release without this setting, redeploy apps that
+  accept the header before changing their custom domains: the older release does
+  not write the ConfigMap those pods mount.
 
 ## Owner Rotation Recovery
 

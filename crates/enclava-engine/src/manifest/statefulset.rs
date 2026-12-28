@@ -37,12 +37,6 @@ pub fn generate_statefulset(app: &ConfidentialApp) -> StatefulSet {
     );
 
     let mut annotations = BTreeMap::new();
-    if !app.attestation.ingress_proxy_protocol_from.is_empty() {
-        annotations.insert(
-            super::ingress::PROXY_PROTOCOL_ANNOTATION.to_string(),
-            super::ingress::PROXY_PROTOCOL_ACCEPT.to_string(),
-        );
-    }
     annotations.insert(
         "io.containerd.cri.runtime-handler".to_string(),
         runtime_class.clone(),

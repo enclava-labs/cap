@@ -2,6 +2,10 @@ mod creation_ledger_regressions {
     use super::*;
     include!("creation_ledger_regressions.rs");
 }
+mod proxy_protocol_rollout {
+    use super::*;
+    include!("proxy_protocol_rollout.rs");
+}
 use super::*;
 use chrono::TimeZone;
 use enclava_common::descriptor::{
@@ -12,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 fn test_attestation_config() -> AttestationConfig {
     AttestationConfig {
-            ingress_proxy_protocol_from: Vec::new(),
+            ingress_proxy_protocol: None,
             proxy_image: ImageRef::parse(
                 "ghcr.io/enclava-labs/attestation-proxy@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             )
@@ -1210,7 +1214,7 @@ fn descriptor_runtime_overrides_stale_primary_container_fields() {
                 memory: "1Gi".to_string(),
             },
             attestation: AttestationConfig {
-                ingress_proxy_protocol_from: Vec::new(),
+                ingress_proxy_protocol: None,
                 proxy_image: ImageRef::parse(
                     "ghcr.io/enclava-labs/attestation-proxy@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 )
@@ -1299,7 +1303,7 @@ fn signed_descriptor_without_subpath_mounts_clears_stale_storage_paths() {
                 memory: "1Gi".to_string(),
             },
             attestation: AttestationConfig {
-                ingress_proxy_protocol_from: Vec::new(),
+                ingress_proxy_protocol: None,
                 proxy_image: ImageRef::parse(
                     "ghcr.io/enclava-labs/attestation-proxy@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 )
@@ -12234,7 +12238,7 @@ async fn ingress_reapply_keeps_the_health_route_only_if_the_live_config_has_it()
         super::keep_active_health_route(
             &kube_answering(status, caddyfile),
             "cap-acme-demo",
-            "test-app",
+            "test-app-tenant-ingress",
             &mut health_check,
             async move { signed },
         )
@@ -12246,56 +12250,4 @@ async fn ingress_reapply_keeps_the_health_route_only_if_the_live_config_has_it()
             "{status} {caddyfile} {signed}"
         );
     }
-}
-
-#[tokio::test]
-async fn ingress_restart_keeps_the_proxy_protocol_annotation_matching_the_caddyfile() {
-    use http_body_util::BodyExt;
-    let patches = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
-    let seen = patches.clone();
-    let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
-        let seen = seen.clone();
-        async move {
-            let mut statefulset = serde_json::json!({
-                "apiVersion": "apps/v1", "kind": "StatefulSet",
-                "metadata": {"name": "test-app", "namespace": "ns", "resourceVersion": "1"}
-            });
-            if request.method() == http::Method::PATCH {
-                let body = request.into_body().collect().await.unwrap().to_bytes();
-                // The response echoes the patch, generation stamp included.
-                statefulset = serde_json::from_slice(&body).unwrap();
-                seen.lock().unwrap().push(statefulset.clone());
-                // A merge patch null deletes the key, so it is never echoed.
-                if let Some(annotations) = statefulset
-                    .pointer_mut("/spec/template/metadata/annotations")
-                    .and_then(serde_json::Value::as_object_mut)
-                {
-                    annotations.retain(|_, value| !value.is_null());
-                }
-            }
-            Ok::<_, std::convert::Infallible>(http::Response::new(kube::client::Body::from(
-                statefulset.to_string().into_bytes(),
-            )))
-        }
-    });
-    let engine = ApplyEngine::new(
-        kube::Client::new(service, "default"),
-        ApplyConfig::default(),
-    );
-    let generation = MutationGeneration::new(1).unwrap();
-    for accepts in [false, true] {
-        restart_statefulset_for_ingress(&engine, "ns", "test-app", accepts, generation)
-            .await
-            .unwrap();
-    }
-
-    let patches = patches.lock().unwrap();
-    let annotation = |patch: &serde_json::Value| {
-        patch["spec"]["template"]["metadata"]["annotations"]
-            .get("cap.enclava.dev/tenant-ingress-proxy-protocol")
-            .cloned()
-    };
-    // null deletes a marker left by an earlier render.
-    assert_eq!(annotation(&patches[0]), Some(serde_json::Value::Null));
-    assert_eq!(annotation(&patches[1]), Some(serde_json::json!("accept")));
 }

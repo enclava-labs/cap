@@ -7355,10 +7355,19 @@ pub async fn reapply_tenant_ingress(
         RenderSource::Legacy,
     )
     .await?;
+    // This path leaves the pod template alone, so it writes the listener the
+    // template mounts. Only a deployment changes the listener; the address
+    // ranges are the current ones (none once the setting is unset).
+    let ranges = app_spec.attestation.ingress_proxy_protocol.take();
+    let mounts_listener =
+        crate::edge::mounts_proxy_listener(client, &app_spec.name, &app_spec.namespace).await?;
+    if mounts_listener {
+        app_spec.attestation.ingress_proxy_protocol = Some(ranges.unwrap_or_default());
+    }
     keep_active_health_route(
         client,
         &app_spec.namespace,
-        &app_spec.name,
+        &enclava_engine::manifest::ingress::configmap_name(&app_spec.name, mounts_listener),
         &mut app_spec.health_check,
         async {
             // The report is advisory: a lookup failure must not block the
@@ -7416,14 +7425,8 @@ pub async fn reapply_tenant_ingress(
         ),
     )
     .await?;
-    restart_statefulset_for_ingress(
-        &engine,
-        &app_spec.namespace,
-        &app_spec.name,
-        !app_spec.attestation.ingress_proxy_protocol_from.is_empty(),
-        generation,
-    )
-    .await?;
+    restart_statefulset_for_ingress(&engine, &app_spec.namespace, &app_spec.name, generation)
+        .await?;
 
     // The restart is SCHEDULED, not waited on: the replacement pod becomes
     // Ready on its own clock — in password mode only after the owner's
@@ -7442,7 +7445,7 @@ pub async fn reapply_tenant_ingress(
 async fn keep_active_health_route(
     client: &kube::Client,
     namespace: &str,
-    name: &str,
+    configmap: &str,
     health_check: &mut Option<enclava_common::app_health::HealthCheck>,
     signed: impl std::future::Future<Output = bool>,
 ) -> Result<(), DeployError> {
@@ -7451,7 +7454,7 @@ async fn keep_active_health_route(
     }
     let live =
         kube::Api::<k8s_openapi::api::core::v1::ConfigMap>::namespaced(client.clone(), namespace)
-            .get_opt(&format!("{name}-tenant-ingress"))
+            .get_opt(configmap)
             .await
             .map_err(enclava_engine::apply::engine::ApplyError::Kube)?;
     let routed = match live {
@@ -7555,17 +7558,12 @@ async fn restart_statefulset_for_ingress(
     engine: &ApplyEngine,
     namespace: &str,
     name: &str,
-    accepts_proxy_protocol: bool,
     generation: MutationGeneration,
 ) -> Result<(), DeployError> {
-    use enclava_engine::manifest::ingress::{PROXY_PROTOCOL_ACCEPT, PROXY_PROTOCOL_ANNOTATION};
     use k8s_openapi::api::apps::v1::StatefulSet;
     use kube::Api;
 
     let api: Api<StatefulSet> = Api::namespaced(engine.client().clone(), namespace);
-    // The template must keep describing the Caddyfile the restarted pod reads:
-    // null removes the marker when this render no longer accepts the header.
-    let proxy_protocol = accepts_proxy_protocol.then_some(PROXY_PROTOCOL_ACCEPT);
     let patch = serde_json::json!({
         "apiVersion": "apps/v1",
         "kind": "StatefulSet",
@@ -7574,7 +7572,6 @@ async fn restart_statefulset_for_ingress(
                 "metadata": {
                     "annotations": {
                         "cap.enclava.dev/tenant-ingress-restarted-at": chrono::Utc::now().to_rfc3339(),
-                        PROXY_PROTOCOL_ANNOTATION: proxy_protocol,
                     }
                 }
             }
@@ -8731,6 +8728,28 @@ pub async fn apply_deployment_manifests(
             .with_creation_ledger(ledger)
             .with_compensation_sink(sink)
     };
+    // Replacing a listener that takes the header with one that does not: the
+    // edge stops sending it, and every edge pod confirms, first.
+    if app_spec.attestation.ingress_proxy_protocol.is_none()
+        && crate::edge::mounts_proxy_listener(client, &app_spec.name, &app_spec.namespace).await?
+    {
+        let org_slug: String =
+            sqlx::query_scalar("SELECT cust_slug FROM organizations WHERE id = $1")
+                .bind(app.org_id)
+                .fetch_one(&pool)
+                .await?;
+        crate::edge::withdraw_proxy_protocol(
+            client,
+            &crate::edge::EdgeRouteConfig::from_env(),
+            edge_config_generation,
+            &crate::edge::backend_name_for(
+                &org_slug,
+                &app_spec.name,
+                crate::edge::BackendTag::App,
+            )?,
+        )
+        .await?;
+    }
     mutation
         .arm_resource_scope_until_reconciled("kubernetes_namespace")
         .await?;
@@ -8775,6 +8794,20 @@ pub async fn apply_deployment_manifests(
             crate::edge::BackendTag::Tee => &tee_target,
         };
         routes.push(crate::edge::SniRoute::new(&host, &backend, target)?);
+    }
+    if attestation_config.ingress_proxy_protocol.is_some() {
+        crate::edge::mark_proxy_protocol(
+            client,
+            &mut routes,
+            &crate::edge::backend_name_for(
+                &org_slug,
+                &app_spec.name,
+                crate::edge::BackendTag::App,
+            )?,
+            &app_spec.name,
+            &app_spec.namespace,
+        )
+        .await;
     }
     crate::edge::ensure_haproxy_routes(
         client,

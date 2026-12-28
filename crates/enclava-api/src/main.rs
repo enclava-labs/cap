@@ -491,14 +491,14 @@ fn load_policy_authority_pubkeys(
 
 /// `TENANT_INGRESS_PROXY_PROTOCOL_FROM`: comma-separated CIDRs the edge proxy
 /// connects from. Unset or empty leaves the PROXY protocol off.
-fn proxy_protocol_from_env() -> anyhow::Result<Vec<String>> {
+fn proxy_protocol_from_env() -> anyhow::Result<Option<Vec<String>>> {
     parse_proxy_protocol_from(
         &std::env::var("TENANT_INGRESS_PROXY_PROTOCOL_FROM").unwrap_or_default(),
     )
 }
 
-fn parse_proxy_protocol_from(value: &str) -> anyhow::Result<Vec<String>> {
-    value
+fn parse_proxy_protocol_from(value: &str) -> anyhow::Result<Option<Vec<String>>> {
+    let ranges = value
         .split(',')
         .map(str::trim)
         .filter(|range| !range.is_empty())
@@ -506,7 +506,8 @@ fn parse_proxy_protocol_from(value: &str) -> anyhow::Result<Vec<String>> {
             enclava_engine::manifest::ingress::validate_proxy_source_cidr(range)?;
             Ok(range.to_string())
         })
-        .collect()
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(Some(ranges).filter(|ranges| !ranges.is_empty()))
 }
 
 fn load_attestation_config(
@@ -575,7 +576,7 @@ fn load_attestation_config(
         load_policy_authority_pubkeys(platform_release)?;
 
     Ok(AttestationConfig {
-        ingress_proxy_protocol_from: proxy_protocol_from_env()?,
+        ingress_proxy_protocol: proxy_protocol_from_env()?,
         proxy_image: parse_image_ref("ATTESTATION_PROXY_IMAGE", &proxy_image_ref)?,
         caddy_image: parse_image_ref("CADDY_INGRESS_IMAGE", &caddy_image_ref)?,
         acme_ca_url,
@@ -1357,9 +1358,11 @@ mod tests {
 
     #[test]
     fn proxy_protocol_ranges_parse_and_refuse_bad_entries() {
-        assert!(super::parse_proxy_protocol_from("").unwrap().is_empty());
+        assert_eq!(super::parse_proxy_protocol_from(" , ").unwrap(), None);
         assert_eq!(
-            super::parse_proxy_protocol_from(" 10.0.0.7/32, ,fd00::/64 ").unwrap(),
+            super::parse_proxy_protocol_from(" 10.0.0.7/32, ,fd00::/64 ")
+                .unwrap()
+                .unwrap(),
             ["10.0.0.7/32", "fd00::/64"]
         );
         assert!(super::parse_proxy_protocol_from("10.0.0.7/32,0.0.0.0/0").is_err());

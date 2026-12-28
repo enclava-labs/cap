@@ -3180,6 +3180,19 @@ enum JobApplyOutcome {
     AlreadyTerminal,
 }
 
+/// The job carries the attestation configuration accepted with it, except the
+/// ingress listener: that is the installation's answer now, so a queued or held
+/// job cannot bring back an earlier setting.
+pub(crate) fn attestation_for_apply(
+    stored: Option<AttestationConfig>,
+    live: Option<&AttestationConfig>,
+) -> Option<AttestationConfig> {
+    stored.map(|mut config| {
+        config.ingress_proxy_protocol = live.and_then(|live| live.ingress_proxy_protocol.clone());
+        config
+    })
+}
+
 async fn apply_claimed_job(
     state: &AppState,
     job: &ClaimedJob,
@@ -3256,7 +3269,10 @@ async fn apply_claimed_job(
                 // source/artifact deployment used by rollback signatures. Manifests
                 // and encrypted log frame metadata report this new operation ID.
                 deployment_id: job.deployment_id,
-                attestation_config: payload.attestation_config.clone(),
+                attestation_config: attestation_for_apply(
+                    payload.attestation_config.clone(),
+                    state.attestation.as_ref(),
+                ),
                 kbs_policy_config: state.kbs_policy.clone(),
                 edge_config_generation,
                 kubernetes_mutation_generation,
@@ -5994,7 +6010,7 @@ pub(crate) mod tests {
 
     fn render_fixture_attestation() -> AttestationConfig {
         AttestationConfig {
-            ingress_proxy_protocol_from: Vec::new(),
+            ingress_proxy_protocol: None,
             proxy_image: enclava_common::image::ImageRef::parse(&format!(
                 "ghcr.io/enclava-labs/attestation-proxy@sha256:{}",
                 "bb".repeat(32)

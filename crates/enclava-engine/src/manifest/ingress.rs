@@ -24,10 +24,13 @@ use super::containers::{
 };
 use crate::types::{CaddyTlsMode, ConfidentialApp};
 
-/// Pod-template annotation on workloads whose tenant ingress was rendered to
-/// accept the PROXY protocol. The edge sends the header only to these.
-pub const PROXY_PROTOCOL_ANNOTATION: &str = "cap.enclava.dev/tenant-ingress-proxy-protocol";
-pub const PROXY_PROTOCOL_ACCEPT: &str = "accept";
+/// Name of the ConfigMap a pod mounts its Caddyfile from. The listener that
+/// accepts the PROXY protocol has a name of its own, so the pod template says
+/// which listener its pods run, whatever else was or was not written.
+pub fn configmap_name(app_name: &str, accepts_proxy_protocol: bool) -> String {
+    let suffix = if accepts_proxy_protocol { "-proxy" } else { "" };
+    format!("{app_name}-tenant-ingress{suffix}")
+}
 
 const BROKER_CERT_PATH: &str = "/run/enclava/caddy-runtime/certificates/tls.crt";
 const BROKER_KEY_PATH: &str = "/run/enclava/caddy-runtime/certificates/tls.key";
@@ -52,7 +55,7 @@ struct CaddyfileSpec {
     tls_mode: CaddyTlsMode,
     contact_email: String,
     app_health_route: bool,
-    proxy_protocol_from: Vec<String>,
+    proxy_protocol: Option<Vec<String>>,
 }
 
 impl CaddyfileSpec {
@@ -107,8 +110,8 @@ impl CaddyfileSpec {
         }
         let contact_email = "infra@enclava.dev".to_string();
         validate_email(&contact_email)?;
-        let proxy_protocol_from = app.attestation.ingress_proxy_protocol_from.clone();
-        for range in &proxy_protocol_from {
+        let proxy_protocol = app.attestation.ingress_proxy_protocol.clone();
+        for range in proxy_protocol.iter().flatten() {
             validate_proxy_source_cidr(range)?;
         }
         Ok(Self {
@@ -122,7 +125,7 @@ impl CaddyfileSpec {
                     .workload_artifact_binding
                     .as_ref()
                     .is_some_and(|binding| binding.omit_app_health_claim),
-            proxy_protocol_from,
+            proxy_protocol,
         })
     }
 }
@@ -243,7 +246,10 @@ pub fn generate_ingress_configmap_with_retiring_hosts(
 
     ConfigMap {
         metadata: ObjectMeta {
-            name: Some(format!("{}-tenant-ingress", app.name)),
+            name: Some(configmap_name(
+                &app.name,
+                app.attestation.ingress_proxy_protocol.is_some(),
+            )),
             namespace: Some(app.namespace.clone()),
             labels: Some(labels),
             ..Default::default()
@@ -302,18 +308,20 @@ fn render_caddyfile_from_spec(spec: &CaddyfileSpec) -> String {
             out.push('\n');
         }
     }
-    if !spec.proxy_protocol_from.is_empty() {
-        // The header is optional for these peers, so connections without one
-        // (internal callers, an edge not yet sending it) keep working. From
-        // any other peer Caddy discards the address (fallback policy IGNORE).
+    if let Some(ranges) = &spec.proxy_protocol {
+        // The header is optional for the listed peers, so connections without
+        // one (internal callers, an edge not yet sending it) keep working.
+        // From any other peer Caddy discards the address (fallback policy
+        // IGNORE); with no ranges that is every peer.
         out.push_str("  servers {\n");
         out.push_str("    listener_wrappers {\n");
-        out.push_str("      proxy_protocol {\n");
-        out.push_str("        allow ");
-        out.push_str(&spec.proxy_protocol_from.join(" "));
-        out.push('\n');
-        out.push_str("      }\n");
-        out.push_str("      tls\n");
+        out.push_str("      proxy_protocol");
+        if !ranges.is_empty() {
+            out.push_str(" {\n        allow ");
+            out.push_str(&ranges.join(" "));
+            out.push_str("\n      }");
+        }
+        out.push_str("\n      tls\n");
         out.push_str("    }\n");
         out.push_str("  }\n");
     }
@@ -437,7 +445,7 @@ mod tests {
                 acme_ca: "https://acme-v02.api.letsencrypt.org/directory".to_string(),
                 tls_mode: mode,
                 contact_email: "infra@enclava.dev".to_string(),
-                proxy_protocol_from: Vec::new(),
+                proxy_protocol: None,
             };
             assert_eq!(
                 render_caddyfile_from_spec(&spec).contains("\n  grace_period 10s\n"),

@@ -295,14 +295,20 @@ fn caddyfile_accepts_proxy_protocol_only_from_configured_ranges() {
     assert!(!off.contains("proxy_protocol"));
     assert!(!off.contains("servers"));
 
-    app.attestation.ingress_proxy_protocol_from =
-        vec!["10.0.0.7/32".to_string(), "fd00::7/128".to_string()];
+    app.attestation.ingress_proxy_protocol =
+        Some(vec!["10.0.0.7/32".to_string(), "fd00::7/128".to_string()]);
     let on = render_caddyfile(&app).unwrap();
     let block = "  servers {\n    listener_wrappers {\n      proxy_protocol {\n        \
                  allow 10.0.0.7/32 fd00::7/128\n      }\n      tls\n    }\n  }\n";
     assert!(on.contains(block), "{on}");
     // Nothing else changes.
     assert_eq!(on.replace(block, ""), off);
+
+    // No ranges: the header is still taken, nobody's address is used.
+    app.attestation.ingress_proxy_protocol = Some(Vec::new());
+    let on = render_caddyfile(&app).unwrap();
+    assert!(on.contains("      proxy_protocol\n      tls\n"), "{on}");
+    assert!(!on.contains("allow"));
 }
 
 #[test]
@@ -317,7 +323,7 @@ fn caddyfile_rejects_unusable_proxy_source_ranges() {
         "edge/32",
     ] {
         let mut app = sample_app();
-        app.attestation.ingress_proxy_protocol_from = vec![range.to_string()];
+        app.attestation.ingress_proxy_protocol = Some(vec![range.to_string()]);
         assert!(
             matches!(
                 render_caddyfile(&app),
@@ -329,29 +335,27 @@ fn caddyfile_rejects_unusable_proxy_source_ranges() {
 }
 
 #[test]
-fn statefulset_is_annotated_only_when_the_ingress_accepts_proxy_protocol() {
-    use enclava_engine::manifest::ingress::PROXY_PROTOCOL_ANNOTATION;
-    use enclava_engine::manifest::statefulset::generate_statefulset;
+fn the_accepting_listener_is_mounted_from_its_own_configmap() {
+    use enclava_engine::manifest::volumes::build_volumes;
 
-    let annotations = |app: &_| {
-        generate_statefulset(app)
-            .spec
+    let mounted = |app: &_| {
+        build_volumes(app)
+            .into_iter()
+            .find(|volume| volume.name == "tenant-ingress-caddyfile")
+            .and_then(|volume| volume.config_map)
             .unwrap()
-            .template
-            .metadata
-            .unwrap()
-            .annotations
-            .unwrap()
+            .name
     };
     let mut app = sample_app();
-    let off = annotations(&app);
-    assert!(!off.contains_key(PROXY_PROTOCOL_ANNOTATION));
-
-    app.attestation.ingress_proxy_protocol_from = vec!["10.0.0.7/32".to_string()];
-    let mut on = annotations(&app);
-    assert_eq!(
-        on.remove(PROXY_PROTOCOL_ANNOTATION).as_deref(),
-        Some("accept")
-    );
-    assert_eq!(on, off);
+    for (listener, name) in [
+        (None, "test-app-tenant-ingress"),
+        (Some(Vec::new()), "test-app-tenant-ingress-proxy"),
+    ] {
+        app.attestation.ingress_proxy_protocol = listener;
+        assert_eq!(mounted(&app), name);
+        assert_eq!(
+            generate_ingress_configmap(&app).metadata.name.as_deref(),
+            Some(name)
+        );
+    }
 }
