@@ -1,28 +1,31 @@
 //! Requests the app's `[health]` path over loopback and reports the latest
-//! result on a loopback port that tenant-ingress exposes.
+//! result on a Unix socket that tenant-ingress exposes.
 //!
+//! What is requested comes only from the customer-signed cc_init_data.
 //! Observation only: nothing here touches readiness, restarts or traffic.
-//! Only the status line of the app's answer is read.
+//! Only status lines and interim headers of the app's answer are read.
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use enclava_common::app_health::{
-    APP_HEALTH_REPORT_PATH, APP_HEALTH_REPORT_PORT, GuestHealthConfig, HealthSample,
+    APP_HEALTH_CLAIM, APP_HEALTH_REPORT_PATH, HealthSample, SignedHealthCheck,
 };
 
-/// Loopback ports of platform components. The config is not signed, so the
-/// check must not be pointed at them.
-const PLATFORM_PORTS: [u16; 6] = [2019, 8006, 8081, 8082, APP_HEALTH_REPORT_PORT, 8443];
+/// Loopback ports of platform components, never an app port.
+const PLATFORM_PORTS: [u16; 5] = [2019, 8006, 8081, 8082, 8443];
 /// Sent as `X-Forwarded-For` (a documentation address) so the app handles the
 /// check like a request arriving through ingress, not like a local one.
 const FORWARDED_FOR: &str = "192.0.2.1";
 const REPORT_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REQUEST_HEAD: usize = 64 * 1024;
+/// Upper bound on everything read from the app for one check.
+const MAX_RESPONSE_HEAD: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 struct Observation {
@@ -32,62 +35,94 @@ struct Observation {
 
 type Latest = Arc<Mutex<Option<Observation>>>;
 
-#[derive(serde::Deserialize)]
-struct HealthTable {
-    health: Option<GuestHealthConfig>,
-}
-
-/// The `[health]` table of enclava-init's config.toml, `None` when the app has
-/// no health check.
-pub fn parse_config(config_toml: &str) -> Result<Option<GuestHealthConfig>, String> {
-    let Some(config) = toml::from_str::<HealthTable>(config_toml)
-        .map_err(|_| "invalid [health] table".to_string())?
-        .health
+/// The health check in cc_init_data, `None` when it carries none. The caller
+/// passes bytes it has authenticated.
+pub fn signed_check(cc_init_data: &[u8]) -> Result<Option<SignedHealthCheck>, String> {
+    let invalid = || "invalid app health claim".to_string();
+    let document: toml::Value = std::str::from_utf8(cc_init_data)
+        .ok()
+        .and_then(|text| toml::from_str(text).ok())
+        .ok_or_else(invalid)?;
+    let Some(claim) = document
+        .get("data")
+        .and_then(|data| data.get(APP_HEALTH_CLAIM))
     else {
         return Ok(None);
     };
-    config.check().validate()?;
-    if PLATFORM_PORTS.contains(&config.port) {
+    let check: SignedHealthCheck = claim
+        .as_str()
+        .and_then(|json| serde_json::from_str(json).ok())
+        .ok_or_else(invalid)?;
+    check.check().validate()?;
+    if PLATFORM_PORTS.contains(&check.port) {
         return Err("health port belongs to a platform component".to_string());
     }
-    if config.host.is_empty() || !config.host.bytes().all(|b| b.is_ascii_graphic()) {
+    if check.host.is_empty() || !check.host.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("invalid health host".to_string());
     }
-    Ok(Some(config))
+    Ok(Some(check))
 }
 
-/// Start the report listener and the check loop. Checks begin once
-/// `ready_file` reads `ready`, i.e. after storage is unlocked.
-pub fn spawn(config: GuestHealthConfig, ready_file: PathBuf) -> io::Result<()> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, APP_HEALTH_REPORT_PORT))?;
-    let latest = Latest::default();
-    let report = (latest.clone(), config.deployment_id.clone());
-    thread::Builder::new().spawn(move || serve(listener, &report.0, &report.1))?;
-    thread::Builder::new().spawn(move || check_loop(&config, &ready_file, &latest))?;
-    Ok(())
+/// A bound report socket with its check, not yet checking.
+pub struct Reporter {
+    check: SignedHealthCheck,
+    deployment_id: String,
+    listener: UnixListener,
 }
 
-fn check_loop(config: &GuestHealthConfig, ready_file: &Path, latest: &Latest) {
-    let app = SocketAddr::from((Ipv4Addr::LOCALHOST, config.port));
-    loop {
-        let ready = std::fs::read_to_string(ready_file).is_ok_and(|s| s.trim() == "ready");
-        if !ready {
-            thread::sleep(Duration::from_secs(2));
-            continue;
+impl Reporter {
+    pub fn bind(
+        check: SignedHealthCheck,
+        deployment_id: String,
+        socket: &Path,
+    ) -> io::Result<Self> {
+        // An earlier worker's socket. Removing and binding never follow a
+        // link at this path.
+        match std::fs::remove_file(socket) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
         }
-        let status_code = request_status(app, config).ok();
+        // tenant-ingress runs under another uid and needs write access to
+        // connect. Set by umask so that no path-based chmod is needed in a
+        // directory the workload can write to.
+        let previous = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o111));
+        let listener = UnixListener::bind(socket);
+        nix::sys::stat::umask(previous);
+        Ok(Self {
+            check,
+            deployment_id,
+            listener: listener?,
+        })
+    }
+
+    /// Start checking and answering. Call once storage is ready.
+    pub fn start(self) -> io::Result<()> {
+        let latest = Latest::default();
+        let (listener, deployment_id) = (self.listener, self.deployment_id);
+        let report = latest.clone();
+        thread::Builder::new().spawn(move || serve(listener, &report, &deployment_id))?;
+        let check = self.check;
+        thread::Builder::new().spawn(move || check_loop(&check, &latest))?;
+        Ok(())
+    }
+}
+
+fn check_loop(check: &SignedHealthCheck, latest: &Latest) {
+    let app = SocketAddr::from((Ipv4Addr::LOCALHOST, check.port));
+    loop {
+        let status_code = request_status(app, check).ok();
         *latest.lock().expect("health sample mutex") = Some(Observation {
             status_code,
             at: Instant::now(),
         });
-        thread::sleep(Duration::from_secs(config.interval_seconds.into()));
+        thread::sleep(Duration::from_secs(check.interval_seconds.into()));
     }
 }
 
-/// GET the health path and return the status code. The timeout covers the
-/// whole exchange; redirects are not followed.
-fn request_status(app: SocketAddr, config: &GuestHealthConfig) -> io::Result<u16> {
-    let deadline = Instant::now() + Duration::from_secs(config.timeout_seconds.into());
+/// GET the health path and return the final status code. The timeout covers
+/// the whole exchange; redirects are not followed.
+fn request_status(app: SocketAddr, check: &SignedHealthCheck) -> io::Result<u16> {
+    let deadline = Instant::now() + Duration::from_secs(check.timeout_seconds.into());
     let remaining = || {
         deadline
             .checked_duration_since(Instant::now())
@@ -96,8 +131,8 @@ fn request_status(app: SocketAddr, config: &GuestHealthConfig) -> io::Result<u16
     };
     let mut stream = TcpStream::connect_timeout(&app, remaining()?)?;
     stream.set_write_timeout(Some(remaining()?))?;
-    let host = &config.host;
-    let path = &config.path;
+    let host = &check.host;
+    let path = &check.path;
     stream.write_all(
         format!(
             "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: enclava-health-check\r\n\
@@ -106,32 +141,62 @@ fn request_status(app: SocketAddr, config: &GuestHealthConfig) -> io::Result<u16
         )
         .as_bytes(),
     )?;
-    // `HTTP/1.1 200`: the code is complete after 12 bytes.
-    let mut head = [0u8; 12];
-    let mut filled = 0;
-    while filled < head.len() {
+    let mut received = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        if let Some(code) = final_status(&received)? {
+            return Ok(code);
+        }
+        if received.len() >= MAX_RESPONSE_HEAD {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         stream.set_read_timeout(Some(remaining()?))?;
-        match stream.read(&mut head[filled..])? {
+        match stream.read(&mut chunk)? {
             0 => return Err(io::ErrorKind::UnexpectedEof.into()),
-            n => filled += n,
+            n => received.extend_from_slice(&chunk[..n]),
         }
     }
-    parse_status_line(&head).ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
-fn parse_status_line(head: &[u8; 12]) -> Option<u16> {
-    if !head.starts_with(b"HTTP/1.") || head[8] != b' ' {
+/// The code of the first complete status line that is not informational,
+/// `None` while more bytes are needed.
+fn final_status(mut received: &[u8]) -> io::Result<Option<u16>> {
+    let find = |haystack: &[u8], needle: &[u8]| {
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
+    };
+    loop {
+        let Some(end) = find(received, b"\r\n") else {
+            return Ok(None);
+        };
+        let code = parse_status_line(&received[..end])
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        // 101 switches protocols: no further status line follows it.
+        if !(100..200).contains(&code) || code == 101 {
+            return Ok(Some(code));
+        }
+        let Some(headers_end) = find(received, b"\r\n\r\n") else {
+            return Ok(None);
+        };
+        received = &received[headers_end + 4..];
+    }
+}
+
+/// `HTTP/1.x NNN`, optionally followed by a space and a reason.
+fn parse_status_line(line: &[u8]) -> Option<u16> {
+    let rest = line.strip_prefix(b"HTTP/1.")?;
+    let [_, b' ', a, b, c, tail @ ..] = rest else {
+        return None;
+    };
+    if !matches!(tail.first(), None | Some(b' ')) || ![a, b, c].iter().all(|d| d.is_ascii_digit()) {
         return None;
     }
-    let code = &head[9..];
-    if !code.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    std::str::from_utf8(code).ok()?.parse().ok()
+    std::str::from_utf8(&[*a, *b, *c]).ok()?.parse().ok()
 }
 
 /// One request at a time: every answer is a few bytes from memory.
-fn serve(listener: TcpListener, latest: &Latest, deployment_id: &str) {
+fn serve(listener: UnixListener, latest: &Latest, deployment_id: &str) {
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let sample = latest
@@ -149,7 +214,7 @@ fn serve(listener: TcpListener, latest: &Latest, deployment_id: &str) {
     }
 }
 
-fn answer(mut stream: TcpStream, sample: Option<&HealthSample>) -> io::Result<()> {
+fn answer(mut stream: UnixStream, sample: Option<&HealthSample>) -> io::Result<()> {
     stream.set_read_timeout(Some(REPORT_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(REPORT_IO_TIMEOUT))?;
     let mut head = Vec::new();
@@ -177,20 +242,22 @@ fn answer(mut stream: TcpStream, sample: Option<&HealthSample>) -> io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
-    fn config(port: u16) -> GuestHealthConfig {
-        GuestHealthConfig {
-            port,
+    fn check(port: u16) -> SignedHealthCheck {
+        SignedHealthCheck {
             host: "app.example.test".to_string(),
-            path: "/readyz".to_string(),
             interval_seconds: 30,
+            path: "/readyz".to_string(),
+            port,
             timeout_seconds: 1,
-            deployment_id: "dep-1".to_string(),
         }
     }
 
-    /// A one-shot app: returns the request it saw after sending `reply`.
-    fn fake_app(reply: &'static str) -> (SocketAddr, thread::JoinHandle<String>) {
+    /// A one-shot app: returns the request it saw after sending `reply`,
+    /// then holds the connection until the checker drops it.
+    fn fake_app(reply: &'static str, hold: bool) -> (SocketAddr, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
@@ -198,17 +265,23 @@ mod tests {
             let mut request = [0u8; 1024];
             let n = stream.read(&mut request).unwrap();
             stream.write_all(reply.as_bytes()).unwrap();
-            // Hold the connection open until the checker is done with it.
-            let _ = stream.read(&mut [0u8; 1]);
+            if hold {
+                let _ = stream.read(&mut [0u8; 1]);
+            }
             String::from_utf8_lossy(&request[..n]).into_owned()
         });
         (addr, handle)
     }
 
+    fn status_of(reply: &'static str) -> Option<u16> {
+        let (addr, _app) = fake_app(reply, false);
+        request_status(addr, &check(addr.port())).ok()
+    }
+
     #[test]
     fn requests_the_path_as_ingress_would_and_reads_the_status() {
-        let (addr, app) = fake_app("HTTP/1.1 503 Service Unavailable\r\n\r\nsecret");
-        assert_eq!(request_status(addr, &config(addr.port())).unwrap(), 503);
+        let (addr, app) = fake_app("HTTP/1.1 503 Service Unavailable\r\n\r\nsecret", true);
+        assert_eq!(request_status(addr, &check(addr.port())).unwrap(), 503);
         let request = app.join().unwrap();
         assert!(request.starts_with("GET /readyz HTTP/1.1\r\n"), "{request}");
         assert!(request.contains("\r\nHost: app.example.test\r\n"));
@@ -216,18 +289,27 @@ mod tests {
     }
 
     #[test]
+    fn needs_a_complete_status_line_and_skips_interim_responses() {
+        assert_eq!(
+            status_of("HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\n"),
+            Some(200)
+        );
+        assert_eq!(status_of("HTTP/1.1 204\r\n"), Some(204));
+        assert_eq!(status_of("HTTP/1.1 200"), None);
+        assert_eq!(status_of("HTTP/1.1 2000 OK\r\n"), None);
+        assert_eq!(status_of("HTTP/1.1 103 Early Hints\r\n\r\n"), None);
+    }
+
+    #[test]
     fn a_silent_app_times_out() {
-        let (addr, _app) = fake_app("");
+        let (addr, _app) = fake_app("", true);
         let started = Instant::now();
-        assert!(request_status(addr, &config(addr.port())).is_err());
+        assert!(request_status(addr, &check(addr.port())).is_err());
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
-    fn report(latest: Latest, request: &str) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        thread::spawn(move || serve(listener, &latest, "dep-1"));
-        let mut stream = TcpStream::connect(addr).unwrap();
+    fn ask(socket: &Path, request: &str) -> String {
+        let mut stream = UnixStream::connect(socket).unwrap();
         stream.write_all(request.as_bytes()).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
@@ -235,68 +317,70 @@ mod tests {
     }
 
     #[test]
-    fn reports_the_latest_sample_only_on_its_path() {
-        let request = format!("GET {APP_HEALTH_REPORT_PATH} HTTP/1.1\r\nHost: x\r\n\r\n");
-        assert!(report(Latest::default(), &request).starts_with("HTTP/1.1 503"));
-
-        for (code, passing) in [(Some(204), true), (Some(500), false), (None, false)] {
-            let latest = Latest::default();
-            *latest.lock().unwrap() = Some(Observation {
-                status_code: code,
-                at: Instant::now(),
-            });
-            let response = report(latest.clone(), &request);
-            let body = response.split("\r\n\r\n").nth(1).unwrap();
-            let sample: HealthSample = serde_json::from_str(body).unwrap();
-            assert_eq!(sample.status_code, code);
-            assert_eq!(sample.passing, passing);
-            assert_eq!(sample.deployment_id, "dep-1");
-            assert!(report(latest, "GET / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
-        }
-    }
-
-    #[test]
-    fn checks_wait_until_storage_is_ready() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
+    fn checks_only_once_started_and_reports_on_the_socket() {
+        let app = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = app.local_addr().unwrap().port();
+        app.set_nonblocking(true).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let ready = dir.path().join("init-ready");
-        std::fs::write(&ready, "not-ready\n").unwrap();
-        let latest = Latest::default();
-        let (seen, ready_file) = (latest.clone(), ready.clone());
-        thread::spawn(move || check_loop(&config(port), &ready_file, &seen));
+        let socket = dir.path().join("app-health.sock");
+        // A stale socket of an earlier worker is replaced.
+        std::fs::write(&socket, "stale").unwrap();
+        let reporter = Reporter::bind(check(port), "dep-1".to_string(), &socket).unwrap();
+        let metadata = std::fs::metadata(&socket).unwrap();
+        assert!(metadata.file_type().is_socket());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o666);
+        thread::sleep(Duration::from_millis(300));
+        assert!(app.accept().is_err(), "no request before start");
 
-        thread::sleep(Duration::from_millis(500));
-        assert!(listener.accept().is_err(), "no request before ready");
-        assert!(latest.lock().unwrap().is_none());
-
-        std::fs::write(&ready, "ready\n").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while latest.lock().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "no sample after ready");
-            thread::sleep(Duration::from_millis(100));
-        }
+        app.set_nonblocking(false).unwrap();
+        let answering = thread::spawn(move || {
+            let (mut stream, _) = app.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 1024]).unwrap();
+            stream.write_all(b"HTTP/1.1 500 Broken\r\n\r\n").unwrap();
+        });
+        reporter.start().unwrap();
+        answering.join().unwrap();
+        let request = format!("GET {APP_HEALTH_REPORT_PATH} HTTP/1.1\r\nHost: x\r\n\r\n");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let response = loop {
+            let response = ask(&socket, &request);
+            if response.starts_with("HTTP/1.1 200") {
+                break response;
+            }
+            assert!(Instant::now() < deadline, "{response}");
+            thread::sleep(Duration::from_millis(50));
+        };
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        let sample: HealthSample = serde_json::from_str(body).unwrap();
+        assert_eq!(sample.status_code, Some(500));
+        assert!(!sample.passing);
+        assert_eq!(sample.deployment_id, "dep-1");
+        assert!(ask(&socket, "GET / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
     }
 
     #[test]
-    fn parses_only_a_valid_health_table() {
-        let table = |port: u16, path: &str| {
-            format!(
-                "mode = \"password\"\n[health]\nport = {port}\nhost = \"a.example.test\"\n\
-                 path = \"{path}\"\ninterval-seconds = 30\ntimeout-seconds = 5\n\
-                 deployment-id = \"dep-1\"\n"
-            )
+    fn takes_the_check_from_the_init_data_claim_only() {
+        let init_data = |port: u16, path: &str| {
+            let claim = serde_json::to_string(&SignedHealthCheck {
+                path: path.to_string(),
+                ..check(port)
+            })
+            .unwrap();
+            let claim = serde_json::to_string(&claim).unwrap();
+            format!("[data]\n{APP_HEALTH_CLAIM} = {claim}\n").into_bytes()
         };
-        assert_eq!(parse_config("mode = \"password\"\n").unwrap(), None);
         assert_eq!(
-            parse_config(&table(3000, "/healthz"))
+            signed_check(b"[data]\nmode = \"password\"\n").unwrap(),
+            None
+        );
+        assert_eq!(
+            signed_check(&init_data(3000, "/readyz"))
                 .unwrap()
                 .unwrap()
                 .port,
             3000
         );
-        assert!(parse_config(&table(8081, "/internal/owner-seed")).is_err());
-        assert!(parse_config(&table(3000, "healthz")).is_err());
+        assert!(signed_check(&init_data(8081, "/readyz")).is_err());
+        assert!(signed_check(&init_data(3000, "readyz")).is_err());
     }
 }

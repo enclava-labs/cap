@@ -1,5 +1,7 @@
 use super::*;
-use crate::commands::app::signing::platform_release_from_deployment_context_with_verifier;
+use crate::commands::app::signing::{
+    authorized_health_check, platform_release_from_deployment_context_with_verifier,
+};
 use enclava_cli::app_config::{AppSection, ResourcesSection, StorageSection, UnlockSection};
 use enclava_cli::platform_release::PlatformReleaseEnvelope;
 #[tokio::test]
@@ -102,6 +104,7 @@ fn test_release() -> PlatformRelease {
 
 fn test_app_response() -> AppResponse {
     AppResponse {
+        health_check: None,
         id: "22222222-2222-2222-2222-222222222222".to_string(),
         name: "demo".to_string(),
         namespace: "cap-org-demo".to_string(),
@@ -315,7 +318,7 @@ fn cc_hash_refuses_published_engine_contract_skew_with_a_named_remedy() {
             .unwrap(),
             deployment_id: uuid::Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap(),
             release: &test_release(),
-            workload_artifact_binding: WorkloadArtifactBinding {
+            workload_artifact_binding: WorkloadArtifactBinding { omit_app_health_claim: false,
                 descriptor_core_hash: [1; 32],
                 descriptor_signing_pubkey: [2; 32],
                 org_keyring_fingerprint: [3; 32],
@@ -366,7 +369,7 @@ fn signed_cc_hash_app_uses_local_artifact_urls_like_live_apply() {
                 deployment_id: uuid::Uuid::parse_str("11111111-2222-3333-4444-555555555555")
                     .unwrap(),
                 release: &test_release(),
-                workload_artifact_binding: WorkloadArtifactBinding {
+                workload_artifact_binding: WorkloadArtifactBinding { omit_app_health_claim: false,
                     descriptor_core_hash: [1; 32],
                     descriptor_signing_pubkey: [2; 32],
                     org_keyring_fingerprint: [3; 32],
@@ -449,7 +452,7 @@ fn signed_cc_hash_app_uses_api_deployment_context_without_env_exports() {
                 deployment_id: uuid::Uuid::parse_str("11111111-2222-3333-4444-555555555555")
                     .unwrap(),
                 release: &release,
-                workload_artifact_binding: WorkloadArtifactBinding {
+                workload_artifact_binding: WorkloadArtifactBinding { omit_app_health_claim: false,
                     descriptor_core_hash: [1; 32],
                     descriptor_signing_pubkey: [2; 32],
                     org_keyring_fingerprint: [3; 32],
@@ -490,6 +493,36 @@ fn signed_cc_hash_app_uses_api_deployment_context_without_env_exports() {
             "tls_certificate_broker_url = \"http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate\""
         ));
     assert!(cc_toml.contains("tls_certificate_hostnames = \"[\\\"demo.org.enclava.dev\\\"]\""));
+}
+
+#[test]
+fn only_a_check_that_enclava_toml_asks_for_is_signed() {
+    use enclava_common::app_health::HealthCheck;
+    let stored = HealthCheck {
+        path: "/readyz".to_string(),
+        interval_seconds: 30,
+        timeout_seconds: 5,
+    };
+    let config = |health: &str| {
+        AppConfig::parse(&format!("[app]\nname = \"demo\"\nport = 3000\n{health}"))
+            .expect("config parses")
+    };
+    let asked = config("[health]\npath = \"/readyz\"\n");
+    let mut response = test_app_response();
+    assert_eq!(
+        authorized_health_check(&response, &asked),
+        None,
+        "nothing stored"
+    );
+    response.health_check = Some(stored.clone());
+    assert_eq!(authorized_health_check(&response, &asked), Some(stored));
+    for other in [
+        config(""),
+        config("[health]\npath = \"/other\"\n"),
+        config("[health]\npath = \"/readyz\"\ninterval = 60\n"),
+    ] {
+        assert_eq!(authorized_health_check(&response, &other), None);
+    }
 }
 
 #[test]

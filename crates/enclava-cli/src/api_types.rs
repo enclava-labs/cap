@@ -204,6 +204,9 @@ pub struct AppResponse {
     pub template_version: Option<String>,
     #[serde(default)]
     pub template_expected: TemplateExpected,
+    /// The health check the platform stored at create. Absent on older APIs.
+    #[serde(default)]
+    pub health_check: Option<enclava_common::app_health::HealthCheck>,
     pub created_at: String,
 }
 

@@ -622,6 +622,7 @@ impl DeploymentSigningArtifacts {
             legacy_collapsed_trustee_key: false,
             omit_luks2_header_seal_claim: false,
             omit_log_spool_bind_claim: false,
+            omit_app_health_claim: false,
         }
     }
 
@@ -1954,14 +1955,25 @@ fn pin_matching_cc_init_data_render(
     // Set when a claim-bearing spool render reproduced the signed hash
     // while this deployment does not declare the `log_spool_storage` bind.
     let mut claim_bearing_spool_match = false;
+    // A signer that predates the health claim (or was not asked for it) hashed
+    // a render without it; such a deployment has no health check.
+    let health_layouts: &[bool] = if app.health_check.is_some() {
+        &[false, true]
+    } else {
+        &[false]
+    };
     for omit_seal in [false, true] {
         if omit_seal && seal_required {
             continue;
         }
         for collapsed_trustee in [false, true] {
             for omit_log in [false, true] {
-                for omit_spool_bind in [false, true] {
+                for (omit_spool_bind, omit_health) in [false, true]
+                    .into_iter()
+                    .flat_map(|spool| health_layouts.iter().map(move |health| (spool, *health)))
+                {
                     if let Some(binding) = app.workload_artifact_binding.as_mut() {
+                        binding.omit_app_health_claim = omit_health;
                         binding.omit_log_encryption_claim = omit_log;
                         binding.omit_luks2_header_seal_claim = omit_seal;
                         binding.legacy_collapsed_trustee_key = collapsed_trustee;
@@ -1988,6 +2000,7 @@ fn pin_matching_cc_init_data_render(
         binding.omit_luks2_header_seal_claim = false;
         binding.legacy_collapsed_trustee_key = false;
         binding.omit_log_spool_bind_claim = false;
+        binding.omit_app_health_claim = false;
     }
     let (_, rendered_hash) = enclava_engine::manifest::cc_init_data::compute_cc_init_data(app);
     let hashes = enclava_engine::manifest::cc_init_data::cc_init_data_hash_mismatch_detail(
@@ -2124,6 +2137,7 @@ fn decode_loaded_workload_artifacts(
         descriptor_core_hash: stored_descriptor_core_hash,
         descriptor,
         binding: WorkloadArtifactBinding {
+            omit_app_health_claim: false,
             descriptor_core_hash: stored_descriptor_core_hash,
             descriptor_signing_pubkey,
             org_keyring_fingerprint,
@@ -2293,6 +2307,7 @@ pub async fn load_workload_artifact_binding(
 
     Ok(Some((
         WorkloadArtifactBinding {
+            omit_app_health_claim: false,
             descriptor_core_hash,
             descriptor_signing_pubkey,
             org_keyring_fingerprint: keyring_fingerprint(&org_keyring),

@@ -12,7 +12,7 @@
 //! `format!("{user_input}")` of caller-supplied strings; that closes the
 //! Caddyfile-injection vector flagged in the security review.
 
-use enclava_common::app_health::{APP_HEALTH_REPORT_PATH, APP_HEALTH_REPORT_PORT};
+use enclava_common::app_health::{APP_HEALTH_REPORT_PATH, APP_HEALTH_REPORT_SOCKET};
 use enclava_common::validate::{ValidateError, validate_fqdn};
 use k8s_openapi::api::core::v1::ConfigMap;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -105,7 +105,11 @@ impl CaddyfileSpec {
             acme_ca,
             tls_mode: app.attestation.caddy_tls_mode,
             contact_email,
-            app_health_route: app.health_check.is_some(),
+            app_health_route: app.health_check.is_some()
+                && !app
+                    .workload_artifact_binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.omit_app_health_claim),
         })
     }
 }
@@ -325,8 +329,8 @@ fn render_caddyfile_from_spec(spec: &CaddyfileSpec) -> String {
         out.push_str(APP_HEALTH_REPORT_PATH);
         out.push('\n');
         out.push_str("  handle @app-health {\n");
-        out.push_str("    reverse_proxy 127.0.0.1:");
-        out.push_str(&APP_HEALTH_REPORT_PORT.to_string());
+        out.push_str("    reverse_proxy unix/");
+        out.push_str(APP_HEALTH_REPORT_SOCKET);
         out.push('\n');
         out.push_str("  }\n");
     }

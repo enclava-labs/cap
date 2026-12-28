@@ -287,13 +287,19 @@ const JOB_PAYLOAD_VERSION: i32 = 1;
 /// one (the claim filters on the supported range), so it cannot render such
 /// a deployment with the wrong shape.
 const JOB_PAYLOAD_VERSION_WITH_RENDER: i32 = 2;
+/// Version 3: the accepted app carries a health check, with or without render
+/// inputs. An older worker would deploy it without the check, so it must not
+/// claim the job.
+const JOB_PAYLOAD_VERSION_WITH_HEALTH_CHECK: i32 = 3;
 const MIN_SUPPORTED_JOB_PAYLOAD_VERSION: i32 = JOB_PAYLOAD_VERSION;
-const MAX_SUPPORTED_JOB_PAYLOAD_VERSION: i32 = JOB_PAYLOAD_VERSION_WITH_RENDER;
+const MAX_SUPPORTED_JOB_PAYLOAD_VERSION: i32 = JOB_PAYLOAD_VERSION_WITH_HEALTH_CHECK;
 
-/// The version a payload is written and validated with: decided by whether
-/// its snapshot recorded render inputs, never chosen independently of it.
-fn job_payload_version_for(snapshot: &DeploymentApplySnapshot) -> i32 {
-    if snapshot.render.is_some() {
+/// The version a payload is written and validated with: decided by what it
+/// carries, never chosen independently of it.
+fn job_payload_version_for(app: &App, snapshot: &DeploymentApplySnapshot) -> i32 {
+    if app.health_check.is_some() {
+        JOB_PAYLOAD_VERSION_WITH_HEALTH_CHECK
+    } else if snapshot.render.is_some() {
         JOB_PAYLOAD_VERSION_WITH_RENDER
     } else {
         JOB_PAYLOAD_VERSION
@@ -396,7 +402,7 @@ impl DeploymentApplyJobPayload {
         delete_app_on_setup_failure: bool,
     ) -> Self {
         Self {
-            version: job_payload_version_for(&snapshot),
+            version: job_payload_version_for(&app, &snapshot),
             app,
             snapshot,
             attestation_config,
@@ -418,12 +424,12 @@ impl DeploymentApplyJobPayload {
         render: Option<enclava_engine::manifest::shape::RenderInputs>,
     ) -> Self {
         self.snapshot.render = render;
-        self.version = job_payload_version_for(&self.snapshot);
+        self.version = job_payload_version_for(&self.app, &self.snapshot);
         self
     }
 
     fn validate_for_app(&self, app_id: Uuid, org_id: Uuid) -> Result<(), DeploymentJobError> {
-        if self.version != job_payload_version_for(&self.snapshot) {
+        if self.version != job_payload_version_for(&self.app, &self.snapshot) {
             return Err(DeploymentJobError::InvalidPayload);
         }
         // Recorded inputs are rendered verbatim, so inputs the engine cannot
@@ -5741,6 +5747,7 @@ pub(crate) mod tests {
         )
         .expect("build signed fixture runtime");
         app_spec.workload_artifact_binding = Some(WorkloadArtifactBinding {
+            omit_app_health_claim: false,
             descriptor_core_hash: binding.descriptor_core_hash,
             descriptor_signing_pubkey: binding.descriptor_signing_pubkey,
             org_keyring_fingerprint: binding.org_keyring_fingerprint,
@@ -6193,6 +6200,32 @@ pub(crate) mod tests {
             future.decode_payload(),
             Err(DeploymentJobError::UnsupportedPayloadVersion)
         ));
+    }
+
+    /// An older worker claims versions 1 and 2 only, so a job whose app has a
+    /// health check must be neither.
+    #[test]
+    fn a_job_with_a_health_check_is_version_3() {
+        let mut app = test_app(Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(test_payload(&app).version, 1);
+        app.health_check = Some(sqlx::types::Json(enclava_common::app_health::HealthCheck {
+            path: "/readyz".to_string(),
+            interval_seconds: 30,
+            timeout_seconds: 5,
+        }));
+        let payload = test_payload(&app);
+        assert_eq!(payload.version, 3);
+        let job = stored_job(&payload);
+        let decoded = job.decode_payload().expect("this worker decodes version 3");
+        assert_eq!(decoded.app.health_check, app.health_check);
+        for older in [1, 2] {
+            let mut relabelled = payload.clone();
+            relabelled.version = older;
+            assert!(matches!(
+                stored_job(&relabelled).decode_payload(),
+                Err(DeploymentJobError::InvalidPayload)
+            ));
+        }
     }
 
     #[test]
@@ -9164,7 +9197,7 @@ pub(crate) mod tests {
             "kata-qemu-snp",
         );
         payload.snapshot.render = Some(render.clone());
-        payload.version = job_payload_version_for(&payload.snapshot);
+        payload.version = job_payload_version_for(&payload.app, &payload.snapshot);
         assert_eq!(payload.version, JOB_PAYLOAD_VERSION_WITH_RENDER);
         replace_job_with_raw_payload(
             &pool,

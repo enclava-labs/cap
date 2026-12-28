@@ -135,6 +135,10 @@ pub struct Config {
     #[serde(default = "default_caddy_gid")]
     pub caddy_gid: u32,
 
+    /// Label echoed in app health samples; see `app_health`.
+    #[serde(default)]
+    pub app_health_deployment_id: Option<String>,
+
     #[serde(default)]
     pub app_bind_mounts: Vec<AppBindMountConfig>,
 

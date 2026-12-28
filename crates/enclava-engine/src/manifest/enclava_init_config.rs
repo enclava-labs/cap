@@ -122,6 +122,15 @@ fn render_config_toml(app: &ConfidentialApp) -> String {
     out.push_str(&format!("caddy-uid = {CADDY_UID}\n"));
     out.push_str(&format!("caddy-gid = {CADDY_GID}\n"));
     out.push_str(&format!("argon2-salt-hex = \"{}\"\n", argon2_salt_hex(app)));
+    // Only a label for the health sample. What is requested comes from the
+    // signed cc_init_data; the deployment id is not part of it because one
+    // signed artifact serves several deployments.
+    if app.signed_health_check().is_some() {
+        out.push_str(&format!(
+            "app-health-deployment-id = \"{}\"\n",
+            app.deployment_id
+        ));
+    }
 
     if app.attestation.trustee_policy_read_available {
         out.push_str("trustee-policy-read-available = true\n");
@@ -244,28 +253,7 @@ fn render_config_toml(app: &ConfidentialApp) -> String {
         }
     }
 
-    push_health_table(&mut out, app);
     out
-}
-
-fn push_health_table(out: &mut String, app: &ConfidentialApp) {
-    let Some(check) = app.health_check.as_ref() else {
-        return;
-    };
-    let table = enclava_common::app_health::GuestHealthConfig {
-        port: app.primary_container().and_then(|c| c.port).unwrap_or(8080),
-        host: app
-            .domain
-            .custom_domain
-            .clone()
-            .unwrap_or_else(|| app.domain.platform_domain.clone()),
-        path: check.path.clone(),
-        interval_seconds: check.interval_seconds,
-        timeout_seconds: check.timeout_seconds,
-        deployment_id: app.deployment_id.to_string(),
-    };
-    out.push_str("\n[health]\n");
-    out.push_str(&toml::to_string(&table).expect("health table serializes"));
 }
 
 pub(crate) fn primary_uses_root_workload_identity(app: &ConfidentialApp) -> bool {

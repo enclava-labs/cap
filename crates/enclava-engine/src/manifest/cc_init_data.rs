@@ -612,6 +612,20 @@ pub fn build_toml_with_options(app: &ConfidentialApp, options: &CcInitDataOption
             crate::manifest::enclava_init_config::LOG_SPOOL_STORAGE_STATE_BIND,
         );
     }
+    if let Some(check) = app.signed_health_check() {
+        let claim = enclava_common::app_health::SignedHealthCheck {
+            host: app.domain.platform_domain.clone(),
+            interval_seconds: check.interval_seconds,
+            path: check.path.clone(),
+            port: app.primary_container().and_then(|c| c.port).unwrap_or(8080),
+            timeout_seconds: check.timeout_seconds,
+        };
+        push_toml_string(
+            &mut toml,
+            enclava_common::app_health::APP_HEALTH_CLAIM,
+            &serde_json::to_string(&claim).expect("health claim serialization is infallible"),
+        );
+    }
     push_toml_string(
         &mut toml,
         "signer_identity_subject",

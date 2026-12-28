@@ -202,6 +202,7 @@ fn config_toml_renders_spool_storage_only_for_v2_state_bind() {
 
     // Pinned to a pre-claim render: the section matches the signed bytes.
     v2.workload_artifact_binding = Some(WorkloadArtifactBinding {
+        omit_app_health_claim: false,
         descriptor_core_hash: [0u8; 32],
         descriptor_signing_pubkey: [0u8; 32],
         org_keyring_fingerprint: [0u8; 32],
@@ -387,6 +388,7 @@ fn legacy_collapsed_trustee_pin_renders_the_signing_key_consistently() {
     app.attestation.platform_trustee_policy_pubkey_hex = Some("33".repeat(32));
     app.attestation.signing_service_pubkey_hex = Some("bb".repeat(32));
     app.workload_artifact_binding = Some(WorkloadArtifactBinding {
+        omit_app_health_claim: false,
         descriptor_core_hash: [0u8; 32],
         descriptor_signing_pubkey: [0u8; 32],
         org_keyring_fingerprint: [0u8; 32],

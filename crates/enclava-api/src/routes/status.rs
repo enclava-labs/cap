@@ -181,7 +181,7 @@ impl AppHealth {
 
 /// Accept the guest's sample only for the deployment the live pod belongs to,
 /// and only while it is recent enough for the configured interval.
-fn classify_app_health(
+pub(crate) fn classify_app_health(
     check: &HealthCheck,
     sample: Option<HealthSample>,
     deployment_id: Option<Uuid>,
@@ -212,8 +212,12 @@ const APP_HEALTH_SAMPLE_MAX_BYTES: usize = 1024;
 /// Read the guest's latest sample through tenant-ingress (the app hostname on
 /// 443, not the TEE hostname, which reaches the attestation proxy). Any
 /// failure, including a guest too old to answer, is no sample.
-async fn fetch_app_health_sample(state: &AppState, app: &App) -> Option<HealthSample> {
-    let domain = app.custom_domain.as_deref().unwrap_or(&app.domain);
+pub(crate) async fn fetch_app_health_sample(
+    state: &AppState,
+    app_name: &str,
+    namespace: &str,
+    domain: &str,
+) -> Option<HealthSample> {
     let internal_transport = state.attestation.as_ref().is_some_and(|attestation| {
         enclava_engine::manifest::network_policy::cap_api_namespace_for_attestation(
             attestation,
@@ -225,8 +229,8 @@ async fn fetch_app_health_sample(state: &AppState, app: &App) -> Option<HealthSa
         let (client, url) = if internal_transport {
             let socket = crate::routes::logs::resolve_internal_tee_socket(
                 &state.kube_client,
-                &app.name,
-                &app.namespace,
+                app_name,
+                namespace,
             )
             .await
             .ok()?;
@@ -379,7 +383,7 @@ pub async fn app_status(
     let health_check = app.health_check.as_ref().map(|check| &check.0);
     let (observed, health_sample) = tokio::join!(observe_app_status(&state, &app), async {
         match health_check {
-            Some(_) => fetch_app_health_sample(&state, &app).await,
+            Some(_) => fetch_app_health_sample(&state, &app.name, &app.namespace, domain).await,
             None => None,
         }
     });

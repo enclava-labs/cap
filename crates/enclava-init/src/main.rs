@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
+use enclava_common::app_health::APP_HEALTH_REPORT_SOCKET;
 use enclava_common::log_encryption::is_log_rotation_temp_name;
 use enclava_common::types::TENANT_INGRESS_TLS_PORT;
 use enclava_init::chown::{self, ExecIdentity, IdentityKind};
@@ -277,7 +278,6 @@ fn run_with_stats(
     // an unauthenticated log-tail endpoint keyed off host-visible env, so
     // it must not come up while the transport is still unverified.
     let _log_relay = start_log_relay_if_configured().context("starting encrypted log relay")?;
-    start_app_health_check(&cfg_path);
     let stay_alive = stay_alive_enabled();
     let ready_file = ready_file_path();
     if stay_alive {
@@ -307,6 +307,8 @@ fn run_with_stats(
     let phase = stats.elapsed_ms();
     run_in_tee_verification(&cfg, cc_init_data.as_deref())?;
     stats.record_tee_verify(phase);
+    // From the same bytes the verification above authenticated.
+    let app_health = prepare_app_health(&cfg, cc_init_data.as_deref());
 
     record_stage("waiting for owner seed").ok();
     let phase = stats.elapsed_ms();
@@ -378,6 +380,12 @@ fn run_with_stats(
 
     if stay_alive {
         serve_storage_and_mark_ready(&cfg, &ready_file, storage_plan, &mut link)?;
+        // Only now: this worker has marked storage ready.
+        if let Some(reporter) = app_health
+            && let Err(error) = reporter.start()
+        {
+            tracing::warn!(%error, "app health check not started");
+        }
         tracing::info!(
             ready_file = %ready_file.display(),
             "enclava-init: seeds released; keeping mounter sidecar alive"
@@ -588,21 +596,26 @@ fn start_log_relay_if_configured() -> Result<Option<std::thread::JoinHandle<()>>
     Ok(Some(log_relay::spawn(config)?))
 }
 
-/// Start the app health check when the config carries one. It is observation
-/// only, so a failure here is logged and never fails init.
-fn start_app_health_check(cfg_path: &Path) {
-    let started = std::fs::read_to_string(cfg_path)
-        .map_err(|error| error.to_string())
-        .and_then(|raw| app_health::parse_config(&raw))
-        .and_then(|config| match config {
-            Some(config) => {
-                app_health::spawn(config, ready_file_path()).map_err(|error| error.to_string())
-            }
-            None => Ok(()),
-        });
-    if let Err(error) = started {
-        tracing::warn!(%error, "app health check not started");
+/// Read the app health check from the signed cc_init_data and bind its report
+/// socket. Observation only, so a failure is logged and never fails init.
+fn prepare_app_health(cfg: &Config, cc_init_data: Option<&[u8]>) -> Option<app_health::Reporter> {
+    // Without the policy read nothing has authenticated these bytes.
+    if !cfg.trustee_policy_read_available {
+        return None;
     }
+    let prepared = app_health::signed_check(cc_init_data?).and_then(|check| {
+        let Some(check) = check else {
+            return Ok(None);
+        };
+        let deployment_id = cfg.app_health_deployment_id.clone().unwrap_or_default();
+        app_health::Reporter::bind(check, deployment_id, Path::new(APP_HEALTH_REPORT_SOCKET))
+            .map(Some)
+            .map_err(|error| error.to_string())
+    });
+    prepared.unwrap_or_else(|error| {
+        tracing::warn!(%error, "app health check not started");
+        None
+    })
 }
 
 fn ready_file_path() -> PathBuf {

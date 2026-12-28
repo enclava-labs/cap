@@ -1031,14 +1031,18 @@ fn add_egress_audit_reason(
 }
 
 /// The app's health check, `None` without a `health_path`.
-fn requested_health_check(body: &CreateAppRequest) -> Result<Option<HealthCheck>, &'static str> {
-    let Some(path) = body.health_path.clone() else {
+pub(crate) fn requested_health_check(
+    path: Option<&str>,
+    interval: Option<u32>,
+    timeout: Option<u32>,
+) -> Result<Option<HealthCheck>, &'static str> {
+    let Some(path) = path else {
         return Ok(None);
     };
     let check = HealthCheck {
-        path,
-        interval_seconds: body.health_interval.unwrap_or(30),
-        timeout_seconds: body.health_timeout.unwrap_or(5),
+        path: path.to_string(),
+        interval_seconds: interval.unwrap_or(30),
+        timeout_seconds: timeout.unwrap_or(5),
     };
     check.validate()?;
     Ok(Some(check))
@@ -1067,6 +1071,9 @@ pub struct AppResponse {
     pub source_provider: Option<String>,
     pub source_repository: Option<String>,
     pub egress_mode: String,
+    /// The stored health check, which a signer copies into cc_init_data.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health_check: Option<HealthCheck>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -1090,6 +1097,7 @@ impl From<App> for AppResponse {
             source_provider: a.source_provider,
             source_repository: a.source_repository,
             egress_mode: a.egress_mode,
+            health_check: a.health_check.map(|check| check.0),
             created_at: a.created_at,
         }
     }
@@ -1291,7 +1299,12 @@ pub(crate) async fn build_app_candidate(
             Json(serde_json::json!({"error": error})),
         )
     })?;
-    let health_check = requested_health_check(body).map_err(|error| {
+    let health_check = requested_health_check(
+        body.health_path.as_deref(),
+        body.health_interval,
+        body.health_timeout,
+    )
+    .map_err(|error| {
         (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": error})),

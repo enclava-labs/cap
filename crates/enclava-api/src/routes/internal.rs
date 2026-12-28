@@ -5,6 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose};
+use enclava_common::app_health::HealthCheck;
 use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -15,7 +16,9 @@ use crate::auth::middleware::{AuthContext, ManagementOrigin};
 use crate::models::Role;
 use crate::routes::deployments::public_deployment_error_message;
 use crate::routes::platform::{DeploymentContextResponse, deployment_context_response};
-use crate::routes::status::observe_app_status_fields_for_deployment;
+use crate::routes::status::{
+    classify_app_health, fetch_app_health_sample, observe_app_status_fields_for_deployment,
+};
 use crate::state::AppState;
 
 type InternalRouteError = (StatusCode, Json<serde_json::Value>);
@@ -3818,6 +3821,7 @@ struct InternalCreateAppIdentity<'a> {
     egress_mode: &'a str,
     app_host: &'a str,
     tee_host: &'a str,
+    health_check: Option<&'a HealthCheck>,
     resources: &'a crate::models::AppResources,
 }
 
@@ -3842,6 +3846,7 @@ struct InternalAppIdentityRow {
     memory_limit: Option<String>,
     app_data_size: Option<String>,
     tls_data_size: Option<String>,
+    health_check: Option<sqlx::types::Json<HealthCheck>>,
 }
 
 async fn adopt_exact_internal_app(
@@ -3864,6 +3869,7 @@ async fn adopt_exact_internal_app(
                 a.egress_allowlist,
                 a.egress_mode,
                 a.signer_identity_issuer,
+                a.health_check,
                 r.cpu_limit,
                 r.memory_limit,
                 r.app_data_size,
@@ -3912,6 +3918,7 @@ async fn adopt_exact_internal_app(
         && row.egress_allowlist == expected_egress
         && row.egress_mode == expected.egress_mode
         && row.signer_identity_issuer == expected.body.signer_identity_issuer
+        && row.health_check.as_ref().map(|check| &check.0) == expected.health_check
         && row.cpu_limit.as_deref() == Some(expected.resources.cpu_limit.as_str())
         && row.memory_limit.as_deref() == Some(expected.resources.memory_limit.as_str())
         && row.app_data_size.as_deref() == Some(expected.resources.app_data_size.as_str())
@@ -4010,7 +4017,14 @@ pub async fn create_paas_app(
         let resources = crate::routes::apps::hosted_app_resources(app_id, body.resources.as_ref());
 
         if idempotency.reclaimed() {
+            let health_check = crate::routes::apps::requested_health_check(
+                body.health_path.as_deref(),
+                body.health_interval,
+                body.health_timeout,
+            )
+            .map_err(|error| json_error(StatusCode::BAD_REQUEST, error))?;
             let expected = InternalCreateAppIdentity {
+                health_check: health_check.as_ref(),
                 app_id,
                 org_id: cap_org_id,
                 org_name: &org_name,
@@ -4695,17 +4709,33 @@ async fn observed_internal_status_item(
     recorded_deployment_status: Option<String>,
     image_digest: Option<String>,
     recorded_error_message: Option<String>,
+    health_check: Option<HealthCheck>,
 ) -> serde_json::Value {
-    let observed = observe_app_status_fields_for_deployment(
-        state,
-        cap_app_id,
-        &namespace,
-        &app_name,
-        &domain,
-        tee_domain.as_deref(),
-        cap_deployment_id,
-    )
-    .await;
+    let (observed, health_sample) = tokio::join!(
+        observe_app_status_fields_for_deployment(
+            state,
+            cap_app_id,
+            &namespace,
+            &app_name,
+            &domain,
+            tee_domain.as_deref(),
+            cap_deployment_id,
+        ),
+        async {
+            match health_check {
+                Some(_) => fetch_app_health_sample(state, &app_name, &namespace, &domain).await,
+                None => None,
+            }
+        }
+    );
+    let app_health = health_check.map(|check| {
+        classify_app_health(
+            &check,
+            health_sample,
+            observed.observation.deployment_id,
+            observed.observation.observed_at,
+        )
+    });
     let app_status = observed.effective_status(&recorded_app_status);
     let runtime_failure_applies = cap_deployment_id
         .is_some_and(|deployment_id| observed.runtime_failure_applies_to_latest(deployment_id));
@@ -4729,7 +4759,7 @@ async fn observed_internal_status_item(
             "observation": &observed.observation,
         })
     });
-    serde_json::json!({
+    let mut item = serde_json::json!({
         "cap_app_id": cap_app_id,
         "app_name": app_name,
         "status": app_status,
@@ -4738,7 +4768,13 @@ async fn observed_internal_status_item(
         "tee_domain": tee_domain,
         "latest_deployment": latest_deployment,
         "observation": observed.observation,
-    })
+    });
+    // Same rule as `GET /apps/{name}/status`: absent without a check, and
+    // never an input to any status above.
+    if let Some(app_health) = app_health {
+        item["app_health"] = serde_json::json!(app_health);
+    }
+    item
 }
 
 fn project_internal_deployment_error(
@@ -4773,6 +4809,7 @@ pub async fn list_paas_status(
                 row.deployment_status,
                 row.image_digest,
                 row.error_message,
+                row.health_check.map(|check| check.0),
             )
             .await
         }
@@ -4806,6 +4843,7 @@ pub async fn list_paas_cluster_status(
                 row.deployment_status,
                 row.image_digest,
                 row.error_message,
+                row.health_check.map(|check| check.0),
             )
             .await;
             let object = item

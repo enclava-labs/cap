@@ -6447,9 +6447,14 @@ async fn hosted_create_stores_the_health_check_and_refuses_an_invalid_one() {
     let mut body = hosted_create_request(&format!("app{}", &suffix[..8]), None);
     body.health_path = Some("/readyz".to_string());
     body.health_timeout = Some(3);
-    let _created = call_hosted_create(state, &paas_org_id, &format!("health-{suffix}"), body)
-        .await
-        .expect("create with a health check");
+    let _created = call_hosted_create(
+        state.clone(),
+        &paas_org_id,
+        &format!("health-{suffix}"),
+        body,
+    )
+    .await
+    .expect("create with a health check");
 
     let apps: Vec<crate::models::App> = sqlx::query_as("SELECT * FROM apps WHERE org_id = $1")
         .bind(org_id)
@@ -6461,6 +6466,20 @@ async fn hosted_create_stores_the_health_check_and_refuses_an_invalid_one() {
     assert_eq!(check.path, "/readyz");
     assert_eq!(check.interval_seconds, 30);
     assert_eq!(check.timeout_seconds, 3);
+
+    // The hosted status projection reports it next to, not inside, `status`.
+    let listed = list_paas_status(
+        InternalAuth {
+            client_san: "spiffe://paas.example.test/enclava-paas".to_string(),
+        },
+        State(state),
+        Path(paas_org_id),
+    )
+    .await
+    .expect("list hosted status");
+    let item = &listed.0.items[0];
+    assert_eq!(item["app_health"]["state"], "unknown", "{item}");
+    assert_ne!(item["status"], "unknown");
 }
 
 #[tokio::test]
@@ -6774,7 +6793,7 @@ async fn create_app_adopts_only_the_exact_operation_after_response_loss() {
     let key = format!("create-app-recovery-{suffix}");
     let body = InternalCreateAppRequest {
         health_interval: None,
-        health_path: None,
+        health_path: Some("/readyz".to_string()),
         health_timeout: None,
         name: format!("recover{}", &suffix[..8]),
         unlock_mode: "password".to_string(),
@@ -6836,7 +6855,7 @@ async fn create_app_adopts_only_the_exact_operation_after_response_loss() {
 
     let retry_body = InternalCreateAppRequest {
         health_interval: None,
-        health_path: None,
+        health_path: Some("/readyz".to_string()),
         health_timeout: None,
         name: format!("recover{}", &suffix[..8]),
         unlock_mode: "password".to_string(),
@@ -6851,8 +6870,8 @@ async fn create_app_adopts_only_the_exact_operation_after_response_loss() {
         InternalAuth {
             client_san: "spiffe://paas.example.test/enclava-paas".to_string(),
         },
-        State(state),
-        Path(paas_org_id),
+        State(state.clone()),
+        Path(paas_org_id.clone()),
         idempotency_headers(&key),
         Json(retry_body),
     )
@@ -6876,6 +6895,62 @@ async fn create_app_adopts_only_the_exact_operation_after_response_loss() {
     .await
     .expect("inspect exact app adoption authority");
     assert_eq!(authority, (1, 1, 2));
+
+    // A row whose stored check is not the one requested is not adopted.
+    let token: Uuid = sqlx::query_scalar(
+        "SELECT reservation_token FROM cap_internal_idempotency WHERE idempotency_key = $1",
+    )
+    .bind(&key)
+    .fetch_one(&pool)
+    .await
+    .expect("load reservation token");
+    let mut tx = pool.begin().await.expect("begin second response loss");
+    set_idempotency_completion_owner(&mut tx, token)
+        .await
+        .expect("prove response-loss owner");
+    sqlx::query(
+        "UPDATE cap_internal_idempotency
+            SET response_status = NULL, response_body = NULL, completed_at = NULL,
+                lease_expires_at = clock_timestamp() - interval '1 minute',
+                updated_at = clock_timestamp() - interval '1 minute'
+          WHERE idempotency_key = $1",
+    )
+    .bind(&key)
+    .execute(&mut *tx)
+    .await
+    .expect("lose the response again");
+    tx.commit().await.expect("commit second response loss");
+    sqlx::query(
+        "UPDATE apps SET health_check = jsonb_set(health_check, '{path}', '\"/other\"')
+          WHERE id = $1",
+    )
+    .bind(app_id)
+    .execute(&pool)
+    .await
+    .expect("drift the stored check");
+    let _conflict = create_paas_app(
+        InternalAuth {
+            client_san: "spiffe://paas.example.test/enclava-paas".to_string(),
+        },
+        State(state),
+        Path(paas_org_id),
+        idempotency_headers(&key),
+        Json(InternalCreateAppRequest {
+            health_path: Some("/readyz".to_string()),
+            health_interval: None,
+            health_timeout: None,
+            name: format!("recover{}", &suffix[..8]),
+            unlock_mode: "password".to_string(),
+            bootstrap_pubkey_hash: Some("a".repeat(64)),
+            signer_identity_subject: None,
+            signer_identity_issuer: None,
+            egress_allowlist: Vec::new(),
+            egress_mode: "restricted".to_string(),
+            resources: None,
+        }),
+    )
+    .await
+    .expect_err("a different stored check is a conflict");
 }
 
 #[tokio::test]

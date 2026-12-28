@@ -5,10 +5,15 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Loopback port where enclava-init answers with its latest sample.
-pub const APP_HEALTH_REPORT_PORT: u16 = 8083;
-/// Public path tenant-ingress routes to [`APP_HEALTH_REPORT_PORT`].
+/// Unix socket, on the runtime mount that enclava-init and tenant-ingress
+/// share, where enclava-init answers with its latest sample.
+pub const APP_HEALTH_REPORT_SOCKET: &str = "/run/enclava/app-health.sock";
+/// Public path tenant-ingress routes to [`APP_HEALTH_REPORT_SOCKET`].
 pub const APP_HEALTH_REPORT_PATH: &str = "/.well-known/confidential/app-health";
+/// cc_init_data `[data]` key holding a [`SignedHealthCheck`] as JSON. The
+/// customer-signed init-data hash covers it; readers that do not know the key
+/// ignore it.
+pub const APP_HEALTH_CLAIM: &str = "app_health_json";
 
 /// The `[health]` settings of an app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,22 +46,20 @@ impl HealthCheck {
     }
 }
 
-/// The `[health]` table of enclava-init's config.toml.
+/// Everything the guest needs to make the request. Field order is the byte
+/// order of the signed claim: do not reorder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct GuestHealthConfig {
+pub struct SignedHealthCheck {
+    /// The app's platform hostname, sent as `Host`.
+    pub host: String,
+    pub interval_seconds: u32,
+    pub path: String,
     /// The app port on loopback.
     pub port: u16,
-    /// The app's public hostname, sent as `Host`.
-    pub host: String,
-    pub path: String,
-    pub interval_seconds: u32,
     pub timeout_seconds: u32,
-    /// The deployment this guest was rendered for, echoed in every sample.
-    pub deployment_id: String,
 }
 
-impl GuestHealthConfig {
+impl SignedHealthCheck {
     pub fn check(&self) -> HealthCheck {
         HealthCheck {
             path: self.path.clone(),

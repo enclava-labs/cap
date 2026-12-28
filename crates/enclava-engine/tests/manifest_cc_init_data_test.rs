@@ -324,6 +324,7 @@ fn toml_contains_policy_instance_annotation() {
 fn toml_contains_workload_artifact_binding_when_present() {
     let mut app = sample_app();
     app.workload_artifact_binding = Some(WorkloadArtifactBinding {
+        omit_app_health_claim: false,
         descriptor_core_hash: [0xab; 32],
         descriptor_signing_pubkey: [0xcd; 32],
         org_keyring_fingerprint: [0xef; 32],
@@ -637,6 +638,7 @@ fn log_encryption_claim_is_bound_to_cc_init_data() {
     // artifacts signed before this field existed (legacy render pin).
     let mut legacy = app.clone();
     legacy.workload_artifact_binding = Some(WorkloadArtifactBinding {
+        omit_app_health_claim: false,
         descriptor_core_hash: [0u8; 32],
         descriptor_signing_pubkey: [0u8; 32],
         org_keyring_fingerprint: [0u8; 32],
@@ -713,6 +715,7 @@ fn v2_log_spool_storage_claim_is_bound_to_cc_init_data() {
     // artifacts signed before this field existed.
     let mut legacy = app.clone();
     legacy.workload_artifact_binding = Some(WorkloadArtifactBinding {
+        omit_app_health_claim: false,
         descriptor_core_hash: [0u8; 32],
         descriptor_signing_pubkey: [0u8; 32],
         org_keyring_fingerprint: [0u8; 32],

@@ -1051,6 +1051,7 @@ fn attestation_proxy_bind_plan_is_empty_even_with_app_data_binds() {
 
 fn unsigned_config() -> Config {
     Config {
+        app_health_deployment_id: None,
         mode: Mode::Autounlock,
         state: VolumeConfig {
             device: "/dev/csi0".to_string(),
@@ -1214,6 +1215,31 @@ fn config_with_matching_signed_cc(dir: &Path) -> Config {
 fn validate_transport(cfg: &Config) -> Result<LogEncryptionHandoffFile> {
     let bytes = read_cc_init_data(cfg)?;
     validate_configmap_transport_against_signed_cc_init_data(cfg, bytes.as_deref())
+}
+
+/// The readers of cc_init_data that predate the health claim are these two:
+/// both look up the keys they know and ignore the rest.
+#[test]
+fn an_unknown_health_claim_does_not_disturb_the_other_readers() {
+    let dir = tempdir().unwrap();
+    let cfg = config_with_matching_signed_cc(dir.path());
+    let path = cfg.cc_init_data_path.clone().unwrap();
+    let mut body = std::fs::read_to_string(&path).unwrap();
+    body.push_str("app_health_json = \"{}\"\n");
+    for key in [
+        "descriptor_core_hash",
+        "descriptor_signing_pubkey",
+        "org_keyring_fingerprint",
+    ] {
+        if !body.contains(key) {
+            body.push_str(&format!("{key} = \"{}\"\n", "11".repeat(32)));
+        }
+    }
+    std::fs::write(&path, &body).unwrap();
+
+    validate_transport(&cfg).unwrap();
+    parse_cc_init_data_claims(body.as_bytes()).unwrap();
+    luks_rollout_policy(Some(body.as_bytes())).unwrap();
 }
 
 #[test]

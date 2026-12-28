@@ -466,12 +466,36 @@ pub(crate) fn confidential_app_for_cc_hash(
         allow_internal_egress: false,
         egress_allowlist: Vec::new(),
         log_encryption,
-        // Only the signed render is produced here; the health check is not
-        // part of it.
-        health_check: None,
+        health_check: authorized_health_check(app, app_config),
         workload_artifact_binding: Some(workload_artifact_binding),
         generated_agent_policy: Some(generated_agent_policy),
     })
+}
+
+/// The health check to sign: the one the platform stored, and only when the
+/// customer's own enclava.toml asks for exactly that. Otherwise the signed
+/// init-data carries none and the guest makes no requests.
+pub(super) fn authorized_health_check(
+    app: &AppResponse,
+    app_config: &AppConfig,
+) -> Option<enclava_common::app_health::HealthCheck> {
+    let stored = app.health_check.as_ref()?;
+    let wanted = app_config
+        .health
+        .as_ref()
+        .map(|health| enclava_common::app_health::HealthCheck {
+            path: health.path.clone(),
+            interval_seconds: health.interval,
+            timeout_seconds: health.timeout,
+        });
+    if wanted.as_ref() == Some(stored) {
+        return wanted;
+    }
+    eprintln!(
+        "Warning: [health] in enclava.toml differs from the check stored for this app; \
+         deploying without a health check."
+    );
+    None
 }
 
 fn tls_certificate_broker_url_for_cc_hash(
@@ -1129,6 +1153,7 @@ pub(crate) fn sign_deploy(
         legacy_collapsed_trustee_key: false,
         omit_luks2_header_seal_claim: !release_carries_seal_claim,
         omit_log_spool_bind_claim: !log_spool_state_bind_supported,
+        omit_app_health_claim: false,
     };
     descriptor.expected_agent_policy_hash = generated_agent_policy.policy_sha256;
     let cc_app = confidential_app_for_cc_hash(

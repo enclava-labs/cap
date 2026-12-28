@@ -121,6 +121,7 @@ pub struct PaaSStatusRow {
     pub deployment_status: Option<String>,
     pub image_digest: Option<String>,
     pub error_message: Option<String>,
+    pub health_check: Option<sqlx::types::Json<enclava_common::app_health::HealthCheck>>,
 }
 
 /// The latest-deployment subquery shared by the org-scoped and cluster-wide
@@ -162,7 +163,8 @@ pub async fn list_paas_org_status_pool(
                latest.id AS deployment_id,
                latest.status AS deployment_status,
                latest.image_digest,
-               latest.error_message
+               latest.error_message,
+               a.health_check
           FROM apps a
           {LATEST_DEPLOYMENT_LATERAL}
          WHERE a.org_id = $1
@@ -190,6 +192,7 @@ pub struct PaaSClusterStatusRow {
     pub deployment_status: Option<String>,
     pub image_digest: Option<String>,
     pub error_message: Option<String>,
+    pub health_check: Option<sqlx::types::Json<enclava_common::app_health::HealthCheck>>,
 }
 
 /// Every PaaS-mapped org's apps with their latest deployment, newest app
@@ -214,7 +217,8 @@ pub async fn list_paas_cluster_status_pool(
                latest.id AS deployment_id,
                latest.status AS deployment_status,
                latest.image_digest,
-               latest.error_message
+               latest.error_message,
+               a.health_check
           FROM apps a
           JOIN organizations o ON o.id = a.org_id
           JOIN paas_external_mappings m
