@@ -110,8 +110,10 @@ for a 90-day Let's Encrypt certificate).
   and reloads it, so the listener stays up. A renewal counts only once the
   listener serves the new leaf. A rejected replacement is retried with backoff;
   a valid one still unserved after three reloads, or while the served leaf
-  expires within a day, is picked up by restart. The wrapper never starts caddy
-  with an admin endpoint other than that socket or disabled. Its messages go to
+  expires within a day, is picked up by restart. If the copy cannot be made or
+  caddy does not start with the socket, the wrapper falls back to restart
+  pickup. It never starts caddy with an admin endpoint other than that socket
+  or disabled. Its messages go to
   the container's stderr, which the guest discards; the served-TLS readiness
   check above is what shows an expired leaf. The signing service mirrors the script
   text byte for byte. Rollout order: every CAP renderer first, then the signing

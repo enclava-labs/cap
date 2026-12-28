@@ -661,7 +661,7 @@ fn caddy_container_reload_marker_after_either_layout_marker_selects_reload() {
         // The signing service carries these exact bytes.
         assert_eq!(
             hex::encode(Sha256::digest(script.as_bytes())),
-            "4350e3b7dc613c135cfe66a1f7df10a56a70d49e96f656a7b98d03751d3483bb"
+            "9b22e2edf5be955011219153506c7cc6239219593215497159f549953f4678bc"
         );
     }
 }
@@ -675,6 +675,11 @@ struct Wrapper {
 
 impl Wrapper {
     fn start(caddyfile: impl Fn(String) -> String) -> Self {
+        Self::start_with(&[], caddyfile)
+    }
+
+    /// `flags` exist before the script starts.
+    fn start_with(flags: &[&str], caddyfile: impl Fn(String) -> String) -> Self {
         use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 
         let dir = tempfile::tempdir().unwrap();
@@ -699,7 +704,9 @@ adapt) a=$(sed -n 's/^ *admin \([^ ]*\) *$/\1/p' "$3")
   *) printf '{"admin":{"listen":"%s","config":{"persist":false}}}\n' "$a" ;;
   esac ;;
 validate) [ ! -e $d/reject ] ;;
-run) cp $d/tls.crt $d/served; trap 'exit 0' TERM; while :; do /bin/sleep 0.01; done ;;
+run)
+  [ "$3" = /dev/stdin ] || [ ! -e $d/nosock ] || exit 1
+  cat "$3" > $d/ran; cp $d/tls.crt $d/served; trap 'exit 0' TERM; while :; do /bin/sleep 0.01; done ;;
 reload)
   [ ! -e $d/hang ] || exec /bin/sleep 30
   [ ! -e $d/ignore ] || exit 0
@@ -737,6 +744,9 @@ esac"#,
             .replace("/tmp/enclava-caddy", &format!("{root}/run"))
             // The deadline itself is asserted on the unmodified script.
             .replace("timeout -s KILL 60 ", "timeout -s KILL 1 ");
+        for flag in flags {
+            std::fs::write(dir.path().join(flag), "").unwrap();
+        }
         Self::write_cert(dir.path(), "one");
         std::fs::write(dir.path().join("tls.key"), "key").unwrap();
         let child = std::process::Command::new("/bin/sh")
@@ -755,6 +765,12 @@ esac"#,
             format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n"),
         )
         .unwrap();
+    }
+
+    /// Caddy has been started `runs` times and serves tls.crt. Renewing before
+    /// that would race the start.
+    fn started(&self, runs: usize) {
+        self.wait("start", |w| w.calls("run").len() == runs && w.serves_file());
     }
 
     fn renew(&self, body: &str) {
@@ -821,7 +837,7 @@ fn caddy_wrapper_with_reload_marker_keeps_serving_until_the_new_leaf_is_served()
     use std::os::unix::fs::PermissionsExt;
 
     let w = Wrapper::start(|caddyfile| caddyfile);
-    w.wait("start", |w| w.calls("run").len() == 1);
+    w.started(1);
 
     // Rejected replacement: no reload, no restart.
     w.flag("reject", true);
@@ -903,7 +919,7 @@ fn caddy_wrapper_with_reload_marker_keeps_serving_until_the_new_leaf_is_served()
 #[test]
 fn caddy_wrapper_restarts_when_reloads_never_serve_the_new_leaf() {
     let w = Wrapper::start(|caddyfile| caddyfile);
-    w.wait("start", |w| w.calls("run").len() == 1);
+    w.started(1);
     w.flag("ignore", true);
     w.renew("two");
     w.wait("restart", |w| w.calls("run").len() == 2);
@@ -914,7 +930,7 @@ fn caddy_wrapper_restarts_when_reloads_never_serve_the_new_leaf() {
 #[test]
 fn caddy_wrapper_restarts_at_once_when_the_stale_leaf_is_about_to_expire() {
     let w = Wrapper::start(|caddyfile| caddyfile);
-    w.wait("start", |w| w.calls("run").len() == 1);
+    w.started(1);
     w.flag("ignore", true);
     w.flag("expiring", true);
     w.renew("two");
@@ -926,13 +942,15 @@ fn caddy_wrapper_restarts_at_once_when_the_stale_leaf_is_about_to_expire() {
 #[test]
 fn caddy_wrapper_restarts_only_if_the_unrewritable_caddyfile_disables_admin() {
     let w = Wrapper::start(|caddyfile| caddyfile.replace("  admin off\n", "  admin off \n"));
-    w.wait("start", |w| w.calls("run").len() == 1);
+    w.started(1);
     assert!(w.read("log").contains("expected one 'admin off' line"));
     assert!(w.read("log").contains("by restart only"));
+    // The checked snapshot is what runs, not the mounted file.
     assert_eq!(
         w.calls("run")[0],
-        format!("run --config {} --adapter caddyfile", w.path("Caddyfile"))
+        "run --config /dev/stdin --adapter caddyfile"
     );
+    assert_eq!(w.read("ran"), w.read("Caddyfile"));
 
     w.flag("reject", true);
     w.renew("two");
@@ -954,18 +972,53 @@ fn caddy_wrapper_does_not_start_caddy_with_an_admin_endpoint_it_did_not_check() 
 #[test]
 fn caddy_wrapper_keeps_the_checked_copy_when_the_caddyfile_stops_disabling_admin() {
     let w = Wrapper::start(|caddyfile| caddyfile);
-    w.wait("start", |w| w.calls("run").len() == 1);
+    w.started(1);
     let checked = w.read("run/Caddyfile");
-    let changed = w.read("Caddyfile").replace("  admin off\n", "");
-    std::fs::write(w.path("Caddyfile"), changed).unwrap();
-    w.renew("two");
-    w.wait_log("serving the new TLS certificate", 1);
+    let original = w.read("Caddyfile");
+    // Neither an enabled nor a merely unrewritable admin line replaces it.
+    for (count, admin) in [(1, ""), (2, "  admin off \n")] {
+        let changed = original.replace("  admin off\n", admin);
+        std::fs::write(w.path("Caddyfile"), changed).unwrap();
+        w.renew(&format!("renewal {count}"));
+        w.wait_log("serving the new TLS certificate", count);
+        assert_eq!(w.read("run/Caddyfile"), checked);
+    }
     assert!(
         w.read("log")
             .contains("keeping the last checked Caddyfile copy")
     );
-    assert_eq!(w.read("run/Caddyfile"), checked);
     assert_eq!(w.calls("run").len(), 1);
+}
+
+#[test]
+fn caddy_wrapper_falls_back_to_restart_pickup_without_a_runtime_directory() {
+    // A file where the directory belongs.
+    let w = Wrapper::start_with(&["run"], |caddyfile| caddyfile);
+    w.started(1);
+    assert!(
+        w.read("log")
+            .contains("cannot create its runtime directory")
+    );
+    assert_eq!(
+        w.calls("run")[0],
+        "run --config /dev/stdin --adapter caddyfile"
+    );
+    w.renew("two");
+    w.started(2);
+}
+
+#[test]
+fn caddy_wrapper_falls_back_to_restart_pickup_when_the_admin_socket_never_starts() {
+    let w = Wrapper::start_with(&["nosock"], |caddyfile| caddyfile);
+    w.started(4);
+    assert!(w.read("log").contains("by restart only"));
+    assert_eq!(
+        w.calls("run")[3],
+        "run --config /dev/stdin --adapter caddyfile"
+    );
+    w.renew("two");
+    w.started(5);
+    assert!(w.calls("reload").is_empty());
 }
 
 #[test]
