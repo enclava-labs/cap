@@ -865,13 +865,27 @@ fn open_log_spool(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-/// Remove this spool's rotation temps left by an earlier
-/// wrapper that was killed between creating one and renaming it over the spool
-/// (up to `LOG_SPOOL_KEEP_BYTES` each). Runs at wrapper start, before this
-/// process rotates. enclava-init's boot cleanup keeps current-generation temps
-/// and covers only the state-bound spool. A temp that is somehow still in use
-/// only fails that one rotation (see the inode guard), which is retried.
-/// Best-effort and silent: a failure never stops the workload from starting.
+/// Remove the rotation temps an earlier wrapper left beside this spool.
+///
+/// What is removed: regular files in the spool's directory (a symlink or
+/// anything else stays) whose name is this spool's file name,
+/// `<container>-<recipient digest>.jsonl`, followed by one of the two suffixes
+/// the rotation generates, `.rotate.<8 hex digits>` or
+/// `.rotate.<pid>-<nanos>` (see `is_log_rotation_temp_name`). The spool, its
+/// `.seq` sidecar, and the temps of other containers or of another recipient
+/// key are not touched here.
+///
+/// When: once per wrapper start, only with encrypted logs, before the spool is
+/// opened and before the workload is spawned, so before this process rotates.
+///
+/// Why it is safe: a temp is left when a wrapper stops between creating it and
+/// renaming it over the spool (up to `LOG_SPOOL_KEEP_BYTES` each). It only
+/// copies the tail of the spool, which the rename would have replaced and
+/// which is therefore still in the spool, and nothing reads a temp. If one
+/// were still in use, only that rotation would fail (the inode check before
+/// the rename) and be retried later. Best-effort and silent: a failure never
+/// stops the workload from starting. enclava-init also removes such temps at
+/// boot, for the state-bound spool only and of every recipient key.
 fn remove_leftover_rotation_temps(spool_path: &Path) {
     let (Some(dir), Some(name)) = (spool_path.parent(), spool_path.file_name()) else {
         return;
