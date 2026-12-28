@@ -489,6 +489,26 @@ fn load_policy_authority_pubkeys(
     ))
 }
 
+/// `TENANT_INGRESS_PROXY_PROTOCOL_FROM`: comma-separated CIDRs the edge proxy
+/// connects from. Unset or empty leaves the PROXY protocol off.
+fn proxy_protocol_from_env() -> anyhow::Result<Vec<String>> {
+    parse_proxy_protocol_from(
+        &std::env::var("TENANT_INGRESS_PROXY_PROTOCOL_FROM").unwrap_or_default(),
+    )
+}
+
+fn parse_proxy_protocol_from(value: &str) -> anyhow::Result<Vec<String>> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|range| !range.is_empty())
+        .map(|range| {
+            enclava_engine::manifest::ingress::validate_proxy_source_cidr(range)?;
+            Ok(range.to_string())
+        })
+        .collect()
+}
+
 fn load_attestation_config(
     platform_release: Option<&PlatformRelease>,
 ) -> anyhow::Result<Option<AttestationConfig>> {
@@ -555,6 +575,7 @@ fn load_attestation_config(
         load_policy_authority_pubkeys(platform_release)?;
 
     Ok(AttestationConfig {
+        ingress_proxy_protocol_from: proxy_protocol_from_env()?,
         proxy_image: parse_image_ref("ATTESTATION_PROXY_IMAGE", &proxy_image_ref)?,
         caddy_image: parse_image_ref("CADDY_INGRESS_IMAGE", &caddy_image_ref)?,
         acme_ca_url,
@@ -1333,6 +1354,17 @@ fn spawn_pull_secret_sweep_reconciler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_protocol_ranges_parse_and_refuse_bad_entries() {
+        assert!(super::parse_proxy_protocol_from("").unwrap().is_empty());
+        assert_eq!(
+            super::parse_proxy_protocol_from(" 10.0.0.7/32, ,fd00::/64 ").unwrap(),
+            ["10.0.0.7/32", "fd00::/64"]
+        );
+        assert!(super::parse_proxy_protocol_from("10.0.0.7/32,0.0.0.0/0").is_err());
+        assert!(super::parse_proxy_protocol_from("10.0.0.7").is_err());
+    }
 
     #[test]
     fn kubernetes_is_optional_only_in_compose_mode() {

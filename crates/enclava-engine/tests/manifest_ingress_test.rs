@@ -287,3 +287,71 @@ fn empty_retiring_hosts_render_is_byte_identical() {
     let window = render_caddyfile(&app).expect("window renders");
     assert_ne!(baseline, window);
 }
+
+#[test]
+fn caddyfile_accepts_proxy_protocol_only_from_configured_ranges() {
+    let mut app = sample_app();
+    let off = render_caddyfile(&app).unwrap();
+    assert!(!off.contains("proxy_protocol"));
+    assert!(!off.contains("servers"));
+
+    app.attestation.ingress_proxy_protocol_from =
+        vec!["10.0.0.7/32".to_string(), "fd00::7/128".to_string()];
+    let on = render_caddyfile(&app).unwrap();
+    let block = "  servers {\n    listener_wrappers {\n      proxy_protocol {\n        \
+                 allow 10.0.0.7/32 fd00::7/128\n      }\n      tls\n    }\n  }\n";
+    assert!(on.contains(block), "{on}");
+    // Nothing else changes.
+    assert_eq!(on.replace(block, ""), off);
+}
+
+#[test]
+fn caddyfile_rejects_unusable_proxy_source_ranges() {
+    for range in [
+        "10.0.0.1",
+        "0.0.0.0/0",
+        "::/0",
+        "10.0.0.0/33",
+        "10.0.0.0/+8",
+        "10.0.0.0/8 }",
+        "edge/32",
+    ] {
+        let mut app = sample_app();
+        app.attestation.ingress_proxy_protocol_from = vec![range.to_string()];
+        assert!(
+            matches!(
+                render_caddyfile(&app),
+                Err(IngressRenderError::InvalidProxySource(_))
+            ),
+            "expected rejection of {range:?}"
+        );
+    }
+}
+
+#[test]
+fn statefulset_is_annotated_only_when_the_ingress_accepts_proxy_protocol() {
+    use enclava_engine::manifest::ingress::PROXY_PROTOCOL_ANNOTATION;
+    use enclava_engine::manifest::statefulset::generate_statefulset;
+
+    let annotations = |app: &_| {
+        generate_statefulset(app)
+            .spec
+            .unwrap()
+            .template
+            .metadata
+            .unwrap()
+            .annotations
+            .unwrap()
+    };
+    let mut app = sample_app();
+    let off = annotations(&app);
+    assert!(!off.contains_key(PROXY_PROTOCOL_ANNOTATION));
+
+    app.attestation.ingress_proxy_protocol_from = vec!["10.0.0.7/32".to_string()];
+    let mut on = annotations(&app);
+    assert_eq!(
+        on.remove(PROXY_PROTOCOL_ANNOTATION).as_deref(),
+        Some("accept")
+    );
+    assert_eq!(on, off);
+}

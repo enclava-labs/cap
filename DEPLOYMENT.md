@@ -259,6 +259,7 @@ exhaustive reference: the source of truth is the startup code in
 | `TENANT_HAPROXY_NAMESPACE` | `tenant-envoy` | Namespace of the tenant edge HAProxy that CAP reconciles. |
 | `TENANT_HAPROXY_CONFIGMAP` | `haproxy-tenant` | ConfigMap holding the tenant edge HAProxy configuration. |
 | `TENANT_HAPROXY_DAEMONSET` | `haproxy-tenant` | DaemonSet whose top-level `config.enclava.dev/haproxy-sha256` annotation CAP merge-patches after each tenant-edge config publication. The pod template is static: config changes reach the running HAProxy as in-place reloads driven by the in-pod watcher sidecar (see the haproxy-tenant substrate role in enclava-infra). **Upgrade order is forced:** see [Tenant edge HAProxy upgrade order](#tenant-edge-haproxy-upgrade-order) - the substrate before this CAP image. The RBAC keeps `update` alongside `patch` for the rollback window - an image-only rollback to a pre-patch CAP leaves the old binary PUTting (update) the DaemonSet, and without the verb its route writes would fail; it may be dropped once operators no longer support rollback to a pre-patch image. |
+| `TENANT_INGRESS_PROXY_PROTOCOL_FROM` | unset | Comma-separated CIDRs the tenant edge connects to workloads from. Turns on the client address for tenant apps, see [Client address for tenant apps](#client-address-for-tenant-apps). |
 | `TENANT_TEE_CA_CERT_PEM` or `TENANT_TEE_CA_CERT_PATH` | unset | Additional root certificates for the API's tenant TEE client. |
 | `TLS_CERTIFICATE_TRUST_ANCHORS_PEM` | unset | Fallback TLS trust anchors rendered into `cc_init_data` when the signed release installs none. Absent, the guest uses the public WebPKI roots. |
 | `CLUSTER_POD_CIDR`, `CLUSTER_SERVICE_CIDR` | unset | Comma-separated CIDRs added to the outbound-request blocklist, so tenant-chosen registry hosts cannot resolve into the cluster. |
@@ -603,6 +604,24 @@ the namespace gone — no manual lease edits — while a live or still-Terminati
 namespace keeps it fenced. Other stranded `kubernetes_namespace` fences
 remain an operator path; see
 [runbooks/kubernetes-mutation-fence-recovery.md](runbooks/kubernetes-mutation-fence-recovery.md).
+
+## Client address for tenant apps
+
+With `TENANT_INGRESS_PROXY_PROTOCOL_FROM` set, apps receive the caller's address
+in `X-Forwarded-For`, carried from the edge by the PROXY protocol.
+
+- An app picks it up at its next deployment (or custom-domain re-apply). Its
+  tenant ingress then accepts the header, and once the rollout has created the
+  new pod CAP adds `send-proxy-v2` to that app's edge backend. Apps that were not
+  redeployed are unchanged. TEE hostnames never get the header.
+- List only the addresses the edge connects from (check the `X-Forwarded-For` an
+  app sees before turning this on). The ingress discards the address from any
+  other peer, and always discards a caller-supplied `X-Forwarded-For`.
+- Unsetting the variable and restarting CAP removes `send-proxy-v2` from every
+  backend at startup. Ingresses still accept connections without the header.
+- The value is the edge's claim, not an attested fact. The edge is outside the
+  TEE. Use it for rate limiting and abuse handling, never as input to anything
+  confidentiality or attestation depends on.
 
 ## Owner Rotation Recovery
 

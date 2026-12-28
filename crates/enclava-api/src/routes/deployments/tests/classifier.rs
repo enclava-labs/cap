@@ -315,6 +315,7 @@ fn idempotency_request(app_name: &str) -> GenericDeploymentRequest {
 
 fn attestation_config() -> AttestationConfig {
     AttestationConfig {
+            ingress_proxy_protocol_from: Vec::new(),
             proxy_image: ImageRef::parse("ghcr.io/enclava-labs/attestation-proxy@sha256:996c32b0726a90d82c08ae095b4bfbe01e47617cf929dc1eed3bd981f4e8155d")
                 .unwrap(),
             caddy_image: ImageRef::parse("ghcr.io/enclava-labs/caddy-ingress@sha256:31a43cbfce0399cc83d22aabcb25346badcddfb46f4984eccd410c22e691ca6f")

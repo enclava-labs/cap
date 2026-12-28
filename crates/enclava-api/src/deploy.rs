@@ -7416,8 +7416,14 @@ pub async fn reapply_tenant_ingress(
         ),
     )
     .await?;
-    restart_statefulset_for_ingress(&engine, &app_spec.namespace, &app_spec.name, generation)
-        .await?;
+    restart_statefulset_for_ingress(
+        &engine,
+        &app_spec.namespace,
+        &app_spec.name,
+        !app_spec.attestation.ingress_proxy_protocol_from.is_empty(),
+        generation,
+    )
+    .await?;
 
     // The restart is SCHEDULED, not waited on: the replacement pod becomes
     // Ready on its own clock — in password mode only after the owner's
@@ -7549,12 +7555,17 @@ async fn restart_statefulset_for_ingress(
     engine: &ApplyEngine,
     namespace: &str,
     name: &str,
+    accepts_proxy_protocol: bool,
     generation: MutationGeneration,
 ) -> Result<(), DeployError> {
+    use enclava_engine::manifest::ingress::{PROXY_PROTOCOL_ACCEPT, PROXY_PROTOCOL_ANNOTATION};
     use k8s_openapi::api::apps::v1::StatefulSet;
     use kube::Api;
 
     let api: Api<StatefulSet> = Api::namespaced(engine.client().clone(), namespace);
+    // The template must keep describing the Caddyfile the restarted pod reads:
+    // null removes the marker when this render no longer accepts the header.
+    let proxy_protocol = accepts_proxy_protocol.then_some(PROXY_PROTOCOL_ACCEPT);
     let patch = serde_json::json!({
         "apiVersion": "apps/v1",
         "kind": "StatefulSet",
@@ -7563,6 +7574,7 @@ async fn restart_statefulset_for_ingress(
                 "metadata": {
                     "annotations": {
                         "cap.enclava.dev/tenant-ingress-restarted-at": chrono::Utc::now().to_rfc3339(),
+                        PROXY_PROTOCOL_ANNOTATION: proxy_protocol,
                     }
                 }
             }

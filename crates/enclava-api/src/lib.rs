@@ -1979,6 +1979,7 @@ pub(crate) mod test_support {
                 crate::state::TeeProbeFailureCache::default(),
             )),
             attestation: Some(AttestationConfig {
+                ingress_proxy_protocol_from: Vec::new(),
                 proxy_image: ImageRef::parse(
                     "ghcr.io/enclava-labs/attestation-proxy@sha256:1111111111111111111111111111111111111111111111111111111111111111",
                 )

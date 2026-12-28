@@ -24,6 +24,11 @@ use super::containers::{
 };
 use crate::types::{CaddyTlsMode, ConfidentialApp};
 
+/// Pod-template annotation on workloads whose tenant ingress was rendered to
+/// accept the PROXY protocol. The edge sends the header only to these.
+pub const PROXY_PROTOCOL_ANNOTATION: &str = "cap.enclava.dev/tenant-ingress-proxy-protocol";
+pub const PROXY_PROTOCOL_ACCEPT: &str = "accept";
+
 const BROKER_CERT_PATH: &str = "/run/enclava/caddy-runtime/certificates/tls.crt";
 const BROKER_KEY_PATH: &str = "/run/enclava/caddy-runtime/certificates/tls.key";
 
@@ -35,6 +40,8 @@ pub enum IngressRenderError {
     InvalidAcmeUrl(String),
     #[error("invalid ACME contact email: {0}")]
     InvalidEmail(String),
+    #[error("invalid PROXY protocol source range: {0}")]
+    InvalidProxySource(String),
 }
 
 /// Validated inputs ready to be rendered into a Caddyfile.
@@ -45,6 +52,7 @@ struct CaddyfileSpec {
     tls_mode: CaddyTlsMode,
     contact_email: String,
     app_health_route: bool,
+    proxy_protocol_from: Vec<String>,
 }
 
 impl CaddyfileSpec {
@@ -99,6 +107,10 @@ impl CaddyfileSpec {
         }
         let contact_email = "infra@enclava.dev".to_string();
         validate_email(&contact_email)?;
+        let proxy_protocol_from = app.attestation.ingress_proxy_protocol_from.clone();
+        for range in &proxy_protocol_from {
+            validate_proxy_source_cidr(range)?;
+        }
         Ok(Self {
             hosts,
             app_port,
@@ -110,6 +122,7 @@ impl CaddyfileSpec {
                     .workload_artifact_binding
                     .as_ref()
                     .is_some_and(|binding| binding.omit_app_health_claim),
+            proxy_protocol_from,
         })
     }
 }
@@ -145,6 +158,24 @@ pub fn validate_https_url(url: &str) -> Result<(), IngressRenderError> {
     }
     if !url.is_ascii() {
         return Err(IngressRenderError::InvalidAcmeUrl("must be ASCII".into()));
+    }
+    Ok(())
+}
+
+/// One `address/prefix` range trusted to name the client address. `/0` is
+/// refused: it would let every peer choose the address the app sees.
+pub fn validate_proxy_source_cidr(range: &str) -> Result<(), IngressRenderError> {
+    let valid = range.split_once('/').is_some_and(|(address, prefix)| {
+        let max = match address.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(_)) => 32,
+            Ok(std::net::IpAddr::V6(_)) => 128,
+            Err(_) => return false,
+        };
+        prefix.bytes().all(|b| b.is_ascii_digit())
+            && prefix.parse::<u8>().is_ok_and(|p| (1..=max).contains(&p))
+    });
+    if !valid {
+        return Err(IngressRenderError::InvalidProxySource(range.to_string()));
     }
     Ok(())
 }
@@ -271,6 +302,21 @@ fn render_caddyfile_from_spec(spec: &CaddyfileSpec) -> String {
             out.push('\n');
         }
     }
+    if !spec.proxy_protocol_from.is_empty() {
+        // The header is optional for these peers, so connections without one
+        // (internal callers, an edge not yet sending it) keep working. From
+        // any other peer Caddy discards the address (fallback policy IGNORE).
+        out.push_str("  servers {\n");
+        out.push_str("    listener_wrappers {\n");
+        out.push_str("      proxy_protocol {\n");
+        out.push_str("        allow ");
+        out.push_str(&spec.proxy_protocol_from.join(" "));
+        out.push('\n');
+        out.push_str("      }\n");
+        out.push_str("      tls\n");
+        out.push_str("    }\n");
+        out.push_str("  }\n");
+    }
     out.push_str("}\n");
     if spec.tls_mode == CaddyTlsMode::Internal {
         let hosts = spec
@@ -391,6 +437,7 @@ mod tests {
                 acme_ca: "https://acme-v02.api.letsencrypt.org/directory".to_string(),
                 tls_mode: mode,
                 contact_email: "infra@enclava.dev".to_string(),
+                proxy_protocol_from: Vec::new(),
             };
             assert_eq!(
                 render_caddyfile_from_spec(&spec).contains("\n  grace_period 10s\n"),

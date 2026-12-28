@@ -5994,6 +5994,7 @@ pub(crate) mod tests {
 
     fn render_fixture_attestation() -> AttestationConfig {
         AttestationConfig {
+            ingress_proxy_protocol_from: Vec::new(),
             proxy_image: enclava_common::image::ImageRef::parse(&format!(
                 "ghcr.io/enclava-labs/attestation-proxy@sha256:{}",
                 "bb".repeat(32)

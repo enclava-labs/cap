@@ -2,7 +2,7 @@ use enclava_common::validate::{
     ValidateError, validate_app_name_legacy, validate_fqdn, validate_org_slug,
 };
 use k8s_openapi::api::{
-    apps::v1::DaemonSet,
+    apps::v1::{DaemonSet, StatefulSet},
     core::v1::{ConfigMap, Pod, Service},
 };
 use kube::{
@@ -167,6 +167,9 @@ pub struct SniRoute {
     pub backend_name: String,
     /// Backend target `ip_or_hostname:port` -- not user input.
     pub target: String,
+    /// Prepend a PROXY protocol v2 header carrying the client address. Only
+    /// for app backends whose running ingress accepts it.
+    pub proxy_protocol: bool,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -213,6 +216,7 @@ impl SniRoute {
             host: host.to_string(),
             backend_name: backend_name.to_string(),
             target: target.to_string(),
+            proxy_protocol: false,
         })
     }
 }
@@ -295,7 +299,7 @@ async fn reconcile_all_haproxy_routes_for_generation(
 ) -> Result<(), EdgeRouteError> {
     let client = state.kube_client.clone();
     let config = EdgeRouteConfig::from_env();
-    let routes = load_desired_haproxy_routes(&state.db, client.clone()).await?;
+    let routes = load_desired_haproxy_routes(state, client.clone()).await?;
     // This full rebuild owns the global fence and reloads authoritative state
     // on every claim, so reset authority must survive a failed first lease.
     reconcile_haproxy_config(client.clone(), &config, Some(generation), true, |current| {
@@ -610,7 +614,7 @@ fn swap_settlement_verdict(verdict: Result<Option<bool>, crate::deploy::DeployEr
 async fn haproxy_routes_need_reconciliation(state: &AppState) -> Result<bool, EdgeRouteError> {
     let client = state.kube_client.clone();
     let config = EdgeRouteConfig::from_env();
-    let routes = load_desired_haproxy_routes(&state.db, client.clone()).await?;
+    let routes = load_desired_haproxy_routes(state, client.clone()).await?;
     let cm_api: Api<ConfigMap> = Api::namespaced(client.clone(), &config.namespace);
     let cm = cm_api.get(&config.configmap_name).await?;
     let current = cm
@@ -643,10 +647,14 @@ async fn haproxy_routes_need_reconciliation(state: &AppState) -> Result<bool, Ed
 }
 
 async fn load_desired_haproxy_routes(
-    pool: &PgPool,
+    state: &AppState,
     client: Client,
 ) -> Result<Vec<SniRoute>, EdgeRouteError> {
-    let apps = load_desired_edge_apps(pool).await?;
+    let apps = load_desired_edge_apps(&state.db).await?;
+    let send_proxy_protocol = state
+        .attestation
+        .as_ref()
+        .is_some_and(|config| !config.ingress_proxy_protocol_from.is_empty());
     let mut routes = Vec::new();
     for app in apps {
         let Some(address) =
@@ -660,6 +668,11 @@ async fn load_desired_haproxy_routes(
         };
         let app_backend = backend_name_for(&app.org_slug, &app.name, BackendTag::App)?;
         let tee_backend = backend_name_for(&app.org_slug, &app.name, BackendTag::Tee)?;
+        // Asked per app: an ingress that predates the setting would read the
+        // header as a broken TLS handshake.
+        let proxy_protocol = send_proxy_protocol
+            && ingress_accepts_proxy_protocol(client.clone(), &app.name, &app.namespace).await?;
+        let first_route = routes.len();
         routes.push(SniRoute::new(
             &app.domain,
             &app_backend,
@@ -688,6 +701,10 @@ async fn load_desired_haproxy_routes(
                 &app_backend,
                 &format!("{address}:443"),
             )?);
+        }
+        // The TEE route ends at the attestation proxy, which gets no header.
+        for route in &mut routes[first_route..] {
+            route.proxy_protocol = proxy_protocol && route.backend_name == app_backend;
         }
     }
     Ok(routes)
@@ -1358,6 +1375,40 @@ async fn resolve_existing_service_address(
     ))
 }
 
+/// True once every pod of the app's StatefulSet is at a template that was
+/// rendered to accept the PROXY protocol.
+async fn ingress_accepts_proxy_protocol(
+    client: Client,
+    app_name: &str,
+    namespace: &str,
+) -> Result<bool, EdgeRouteError> {
+    let api: Api<StatefulSet> = Api::namespaced(client, namespace);
+    match api.get(app_name).await {
+        Ok(statefulset) => Ok(statefulset_accepts_proxy_protocol(&statefulset)),
+        Err(kube::Error::Api(error)) if error.code == 404 => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn statefulset_accepts_proxy_protocol(statefulset: &StatefulSet) -> bool {
+    use enclava_engine::manifest::ingress::{PROXY_PROTOCOL_ACCEPT, PROXY_PROTOCOL_ANNOTATION};
+    let (Some(spec), Some(status)) = (&statefulset.spec, &statefulset.status) else {
+        return false;
+    };
+    let annotated = spec
+        .template
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.annotations.as_ref())
+        .and_then(|annotations| annotations.get(PROXY_PROTOCOL_ANNOTATION))
+        .is_some_and(|value| value == PROXY_PROTOCOL_ACCEPT);
+    let replicas = spec.replicas.unwrap_or(1);
+    annotated
+        && status.observed_generation >= statefulset.metadata.generation
+        && replicas > 0
+        && status.updated_replicas == Some(replicas)
+}
+
 fn gateway_api_resource() -> ApiResource {
     ApiResource {
         group: "gateway.networking.k8s.io".to_string(),
@@ -1412,6 +1463,7 @@ fn render_route_into(config: &str, route: &SniRoute) -> String {
         host,
         backend_name,
         target,
+        proxy_protocol,
     } = route;
     let cleaned =
         remove_backend_block(&remove_route_from(config, backend_name, host), backend_name);
@@ -1421,7 +1473,12 @@ fn render_route_into(config: &str, route: &SniRoute) -> String {
     } else {
         ("", "")
     };
-    let server = format!("  server tenant {target} check{server_options}");
+    let send_proxy = if *proxy_protocol {
+        " send-proxy-v2"
+    } else {
+        ""
+    };
+    let server = format!("  server tenant {target} check{server_options}{send_proxy}");
     let backend = format!(
         "backend {backend_name}\n  # Generated from CAP caddy-sni-route ConfigMap.\n{inactivity}{server}\n"
     );
@@ -2376,6 +2433,142 @@ mod tests {
             converged.generation.as_deref(),
             Some(haproxy_config_generation(desired).as_str())
         );
+    }
+
+    /// A kube API holding one app's Service and StatefulSet.
+    fn app_workload_client(app: &str, statefulset: serde_json::Value) -> Client {
+        let app = app.to_string();
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let path = request.uri().path().to_string();
+            let found = if path.ends_with(&format!("/services/{app}")) {
+                Some(serde_json::json!({"spec": {"clusterIP": "10.43.1.2"}}))
+            } else if path.ends_with(&format!("/statefulsets/{app}")) {
+                Some(statefulset.clone())
+            } else {
+                None
+            };
+            async move {
+                let (status, body) = match found {
+                    Some(body) => (200, body),
+                    None => (
+                        404,
+                        serde_json::json!({
+                            "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                            "message": "not found", "reason": "NotFound", "code": 404
+                        }),
+                    ),
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(status)
+                        .body(kube::client::Body::from(body.to_string().into_bytes()))
+                        .unwrap(),
+                )
+            }
+        });
+        Client::new(service, "default")
+    }
+
+    fn annotated_statefulset(observed: i64, updated: i32) -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "apps/v1", "kind": "StatefulSet",
+            "metadata": {"name": "a", "generation": 2},
+            "spec": {
+                "replicas": 1, "serviceName": "a", "selector": {},
+                "template": {"metadata": {"annotations": {
+                    "cap.enclava.dev/tenant-ingress-proxy-protocol": "accept"
+                }}}
+            },
+            "status": {"observedGeneration": observed, "replicas": 1, "updatedReplicas": updated}
+        })
+    }
+
+    #[tokio::test]
+    async fn proxy_protocol_is_sent_only_to_app_backends_whose_pods_accept_it() {
+        let pool = edge_database_test_pool().await;
+        let suffix = Uuid::new_v4().simple().to_string();
+        let (org_id, app_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let name = format!("pp-{}", &suffix[..12]);
+        sqlx::query("INSERT INTO organizations (id, name, cust_slug) VALUES ($1, $2, $3)")
+            .bind(org_id)
+            .bind(format!("pp-org-{suffix}"))
+            .bind(&suffix[..8])
+            .execute(&pool)
+            .await
+            .expect("insert edge test organization");
+        sqlx::query(
+            "INSERT INTO apps (
+                 id, org_id, name, namespace, instance_id, tenant_id,
+                 service_account, bootstrap_owner_pubkey_hash,
+                 tenant_instance_identity_hash, domain, tee_domain, status
+             ) VALUES ($1, $2, $3, $3, $3, $4, $3, $5, $5, $6, $7, 'running')",
+        )
+        .bind(app_id)
+        .bind(org_id)
+        .bind(&name)
+        .bind(&suffix[..8])
+        .bind("11".repeat(32))
+        .bind(format!("{name}.example.test"))
+        .bind(format!("{name}.tee.example.test"))
+        .execute(&pool)
+        .await
+        .expect("insert edge test app");
+        insert_edge_deployment_job(
+            &pool,
+            org_id,
+            app_id,
+            Uuid::new_v4(),
+            "healthy",
+            "completed",
+        )
+        .await;
+
+        let mut off = crate::test_support::lazy_state();
+        off.db = pool.clone();
+        let mut config = off.attestation.clone().expect("test attestation config");
+        config.ingress_proxy_protocol_from = vec!["10.0.0.7/32".to_string()];
+        let mut on = off.clone();
+        on.attestation = Some(config);
+
+        let mut unannotated = annotated_statefulset(2, 1);
+        unannotated["spec"]["template"] = serde_json::json!({});
+        for (state, statefulset, sent) in [
+            (&on, annotated_statefulset(2, 1), true),
+            (&off, annotated_statefulset(2, 1), false),
+            (&on, unannotated, false),
+            // The new template is not observed, or its pod not yet created.
+            (&on, annotated_statefulset(1, 1), false),
+            (&on, annotated_statefulset(2, 0), false),
+        ] {
+            let client = app_workload_client(&name, statefulset.clone());
+            let routes = load_desired_haproxy_routes(state, client)
+                .await
+                .expect("load desired routes");
+            let ours: Vec<_> = routes
+                .iter()
+                .filter(|r| r.host.starts_with(&name))
+                .collect();
+            assert_eq!(ours.len(), 2);
+            for route in ours {
+                let app_route = route.target.ends_with(":443");
+                assert_eq!(
+                    route.proxy_protocol,
+                    sent && app_route,
+                    "{route:?} {statefulset}"
+                );
+                let line = format!(
+                    "  server tenant {} check{}\n",
+                    route.target,
+                    if sent && app_route {
+                        " send-proxy-v2"
+                    } else {
+                        ""
+                    }
+                );
+                let rendered = render_route_into("  default_backend be_reject\n", route);
+                assert!(rendered.contains(&line), "{rendered}");
+            }
+        }
     }
 
     async fn edge_database_test_pool() -> PgPool {

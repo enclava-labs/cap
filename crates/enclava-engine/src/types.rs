@@ -282,6 +282,11 @@ pub struct AttestationConfig {
     /// TLS issuer mode for tenant Caddy.
     #[serde(default, skip_serializing_if = "CaddyTlsMode::is_default")]
     pub caddy_tls_mode: CaddyTlsMode,
+    /// Source ranges of the edge proxy (CIDRs) whose PROXY protocol header
+    /// tenant Caddy uses as the client address. Empty (default): the header
+    /// is not accepted and the edge does not send it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ingress_proxy_protocol_from: Vec<String>,
     /// Enables in-TEE Trustee policy verification once the Trustee workload
     /// policy-read and CAP workload-artifact endpoints are deployed.
     #[serde(default)]
