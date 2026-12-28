@@ -678,6 +678,8 @@ fn run_with_encrypted_logs(
     logs: EncryptedLogConfig,
 ) -> Result<i32, String> {
     install_signal_forwarding()?;
+    // Before the spool is opened, so the space is free again on a full volume.
+    remove_leftover_rotation_temps(&logs.spool_path);
     let mut spool = open_log_spool(&logs.spool_path)?;
     // The spool survives container restarts (and, under the state bind,
     // pod replacement) — and so do the frames the previous wrapper wrote.
@@ -860,6 +862,30 @@ fn open_log_spool(path: &Path) -> Result<File, String> {
         ));
     }
     Ok(file)
+}
+
+/// Remove this spool's rotation temps (`<spool>.rotate.*`) left by an earlier
+/// wrapper that was killed between creating one and renaming it over the spool
+/// (up to `LOG_SPOOL_KEEP_BYTES` each). Runs at wrapper start, before this
+/// process rotates. enclava-init's boot cleanup keeps current-generation temps
+/// and covers only the state-bound spool. A temp that is somehow still in use
+/// only fails that one rotation (see the inode guard), which is retried.
+/// Best-effort and silent: a failure never stops the workload from starting.
+fn remove_leftover_rotation_temps(spool_path: &Path) {
+    let (Some(dir), Some(name)) = (spool_path.parent(), spool_path.file_name()) else {
+        return;
+    };
+    let mut prefix = name.as_encoded_bytes().to_vec();
+    prefix.extend_from_slice(b".rotate.");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().as_encoded_bytes().starts_with(&prefix) {
+            // Unlinks a file, FIFO or symlink itself; fails on a directory.
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Sidecar holding the last sequence this wrapper issued, next to the
