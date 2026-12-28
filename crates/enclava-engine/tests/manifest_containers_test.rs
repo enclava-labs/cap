@@ -661,7 +661,7 @@ fn caddy_container_reload_marker_after_either_layout_marker_selects_reload() {
         // The signing service carries these exact bytes.
         assert_eq!(
             hex::encode(Sha256::digest(script.as_bytes())),
-            "77e828f3356472f7a275c6efc73a73578d6d9b70d567f63f06f1924ede0104f5"
+            "4350e3b7dc613c135cfe66a1f7df10a56a70d49e96f656a7b98d03751d3483bb"
         );
     }
 }
@@ -693,7 +693,11 @@ impl Wrapper {
             "caddy",
             r#"echo "$*" >> $d/calls
 case $1 in
-adapt) a=$(sed -n 's/^  admin //p' "$3"); printf '{"admin":{"listen":"%s","config":{"persist":false}}}\n' "$a" ;;
+adapt) a=$(sed -n 's/^ *admin \([^ ]*\) *$/\1/p' "$3")
+  case $a in
+  off) echo '{"admin":{"disabled":true,"config":{"persist":false}}}' ;;
+  *) printf '{"admin":{"listen":"%s","config":{"persist":false}}}\n' "$a" ;;
+  esac ;;
 validate) [ ! -e $d/reject ] ;;
 run) cp $d/tls.crt $d/served; trap 'exit 0' TERM; while :; do /bin/sleep 0.01; done ;;
 reload)
@@ -706,8 +710,17 @@ esac"#,
         stub(
             "curl",
             r#"echo "$*" >> $d/curls
+[ ! -e $d/flaky ] || { rm $d/flaky; exit 28; }
 [ -s $d/served ] || exit 7
-printf 'Subject:CN = x\nCert:'; cat $d/served"#,
+printf 'Subject:CN = x\nExpire date:x\nCert:'; cat $d/served"#,
+        );
+        // Only the `-D` form reads the served leaf's expiry.
+        stub(
+            "date",
+            r#"case "$*" in
+*-D*) if [ -e $d/expiring ]; then echo 1000100; else echo 2000000000; fi ;;
+*) echo 1000000 ;;
+esac"#,
         );
         std::fs::write(
             dir.path().join("Caddyfile"),
@@ -820,12 +833,18 @@ fn caddy_wrapper_with_reload_marker_keeps_serving_until_the_new_leaf_is_served()
     w.wait_log("serving the new TLS certificate", 1);
     assert!(w.serves_file());
 
+    // One failed probe is asked again.
+    w.flag("flaky", true);
+    w.renew("flaky");
+    w.wait_log("serving the new TLS certificate", 2);
+    assert_eq!(w.calls("run").len(), 1);
+
     // A reload that succeeds without serving the new leaf is retried.
     w.flag("ignore", true);
     w.renew("three");
     w.wait_log("not served after reload; keeping", 2);
     w.flag("ignore", false);
-    w.wait_log("serving the new TLS certificate", 2);
+    w.wait_log("serving the new TLS certificate", 3);
     assert!(w.serves_file());
 
     // A reload client that does not return is killed.
@@ -833,7 +852,7 @@ fn caddy_wrapper_with_reload_marker_keeps_serving_until_the_new_leaf_is_served()
     w.renew("four");
     w.wait_log("not served after reload; keeping", 3);
     w.flag("hang", false);
-    w.wait_log("serving the new TLS certificate", 3);
+    w.wait_log("serving the new TLS certificate", 4);
 
     // Once recorded, a renewal is not picked up again.
     let reloads = w.calls("reload").len();
@@ -882,8 +901,31 @@ fn caddy_wrapper_with_reload_marker_keeps_serving_until_the_new_leaf_is_served()
 }
 
 #[test]
-fn caddy_wrapper_without_the_expected_admin_line_picks_up_by_restart_only() {
-    let w = Wrapper::start(|caddyfile| caddyfile.replace("  admin off\n", ""));
+fn caddy_wrapper_restarts_when_reloads_never_serve_the_new_leaf() {
+    let w = Wrapper::start(|caddyfile| caddyfile);
+    w.wait("start", |w| w.calls("run").len() == 1);
+    w.flag("ignore", true);
+    w.renew("two");
+    w.wait("restart", |w| w.calls("run").len() == 2);
+    assert_eq!(w.calls("reload").len(), 3);
+    w.wait("new leaf", Wrapper::serves_file);
+}
+
+#[test]
+fn caddy_wrapper_restarts_at_once_when_the_stale_leaf_is_about_to_expire() {
+    let w = Wrapper::start(|caddyfile| caddyfile);
+    w.wait("start", |w| w.calls("run").len() == 1);
+    w.flag("ignore", true);
+    w.flag("expiring", true);
+    w.renew("two");
+    w.wait("restart", |w| w.calls("run").len() == 2);
+    assert_eq!(w.calls("reload").len(), 1);
+    w.wait("new leaf", Wrapper::serves_file);
+}
+
+#[test]
+fn caddy_wrapper_restarts_only_if_the_unrewritable_caddyfile_disables_admin() {
+    let w = Wrapper::start(|caddyfile| caddyfile.replace("  admin off\n", "  admin off \n"));
     w.wait("start", |w| w.calls("run").len() == 1);
     assert!(w.read("log").contains("expected one 'admin off' line"));
     assert!(w.read("log").contains("by restart only"));
@@ -899,6 +941,31 @@ fn caddy_wrapper_without_the_expected_admin_line_picks_up_by_restart_only() {
     w.flag("reject", false);
     w.wait("restart", |w| w.calls("run").len() == 2);
     assert!(w.calls("reload").is_empty());
+}
+
+#[test]
+fn caddy_wrapper_does_not_start_caddy_with_an_admin_endpoint_it_did_not_check() {
+    // Without an `admin` line caddy would listen on its TCP default.
+    let w = Wrapper::start(|caddyfile| caddyfile.replace("  admin off\n", ""));
+    w.wait_log("not starting caddy", 2);
+    assert!(w.calls("run").is_empty());
+}
+
+#[test]
+fn caddy_wrapper_keeps_the_checked_copy_when_the_caddyfile_stops_disabling_admin() {
+    let w = Wrapper::start(|caddyfile| caddyfile);
+    w.wait("start", |w| w.calls("run").len() == 1);
+    let checked = w.read("run/Caddyfile");
+    let changed = w.read("Caddyfile").replace("  admin off\n", "");
+    std::fs::write(w.path("Caddyfile"), changed).unwrap();
+    w.renew("two");
+    w.wait_log("serving the new TLS certificate", 1);
+    assert!(
+        w.read("log")
+            .contains("keeping the last checked Caddyfile copy")
+    );
+    assert_eq!(w.read("run/Caddyfile"), checked);
+    assert_eq!(w.calls("run").len(), 1);
 }
 
 #[test]

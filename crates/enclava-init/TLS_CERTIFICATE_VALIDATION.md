@@ -108,8 +108,12 @@ for a 90-day Let's Encrypt certificate).
   `# enclava-cap-tenant-ingress: reload-v1`, the wrapper instead runs a copy of
   the Caddyfile with the admin API on a Unix socket in the container's `/tmp`
   and reloads it, so the listener stays up. A renewal counts only once the
-  listener serves the new leaf; while caddy is serving, a rejected or unserved
-  replacement is retried with backoff. The signing service mirrors the script
+  listener serves the new leaf. A rejected replacement is retried with backoff;
+  a valid one still unserved after three reloads, or while the served leaf
+  expires within a day, is picked up by restart. The wrapper never starts caddy
+  with an admin endpoint other than that socket or disabled. Its messages go to
+  the container's stderr, which the guest discards; the served-TLS readiness
+  check above is what shows an expired leaf. The signing service mirrors the script
   text byte for byte. Rollout order: every CAP renderer first, then the signing
   service emits the marker. A CAP build without marker support breaks
   re-renders of marked deployments, so rollback builds must keep it.
