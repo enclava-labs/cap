@@ -244,7 +244,28 @@ fn render_config_toml(app: &ConfidentialApp) -> String {
         }
     }
 
+    push_health_table(&mut out, app);
     out
+}
+
+fn push_health_table(out: &mut String, app: &ConfidentialApp) {
+    let Some(check) = app.health_check.as_ref() else {
+        return;
+    };
+    let table = enclava_common::app_health::GuestHealthConfig {
+        port: app.primary_container().and_then(|c| c.port).unwrap_or(8080),
+        host: app
+            .domain
+            .custom_domain
+            .clone()
+            .unwrap_or_else(|| app.domain.platform_domain.clone()),
+        path: check.path.clone(),
+        interval_seconds: check.interval_seconds,
+        timeout_seconds: check.timeout_seconds,
+        deployment_id: app.deployment_id.to_string(),
+    };
+    out.push_str("\n[health]\n");
+    out.push_str(&toml::to_string(&table).expect("health table serializes"));
 }
 
 pub(crate) fn primary_uses_root_workload_identity(app: &ConfidentialApp) -> bool {

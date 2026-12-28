@@ -670,6 +670,28 @@ pub struct AppStatus {
     /// Additive; older API instances do not send it.
     #[serde(default)]
     pub deployment: Option<DeploymentDiagnostics>,
+    /// The app's own HTTP health check, separate from `status`. Absent when
+    /// the app has none or the API does not report it.
+    #[serde(default)]
+    pub app_health: Option<AppHealth>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppHealthState {
+    Passing,
+    Failing,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppHealth {
+    pub state: AppHealthState,
+    #[serde(default)]
+    pub status_code: Option<u16>,
+    #[serde(default)]
+    pub checked_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Owner-facing lifecycle projection of the active deployment (#90):

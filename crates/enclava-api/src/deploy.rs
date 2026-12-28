@@ -6703,6 +6703,7 @@ pub(crate) fn build_confidential_app_from_rows(
             }),
         egress_allowlist: app.egress_allowlist.0.clone(),
         log_encryption: None,
+        health_check: app.health_check.as_ref().map(|check| check.0.clone()),
         workload_artifact_binding: None,
         generated_agent_policy: None,
         render: render.recorded().cloned(),

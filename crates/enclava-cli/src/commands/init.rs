@@ -77,10 +77,12 @@ mode = "password"
 cpu = "1"
 memory = "1Gi"
 
-[health]
-path = "/health"
-interval = 30
-timeout = 5
+# HTTP health check, set when the app is created. The result is shown by
+# `enclava status` only: it never restarts the app or holds back traffic.
+# [health]
+# path = "/health"
+# interval = 30
+# timeout = 5
 
 # Outbound network, fixed when the app is created. The default "restricted"
 # mode reaches only platform endpoints plus the allowlist below.
@@ -365,6 +367,8 @@ mod tests {
         let toml_str = generate_enclava_toml("test-app", 8080);
         let config = enclava_cli::app_config::AppConfig::parse(&toml_str).unwrap();
         assert_eq!(config.app.name, "test-app");
+        // The health check is opt-in: the scaffold does not turn one on.
+        assert!(config.health.is_none());
         assert_eq!(config.app.port, 8080);
     }
 

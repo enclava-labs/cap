@@ -52,6 +52,7 @@ fn broker_mode_attestation_config() -> AttestationConfig {
 fn queued_apply_app() -> App {
     let now = chrono::Utc::now();
     App {
+        health_check: None,
         id: uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
         org_id: uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap(),
         name: "queued-app".to_string(),
@@ -1168,7 +1169,7 @@ fn signed_descriptor_runtime_fields_match_descriptor_expectations() {
 #[test]
 fn descriptor_runtime_overrides_stale_primary_container_fields() {
     let descriptor = customer_app_descriptor();
-    let mut app = ConfidentialApp {
+    let mut app = ConfidentialApp { health_check: None,
         render: None,
         pod_supplemental_groups: None,
             app_id: descriptor.app_id,
@@ -1256,7 +1257,7 @@ fn signed_descriptor_without_subpath_mounts_clears_stale_storage_paths() {
         .oci_runtime_spec
         .mounts
         .retain(|mount| mount.destination == "/state");
-    let mut app = ConfidentialApp {
+    let mut app = ConfidentialApp { health_check: None,
         render: None,
         pod_supplemental_groups: None,
             app_id: descriptor.app_id,

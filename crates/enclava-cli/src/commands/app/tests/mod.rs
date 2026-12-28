@@ -618,6 +618,7 @@ fn status_projects_ready_frp_stable_ssh_endpoint() {
         failed_step: None,
         observation: None,
         deployment: None,
+        app_health: None,
     };
     let payload = status_json_payload(&status, &state, None, None).expect("serializes");
     assert_eq!(payload["stable_ssh_endpoint"]["state"], "ready");
@@ -2590,6 +2591,7 @@ fn status_json_names_the_unlock_action_for_locked() {
         failed_step: None,
         observation: None,
         deployment: None,
+        app_health: None,
     };
     let payload = status_json_payload(&status, &state, None, None).expect("serializes");
     assert_eq!(payload["status"], "locked");
@@ -6168,6 +6170,7 @@ fn status_json_payload_carries_diagnostics_with_stable_shape() {
         failed_step: None,
         observation: None,
         deployment: None,
+        app_health: None,
     };
 
     let missing = vec!["DEBIAN_SSH_AUTHORIZED_KEYS".to_string()];

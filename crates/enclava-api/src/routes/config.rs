@@ -342,6 +342,7 @@ mod tests {
     #[test]
     fn config_token_instance_id_matches_attestation_proxy_owner_instance_id() {
         let app = App {
+            health_check: None,
             id: Uuid::new_v4(),
             org_id: Uuid::new_v4(),
             name: "demo".to_string(),
@@ -374,6 +375,7 @@ mod tests {
     #[test]
     fn config_token_url_targets_attested_tee_domain_not_app_or_custom_domain() {
         let app = App {
+            health_check: None,
             id: Uuid::new_v4(),
             org_id: Uuid::new_v4(),
             name: "demo".to_string(),
@@ -411,6 +413,7 @@ mod tests {
     #[test]
     fn config_token_url_requires_tee_domain() {
         let app = App {
+            health_check: None,
             id: Uuid::new_v4(),
             org_id: Uuid::new_v4(),
             name: "demo".to_string(),

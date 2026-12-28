@@ -245,6 +245,9 @@ async fn a_removed_membership_keeps_its_org_out_of_the_deployment_context() {
 #[test]
 fn create_app_request_without_resources_serializes_legacy_form() {
     let request = InternalCreateAppRequest {
+        health_interval: None,
+        health_path: None,
+        health_timeout: None,
         name: "app".to_string(),
         unlock_mode: "password".to_string(),
         bootstrap_pubkey_hash: None,
@@ -5901,6 +5904,9 @@ async fn abandoned_destroy_records_waiver_and_blocks_recreate() {
         Path(paas_id.clone()),
         create_headers.clone(),
         Json(InternalCreateAppRequest {
+            health_interval: None,
+            health_path: None,
+            health_timeout: None,
             name: app_name.clone(),
             unlock_mode: "password".into(),
             bootstrap_pubkey_hash: Some("00".repeat(32)),
@@ -5925,6 +5931,9 @@ async fn abandoned_destroy_records_waiver_and_blocks_recreate() {
                 Path(paas_id.clone()),
                 create_headers,
                 Json(InternalCreateAppRequest {
+                    health_interval: None,
+                    health_path: None,
+                    health_timeout: None,
                     name: app_name.clone(),
                     unlock_mode: "password".into(),
                     bootstrap_pubkey_hash: Some("00".repeat(32)),
@@ -6343,6 +6352,9 @@ async fn hosted_shape_create_fixture(
 /// resource override under test.
 fn hosted_create_request(name: &str, memory: Option<&str>) -> InternalCreateAppRequest {
     InternalCreateAppRequest {
+        health_path: None,
+        health_interval: None,
+        health_timeout: None,
         name: name.to_string(),
         unlock_mode: "password".to_string(),
         bootstrap_pubkey_hash: Some("a".repeat(64)),
@@ -6413,6 +6425,42 @@ fn paths_seen(
         .iter()
         .map(|(_, path)| path.clone())
         .collect()
+}
+
+#[tokio::test]
+async fn hosted_create_stores_the_health_check_and_refuses_an_invalid_one() {
+    let (state, pool, org_id, paas_org_id, _seen) = hosted_shape_create_fixture(Vec::new()).await;
+    let suffix = org_id.simple().to_string();
+
+    let mut invalid = hosted_create_request(&format!("bad{}", &suffix[..8]), None);
+    invalid.health_path = Some("readyz".to_string());
+    let error = call_hosted_create(
+        state.clone(),
+        &paas_org_id,
+        &format!("health-invalid-{suffix}"),
+        invalid,
+    )
+    .await
+    .expect_err("a health path without a leading slash is refused");
+    assert_eq!(error.0, StatusCode::BAD_REQUEST, "{}", error.1.0);
+
+    let mut body = hosted_create_request(&format!("app{}", &suffix[..8]), None);
+    body.health_path = Some("/readyz".to_string());
+    body.health_timeout = Some(3);
+    let _created = call_hosted_create(state, &paas_org_id, &format!("health-{suffix}"), body)
+        .await
+        .expect("create with a health check");
+
+    let apps: Vec<crate::models::App> = sqlx::query_as("SELECT * FROM apps WHERE org_id = $1")
+        .bind(org_id)
+        .fetch_all(&pool)
+        .await
+        .expect("load the org's apps");
+    assert_eq!(apps.len(), 1, "only the valid create left a row");
+    let check = &apps[0].health_check.as_ref().expect("stored").0;
+    assert_eq!(check.path, "/readyz");
+    assert_eq!(check.interval_seconds, 30);
+    assert_eq!(check.timeout_seconds, 3);
 }
 
 #[tokio::test]
@@ -6725,6 +6773,9 @@ async fn create_app_adopts_only_the_exact_operation_after_response_loss() {
     let state = idempotency_test_state(pool.clone());
     let key = format!("create-app-recovery-{suffix}");
     let body = InternalCreateAppRequest {
+        health_interval: None,
+        health_path: None,
+        health_timeout: None,
         name: format!("recover{}", &suffix[..8]),
         unlock_mode: "password".to_string(),
         bootstrap_pubkey_hash: Some("a".repeat(64)),
@@ -6784,6 +6835,9 @@ async fn create_app_adopts_only_the_exact_operation_after_response_loss() {
     tx.commit().await.expect("commit simulated response loss");
 
     let retry_body = InternalCreateAppRequest {
+        health_interval: None,
+        health_path: None,
+        health_timeout: None,
         name: format!("recover{}", &suffix[..8]),
         unlock_mode: "password".to_string(),
         bootstrap_pubkey_hash: Some("a".repeat(64)),
@@ -10252,6 +10306,9 @@ async fn public_and_hosted_creates_persist_identical_app_rows() {
         Path(paas_org_id),
         idempotency_headers(&format!("create-parity-{}", Uuid::new_v4())),
         Json(InternalCreateAppRequest {
+            health_interval: None,
+            health_path: None,
+            health_timeout: None,
             name: "parity-app".to_string(),
             unlock_mode: "password".to_string(),
             bootstrap_pubkey_hash: Some(pubkey_hash.clone()),
@@ -10278,6 +10335,9 @@ async fn public_and_hosted_creates_persist_identical_app_rows() {
         public_auth,
         State(state),
         Json(crate::routes::apps::CreateAppRequest {
+            health_interval: None,
+            health_path: None,
+            health_timeout: None,
             name: "parity-app".to_string(),
             unlock_mode: "password".to_string(),
             bootstrap_pubkey_hash: Some(pubkey_hash.clone()),

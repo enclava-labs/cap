@@ -187,6 +187,9 @@ pub struct App {
     pub source_repository: Option<String>,
     pub egress_allowlist: Json<Vec<EgressRule>>,
     pub egress_mode: String,
+    /// Skipped when absent so existing deployment payload hashes do not move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check: Option<Json<enclava_common::app_health::HealthCheck>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

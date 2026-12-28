@@ -8,7 +8,8 @@
 use colored::Colorize;
 
 use super::{
-    StableSshEndpointState, init_diagnostic_line, status_json_payload, validated_failed_step,
+    StableSshEndpointState, app_health_line, init_diagnostic_line, status_json_payload,
+    validated_failed_step,
 };
 use enclava_cli::api_types::AppStatus;
 use enclava_cli::tee_client::TERMINAL_BOOTSTRAP_FAILED_STEPS;
@@ -120,5 +121,38 @@ fn test_status() -> AppStatus {
         failed_step: None,
         observation: None,
         deployment: None,
+        app_health: None,
     }
+}
+
+#[test]
+fn app_health_is_read_and_rendered_apart_from_status() {
+    let payload = |health: &str| -> AppStatus {
+        serde_json::from_str(&format!(
+            r#"{{"app_name":"demo","status":"running","domain":"demo.example"{health}}}"#
+        ))
+        .expect("status parses")
+    };
+    // An older API sends no field.
+    assert!(payload("").app_health.is_none());
+
+    let status = payload(
+        r#","app_health":{"state":"failing","status_code":503,"checked_at":"2026-01-02T03:04:05Z"}"#,
+    );
+    assert_eq!(status.status, "running");
+    assert_eq!(
+        app_health_line(status.app_health.as_ref().unwrap()),
+        "Health:   failing (HTTP 503, checked 2026-01-02T03:04:05Z)"
+    );
+    assert_eq!(
+        serde_json::to_value(&status).unwrap()["app_health"]["state"],
+        "failing",
+        "--json carries it"
+    );
+    // A state this CLI does not know is never echoed.
+    let unknown = payload(r#","app_health":{"state":"\u001b[2J"}"#);
+    assert_eq!(
+        app_health_line(unknown.app_health.as_ref().unwrap()),
+        "Health:   unknown (no current sample)"
+    );
 }

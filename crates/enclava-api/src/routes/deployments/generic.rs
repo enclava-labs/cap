@@ -479,6 +479,9 @@ pub(crate) async fn create_generic_deployment_inner(
                     .unwrap_or_default()
                     .as_str()
                     .to_string(),
+                health_path: None,
+                health_interval: None,
+                health_timeout: None,
             };
             (
                 crate::routes::apps::prepare_app_candidate(&state, &auth, &create).await?,

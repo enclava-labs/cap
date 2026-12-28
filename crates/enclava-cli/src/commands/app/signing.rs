@@ -466,6 +466,9 @@ pub(crate) fn confidential_app_for_cc_hash(
         allow_internal_egress: false,
         egress_allowlist: Vec::new(),
         log_encryption,
+        // Only the signed render is produced here; the health check is not
+        // part of it.
+        health_check: None,
         workload_artifact_binding: Some(workload_artifact_binding),
         generated_agent_policy: Some(generated_agent_policy),
     })

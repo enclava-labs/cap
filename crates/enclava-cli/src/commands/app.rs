@@ -3177,6 +3177,27 @@ fn validated_failed_step(step: Option<&str>) -> Option<&'static str> {
     })
 }
 
+/// The `enclava status` line for the app's health check.
+fn app_health_line(health: &enclava_cli::api_types::AppHealth) -> String {
+    use enclava_cli::api_types::AppHealthState;
+    let state = match health.state {
+        AppHealthState::Passing => "passing",
+        AppHealthState::Failing => "failing",
+        AppHealthState::Unknown => return "Health:   unknown (no current sample)".to_string(),
+    };
+    let answer = match health.status_code {
+        Some(code) => format!("HTTP {code}"),
+        None => "no response".to_string(),
+    };
+    match health.checked_at {
+        Some(at) => format!(
+            "Health:   {state} ({answer}, checked {})",
+            at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        ),
+        None => format!("Health:   {state} ({answer})"),
+    }
+}
+
 /// The terminal init diagnostic's human render. `tee_error` keeps its
 /// bounded free-form channel and gains the step in parentheses (the
 /// cap#434 summary wording); a step with no `tee_error` renders its own
@@ -3349,6 +3370,9 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
     }
     if let Some(unlock) = &status.unlock_status {
         println!("Unlock:   {unlock}");
+    }
+    if let Some(health) = &status.app_health {
+        println!("{}", app_health_line(health));
     }
     // Already passed through `bounded_tee_error` (controls stripped, capped)
     // and the step through `validated_failed_step` (exact vocabulary match).

@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
+use enclava_common::app_health::{APP_HEALTH_REPORT_PATH, HealthCheck, HealthSample};
 use enclava_engine::apply::watch::{PodRuntimeFailure, pod_label_selector, pod_runtime_failure};
 use k8s_openapi::api::core::v1::Pod;
 use kube::Api;
@@ -146,6 +147,118 @@ pub struct AppStatusResponse {
     /// job and mutation lease. Additive and derived from recorded rows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deployment: Option<crate::routes::diagnostics::DeploymentDiagnostics>,
+    /// The app's own HTTP health check. Omitted when the app has none, and
+    /// never an input to `status`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_health: Option<AppHealth>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppHealthState {
+    Passing,
+    Failing,
+    /// No sample, a stale one, or one from another deployment.
+    Unknown,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AppHealth {
+    pub state: AppHealthState,
+    pub status_code: Option<u16>,
+    pub checked_at: Option<DateTime<Utc>>,
+}
+
+impl AppHealth {
+    fn unknown() -> Self {
+        Self {
+            state: AppHealthState::Unknown,
+            status_code: None,
+            checked_at: None,
+        }
+    }
+}
+
+/// Accept the guest's sample only for the deployment the live pod belongs to,
+/// and only while it is recent enough for the configured interval.
+fn classify_app_health(
+    check: &HealthCheck,
+    sample: Option<HealthSample>,
+    deployment_id: Option<Uuid>,
+    observed_at: DateTime<Utc>,
+) -> AppHealth {
+    let max_age = 3 * u64::from(check.interval_seconds) + u64::from(check.timeout_seconds);
+    let Some(sample) = sample.filter(|sample| {
+        sample.age_seconds <= max_age
+            && deployment_id.is_some()
+            && Uuid::parse_str(&sample.deployment_id).ok() == deployment_id
+    }) else {
+        return AppHealth::unknown();
+    };
+    AppHealth {
+        state: if sample.passing {
+            AppHealthState::Passing
+        } else {
+            AppHealthState::Failing
+        },
+        status_code: sample.status_code.filter(|code| (100..600).contains(code)),
+        checked_at: Some(observed_at - chrono::Duration::seconds(sample.age_seconds as i64)),
+    }
+}
+
+/// Upper bound on the guest's answer; a sample is well under this.
+const APP_HEALTH_SAMPLE_MAX_BYTES: usize = 1024;
+
+/// Read the guest's latest sample through tenant-ingress (the app hostname on
+/// 443, not the TEE hostname, which reaches the attestation proxy). Any
+/// failure, including a guest too old to answer, is no sample.
+async fn fetch_app_health_sample(state: &AppState, app: &App) -> Option<HealthSample> {
+    let domain = app.custom_domain.as_deref().unwrap_or(&app.domain);
+    let internal_transport = state.attestation.as_ref().is_some_and(|attestation| {
+        enclava_engine::manifest::network_policy::cap_api_namespace_for_attestation(
+            attestation,
+            &state.api_url,
+        )
+        .is_some()
+    });
+    tokio::time::timeout(TEE_STATUS_PROBE_TIMEOUT, async {
+        let (client, url) = if internal_transport {
+            let socket = crate::routes::logs::resolve_internal_tee_socket(
+                &state.kube_client,
+                &app.name,
+                &app.namespace,
+            )
+            .await
+            .ok()?;
+            let client =
+                crate::routes::logs::build_resolved_tenant_tee_http_client(domain, socket).ok()?;
+            let port = socket.port();
+            (
+                client,
+                format!("https://{domain}:{port}{APP_HEALTH_REPORT_PATH}"),
+            )
+        } else {
+            (
+                state.tee_http_client.clone(),
+                format!("https://{domain}{APP_HEALTH_REPORT_PATH}"),
+            )
+        };
+        let mut response = client.get(&url).send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            body.extend_from_slice(&chunk);
+            if body.len() > APP_HEALTH_SAMPLE_MAX_BYTES {
+                return None;
+            }
+        }
+        serde_json::from_slice(&body).ok()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -263,7 +376,21 @@ pub async fn app_status(
 
     let domain = app.custom_domain.as_deref().unwrap_or(&app.domain);
     let recorded_status = app.status.as_str().to_string();
-    let observed = observe_app_status(&state, &app).await;
+    let health_check = app.health_check.as_ref().map(|check| &check.0);
+    let (observed, health_sample) = tokio::join!(observe_app_status(&state, &app), async {
+        match health_check {
+            Some(_) => fetch_app_health_sample(&state, &app).await,
+            None => None,
+        }
+    });
+    let app_health = health_check.map(|check| {
+        classify_app_health(
+            check,
+            health_sample,
+            observed.observation.deployment_id,
+            observed.observation.observed_at,
+        )
+    });
     let status = observed.effective_status(&recorded_status);
     // The deployment block is additive diagnosis (#90): a failure of this
     // projection must never take the primary status response down. Degrade
@@ -287,6 +414,7 @@ pub async fn app_status(
         tee_error: observed.tee_error,
         observation: observed.observation,
         deployment,
+        app_health,
     }))
 }
 
@@ -1625,6 +1753,7 @@ mod tests {
                 reason: Some(LiveObservationReason::TeeEvidenceIncomplete),
             },
             deployment: None,
+            app_health: None,
         };
         let absent = serde_json::to_value(&response).expect("serializes");
         assert!(
@@ -2695,5 +2824,46 @@ mod tests {
             text.contains(r#"stage="deadline""#),
             "expected a deadline-stage warn, got: {text}"
         );
+    }
+
+    #[test]
+    fn app_health_needs_a_fresh_sample_of_the_current_deployment() {
+        let check = enclava_common::app_health::HealthCheck {
+            path: "/readyz".to_string(),
+            interval_seconds: 30,
+            timeout_seconds: 5,
+        };
+        let deployment = uuid::Uuid::new_v4();
+        let now = chrono::Utc::now();
+        let sample = |passing, age_seconds, id: uuid::Uuid| {
+            Some(enclava_common::app_health::HealthSample {
+                deployment_id: id.to_string(),
+                passing,
+                status_code: Some(if passing { 200 } else { 503 }),
+                age_seconds,
+            })
+        };
+        let classify = |sample, id| super::classify_app_health(&check, sample, id, now);
+
+        let failing = classify(sample(false, 10, deployment), Some(deployment));
+        assert_eq!(failing.state, super::AppHealthState::Failing);
+        assert_eq!(failing.status_code, Some(503));
+        assert_eq!(
+            failing.checked_at,
+            Some(now - chrono::Duration::seconds(10))
+        );
+        assert_eq!(
+            classify(sample(true, 95, deployment), Some(deployment)).state,
+            super::AppHealthState::Passing
+        );
+        for unknown in [
+            classify(None, Some(deployment)),
+            classify(sample(true, 96, deployment), Some(deployment)),
+            classify(sample(true, 1, uuid::Uuid::new_v4()), Some(deployment)),
+            classify(sample(true, 1, deployment), None),
+        ] {
+            assert_eq!(unknown.state, super::AppHealthState::Unknown);
+            assert_eq!(unknown.status_code, None);
+        }
     }
 }

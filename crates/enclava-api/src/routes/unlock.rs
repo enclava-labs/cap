@@ -2246,6 +2246,7 @@ mod tests {
 
     fn test_app() -> App {
         App {
+            health_check: None,
             id: Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
             org_id: Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap(),
             name: "demo".to_string(),

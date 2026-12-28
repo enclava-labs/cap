@@ -17,6 +17,7 @@ use crate::source_provider::{
     SourceProvider, validate_signing_identity, validate_source_repository,
 };
 use crate::state::{AppState, CapManagementMode};
+use enclava_common::app_health::HealthCheck;
 use enclava_engine::types::{EgressMode, EgressRule};
 use sqlx::types::Json as SqlJson;
 
@@ -844,6 +845,15 @@ pub struct CreateAppRequest {
     /// Tenant egress posture. Defaults to restricted.
     #[serde(default = "default_egress_mode")]
     pub egress_mode: String,
+    /// HTTP health check observed in the guest. Without a path there is none.
+    #[serde(default)]
+    pub health_path: Option<String>,
+    /// Seconds between checks, default 30.
+    #[serde(default)]
+    pub health_interval: Option<u32>,
+    /// Seconds per check, default 5.
+    #[serde(default)]
+    pub health_timeout: Option<u32>,
 }
 
 fn default_unlock_mode() -> String {
@@ -1018,6 +1028,20 @@ fn add_egress_audit_reason(
     if !reasons.contains(&reason) {
         reasons.push(reason);
     }
+}
+
+/// The app's health check, `None` without a `health_path`.
+fn requested_health_check(body: &CreateAppRequest) -> Result<Option<HealthCheck>, &'static str> {
+    let Some(path) = body.health_path.clone() else {
+        return Ok(None);
+    };
+    let check = HealthCheck {
+        path,
+        interval_seconds: body.health_interval.unwrap_or(30),
+        timeout_seconds: body.health_timeout.unwrap_or(5),
+    };
+    check.validate()?;
+    Ok(Some(check))
 }
 
 pub(crate) fn validate_egress_mode(value: &str) -> Result<EgressMode, String> {
@@ -1267,6 +1291,12 @@ pub(crate) async fn build_app_candidate(
             Json(serde_json::json!({"error": error})),
         )
     })?;
+    let health_check = requested_health_check(body).map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": error})),
+        )
+    })?;
     let (tenant_id, instance_id, namespace, service_account, pubkey_hash, identity_hash) =
         derive_identity(
             org_name,
@@ -1349,6 +1379,7 @@ pub(crate) async fn build_app_candidate(
         source_repository: body.source_repository.clone(),
         egress_allowlist: SqlJson(egress_allowlist),
         egress_mode: egress_mode.as_str().to_string(),
+        health_check: health_check.map(SqlJson),
         created_at: now,
         updated_at: now,
     })
@@ -1409,14 +1440,14 @@ pub(crate) const APP_INSERT_SQL: &str = "INSERT INTO apps (
     domain, tee_domain, custom_domain, status, signer_identity_subject,
     signer_identity_issuer, signer_identity_set_at, signer_rotation_generation,
     source_provider,
-    source_repository, egress_allowlist, egress_mode, created_at, updated_at
+    source_repository, egress_allowlist, egress_mode, health_check, created_at, updated_at
  )
  SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::unlock_enum,
     $11, $12, $13, $14::app_status_enum, $15, $16, $17, $18,
-    $19, $20, $21, $22, now(), now()
+    $19, $20, $21, $22, $23, now(), now()
  WHERE NOT EXISTS (
      SELECT 1 FROM kbs_owner_seed_waivers
-      WHERE binding_key = $23
+      WHERE binding_key = $24
  )";
 
 /// Bind an [`App`] row onto [`APP_INSERT_SQL`] in placeholder order.
@@ -1446,6 +1477,7 @@ pub(crate) fn bind_app_insert<'a>(
         .bind(app.source_repository.as_deref())
         .bind(&app.egress_allowlist)
         .bind(&app.egress_mode)
+        .bind(&app.health_check)
         .bind(crate::kbs::owner_binding_key_for(&app.namespace, &app.name))
 }
 

@@ -5135,6 +5135,7 @@ pub(crate) mod tests {
         let now = chrono::Utc::now();
         let suffix = app_id.simple().to_string();
         App {
+            health_check: None,
             id: app_id,
             org_id,
             name: format!("durable-{}", &suffix[..12]),
@@ -5876,6 +5877,7 @@ pub(crate) mod tests {
         let now = chrono::Utc::now();
         let app_id = Uuid::new_v4();
         let app = App {
+            health_check: None,
             id: app_id,
             org_id: Uuid::new_v4(),
             name: "durable-app".to_string(),

@@ -168,6 +168,7 @@ fn api_app_for_descriptor(
     unlock_mode: crate::models::UnlockMode,
 ) -> App {
     App {
+        health_check: None,
         id: descriptor.app_id,
         org_id: descriptor.org_id,
         name: descriptor.app_name.clone(),
@@ -1680,6 +1681,7 @@ fn rejects_rendered_cc_init_data_hash_mismatch() {
 fn confidential_app_for_descriptor(descriptor: &DeploymentDescriptor) -> ConfidentialApp {
     let image = format!("ghcr.io/enclava-labs/demo@{}", descriptor.image_digest);
     ConfidentialApp {
+        health_check: None,
         render: None,
         pod_supplemental_groups: None,
         app_id: descriptor.app_id,

@@ -87,6 +87,10 @@ pub struct ConfidentialApp {
     /// never be passed to CAP, enclava-init, Kubernetes, or GitOps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_encryption: Option<LogEncryptionConfig>,
+    /// The app's HTTP health check, observed in the guest. Carried only in
+    /// the unsigned enclava-init config and Caddyfile; absent by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check: Option<enclava_common::app_health::HealthCheck>,
     /// Customer-signed descriptor/keyring values that must be carried in
     /// cc_init_data so enclava-init can fetch and verify workload artifacts.
     #[serde(default, skip_serializing_if = "Option::is_none")]

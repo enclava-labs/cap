@@ -18,8 +18,8 @@ use enclava_init::guest_flush::{self, FlushReason};
 use enclava_init::safe_diagnostics::{InitFailedStep, InitStepError, SafeBootstrapDiagnostic};
 use enclava_init::secrets::{DerivedSeed, OwnerSeed};
 use enclava_init::{
-    dev_no_luks_override, env_override, log_relay, luks, luks2_seal, seeds, served_certificate,
-    socket, tls_certificate, trustee_verify, writes,
+    app_health, dev_no_luks_override, env_override, log_relay, luks, luks2_seal, seeds,
+    served_certificate, socket, tls_certificate, trustee_verify, writes,
 };
 use serde::Deserialize;
 
@@ -277,6 +277,7 @@ fn run_with_stats(
     // an unauthenticated log-tail endpoint keyed off host-visible env, so
     // it must not come up while the transport is still unverified.
     let _log_relay = start_log_relay_if_configured().context("starting encrypted log relay")?;
+    start_app_health_check(&cfg_path);
     let stay_alive = stay_alive_enabled();
     let ready_file = ready_file_path();
     if stay_alive {
@@ -585,6 +586,23 @@ fn start_log_relay_if_configured() -> Result<Option<std::thread::JoinHandle<()>>
         "starting encrypted log relay"
     );
     Ok(Some(log_relay::spawn(config)?))
+}
+
+/// Start the app health check when the config carries one. It is observation
+/// only, so a failure here is logged and never fails init.
+fn start_app_health_check(cfg_path: &Path) {
+    let started = std::fs::read_to_string(cfg_path)
+        .map_err(|error| error.to_string())
+        .and_then(|raw| app_health::parse_config(&raw))
+        .and_then(|config| match config {
+            Some(config) => {
+                app_health::spawn(config, ready_file_path()).map_err(|error| error.to_string())
+            }
+            None => Ok(()),
+        });
+    if let Err(error) = started {
+        tracing::warn!(%error, "app health check not started");
+    }
 }
 
 fn ready_file_path() -> PathBuf {
