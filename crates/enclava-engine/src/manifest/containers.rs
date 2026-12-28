@@ -68,17 +68,27 @@ fn log_spool_path(container: &str, public_key_sha256: &str) -> String {
 }
 
 pub const ENCLAVA_LOG_RELAY_PORT: i32 = 8082;
+/// Start of both broker-TLS wrapper scripts: wait for the certificate handoff
+/// and define `certstamp`.
+macro_rules! broker_tls_handoff_wait {
+    () => {
+        concat!(
+            "trap 'exit 0' TERM INT\n",
+            "i=0\n",
+            "while [ \"$i\" -lt 300 ]; do\n",
+            "  if [ -r '/run/enclava/caddy-runtime/certificates/tls.crt' ] && [ -r '/run/enclava/caddy-runtime/certificates/tls.key' ]; then break; fi\n",
+            "  if [ \"$i\" = 0 ] || [ $((i % 10)) -eq 0 ]; then echo 'tenant-ingress waiting for TLS certificate handoff' >&2; fi\n",
+            "  i=$((i + 1))\n",
+            "  sleep 1\n",
+            "done\n",
+            "if [ ! -r '/run/enclava/caddy-runtime/certificates/tls.crt' ] || [ ! -r '/run/enclava/caddy-runtime/certificates/tls.key' ]; then echo 'tenant-ingress TLS certificate handoff missing or unreadable' >&2; exit 1; fi\n",
+            "certstamp() { cksum '/run/enclava/caddy-runtime/certificates/tls.crt' 2>/dev/null || wc -c '/run/enclava/caddy-runtime/certificates/tls.crt' 2>/dev/null || echo none; }\n",
+        )
+    };
+}
+
 const CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT: &str = concat!(
-    "trap 'exit 0' TERM INT\n",
-    "i=0\n",
-    "while [ \"$i\" -lt 300 ]; do\n",
-    "  if [ -r '/run/enclava/caddy-runtime/certificates/tls.crt' ] && [ -r '/run/enclava/caddy-runtime/certificates/tls.key' ]; then break; fi\n",
-    "  if [ \"$i\" = 0 ] || [ $((i % 10)) -eq 0 ]; then echo 'tenant-ingress waiting for TLS certificate handoff' >&2; fi\n",
-    "  i=$((i + 1))\n",
-    "  sleep 1\n",
-    "done\n",
-    "if [ ! -r '/run/enclava/caddy-runtime/certificates/tls.crt' ] || [ ! -r '/run/enclava/caddy-runtime/certificates/tls.key' ]; then echo 'tenant-ingress TLS certificate handoff missing or unreadable' >&2; exit 1; fi\n",
-    "certstamp() { cksum '/run/enclava/caddy-runtime/certificates/tls.crt' 2>/dev/null || wc -c '/run/enclava/caddy-runtime/certificates/tls.crt' 2>/dev/null || echo none; }\n",
+    broker_tls_handoff_wait!(),
     "# The generated Caddyfile has `admin off`, so there is no reload API:\n",
     "# renewed certificates are picked up by restarting caddy when the\n",
     "# tls.crt checksum changes (checked once a minute, atomic handoff\n",
@@ -110,6 +120,76 @@ const CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT: &str = concat!(
     "  sleep 5\n",
     "done"
 );
+/// Comment line in the leading comment block of a signed agent policy that
+/// selects [`CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT`]. The policy pins the
+/// container args, so a deployment keeps the script its policy was signed for.
+const TENANT_INGRESS_RELOAD_MARKER: &str = "# enclava-cap-tenant-ingress: reload-v1";
+
+/// Like [`CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT`], but a renewed certificate is
+/// loaded by a config reload, so the listener stays up. Caddy runs from a copy
+/// of the Caddyfile that has the admin API on a Unix socket in this container's
+/// own /tmp (not on a shared volume) and keeps upgraded connections across a
+/// reload.
+const CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT: &str = concat!(
+    broker_tls_handoff_wait!(),
+    "run=/tmp/enclava-caddy\n",
+    "mkdir -p -m 700 \"$run\"\n",
+    "admin=\"unix/$run/admin.sock\"\n",
+    "render() {\n",
+    "  sed -e \"s|^  admin off\\$|  admin $admin|\" \\\n",
+    "    -e 's|^\\( *\\)\\(reverse_proxy .*\\)$|\\1\\2 {\\n\\1  stream_close_delay 24h\\n\\1}|' \\\n",
+    "    /etc/caddy/Caddyfile > \"$run/Caddyfile\"\n",
+    "}\n",
+    "while true; do\n",
+    "  rc=0\n",
+    "  if render && /usr/bin/caddy validate --config \"$run/Caddyfile\"; then\n",
+    "    stamp=$(certstamp)\n",
+    "    rm -f \"$run/admin.sock\"\n",
+    "    /usr/bin/caddy run --config \"$run/Caddyfile\" &\n",
+    "    caddy_pid=$!\n",
+    "    ticks=0\n",
+    "    while kill -0 \"$caddy_pid\" 2>/dev/null; do\n",
+    "      ticks=$((ticks + 1))\n",
+    "      if [ $((ticks % 60)) -eq 0 ] && [ \"$(certstamp)\" != \"$stamp\" ]; then\n",
+    "        next=$(certstamp)\n",
+    "        echo 'tenant-ingress TLS certificate changed; reloading caddy' >&2\n",
+    "        if render && timeout 60 /usr/bin/caddy reload --force --config \"$run/Caddyfile\" --address \"$admin\"; then\n",
+    "          stamp=$next\n",
+    "        else\n",
+    "          echo 'tenant-ingress caddy reload failed; restarting caddy' >&2\n",
+    "          kill \"$caddy_pid\" 2>/dev/null || true\n",
+    "          n=0\n",
+    "          while kill -0 \"$caddy_pid\" 2>/dev/null && [ \"$n\" -lt 30 ]; do n=$((n + 1)); sleep 1; done\n",
+    "          kill -9 \"$caddy_pid\" 2>/dev/null || true\n",
+    "          break\n",
+    "        fi\n",
+    "      fi\n",
+    "      sleep 1\n",
+    "    done\n",
+    "    wait \"$caddy_pid\" || rc=$?\n",
+    "  else\n",
+    "    rc=$?\n",
+    "  fi\n",
+    "  echo \"tenant-ingress caddy exited rc=$rc; restarting in 5s\" >&2\n",
+    "  sleep 5\n",
+    "done"
+);
+
+fn broker_tls_script(app: &ConfidentialApp) -> &'static str {
+    let reload = app.generated_agent_policy.as_ref().is_some_and(|policy| {
+        policy
+            .policy_text
+            .lines()
+            .take_while(|line| line.starts_with('#'))
+            .any(|line| line == TENANT_INGRESS_RELOAD_MARKER)
+    });
+    if reload {
+        CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT
+    } else {
+        CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT
+    }
+}
+
 const CAP_CONFIG_READY_MARKER: &str = "/state/.enclava/luks-ready";
 const CAP_CONFIG_FILE_GID: &str = "10001";
 const PLATFORM_MANAGED_SSH_RELAY_CAPS: &[&str] =
@@ -1025,7 +1105,7 @@ pub fn build_caddy_container(app: &ConfidentialApp) -> Container {
             Some(vec![
                 "/bin/sh".to_string(),
                 "-ec".to_string(),
-                CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT.to_string(),
+                broker_tls_script(app).to_string(),
             ]),
         )
     } else {

@@ -102,8 +102,12 @@ for a 90-day Let's Encrypt certificate).
   the limit. A successful renewal is
   mirrored into the caddy runtime handoff atomically — `tls.crt` only,
   since renewals reuse the retained key and the runtime `tls.key` never
-  changes; tenant-ingress watches `tls.crt` and restarts caddy on change
-  because the generated Caddyfile runs with `admin off`.
+  changes; tenant-ingress watches `tls.crt` and, on a change, restarts caddy
+  (the generated Caddyfile runs with `admin off`). When the signed agent
+  policy carries `# enclava-cap-tenant-ingress: reload-v1` in its leading
+  comment block, the wrapper instead runs caddy with an admin Unix socket in
+  the container's `/tmp` and reloads the config, so the listener stays up;
+  it restarts caddy only if the reload fails.
 - In broker mode readiness is re-evaluated continuously from the
   certificate tenant-ingress actually serves, not any file: a dedicated
   served-TLS readiness watch thread (spawned by the stay-alive loop, so a

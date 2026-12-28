@@ -7,6 +7,7 @@ use enclava_engine::manifest::containers::{
     ENCLAVA_WAIT_EXEC_PATH, build_app_container, build_attestation_proxy_container,
     build_caddy_container, build_enclava_init_container, build_enclava_tools_init_container,
 };
+use enclava_engine::manifest::ingress::render_caddyfile;
 use enclava_engine::manifest::volumes::build_volumes;
 use enclava_engine::testutil::sample_app;
 use enclava_engine::types::{
@@ -601,6 +602,142 @@ fn caddy_container_dns01_broker_waits_for_tls_handoff_before_starting_caddy() {
     // restart caddy on change.
     assert!(args[2].contains("cksum '/run/enclava/caddy-runtime/certificates/tls.crt'"));
     assert!(args[2].contains("kill \"$caddy_pid\""));
+}
+
+const RELOAD_MARKER: &str = "# enclava-cap-tenant-ingress: reload-v1\n";
+
+fn broker_app(policy_text: String) -> enclava_engine::types::ConfidentialApp {
+    let mut app = v2_app();
+    app.attestation.caddy_tls_mode = CaddyTlsMode::Dns01Broker;
+    let policy = app.generated_agent_policy.as_mut().unwrap();
+    policy.policy_sha256 = Sha256::digest(policy_text.as_bytes()).into();
+    policy.policy_text = policy_text;
+    app
+}
+
+fn broker_script(policy_text: String) -> String {
+    let mut args = build_caddy_container(&broker_app(policy_text))
+        .args
+        .unwrap();
+    args.remove(2)
+}
+
+#[test]
+fn caddy_container_without_reload_marker_keeps_the_signed_restart_script() {
+    // Policies signed without the marker pin these exact bytes.
+    for policy in [
+        format!("{V2_LAYOUT_MARKER}package agent_policy\n"),
+        // Only the leading comment block selects a script.
+        format!("{V2_LAYOUT_MARKER}package agent_policy\n{RELOAD_MARKER}"),
+    ] {
+        assert_eq!(
+            hex::encode(Sha256::digest(broker_script(policy).as_bytes())),
+            "8404b33588c79674827a39dfe2444325c77b63a5f7c03fabae27388b0541d29d"
+        );
+    }
+}
+
+/// Runs the signed wrapper script under `sh -e` with a stub caddy, a stub
+/// sleep that shortens every tick, and the rendered Caddyfile.
+#[test]
+fn caddy_wrapper_with_reload_marker_reloads_and_restarts_only_if_that_fails() {
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).display().to_string();
+    let stub = |name: &str, body: String| {
+        std::fs::write(path(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    stub("sleep", "exec /bin/sleep 0.01".to_string());
+    stub(
+        "caddy",
+        format!(
+            "echo \"$*\" >> {calls}\n\
+             case $1 in\n\
+             run) trap 'exit 0' TERM; while :; do /bin/sleep 0.01; done ;;\n\
+             reload) [ ! -e {fail} ] ;;\n\
+             esac",
+            calls = path("calls"),
+            fail = path("fail-reload"),
+        ),
+    );
+    let app = broker_app(format!(
+        "{V2_LAYOUT_MARKER}{RELOAD_MARKER}package agent_policy\n"
+    ));
+    std::fs::write(path("Caddyfile"), render_caddyfile(&app).unwrap()).unwrap();
+    std::fs::write(path("tls.crt"), "one").unwrap();
+    std::fs::write(path("tls.key"), "key").unwrap();
+    let script = build_caddy_container(&app)
+        .args
+        .unwrap()
+        .remove(2)
+        .replace("/run/enclava/caddy-runtime/certificates/", &path(""))
+        .replace("/etc/caddy/Caddyfile", &path("Caddyfile"))
+        .replace("/usr/bin/caddy", &path("caddy"))
+        .replace("/tmp/enclava-caddy", &path("run"));
+
+    let mut wrapper = Command::new("/bin/sh")
+        .args(["-ec", &script])
+        .env("PATH", format!("{}:/usr/bin:/bin", path("")))
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let calls = |verb: &str| {
+        std::fs::read_to_string(path("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.starts_with(verb))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let wait_for = |verb: &str, count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while calls(verb).len() < count && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        calls(verb).len()
+    };
+
+    let started = wait_for("run ", 1);
+    std::fs::write(path("tls.crt"), "renewed").unwrap();
+    let reloaded = wait_for("reload ", 1);
+    // Several more watch periods: one reload per change, no restart.
+    std::thread::sleep(Duration::from_secs(3));
+    let (reloads, runs) = (calls("reload "), calls("run "));
+    let derived = std::fs::read_to_string(path("run/Caddyfile")).unwrap();
+    let mode = std::fs::metadata(path("run")).unwrap().permissions().mode();
+
+    std::fs::write(path("fail-reload"), "").unwrap();
+    std::fs::write(path("tls.crt"), "renewed again").unwrap();
+    let restarted = wait_for("run ", 2);
+    Command::new("/bin/kill")
+        .args(["-9", "--", &format!("-{}", wrapper.id())])
+        .status()
+        .unwrap();
+    wrapper.wait().unwrap();
+
+    assert_eq!((started, reloaded, restarted), (1, 1, 2));
+    assert_eq!((reloads.len(), runs.len()), (1, 1), "{reloads:?} {runs:?}");
+    assert_eq!(
+        reloads[0],
+        format!(
+            "reload --force --config {} --address unix/{}",
+            path("run/Caddyfile"),
+            path("run/admin.sock")
+        )
+    );
+    assert_eq!(mode & 0o777, 0o700);
+    assert!(derived.contains(&format!("\n  admin unix/{}\n", path("run/admin.sock"))));
+    assert!(!derived.contains("admin off"));
+    let upstreams = derived.matches("reverse_proxy ").count();
+    assert!(upstreams > 0);
+    assert_eq!(
+        derived.matches("stream_close_delay 24h\n").count(),
+        upstreams
+    );
 }
 
 #[test]
