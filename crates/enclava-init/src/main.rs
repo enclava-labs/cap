@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
+use enclava_common::log_encryption::is_log_rotation_temp_name;
 use enclava_common::types::TENANT_INGRESS_TLS_PORT;
 use enclava_init::chown::{self, ExecIdentity, IdentityKind};
 use enclava_init::config::{
@@ -322,14 +323,7 @@ fn run_with_stats(
     // From here on the boot touches what a running workload uses.
     let workloads_may_be_live = resume == Resume::AfterReady;
     record_stage("preparing mount ownership").ok();
-    if workloads_may_be_live {
-        // Ownership was set before the workload started. Resetting it now,
-        // down every storage tree, would take files away from a service
-        // that runs under another uid inside a rootful app.
-        tracing::info!("mount ownership was prepared by an earlier worker; left as it is");
-    } else {
-        prepare_mount_ownership(&cfg)?;
-    }
+    prepare_state_dirs(&cfg, resume)?;
     // The spool dir is prepared fd-relative (a symlinked <state-root>/
     // .enclava or log-spool fails closed) and the bind pins the verified
     // inode via /proc/self/fd rather than a re-resolved path (cap#290
@@ -392,6 +386,79 @@ fn run_with_stats(
 
     tracing::info!("enclava-init: seeds released");
     Ok(())
+}
+
+/// Free the space of leftover log rotation temps, then set mount ownership.
+/// Neither happens once a workload may be running.
+///
+/// The temps go first: on a volume they filled, creating a directory (a new
+/// storage path) would fail. Previous-generation spools are retired later, by
+/// [`prepare_log_spool_dir`], so a boot that fails here keeps them.
+fn prepare_state_dirs(cfg: &Config, resume: Resume) -> Result<()> {
+    if resume == Resume::AfterReady {
+        // Ownership was set before the workload started. Resetting it now,
+        // down every storage tree, would take files away from a service
+        // that runs under another uid inside a rootful app.
+        tracing::info!("mount ownership was prepared by an earlier worker; left as it is");
+        return Ok(());
+    }
+    remove_leftover_rotation_temps(Path::new(&cfg.state_root));
+    prepare_mount_ownership(cfg)
+}
+
+/// Remove the rotation temps a killed wrapper left in the state-bound spool,
+/// of any key generation: regular files whose names the rotation generates.
+/// Best-effort, fd-relative and without following symlinks; a missing or
+/// unexpected spool directory is left to [`prepare_log_spool_dir`].
+fn remove_leftover_rotation_temps(state_root: &Path) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let open = |dir: Option<i32>, name: &Path| {
+        nix::fcntl::openat(dir, name, SPOOL_OPEN_FLAGS, nix::sys::stat::Mode::empty())
+            // SAFETY: openat returned a fresh owned descriptor.
+            .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    let Ok(spool) = open(None, state_root)
+        .and_then(|root| open(Some(root.as_raw_fd()), Path::new(MANAGED_CONFIG_ROOT)))
+        .and_then(|managed| open(Some(managed.as_raw_fd()), Path::new("log-spool")))
+    else {
+        return;
+    };
+    let Ok(mut listing) = nix::dir::Dir::openat(
+        Some(spool.as_raw_fd()),
+        ".",
+        SPOOL_OPEN_FLAGS,
+        nix::sys::stat::Mode::empty(),
+    ) else {
+        return;
+    };
+    let leftovers: Vec<_> = listing
+        .iter()
+        .flatten()
+        .map(|entry| entry.file_name().to_owned())
+        .filter(|name| {
+            let name = name.to_bytes();
+            let marker = b".jsonl.rotate.";
+            name.windows(marker.len())
+                .position(|window| window == marker)
+                .is_some_and(|at| is_log_rotation_temp_name(name, &name[..at + b".jsonl".len()]))
+        })
+        .collect();
+    for name in leftovers {
+        let regular = nix::sys::stat::fstatat(
+            Some(spool.as_raw_fd()),
+            name.as_c_str(),
+            nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .is_ok_and(|stat| (stat.st_mode & nix::libc::S_IFMT) == nix::libc::S_IFREG);
+        if regular {
+            let _ = nix::unistd::unlinkat(
+                Some(spool.as_raw_fd()),
+                name.as_c_str(),
+                nix::unistd::UnlinkatFlags::NoRemoveDir,
+            );
+        }
+    }
 }
 
 /// Bind the storage paths into the workload containers that are at their

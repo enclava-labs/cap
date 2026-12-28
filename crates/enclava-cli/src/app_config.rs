@@ -127,7 +127,10 @@ impl Default for StorageSection {
     }
 }
 
+/// Unknown keys are an error: a key here that did nothing would leave the app
+/// in password mode while its author expects something else at restart.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnlockSection {
     #[serde(default = "default_unlock_mode")]
     pub mode: String,

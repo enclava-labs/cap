@@ -3533,3 +3533,66 @@ mod rebind_watch;
 mod retried_failures;
 mod seed_custody;
 mod tls_resume;
+
+/// A redeploy from log recipient A to B fails at the ownership step, as it
+/// would on a full volume. Leftover rotation temps are already gone, so the
+/// space is free, and A's spool and sidecar are still there to roll back to.
+/// Once a workload may be running, nothing is touched.
+#[test]
+fn failed_redeploy_keeps_previous_generation_spool_but_not_rotation_temps() {
+    let a = "web-AAAA.jsonl";
+    let b = "web-BBBB.jsonl";
+    let temps = [
+        format!("{a}.rotate.0000abcd"),
+        format!("{b}.rotate.12-3456"),
+    ];
+    for resume in [Resume::No, Resume::BeforeReady, Resume::AfterReady] {
+        let dir = tempdir().unwrap();
+        let state_root = dir.path().join("state");
+        let spool_path = state_root.join(".enclava").join("log-spool");
+        std::fs::create_dir_all(&spool_path).unwrap();
+        let kept = [
+            a.to_string(),
+            format!("{a}.seq"),
+            format!("{a}.rotate."),
+            format!("{a}.rotate.backup"),
+            format!("{a}.rotate.0000ABCD"),
+        ];
+        for name in temps.iter().chain(&kept) {
+            std::fs::write(spool_path.join(name), b"x").unwrap();
+        }
+        let link = format!("{a}.rotate.11111111");
+        std::os::unix::fs::symlink(a, spool_path.join(&link)).unwrap();
+        let subdir = format!("{a}.rotate.22222222");
+        std::fs::create_dir(spool_path.join(&subdir)).unwrap();
+        // A file where the TLS state directory belongs fails the ownership step.
+        let not_a_dir = dir.path().join("tls-state");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        let mut cfg = config_owned_by_this_process();
+        cfg.state.mount_path = state_root.display().to_string();
+        cfg.state_root = state_root.display().to_string();
+        cfg.tls_state.mount_path = not_a_dir.display().to_string();
+        cfg.app_bind_mounts = vec![enclava_init::config::AppBindMountConfig {
+            subdir: "new-data".to_string(),
+            mount_path: "/new-data".to_string(),
+        }];
+
+        let result = prepare_state_dirs(&cfg, resume);
+
+        assert_eq!(result.is_ok(), resume == Resume::AfterReady, "{resume:?}");
+        for name in &temps {
+            assert_eq!(
+                spool_path.join(name).exists(),
+                resume == Resume::AfterReady,
+                "{resume:?} {name}"
+            );
+        }
+        for name in kept.iter().chain([&link, &subdir]) {
+            assert!(
+                spool_path.join(name).symlink_metadata().is_ok(),
+                "{resume:?} {name}"
+            );
+        }
+        assert!(!state_root.join("new-data").exists());
+    }
+}

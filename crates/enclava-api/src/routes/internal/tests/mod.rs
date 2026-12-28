@@ -11166,3 +11166,166 @@ async fn teardown_locked_deferral_copies_the_unclaimed_key_and_never_fabricates_
     assert_eq!(unclaimed.1.0["unclaimed"], true);
     crate::test_support::drop_isolated_database("cap_unclaimed_deferral", pool).await;
 }
+
+/// cap#595: a hosted `external_id` retry is matched against the egress the
+/// deployment recorded at acceptance, not against the app's current settings.
+#[tokio::test]
+async fn generic_deployment_retry_matches_the_accepted_egress() {
+    let pool = database_test_pool().await;
+    let org_id = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let app_id = Uuid::new_v4();
+    let suffix = org_id.simple().to_string();
+    let org_name = format!("egress{}", &suffix[..8]);
+    let paas_org_id = format!("paas-egress-{suffix}");
+    let paas_user_id = format!("paas-egress-user-{suffix}");
+    let app_name = format!("egress{}", &suffix[..8]);
+    let external_id = format!("egress-{suffix}");
+    let image = format!("ghcr.io/acme/confidential-app@sha256:{}", "a".repeat(64));
+    let subject =
+        "https://github.com/acme/confidential-app/.github/workflows/build.yml@refs/heads/main";
+    let issuer = "https://token.actions.githubusercontent.com";
+    insert_config_token_test_actor(
+        &pool,
+        org_id,
+        &org_name,
+        &paas_org_id,
+        user_id,
+        &paas_user_id,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO organization_entitlements (org_id, version, deploy_allowed, limits)
+         VALUES ($1, 1, true, $2)",
+    )
+    .bind(org_id)
+    .bind(serde_json::json!({"max_apps": 10}))
+    .execute(&pool)
+    .await
+    .expect("insert egress entitlement");
+    sqlx::query(
+        "INSERT INTO apps (
+             id, org_id, name, namespace, instance_id, tenant_id,
+             service_account, bootstrap_owner_pubkey_hash,
+             tenant_instance_identity_hash, domain, signer_identity_subject,
+             signer_identity_issuer, source_provider, source_repository,
+             egress_allowlist, egress_mode
+         ) VALUES (
+             $1, $2, $3, $3, $3, $4, $3, $5, $6, $3, $7, $8, 'github',
+             'acme/confidential-app', '[]'::jsonb, 'public_internet'
+         )",
+    )
+    .bind(app_id)
+    .bind(org_id)
+    .bind(&app_name)
+    .bind(&org_name)
+    .bind("11".repeat(32))
+    .bind("22".repeat(32))
+    .bind(subject)
+    .bind(issuer)
+    .execute(&pool)
+    .await
+    .expect("insert egress app");
+    let deployment_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO deployments (
+             id, org_id, app_id, trigger, status, spec_snapshot, external_id,
+             source_provider, source_repository
+         ) VALUES (
+             $1, $2, $3, 'api', 'healthy', $4, $5, 'github', 'acme/confidential-app'
+         )",
+    )
+    .bind(deployment_id)
+    .bind(org_id)
+    .bind(app_id)
+    .bind(serde_json::json!({"image": image}))
+    .bind(&external_id)
+    .execute(&pool)
+    .await
+    .expect("insert accepted deployment");
+    let mut state = idempotency_test_state(pool.clone());
+    state.management_mode = crate::state::CapManagementMode::PaasManaged;
+
+    let ok = StatusCode::OK;
+    let conflict = StatusCode::CONFLICT;
+    let omitted = serde_json::json!({});
+    let restricted = serde_json::json!({"egress_mode": "restricted"});
+    let public = serde_json::json!({"egress_mode": "public_internet"});
+    let null = serde_json::json!({"egress_mode": null});
+    let bad_request = StatusCode::BAD_REQUEST;
+    // The app is public_internet. (step, job recorded?, app mode, sent, expected)
+    let cases = [
+        // No job row: the app is all there is to compare with.
+        ("legacy-omitted", false, "public_internet", &omitted, ok),
+        ("legacy-equal", false, "public_internet", &public, ok),
+        (
+            "legacy-different",
+            false,
+            "public_internet",
+            &restricted,
+            conflict,
+        ),
+        // Accepted restricted; a later deployment opened the app.
+        ("moved-omitted", true, "public_internet", &omitted, conflict),
+        ("moved-recorded", true, "public_internet", &restricted, ok),
+        ("moved-current", true, "public_internet", &public, conflict),
+        ("same-omitted", true, "restricted", &omitted, ok),
+        ("null", true, "restricted", &null, bad_request),
+    ];
+    let mut recorded = false;
+    for (step, job, app_mode, sent, expected) in cases {
+        if job && !recorded {
+            recorded = true;
+            sqlx::query(
+                "INSERT INTO deployment_apply_jobs (
+                     deployment_id, app_id, org_id, source_deployment_id,
+                     payload_version, payload, payload_sha256,
+                     cleanup_app_on_setup_failure, signed_required, state
+                 ) VALUES ($1, $2, $3, $1, 1, $4, $5, false, false, 'setup_pending')",
+            )
+            .bind(deployment_id)
+            .bind(app_id)
+            .bind(org_id)
+            .bind(serde_json::json!({
+                "version": 1,
+                "log_encryption": null,
+                "app": {"egress_mode": "restricted", "egress_allowlist": []}
+            }))
+            .bind(vec![0_u8; 32])
+            .execute(&pool)
+            .await
+            .expect("record the accepted egress");
+        }
+        sqlx::query("UPDATE apps SET egress_mode = $1 WHERE id = $2")
+            .bind(app_mode)
+            .bind(app_id)
+            .execute(&pool)
+            .await
+            .expect("set current egress");
+        let mut body = serde_json::json!({
+            "external_id": external_id,
+            "app": sent,
+            "source": {"provider": "github", "repository": "acme/confidential-app"},
+            "workload": {"image": image},
+            "signing": {"subject": subject, "issuer": issuer}
+        });
+        body["app"]["name"] = serde_json::json!(app_name);
+        let mut headers = idempotency_headers(&format!("egress-{step}-{suffix}"));
+        headers.insert(
+            "x-enclava-paas-user-id",
+            HeaderValue::from_str(&paas_user_id).expect("valid actor header"),
+        );
+        let status = create_paas_generic_deployment(
+            InternalAuth {
+                client_san: "spiffe://paas.example.test/enclava-paas".to_string(),
+            },
+            State(state.clone()),
+            Path(paas_org_id.clone()),
+            headers,
+            Json(body),
+        )
+        .await
+        .map_or_else(|error| error.0, |response| response.0);
+        assert_eq!(status, expected, "{step}");
+    }
+}

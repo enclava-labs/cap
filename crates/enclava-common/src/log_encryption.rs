@@ -350,8 +350,101 @@ fn decode_fixed<const N: usize>(value: &str) -> Result<[u8; N], base64::DecodeEr
         .map_err(|_| base64::DecodeError::InvalidLength(0))
 }
 
+/// Between a log spool's file name and the suffix of a rotation temporary.
+const ROTATION_TEMP_INFIX: &str = ".rotate.";
+
+fn random_suffix(random: [u8; 4]) -> String {
+    format!("{:08x}", u32::from_ne_bytes(random))
+}
+
+fn fallback_suffix(pid: u32, nanos: u128) -> String {
+    format!("{pid}-{nanos}")
+}
+
+/// Name of a rotation temporary of `spool`: the random form.
+pub fn log_rotation_temp_name(spool: &str, random: [u8; 4]) -> String {
+    format!("{spool}{ROTATION_TEMP_INFIX}{}", random_suffix(random))
+}
+
+/// Name of a rotation temporary of `spool` when no random bytes are to be had.
+pub fn log_rotation_fallback_temp_name(spool: &str, pid: u32, nanos: u128) -> String {
+    format!(
+        "{spool}{ROTATION_TEMP_INFIX}{}",
+        fallback_suffix(pid, nanos)
+    )
+}
+
+/// Whether `name` is exactly a name the two functions above produce for the
+/// spool file `spool`. Anything else beside the spool is not a rotation
+/// temporary, however similar it looks.
+pub fn is_log_rotation_temp_name(name: &[u8], spool: &[u8]) -> bool {
+    let Some(suffix) = name
+        .strip_prefix(spool)
+        .and_then(|rest| rest.strip_prefix(ROTATION_TEMP_INFIX.as_bytes()))
+        .and_then(|suffix| std::str::from_utf8(suffix).ok())
+    else {
+        return false;
+    };
+    // Each form must be what its formatter writes for the value it parses to.
+    let random = u32::from_str_radix(suffix, 16)
+        .is_ok_and(|value| random_suffix(value.to_ne_bytes()) == suffix);
+    let fallback = suffix.split_once('-').is_some_and(|(pid, nanos)| {
+        matches!(
+            (pid.parse(), nanos.parse()),
+            (Ok(pid), Ok(nanos)) if fallback_suffix(pid, nanos) == suffix
+        )
+    });
+    random || fallback
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_generated_names_are_rotation_temps() {
+        let spool = "app-digest.jsonl";
+        let is_temp =
+            |name: &str| super::is_log_rotation_temp_name(name.as_bytes(), spool.as_bytes());
+        for name in [
+            super::log_rotation_temp_name(spool, [0; 4]),
+            super::log_rotation_temp_name(spool, [0xff, 0x0a, 0, 1]),
+            super::log_rotation_fallback_temp_name(spool, 7, 0),
+            super::log_rotation_fallback_temp_name(spool, u32::MAX, u128::MAX),
+        ] {
+            assert!(is_temp(&name), "{name}");
+        }
+        for suffix in [
+            "",
+            "backup",
+            "notes",
+            "1",
+            "0000000",
+            "000000000",
+            "0000000A",
+            "0000000g",
+            "+000000f",
+            "00000000.bak",
+            "12-",
+            "-12",
+            "012-5",
+            "12-05",
+            "12-5-6",
+            "12-+5",
+            "4294967296-1",
+        ] {
+            let name = format!("{spool}.rotate.{suffix}");
+            assert!(!is_temp(&name), "{name}");
+        }
+        for name in [
+            spool,
+            "app-digest.jsonl.seq",
+            "app-digest.jsonl.rotate",
+            "other.jsonl.rotate.00000000",
+            "xapp-digest.jsonl.rotate.00000000",
+        ] {
+            assert!(!is_temp(name), "{name}");
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -289,8 +289,8 @@ fn idempotency_request(app_name: &str) -> GenericDeploymentRequest {
                 create_if_missing: true,
                 unlock_mode: "auto".to_string(),
                 bootstrap_pubkey_hash: None,
-                egress_allowlist: Vec::new(),
-                egress_mode: "restricted".to_string(),
+                egress_allowlist: Some(Some(Vec::new())),
+                egress_mode: Some(Some("restricted".to_string())),
             },
             source: GenericDeploymentSource {
                 provider: SourceProvider::GitHub,
@@ -545,11 +545,16 @@ fn idempotent_retry_requires_same_deployment_payload() {
     let app = idempotency_app();
     let deployment = idempotency_deployment(&app);
 
-    ensure_idempotent_retry_matches(&deployment, &app, &idempotency_request(&app.name)).unwrap();
+    ensure_idempotent_retry_matches(&deployment, &app, &idempotency_request(&app.name), None)
+        .unwrap();
 
-    let err =
-        ensure_idempotent_retry_matches(&deployment, &app, &idempotency_request("different-app"))
-            .unwrap_err();
+    let err = ensure_idempotent_retry_matches(
+        &deployment,
+        &app,
+        &idempotency_request("different-app"),
+        None,
+    )
+    .unwrap_err();
 
     assert_eq!(err.0, StatusCode::CONFLICT);
     assert_eq!(
@@ -622,14 +627,14 @@ fn idempotent_hold_retry_without_requested_seconds_uses_the_accepted_duration() 
 fn assert_hold_retry(deployment: &Deployment, app: &App, seconds: Option<u32>) {
     let mut request = idempotency_request(&app.name);
     request.customer_config_roll_hold_seconds = seconds;
-    ensure_idempotent_retry_matches(deployment, app, &request)
+    ensure_idempotent_retry_matches(deployment, app, &request, None)
         .expect("same customer-config hold request");
 }
 
 fn assert_hold_conflict(deployment: &Deployment, app: &App, seconds: Option<u32>) {
     let mut request = idempotency_request(&app.name);
     request.customer_config_roll_hold_seconds = seconds;
-    let err = ensure_idempotent_retry_matches(deployment, app, &request)
+    let err = ensure_idempotent_retry_matches(deployment, app, &request, None)
         .expect_err("different customer-config hold request");
     assert_eq!(err.0, StatusCode::CONFLICT);
     assert_eq!(
@@ -680,7 +685,7 @@ fn idempotent_retry_preserves_none_partial_and_full_resource_requests() {
         let mut request = idempotency_request(&app.name);
         request.workload.resources = requested;
 
-        ensure_idempotent_retry_matches(&deployment, &app, &request)
+        ensure_idempotent_retry_matches(&deployment, &app, &request, None)
             .expect("response-loss retry matches the original resource request");
     }
 }
@@ -768,8 +773,8 @@ fn generic_roll_hold_boundary_request() -> GenericDeploymentRequest {
             create_if_missing: false,
             unlock_mode: "password".to_string(),
             bootstrap_pubkey_hash: None,
-            egress_allowlist: Vec::new(),
-            egress_mode: "restricted".to_string(),
+            egress_allowlist: Some(Some(Vec::new())),
+            egress_mode: Some(Some("restricted".to_string())),
         },
         source: GenericDeploymentSource {
             provider: SourceProvider::GitHub,
@@ -942,6 +947,119 @@ async fn public_error_codes_are_persistable_job_codes() {
             "PUBLIC_DEPLOYMENT_ERROR_CODES entry `{code}` is rejected by the \
              deployment_apply_jobs_last_error_code_check constraint; widen \
              migrations/0082_widen_deployment_apply_jobs_last_error_code.sql",
+        );
+    }
+}
+
+/// cap#595: a deployment that sends neither egress field keeps the app's
+/// settings; one that sends either gets the default for the other.
+#[test]
+fn generic_deployment_changes_egress_only_for_fields_it_sends() {
+    use enclava_engine::types::EgressRule;
+
+    let rule = |host: &str| EgressRule {
+        host: host.to_string(),
+        ports: vec![443],
+    };
+    let stored = vec![rule("api.stripe.com")];
+    let other = serde_json::json!([{"host": "relay.enclava.me"}]);
+    // (stored mode, fields sent, expected mode, expected allowlist)
+    let cases = [
+        (
+            "public_internet",
+            serde_json::json!({}),
+            "public_internet",
+            stored.clone(),
+        ),
+        (
+            "restricted",
+            serde_json::json!({}),
+            "restricted",
+            stored.clone(),
+        ),
+        (
+            "public_internet",
+            serde_json::json!({"egress_mode": "public_internet", "egress_allowlist": [{"host": "api.stripe.com"}]}),
+            "public_internet",
+            stored.clone(),
+        ),
+        (
+            "public_internet",
+            serde_json::json!({"egress_mode": "restricted", "egress_allowlist": other}),
+            "restricted",
+            vec![rule("relay.enclava.me")],
+        ),
+        (
+            "public_internet",
+            serde_json::json!({"egress_allowlist": other}),
+            "restricted",
+            vec![rule("relay.enclava.me")],
+        ),
+        (
+            "public_internet",
+            serde_json::json!({"egress_mode": "restricted"}),
+            "restricted",
+            Vec::new(),
+        ),
+        (
+            "restricted",
+            serde_json::json!({"egress_mode": "public_internet"}),
+            "public_internet",
+            Vec::new(),
+        ),
+    ];
+
+    for (stored_mode, mut sent, mode, allowlist) in cases {
+        let case = sent.to_string();
+        sent["name"] = serde_json::json!("customer-app");
+        let requested: GenericDeploymentApp = serde_json::from_value(sent).expect("decode app");
+        let mut app = idempotency_app();
+        app.egress_mode = stored_mode.to_string();
+        app.egress_allowlist = sqlx::types::Json(stored.clone());
+        let subject = app.signer_identity_subject.clone().unwrap();
+        let issuer = app.signer_identity_issuer.clone().unwrap();
+
+        let updated = ensure_generic_app_metadata(
+            app,
+            GenericAppMetadata {
+                provider: SourceProvider::GitHub,
+                repository: "acme/confidential-app",
+                subject: &subject,
+                issuer: &issuer,
+                egress: requested_egress(&requested).expect("valid egress").as_ref(),
+            },
+        )
+        .expect("metadata matches the app");
+
+        assert_eq!(updated.egress_mode, mode, "{case}");
+        assert_eq!(updated.egress_allowlist.0, allowlist, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn generic_deployment_rejects_null_egress_fields() {
+    let app = idempotency_app();
+    for field in ["egress_mode", "egress_allowlist"] {
+        let mut body = idempotency_request(&app.name);
+        let mut sent = serde_json::json!({"name": app.name});
+        sent[field] = serde_json::Value::Null;
+        body.app = serde_json::from_value(sent).expect("decode app");
+
+        let error = create_generic_deployment(
+            crate::test_support::auth_context(Role::Owner, &[]),
+            State(crate::test_support::lazy_state()),
+            Json(body),
+        )
+        .await
+        .expect_err("null egress is refused");
+        assert_eq!(error.0, StatusCode::BAD_REQUEST, "{field}");
+        assert!(
+            error.1.0["error"]
+                .as_str()
+                .unwrap()
+                .contains("must not be null"),
+            "{field}: {}",
+            error.1.0
         );
     }
 }
