@@ -174,6 +174,15 @@ pub struct ServiceSpec {
     pub storage_paths: Vec<String>,
 }
 
+/// A field that was present, even as `null`.
+fn reported<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AppResponse {
     pub id: String,
@@ -204,9 +213,10 @@ pub struct AppResponse {
     pub template_version: Option<String>,
     #[serde(default)]
     pub template_expected: TemplateExpected,
-    /// The health check the platform stored at create. Absent on older APIs.
-    #[serde(default)]
-    pub health_check: Option<enclava_common::app_health::HealthCheck>,
+    /// The health check the platform stored at create: `Some(None)` when it
+    /// stored none, `None` when an older API does not report it.
+    #[serde(default, deserialize_with = "reported")]
+    pub health_check: Option<Option<enclava_common::app_health::HealthCheck>>,
     pub created_at: String,
 }
 

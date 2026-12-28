@@ -3941,6 +3941,7 @@ async fn adopt_exact_internal_app(
         "tee_domain": row.tee_domain,
         "signer_identity_subject": row.signer_identity_subject,
         "signer_identity_issuer": row.signer_identity_issuer,
+        "health_check": expected.health_check,
     })))
 }
 
@@ -4133,6 +4134,7 @@ pub async fn create_paas_app(
             "tee_domain": tee_host,
             "signer_identity_subject": body.signer_identity_subject,
             "signer_identity_issuer": body.signer_identity_issuer,
+            "health_check": app.health_check.as_ref().map(|check| &check.0),
         });
         Ok((StatusCode::CREATED, response))
     }
@@ -4331,8 +4333,17 @@ pub async fn get_paas_app(
     crate::routes::apps::validate_app_name_for_existing(&app_name)
         .map_err(|error| json_error(StatusCode::BAD_REQUEST, error))?;
     let (cap_org_id, _org_name, _org_slug) = mapped_cap_org(&state, &paas_org_id).await?;
-    let row: Option<(Uuid, String, String, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, name, status::text, domain, tee_domain, custom_domain
+    type Row = (
+        Uuid,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<sqlx::types::Json<HealthCheck>>,
+    );
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT id, name, status::text, domain, tee_domain, custom_domain, health_check
            FROM apps
           WHERE org_id = $1
             AND name = $2",
@@ -4342,7 +4353,7 @@ pub async fn get_paas_app(
     .fetch_optional(&state.db)
     .await
     .map_err(|_| db_error())?;
-    let (id, name, status, domain, tee_domain, custom_domain) =
+    let (id, name, status, domain, tee_domain, custom_domain, health_check) =
         row.ok_or_else(|| json_error(StatusCode::NOT_FOUND, "app not found"))?;
     Ok(Json(serde_json::json!({
         "cap_app_id": id,
@@ -4351,6 +4362,7 @@ pub async fn get_paas_app(
         "domain": domain,
         "tee_domain": tee_domain,
         "custom_domain": custom_domain,
+        "health_check": health_check.map(|check| check.0),
     })))
 }
 

@@ -7345,7 +7345,7 @@ pub async fn reapply_tenant_ingress(
     let deployment_id = latest_deployment_id_for_app(pool, app.id).await?;
     // Only the ingress ConfigMap is rendered from this spec, and it reads
     // nothing of the pod shape.
-    let app_spec = build_confidential_app(
+    let mut app_spec = build_confidential_app(
         pool,
         app,
         deployment_id,
@@ -7353,6 +7353,13 @@ pub async fn reapply_tenant_ingress(
         api_signing_pubkey,
         api_url,
         RenderSource::Legacy,
+    )
+    .await?;
+    keep_active_health_route(
+        client,
+        &app_spec.namespace,
+        &app_spec.name,
+        &mut app_spec.health_check,
     )
     .await?;
     enclava_engine::validate::validate_app(&app_spec)
@@ -7409,6 +7416,35 @@ pub async fn reapply_tenant_ingress(
     // that cannot converge (F-C). The annotation patch above is
     // generation-pinned, so the restart happens exactly once; convergence
     // is observed by the app's normal readiness path.
+    Ok(())
+}
+
+/// This render has no signed artifacts, so it cannot tell whether the active
+/// deployment's signer included the health check. The ingress config that
+/// deployment runs with can: keep the report route only if it has one.
+async fn keep_active_health_route(
+    client: &kube::Client,
+    namespace: &str,
+    name: &str,
+    health_check: &mut Option<enclava_common::app_health::HealthCheck>,
+) -> Result<(), DeployError> {
+    if health_check.is_none() {
+        return Ok(());
+    }
+    let live =
+        kube::Api::<k8s_openapi::api::core::v1::ConfigMap>::namespaced(client.clone(), namespace)
+            .get_opt(&format!("{name}-tenant-ingress"))
+            .await
+            .map_err(enclava_engine::apply::engine::ApplyError::Kube)?;
+    let routed = live
+        .and_then(|config| config.data)
+        .and_then(|mut data| data.remove("Caddyfile"))
+        .is_some_and(|caddyfile| {
+            caddyfile.contains(enclava_common::app_health::APP_HEALTH_REPORT_PATH)
+        });
+    if !routed {
+        *health_check = None;
+    }
     Ok(())
 }
 

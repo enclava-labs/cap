@@ -314,7 +314,8 @@ mod signing;
 pub(crate) use enclava_cli::descriptor::TrustedDeploymentExpectation;
 #[cfg(test)]
 pub(crate) use signing::{
-    ConfidentialAppForCcHash, confidential_app_for_cc_hash, fetch_policy_with_group_discovery,
+    ConfidentialAppForCcHash, authorized_health_check, confidential_app_for_cc_hash,
+    fetch_policy_with_group_discovery,
 };
 pub(crate) use signing::{
     SignedDeployBlobParams, UnsignedDeployParams, apply_discovered_pod_groups,

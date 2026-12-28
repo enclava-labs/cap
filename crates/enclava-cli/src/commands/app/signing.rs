@@ -475,27 +475,48 @@ pub(crate) fn confidential_app_for_cc_hash(
 /// The health check to sign: the one the platform stored, and only when the
 /// customer's own enclava.toml asks for exactly that. Otherwise the signed
 /// init-data carries none and the guest makes no requests.
-pub(super) fn authorized_health_check(
+pub(crate) fn authorized_health_check(
     app: &AppResponse,
     app_config: &AppConfig,
 ) -> Option<enclava_common::app_health::HealthCheck> {
-    let stored = app.health_check.as_ref()?;
-    let wanted = app_config
-        .health
-        .as_ref()
-        .map(|health| enclava_common::app_health::HealthCheck {
-            path: health.path.clone(),
-            interval_seconds: health.interval,
-            timeout_seconds: health.timeout,
-        });
-    if wanted.as_ref() == Some(stored) {
-        return wanted;
+    let (check, notice) = health_check_to_sign(app, app_config);
+    if let Some(notice) = notice {
+        eprintln!("Warning: {notice}");
     }
-    eprintln!(
-        "Warning: [health] in enclava.toml differs from the check stored for this app; \
-         deploying without a health check."
-    );
-    None
+    check
+}
+
+/// [`authorized_health_check`] with the line to print when an active
+/// `[health]` is left out.
+pub(super) fn health_check_to_sign(
+    app: &AppResponse,
+    app_config: &AppConfig,
+) -> (
+    Option<enclava_common::app_health::HealthCheck>,
+    Option<&'static str>,
+) {
+    let Some(health) = app_config.health.as_ref() else {
+        return (None, None);
+    };
+    let wanted = enclava_common::app_health::HealthCheck {
+        path: health.path.clone(),
+        interval_seconds: health.interval,
+        timeout_seconds: health.timeout,
+    };
+    match &app.health_check {
+        None => (
+            None,
+            Some("the health check was not included: the platform does not support it yet."),
+        ),
+        Some(Some(stored)) if *stored == wanted => (Some(wanted), None),
+        Some(_) => (
+            None,
+            Some(
+                "[health] in enclava.toml differs from the check stored for this app; \
+                 deploying without a health check.",
+            ),
+        ),
+    }
 }
 
 fn tls_certificate_broker_url_for_cc_hash(

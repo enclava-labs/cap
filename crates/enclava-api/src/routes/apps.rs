@@ -1072,7 +1072,7 @@ pub struct AppResponse {
     pub source_repository: Option<String>,
     pub egress_mode: String,
     /// The stored health check, which a signer copies into cc_init_data.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Always present: a client reads a missing field as an older API.
     pub health_check: Option<HealthCheck>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }

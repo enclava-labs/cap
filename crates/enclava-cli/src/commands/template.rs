@@ -21,9 +21,7 @@ use enclava_cli::{
         HostedTemplate, HostedTemplateConfigKey, ServiceSpec, SshCommandResponse,
         TemplateInstanceResponse,
     },
-    app_config::{
-        AppConfig, AppSection, HealthSection, ResourcesSection, StorageSection, UnlockSection,
-    },
+    app_config::{AppConfig, AppSection, ResourcesSection, StorageSection, UnlockSection},
     config::{self, CliPaths},
     keys,
     tee_client::{TeeClient, TeeError, parse_terminal_bootstrap_error},
@@ -2227,11 +2225,10 @@ pub(crate) fn template_app_config(template: &HostedTemplate, instance_name: &str
             cpu: template.resources.cpu.clone(),
             memory: template.resources.memory.clone(),
         },
-        health: template.health_path.as_ref().map(|path| HealthSection {
-            path: path.clone(),
-            interval: template.health_interval.unwrap_or(30),
-            timeout: template.health_timeout.unwrap_or(5),
-        }),
+        // This config is signed for `template deploy` and `partner`. A
+        // catalogue default is not the customer's own choice, so it carries
+        // no health check; only the customer's enclava.toml does.
+        health: None,
         // Template egress travels on the template deploy request, not here.
         egress: Default::default(),
         unknown: HashMap::new(),
@@ -6672,6 +6669,23 @@ mod tests {
         assert!(normalize_slug("1234").is_err());
         assert!(normalize_slug("-shell").is_err());
         assert!(normalize_slug("shell_01").is_err());
+    }
+
+    #[test]
+    fn a_template_health_default_is_not_signed() {
+        let mut template = hosted_template_with_stable_ssh();
+        template.health_path = Some("/healthz".to_string());
+        let mut app = stable_ssh_app_response(None);
+        app.health_check = Some(Some(enclava_common::app_health::HealthCheck {
+            path: "/healthz".to_string(),
+            interval_seconds: 30,
+            timeout_seconds: 5,
+        }));
+        let config = template_app_config(&template, "shell-x");
+        assert_eq!(
+            crate::commands::app::authorized_health_check(&app, &config),
+            None
+        );
     }
 
     fn stable_ssh_app_response(endpoint: Option<&str>) -> AppResponse {

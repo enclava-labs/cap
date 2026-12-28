@@ -897,6 +897,17 @@ Roll out and recover as follows:
    compatibility.
 
 
+## Rollout Compatibility: health checks
+
+Roll every API replica and worker to this build before releasing (tagging) any
+CLI that signs a health check. A deployment that carries a check uses job
+payload version 3 and `cc_init_data` with the `app_health_json` claim; the
+previous API build cannot claim that job, roll back to such a deployment or
+re-render it. An image rollback past this build is therefore not supported once
+such a deployment exists (the database migration already rules it out). An
+older API answering the app lookup omits the stored check, and the CLI then
+signs without it: the app has no check, and nothing fails.
+
 ## TEE Teardown Authentication
 
 The TEE leaf is self-signed and boot-scoped. Before minting a teardown bearer

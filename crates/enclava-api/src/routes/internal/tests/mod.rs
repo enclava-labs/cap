@@ -6466,6 +6466,21 @@ async fn hosted_create_stores_the_health_check_and_refuses_an_invalid_one() {
     assert_eq!(check.path, "/readyz");
     assert_eq!(check.interval_seconds, 30);
     assert_eq!(check.timeout_seconds, 3);
+    let detail = get_paas_app(
+        InternalAuth {
+            client_san: "spiffe://paas.example.test/enclava-paas".to_string(),
+        },
+        State(state.clone()),
+        Path((paas_org_id.clone(), format!("app{}", &suffix[..8]))),
+    )
+    .await
+    .expect("read hosted app");
+    assert_eq!(
+        detail.0["health_check"],
+        serde_json::json!(check),
+        "{:?}",
+        detail.0
+    );
 
     // The hosted status projection reports it next to, not inside, `status`.
     let listed = list_paas_status(
@@ -6878,6 +6893,7 @@ async fn create_app_adopts_only_the_exact_operation_after_response_loss() {
     .await
     .expect("adopt exact app after response loss");
     assert_eq!(retried.0, StatusCode::CREATED);
+    assert_eq!(first_response["health_check"]["path"], "/readyz");
     assert_eq!(retried.1.0, first_response);
 
     let authority: (i64, i64, i32) = sqlx::query_as(

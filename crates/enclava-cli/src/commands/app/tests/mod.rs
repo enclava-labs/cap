@@ -1,6 +1,6 @@
 use super::*;
 use crate::commands::app::signing::{
-    authorized_health_check, platform_release_from_deployment_context_with_verifier,
+    health_check_to_sign, platform_release_from_deployment_context_with_verifier,
 };
 use enclava_cli::app_config::{AppSection, ResourcesSection, StorageSection, UnlockSection};
 use enclava_cli::platform_release::PlatformReleaseEnvelope;
@@ -508,21 +508,44 @@ fn only_a_check_that_enclava_toml_asks_for_is_signed() {
             .expect("config parses")
     };
     let asked = config("[health]\npath = \"/readyz\"\n");
+    let none = config("");
     let mut response = test_app_response();
+
+    // An API that does not report the field at all.
+    let (check, notice) = health_check_to_sign(&response, &asked);
+    assert_eq!(check, None);
+    assert!(notice.unwrap().contains("does not support it yet"));
+    assert_eq!(health_check_to_sign(&response, &none), (None, None));
+
+    response.health_check = Some(None);
+    let (check, notice) = health_check_to_sign(&response, &asked);
+    assert_eq!(check, None);
+    assert!(notice.unwrap().contains("differs"));
+
+    response.health_check = Some(Some(stored.clone()));
     assert_eq!(
-        authorized_health_check(&response, &asked),
-        None,
-        "nothing stored"
+        health_check_to_sign(&response, &asked),
+        (Some(stored), None)
     );
-    response.health_check = Some(stored.clone());
-    assert_eq!(authorized_health_check(&response, &asked), Some(stored));
+    assert_eq!(health_check_to_sign(&response, &none), (None, None));
     for other in [
-        config(""),
         config("[health]\npath = \"/other\"\n"),
         config("[health]\npath = \"/readyz\"\ninterval = 60\n"),
     ] {
-        assert_eq!(authorized_health_check(&response, &other), None);
+        assert_eq!(health_check_to_sign(&response, &other).0, None);
     }
+
+    // `null` and a missing field stay distinct through the wire format.
+    let app = |extra: &str| -> AppResponse {
+        serde_json::from_str(&format!(
+            "{{\"id\":\"i\",\"name\":\"n\",\"namespace\":\"s\",\"instance_id\":\"x\",\
+             \"domain\":\"d\",\"custom_domain\":null,\"status\":\"running\",\
+             \"unlock_mode\":\"password\",\"created_at\":\"now\"{extra}}}"
+        ))
+        .expect("app response parses")
+    };
+    assert_eq!(app("").health_check, None);
+    assert_eq!(app(",\"health_check\":null").health_check, Some(None));
 }
 
 #[test]

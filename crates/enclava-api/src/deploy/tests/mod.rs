@@ -12190,3 +12190,50 @@ async fn a_second_recovery_leaves_the_published_stamp_byte_identical() {
         .await
         .expect("delete the double-write fixture");
 }
+
+#[tokio::test]
+async fn ingress_reapply_keeps_the_health_route_only_if_the_live_config_has_it() {
+    let kube_answering = |status: u16, caddyfile: &str| {
+        let body = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": if status == 200 { "ConfigMap" } else { "Status" },
+            "metadata": {"name": "test-app-tenant-ingress"},
+            "data": {"Caddyfile": caddyfile},
+            "code": status,
+            "reason": "NotFound",
+        })
+        .to_string();
+        let service = tower::service_fn(move |_: http::Request<kube::client::Body>| {
+            let response = http::Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(kube::client::Body::from(body.clone().into_bytes()));
+            async move { response }
+        });
+        kube::Client::new(service, "default")
+    };
+    let routed = format!(
+        "handle {} {{}}",
+        enclava_common::app_health::APP_HEALTH_REPORT_PATH
+    );
+    for (status, caddyfile, kept) in [
+        (200, routed.as_str(), true),
+        (200, "handle /health {}", false),
+        (404, "", false),
+    ] {
+        let mut health_check = Some(enclava_common::app_health::HealthCheck {
+            path: "/readyz".to_string(),
+            interval_seconds: 30,
+            timeout_seconds: 5,
+        });
+        super::keep_active_health_route(
+            &kube_answering(status, caddyfile),
+            "cap-acme-demo",
+            "test-app",
+            &mut health_check,
+        )
+        .await
+        .expect("live ingress config read");
+        assert_eq!(health_check.is_some(), kept, "{status} {caddyfile}");
+    }
+}

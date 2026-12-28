@@ -147,11 +147,12 @@ fn request_status(app: SocketAddr, check: &SignedHealthCheck) -> io::Result<u16>
         if let Some(code) = final_status(&received)? {
             return Ok(code);
         }
-        if received.len() >= MAX_RESPONSE_HEAD {
+        let room = chunk.len().min(MAX_RESPONSE_HEAD - received.len());
+        if room == 0 {
             return Err(io::ErrorKind::InvalidData.into());
         }
         stream.set_read_timeout(Some(remaining()?))?;
-        match stream.read(&mut chunk)? {
+        match stream.read(&mut chunk[..room])? {
             0 => return Err(io::ErrorKind::UnexpectedEof.into()),
             n => received.extend_from_slice(&chunk[..n]),
         }
@@ -298,6 +299,33 @@ mod tests {
         assert_eq!(status_of("HTTP/1.1 200"), None);
         assert_eq!(status_of("HTTP/1.1 2000 OK\r\n"), None);
         assert_eq!(status_of("HTTP/1.1 103 Early Hints\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn reads_no_more_than_the_allowance() {
+        // Interim headers sized so that the final status line ends exactly
+        // at the limit, or one byte past it. A short first segment keeps the
+        // reads from lining up with the limit.
+        let status_at = |total: usize| {
+            let start = "HTTP/1.1 103 Early Hints\r\nX: ";
+            let end = "\r\n\r\nHTTP/1.1 200 OK\r\n";
+            let pad = "a".repeat(total - start.len() - end.len());
+            let reply = format!("{start}{pad}{end}");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0u8; 1024]).unwrap();
+                stream.write_all(&reply.as_bytes()[..100]).unwrap();
+                thread::sleep(Duration::from_millis(100));
+                // The checker may hang up before taking all of it.
+                let _ = stream.write_all(&reply.as_bytes()[100..]);
+                let _ = stream.read(&mut [0u8; 1]);
+            });
+            request_status(addr, &check(addr.port())).ok()
+        };
+        assert_eq!(status_at(MAX_RESPONSE_HEAD), Some(200));
+        assert_eq!(status_at(MAX_RESPONSE_HEAD + 1), None);
     }
 
     #[test]
