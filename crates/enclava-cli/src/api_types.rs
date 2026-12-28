@@ -217,6 +217,9 @@ pub struct AppResponse {
     pub template_version: Option<String>,
     #[serde(default)]
     pub template_expected: TemplateExpected,
+    /// The egress mode fixed at create, `None` when the API does not report it.
+    #[serde(default)]
+    pub egress_mode: Option<String>,
     /// The health check the platform stored at create: `Some(None)` when it
     /// stored none, `None` when an older API does not report it.
     #[serde(default, deserialize_with = "reported")]

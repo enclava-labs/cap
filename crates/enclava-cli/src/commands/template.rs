@@ -6701,6 +6701,7 @@ mod tests {
 
     fn stable_ssh_app_response(endpoint: Option<&str>) -> AppResponse {
         AppResponse {
+            egress_mode: None,
             health_check: None,
             id: "app-1".to_string(),
             name: "shell".to_string(),
