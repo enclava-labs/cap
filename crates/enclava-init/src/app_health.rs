@@ -33,6 +33,15 @@ const MIN_START_GRACE: Duration = Duration::from_secs(60);
 struct Observation {
     status_code: Option<u16>,
     at: Instant,
+    /// Later than `at` for a failure the start grace still holds back.
+    visible_from: Instant,
+}
+
+impl Observation {
+    /// The observation, if a reader at `now` may see it.
+    fn visible(self, now: Instant) -> Option<Self> {
+        (now >= self.visible_from).then_some(self)
+    }
 }
 
 type Latest = Arc<Mutex<Option<Observation>>>;
@@ -129,10 +138,15 @@ impl StartGrace {
         }
     }
 
-    /// The observation to report, `None` for a failure still held back.
-    fn admit(&mut self, status_code: Option<u16>, at: Instant) -> Option<Observation> {
+    /// The observation of one check. Whether a failure is still held back is
+    /// decided when it is read, so the grace ends on time between checks.
+    fn observe(&mut self, status_code: Option<u16>, at: Instant) -> Observation {
         self.passed |= passes(status_code);
-        (self.passed || at >= self.until).then_some(Observation { status_code, at })
+        Observation {
+            status_code,
+            at,
+            visible_from: if self.passed { at } else { self.until },
+        }
     }
 }
 
@@ -145,8 +159,8 @@ fn check_loop(check: &SignedHealthCheck, latest: &Latest) {
     let mut grace = StartGrace::new(check, Instant::now());
     loop {
         let status_code = request_status(app, check).ok();
-        let observation = grace.admit(status_code, Instant::now());
-        *latest.lock().expect("health sample mutex") = observation;
+        let observation = grace.observe(status_code, Instant::now());
+        *latest.lock().expect("health sample mutex") = Some(observation);
         thread::sleep(Duration::from_secs(check.interval_seconds.into()));
     }
 }
@@ -235,6 +249,7 @@ fn serve(listener: UnixListener, latest: &Latest, deployment_id: &str) {
         let sample = latest
             .lock()
             .expect("health sample mutex")
+            .and_then(|observation| observation.visible(Instant::now()))
             .map(|observation| HealthSample {
                 deployment_id: deployment_id.to_string(),
                 passing: passes(observation.status_code),
@@ -416,9 +431,16 @@ mod tests {
         assert!(ask(&socket, "GET / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
     }
 
-    fn reported(grace: &mut StartGrace, code: Option<u16>, at: Instant) -> Option<Option<u16>> {
+    /// What a reader at `read` gets from a check that finished at `checked`.
+    fn reported(
+        grace: &mut StartGrace,
+        code: Option<u16>,
+        checked: Instant,
+        read: Instant,
+    ) -> Option<Option<u16>> {
         grace
-            .admit(code, at)
+            .observe(code, checked)
+            .visible(read)
             .map(|observation| observation.status_code)
     }
 
@@ -427,28 +449,38 @@ mod tests {
         let started = Instant::now();
         let after = |seconds| started + Duration::from_secs(seconds);
         let mut grace = StartGrace::new(&check(3000), started);
-        assert_eq!(reported(&mut grace, None, after(0)), None);
-        assert_eq!(reported(&mut grace, Some(503), after(59)), None);
-        assert_eq!(reported(&mut grace, None, after(60)), Some(None));
-        assert_eq!(reported(&mut grace, Some(503), after(90)), Some(Some(503)));
+        assert_eq!(reported(&mut grace, None, after(0), after(0)), None);
+        assert_eq!(reported(&mut grace, Some(503), after(30), after(59)), None);
+        assert_eq!(
+            reported(&mut grace, Some(503), after(90), after(90)),
+            Some(Some(503))
+        );
+    }
 
-        // Two intervals, when that is longer than the minimum.
+    #[test]
+    fn the_grace_ends_between_checks() {
+        let started = Instant::now();
+        let after = |seconds| started + Duration::from_secs(seconds);
+        // Two intervals, as that is longer than the minimum.
         let slow = SignedHealthCheck {
             interval_seconds: 300,
             ..check(3000)
         };
         let mut grace = StartGrace::new(&slow, started);
-        assert_eq!(reported(&mut grace, None, after(599)), None);
-        assert_eq!(reported(&mut grace, None, after(600)), Some(None));
+        // The check at 420 s is the last one before the grace ends at 600 s.
+        let observation = grace.observe(None, after(420));
+        assert!(observation.visible(after(599)).is_none());
+        let seen = observation.visible(after(600)).expect("visible");
+        assert_eq!((seen.status_code, seen.at), (None, after(420)));
     }
 
     #[test]
     fn a_failure_after_a_pass_is_reported_at_once() {
         let started = Instant::now();
         let mut grace = StartGrace::new(&check(3000), started);
-        assert_eq!(reported(&mut grace, Some(200), started), Some(Some(200)));
-        assert_eq!(reported(&mut grace, None, started), Some(None));
-        assert_eq!(reported(&mut grace, Some(500), started), Some(Some(500)));
+        for code in [Some(200), None, Some(500)] {
+            assert_eq!(reported(&mut grace, code, started, started), Some(code));
+        }
     }
 
     #[test]

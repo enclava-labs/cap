@@ -8186,9 +8186,13 @@ fn status_shows_the_configured_health_check_and_egress_mode() {
     let mut app = test_app_response();
     // An older API reports neither.
     assert!(super::configured_settings_lines(&app).is_empty());
+    let unavailable = serde_json::json!({"health_check": null, "egress_mode": null});
     let mut payload = serde_json::json!({});
-    super::add_configured_settings(&mut payload, &app).unwrap();
-    assert_eq!(payload, serde_json::json!({}));
+    // A failed metadata lookup, then an older API.
+    for metadata in [None, Some(&app)] {
+        super::add_configured_settings(&mut payload, metadata).unwrap();
+        assert_eq!(payload, unavailable);
+    }
 
     app.health_check = Some(Some(enclava_common::app_health::HealthCheck {
         path: "/health".to_string(),
@@ -8199,11 +8203,17 @@ fn status_shows_the_configured_health_check_and_egress_mode() {
     assert_eq!(
         super::configured_settings_lines(&app),
         [
-            "Health check: GET /health every 30s, timeout 5s",
+            "Stored health check: GET /health every 30s, timeout 5s",
             "Egress: public_internet",
         ]
     );
-    super::add_configured_settings(&mut payload, &app).unwrap();
+    // Scripts matching `^Health` must keep finding only the result line.
+    assert!(
+        super::configured_settings_lines(&app)
+            .iter()
+            .all(|line| !line.starts_with("Health"))
+    );
+    super::add_configured_settings(&mut payload, Some(&app)).unwrap();
     assert_eq!(
         payload,
         serde_json::json!({
@@ -8212,13 +8222,13 @@ fn status_shows_the_configured_health_check_and_egress_mode() {
         })
     );
 
-    // No stored check: no line, and the reported `null` is passed on.
+    // No stored check: no line, and `null` in the JSON.
     app.health_check = Some(None);
     app.egress_mode = Some("restricted".to_string());
     assert_eq!(
         super::configured_settings_lines(&app),
         ["Egress: restricted"]
     );
-    super::add_configured_settings(&mut payload, &app).unwrap();
+    super::add_configured_settings(&mut payload, Some(&app)).unwrap();
     assert_eq!(payload["health_check"], serde_json::Value::Null);
 }

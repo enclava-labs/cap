@@ -3207,7 +3207,7 @@ fn configured_settings_lines(app: &AppResponse) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(Some(check)) = &app.health_check {
         lines.push(format!(
-            "Health check: GET {} every {}s, timeout {}s",
+            "Stored health check: GET {} every {}s, timeout {}s",
             plain(&check.path),
             check.interval_seconds,
             check.timeout_seconds
@@ -3219,18 +3219,15 @@ fn configured_settings_lines(app: &AppResponse) -> Vec<String> {
     lines
 }
 
-/// The same settings for `enclava status --json`. A field the app answer does
-/// not carry is left out.
+/// The same settings for `enclava status --json`. Both keys are always there,
+/// `null` when there is none or it could not be read.
 fn add_configured_settings(
     payload: &mut serde_json::Value,
-    app: &AppResponse,
+    app: Option<&AppResponse>,
 ) -> Result<(), serde_json::Error> {
-    if let Some(check) = &app.health_check {
-        payload["health_check"] = serde_json::to_value(check)?;
-    }
-    if let Some(mode) = &app.egress_mode {
-        payload["egress_mode"] = mode.clone().into();
-    }
+    payload["health_check"] =
+        serde_json::to_value(app.and_then(|app| app.health_check.as_ref()?.as_ref()))?;
+    payload["egress_mode"] = serde_json::to_value(app.and_then(|app| app.egress_mode.as_ref()))?;
     Ok(())
 }
 
@@ -3363,9 +3360,7 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
             tee_acme_retry_after.as_deref(),
             missing_config_keys.as_deref(),
         )?;
-        if let Some(app) = &app_metadata {
-            add_configured_settings(&mut payload, app)?;
-        }
+        add_configured_settings(&mut payload, app_metadata.as_ref())?;
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
