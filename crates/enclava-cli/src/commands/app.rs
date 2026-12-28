@@ -408,6 +408,7 @@ pub async fn create(args: CreateArgs) -> Result<(), Box<dyn std::error::Error>> 
         cpu: app_config.resources.cpu.clone(),
         memory: app_config.resources.memory.clone(),
         services,
+        health_check_enabled: app_config.health.is_some(),
         health_path: app_config.health.as_ref().map(|h| h.path.clone()),
         health_interval: app_config.health.as_ref().map(|h| h.interval),
         health_timeout: app_config.health.as_ref().map(|h| h.timeout),

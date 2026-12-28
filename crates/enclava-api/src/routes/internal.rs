@@ -766,6 +766,10 @@ pub struct InternalCreateAppRequest {
     /// idempotency fingerprint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<crate::routes::deployments::DeployResources>,
+    /// Same meaning as on `POST /apps`. Skipped when false for the same
+    /// idempotency-fingerprint reason as `resources`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub health_check_enabled: bool,
     /// Same meaning as on `POST /apps`. Skipped when absent for the same
     /// idempotency-fingerprint reason as `resources`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4019,7 +4023,9 @@ pub async fn create_paas_app(
 
         if idempotency.reclaimed() {
             let health_check = crate::routes::apps::requested_health_check(
-                body.health_path.as_deref(),
+                body.health_path
+                    .as_deref()
+                    .filter(|_| body.health_check_enabled),
                 body.health_interval,
                 body.health_timeout,
             )
@@ -4076,6 +4082,7 @@ pub async fn create_paas_app(
             source_repository: None,
             egress_allowlist: body.egress_allowlist.clone(),
             egress_mode: body.egress_mode.clone(),
+            health_check_enabled: body.health_check_enabled,
             health_path: body.health_path.clone(),
             health_interval: body.health_interval,
             health_timeout: body.health_timeout,

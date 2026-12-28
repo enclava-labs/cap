@@ -2052,6 +2052,7 @@ fn template_create_app_request(
         cpu: template.resources.cpu.clone(),
         memory: template.resources.memory.clone(),
         services: Vec::<ServiceSpec>::new(),
+        health_check_enabled: false,
         health_path: template.health_path.clone(),
         health_interval: template.health_interval,
         health_timeout: template.health_timeout,
@@ -6686,6 +6687,16 @@ mod tests {
             crate::commands::app::authorized_health_check(&app, &config),
             None
         );
+    }
+
+    #[test]
+    fn a_template_create_does_not_ask_for_a_stored_health_check() {
+        let mut template = hosted_template_with_stable_ssh();
+        template.health_path = Some("/healthz".to_string());
+        let request = template_create_app_request(&template, "shell-x", None).unwrap();
+        assert!(!request.health_check_enabled);
+        let body = serde_json::to_value(&request).unwrap();
+        assert!(body.get("health_check_enabled").is_none(), "{body}");
     }
 
     fn stable_ssh_app_response(endpoint: Option<&str>) -> AppResponse {

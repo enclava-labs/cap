@@ -1368,6 +1368,7 @@ fn invoke_create_app(client: &ApiClient) -> MutationInvocation<'_> {
     Box::pin(async move {
         client
             .create_app(&CreateAppRequest {
+                health_check_enabled: false,
                 name: "shell".to_string(),
                 port: 3000,
                 image: None,

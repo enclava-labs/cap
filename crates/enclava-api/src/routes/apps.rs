@@ -845,6 +845,10 @@ pub struct CreateAppRequest {
     /// Tenant egress posture. Defaults to restricted.
     #[serde(default = "default_egress_mode")]
     pub egress_mode: String,
+    /// Store the health settings below. Older clients send them without this
+    /// and they stay ignored.
+    #[serde(default)]
+    pub health_check_enabled: bool,
     /// HTTP health check observed in the guest. Without a path there is none.
     #[serde(default)]
     pub health_path: Option<String>,
@@ -1300,7 +1304,9 @@ pub(crate) async fn build_app_candidate(
         )
     })?;
     let health_check = requested_health_check(
-        body.health_path.as_deref(),
+        body.health_path
+            .as_deref()
+            .filter(|_| body.health_check_enabled),
         body.health_interval,
         body.health_timeout,
     )

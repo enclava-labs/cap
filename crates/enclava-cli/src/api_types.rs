@@ -133,6 +133,10 @@ pub struct CreateAppRequest {
     pub cpu: String,
     pub memory: String,
     pub services: Vec<ServiceSpec>,
+    /// Ask the platform to store the health settings. Set only from the
+    /// customer's own enclava.toml.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub health_check_enabled: bool,
     pub health_path: Option<String>,
     pub health_interval: Option<u32>,
     pub health_timeout: Option<u32>,

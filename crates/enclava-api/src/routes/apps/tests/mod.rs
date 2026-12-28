@@ -865,6 +865,7 @@ async fn create_app_rejects_member_before_database_access() {
         crate::test_support::auth_context(Role::Member, &[]),
         State(crate::test_support::lazy_state()),
         Json(CreateAppRequest {
+            health_check_enabled: false,
             health_interval: None,
             health_path: None,
             health_timeout: None,

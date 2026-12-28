@@ -7360,6 +7360,16 @@ pub async fn reapply_tenant_ingress(
         &app_spec.namespace,
         &app_spec.name,
         &mut app_spec.health_check,
+        async {
+            // The report is advisory: a lookup failure must not block the
+            // domain change.
+            crate::deployment_jobs::deployment_signed_health_claim(pool, deployment_id, app)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(app_id = %app.id, %error, "health claim lookup failed");
+                    false
+                })
+        },
     )
     .await?;
     enclava_engine::validate::validate_app(&app_spec)
@@ -7421,12 +7431,14 @@ pub async fn reapply_tenant_ingress(
 
 /// This render has no signed artifacts, so it cannot tell whether the active
 /// deployment's signer included the health check. The ingress config that
-/// deployment runs with can: keep the report route only if it has one.
+/// deployment runs with can: keep the report route only if it has one. If
+/// that config is missing, `signed` answers from the deployment's artifacts.
 async fn keep_active_health_route(
     client: &kube::Client,
     namespace: &str,
     name: &str,
     health_check: &mut Option<enclava_common::app_health::HealthCheck>,
+    signed: impl std::future::Future<Output = bool>,
 ) -> Result<(), DeployError> {
     if health_check.is_none() {
         return Ok(());
@@ -7436,12 +7448,15 @@ async fn keep_active_health_route(
             .get_opt(&format!("{name}-tenant-ingress"))
             .await
             .map_err(enclava_engine::apply::engine::ApplyError::Kube)?;
-    let routed = live
-        .and_then(|config| config.data)
-        .and_then(|mut data| data.remove("Caddyfile"))
-        .is_some_and(|caddyfile| {
-            caddyfile.contains(enclava_common::app_health::APP_HEALTH_REPORT_PATH)
-        });
+    let routed = match live {
+        Some(config) => config
+            .data
+            .and_then(|mut data| data.remove("Caddyfile"))
+            .is_some_and(|caddyfile| {
+                caddyfile.contains(enclava_common::app_health::APP_HEALTH_REPORT_PATH)
+            }),
+        None => signed.await,
+    };
     if !routed {
         *health_check = None;
     }

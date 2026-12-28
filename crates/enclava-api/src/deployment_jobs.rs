@@ -3833,7 +3833,13 @@ async fn validate_apply_artifacts(
         crate::deploy::retiring_hosts_for_deployment(&state.db, payload.app.id, job.deployment_id)
             .await
             .map_err(|_| DeploymentJobError::Artifact)?;
-    validate_signed_render(job, payload, &loaded, &mut binding, retiring_hosts)?;
+    validate_signed_render(
+        job.deployment_id,
+        payload,
+        &loaded,
+        &mut binding,
+        retiring_hosts,
+    )?;
     Ok(ValidatedApplyArtifacts {
         workload_artifact_binding: Some(binding),
         signed_policy_artifact: Some(loaded.signed_policy_artifact),
@@ -3939,8 +3945,46 @@ async fn validate_canonical_source_snapshot(
     Ok(primary_digest)
 }
 
+/// Whether the cc_init_data this deployment's signer hashed carries the
+/// app's health check.
+pub(crate) async fn deployment_signed_health_claim(
+    pool: &PgPool,
+    deployment_id: Uuid,
+    app: &App,
+) -> Result<bool, DeploymentJobError> {
+    let authority =
+        load_stored_deployment_apply_authority(pool, deployment_id, app.id, app.org_id).await?;
+    let (Some(artifact_deployment_id), Some(core_hash)) = (
+        authority.artifact_deployment_id,
+        authority.artifact_descriptor_core_hash,
+    ) else {
+        return Ok(false);
+    };
+    let loaded = crate::signing_service::load_workload_artifacts_exact(
+        pool,
+        app.id,
+        artifact_deployment_id,
+        core_hash,
+    )
+    .await
+    .map_err(|_| DeploymentJobError::Artifact)?
+    .ok_or(DeploymentJobError::Artifact)?;
+    let retiring_hosts = crate::deploy::retiring_hosts_for_deployment(pool, app.id, deployment_id)
+        .await
+        .map_err(|_| DeploymentJobError::Artifact)?;
+    let mut binding = loaded.binding.clone();
+    validate_signed_render(
+        deployment_id,
+        &authority.payload,
+        &loaded,
+        &mut binding,
+        retiring_hosts,
+    )?;
+    Ok(authority.payload.app.health_check.is_some() && !binding.omit_app_health_claim)
+}
+
 fn validate_signed_render(
-    job: &ClaimedJob,
+    deployment_id: Uuid,
     payload: &DeploymentApplyJobPayload,
     loaded: &crate::signing_service::LoadedWorkloadArtifacts,
     binding: &mut enclava_engine::types::WorkloadArtifactBinding,
@@ -3952,7 +3996,7 @@ fn validate_signed_render(
         .ok_or(DeploymentJobError::Artifact)?;
     let mut app_spec = crate::deploy::build_confidential_app_from_rows(
         &payload.app,
-        job.deployment_id,
+        deployment_id,
         attestation,
         &payload.api_signing_pubkey,
         &payload.api_url,
@@ -10298,6 +10342,35 @@ pub(crate) mod tests {
             .execute(&pool)
             .await
             .expect("delete signed immutability fixture");
+    }
+
+    /// The custom-domain re-render asks this when the live ingress config is
+    /// gone.
+    #[tokio::test]
+    async fn the_signed_deployment_tells_whether_it_carries_the_health_claim() {
+        let _kbs_fence_guard = KBS_FENCE_TEST_LOCK.lock().await;
+        let pool = database_test_pool().await;
+        let (app, deployment_id, _setup_handle, mut payload) = insert_job_fixture(&pool).await;
+        assert!(
+            !deployment_signed_health_claim(&pool, deployment_id, &app)
+                .await
+                .expect("unsigned deployment")
+        );
+        payload.app.health_check =
+            Some(sqlx::types::Json(enclava_common::app_health::HealthCheck {
+                path: "/readyz".to_string(),
+                interval_seconds: 30,
+                timeout_seconds: 5,
+            }));
+        payload.version = JOB_PAYLOAD_VERSION_WITH_HEALTH_CHECK;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        replace_job_with_valid_signed_binding(&pool, deployment_id, payload, &mut state).await;
+        assert!(
+            deployment_signed_health_claim(&pool, deployment_id, &app)
+                .await
+                .expect("signed deployment")
+        );
     }
 
     #[tokio::test]

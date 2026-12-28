@@ -245,6 +245,7 @@ async fn a_removed_membership_keeps_its_org_out_of_the_deployment_context() {
 #[test]
 fn create_app_request_without_resources_serializes_legacy_form() {
     let request = InternalCreateAppRequest {
+        health_check_enabled: false,
         health_interval: None,
         health_path: None,
         health_timeout: None,
@@ -5904,6 +5905,7 @@ async fn abandoned_destroy_records_waiver_and_blocks_recreate() {
         Path(paas_id.clone()),
         create_headers.clone(),
         Json(InternalCreateAppRequest {
+            health_check_enabled: false,
             health_interval: None,
             health_path: None,
             health_timeout: None,
@@ -5931,6 +5933,7 @@ async fn abandoned_destroy_records_waiver_and_blocks_recreate() {
                 Path(paas_id.clone()),
                 create_headers,
                 Json(InternalCreateAppRequest {
+                    health_check_enabled: false,
                     health_interval: None,
                     health_path: None,
                     health_timeout: None,
@@ -6352,6 +6355,7 @@ async fn hosted_shape_create_fixture(
 /// resource override under test.
 fn hosted_create_request(name: &str, memory: Option<&str>) -> InternalCreateAppRequest {
     InternalCreateAppRequest {
+        health_check_enabled: false,
         health_path: None,
         health_interval: None,
         health_timeout: None,
@@ -6427,12 +6431,36 @@ fn paths_seen(
         .collect()
 }
 
+/// Existing CLIs and templates send health settings without opting in: they
+/// are neither validated nor stored, so jobs keep their payload version.
+#[tokio::test]
+async fn a_create_without_the_health_opt_in_stores_nothing() {
+    let (state, pool, org_id, paas_org_id, _seen) = hosted_shape_create_fixture(Vec::new()).await;
+    let suffix = org_id.simple().to_string();
+    let mut body = hosted_create_request(&format!("old{}", &suffix[..8]), None);
+    body.health_path = Some("/health".to_string());
+    body.health_interval = Some(1);
+    body.health_timeout = Some(3);
+    let created = call_hosted_create(state, &paas_org_id, &format!("legacy-{suffix}"), body)
+        .await
+        .expect("a legacy request is accepted as before");
+    assert_eq!(created.0, StatusCode::CREATED);
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM apps WHERE org_id = $1 AND health_check IS NULL")
+            .bind(org_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count apps without a check");
+    assert_eq!(stored, 1);
+}
+
 #[tokio::test]
 async fn hosted_create_stores_the_health_check_and_refuses_an_invalid_one() {
     let (state, pool, org_id, paas_org_id, _seen) = hosted_shape_create_fixture(Vec::new()).await;
     let suffix = org_id.simple().to_string();
 
     let mut invalid = hosted_create_request(&format!("bad{}", &suffix[..8]), None);
+    invalid.health_check_enabled = true;
     invalid.health_path = Some("readyz".to_string());
     let error = call_hosted_create(
         state.clone(),
@@ -6445,6 +6473,7 @@ async fn hosted_create_stores_the_health_check_and_refuses_an_invalid_one() {
     assert_eq!(error.0, StatusCode::BAD_REQUEST, "{}", error.1.0);
 
     let mut body = hosted_create_request(&format!("app{}", &suffix[..8]), None);
+    body.health_check_enabled = true;
     body.health_path = Some("/readyz".to_string());
     body.health_timeout = Some(3);
     let _created = call_hosted_create(
@@ -6808,6 +6837,7 @@ async fn create_app_adopts_only_the_exact_operation_after_response_loss() {
     let key = format!("create-app-recovery-{suffix}");
     let body = InternalCreateAppRequest {
         health_interval: None,
+        health_check_enabled: true,
         health_path: Some("/readyz".to_string()),
         health_timeout: None,
         name: format!("recover{}", &suffix[..8]),
@@ -6870,6 +6900,7 @@ async fn create_app_adopts_only_the_exact_operation_after_response_loss() {
 
     let retry_body = InternalCreateAppRequest {
         health_interval: None,
+        health_check_enabled: true,
         health_path: Some("/readyz".to_string()),
         health_timeout: None,
         name: format!("recover{}", &suffix[..8]),
@@ -6952,6 +6983,7 @@ async fn create_app_adopts_only_the_exact_operation_after_response_loss() {
         Path(paas_org_id),
         idempotency_headers(&key),
         Json(InternalCreateAppRequest {
+            health_check_enabled: true,
             health_path: Some("/readyz".to_string()),
             health_interval: None,
             health_timeout: None,
@@ -10397,6 +10429,7 @@ async fn public_and_hosted_creates_persist_identical_app_rows() {
         Path(paas_org_id),
         idempotency_headers(&format!("create-parity-{}", Uuid::new_v4())),
         Json(InternalCreateAppRequest {
+            health_check_enabled: false,
             health_interval: None,
             health_path: None,
             health_timeout: None,
@@ -10426,6 +10459,7 @@ async fn public_and_hosted_creates_persist_identical_app_rows() {
         public_auth,
         State(state),
         Json(crate::routes::apps::CreateAppRequest {
+            health_check_enabled: false,
             health_interval: None,
             health_path: None,
             health_timeout: None,

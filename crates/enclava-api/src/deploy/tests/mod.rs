@@ -12216,10 +12216,12 @@ async fn ingress_reapply_keeps_the_health_route_only_if_the_live_config_has_it()
         "handle {} {{}}",
         enclava_common::app_health::APP_HEALTH_REPORT_PATH
     );
-    for (status, caddyfile, kept) in [
-        (200, routed.as_str(), true),
-        (200, "handle /health {}", false),
-        (404, "", false),
+    // (answer, live Caddyfile, signed deployment carries the claim, kept)
+    for (status, caddyfile, signed, kept) in [
+        (200, routed.as_str(), false, true),
+        (200, "handle /health {}", true, false),
+        (404, "", true, true),
+        (404, "", false, false),
     ] {
         let mut health_check = Some(enclava_common::app_health::HealthCheck {
             path: "/readyz".to_string(),
@@ -12231,9 +12233,14 @@ async fn ingress_reapply_keeps_the_health_route_only_if_the_live_config_has_it()
             "cap-acme-demo",
             "test-app",
             &mut health_check,
+            async move { signed },
         )
         .await
         .expect("live ingress config read");
-        assert_eq!(health_check.is_some(), kept, "{status} {caddyfile}");
+        assert_eq!(
+            health_check.is_some(),
+            kept,
+            "{status} {caddyfile} {signed}"
+        );
     }
 }
