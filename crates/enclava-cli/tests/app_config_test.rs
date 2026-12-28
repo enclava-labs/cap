@@ -316,3 +316,55 @@ fn unlock_mode_is_kept_and_defaults_when_the_section_is_absent() {
     assert_eq!(parse(&format!("{base}[unlock]\nmode = \"auto\"\n")), "auto");
     assert_eq!(parse(base), "password");
 }
+
+#[test]
+fn unknown_keys_in_storage_and_resources_warn_and_name_the_section() {
+    let config = enclava_cli::app_config::AppConfig::parse(
+        r#"
+[app]
+name = "demo"
+port = 3000
+
+[storage]
+size = "7Gi"
+tls-size = "1Gi"
+
+[resources]
+memroy = "2Gi"
+cpus = "2"
+"#,
+    )
+    .unwrap();
+    assert_eq!(config.storage.size, "7Gi");
+    assert_eq!(config.storage.tls_size, "2Gi");
+    assert_eq!(
+        config.warnings(),
+        [
+            "unknown key \"tls-size\" in enclava.toml section [storage] is ignored",
+            "unknown key \"cpus\" in enclava.toml section [resources] is ignored",
+            "unknown key \"memroy\" in enclava.toml section [resources] is ignored",
+        ]
+    );
+}
+
+#[test]
+fn known_keys_in_storage_and_resources_do_not_warn() {
+    let config = enclava_cli::app_config::AppConfig::parse(
+        r#"
+[app]
+name = "demo"
+port = 3000
+
+[storage]
+paths = ["/data"]
+size = "5Gi"
+tls_size = "2Gi"
+
+[resources]
+cpu = "1"
+memory = "1Gi"
+"#,
+    )
+    .unwrap();
+    assert!(config.warnings().is_empty());
+}

@@ -2214,6 +2214,7 @@ pub(crate) fn template_app_config(template: &HostedTemplate, instance_name: &str
             command: template.command.clone(),
         },
         storage: StorageSection {
+            unknown: Default::default(),
             paths: template.storage_paths.clone(),
             size: template.resources.storage.clone(),
             tls_size: template.resources.tls_storage.clone(),
@@ -2223,6 +2224,7 @@ pub(crate) fn template_app_config(template: &HostedTemplate, instance_name: &str
         },
         services: HashMap::new(),
         resources: ResourcesSection {
+            unknown: Default::default(),
             cpu: template.resources.cpu.clone(),
             memory: template.resources.memory.clone(),
         },

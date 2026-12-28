@@ -103,6 +103,9 @@ pub struct StorageSection {
     pub size: String,
     #[serde(default = "default_tls_size")]
     pub tls_size: String,
+    /// Unrecognised keys, kept only to warn about them.
+    #[serde(flatten, skip_serializing)]
+    pub unknown: HashMap<String, toml::Value>,
 }
 
 pub fn default_storage_paths() -> Vec<String> {
@@ -123,6 +126,7 @@ impl Default for StorageSection {
             paths: default_storage_paths(),
             size: default_storage_size(),
             tls_size: default_tls_size(),
+            unknown: HashMap::new(),
         }
     }
 }
@@ -161,6 +165,9 @@ pub struct ResourcesSection {
     pub cpu: String,
     #[serde(default = "default_memory")]
     pub memory: String,
+    /// Unrecognised keys, kept only to warn about them.
+    #[serde(flatten, skip_serializing)]
+    pub unknown: HashMap<String, toml::Value>,
 }
 
 fn default_cpu() -> String {
@@ -176,6 +183,7 @@ impl Default for ResourcesSection {
         Self {
             cpu: default_cpu(),
             memory: default_memory(),
+            unknown: HashMap::new(),
         }
     }
 }
@@ -224,7 +232,28 @@ impl AppConfig {
             path: path.display().to_string(),
             source: e,
         })?;
-        Self::parse(&content)
+        let config = Self::parse(&content)?;
+        for warning in config.warnings() {
+            eprintln!("warning: {warning}");
+        }
+        Ok(config)
+    }
+
+    /// Keys that are accepted but have no effect. [`Self::load`] prints them.
+    pub fn warnings(&self) -> Vec<String> {
+        [
+            ("storage", &self.storage.unknown),
+            ("resources", &self.resources.unknown),
+        ]
+        .into_iter()
+        .flat_map(|(section, unknown)| {
+            let mut keys: Vec<_> = unknown.keys().collect();
+            keys.sort();
+            keys.into_iter().map(move |key| {
+                format!("unknown key {key:?} in enclava.toml section [{section}] is ignored")
+            })
+        })
+        .collect()
     }
 
     /// Find and load `enclava.toml` from the current directory.

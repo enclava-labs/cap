@@ -138,6 +138,7 @@ fn test_app_config() -> AppConfig {
             command: vec!["/bin/demo".to_string()],
         },
         storage: StorageSection {
+            unknown: Default::default(),
             paths: vec!["/data".to_string()],
             size: "1Gi".to_string(),
             tls_size: "1Gi".to_string(),
@@ -147,6 +148,7 @@ fn test_app_config() -> AppConfig {
         },
         services: HashMap::new(),
         resources: ResourcesSection {
+            unknown: Default::default(),
             cpu: "1".to_string(),
             memory: "1Gi".to_string(),
         },
