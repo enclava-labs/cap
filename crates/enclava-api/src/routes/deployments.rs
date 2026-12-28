@@ -377,7 +377,7 @@ pub(crate) fn signing_error_response(
         }
         SigningServiceError::Blob(_) => (StatusCode::BAD_REQUEST, "signed_artifact_invalid"),
         SigningServiceError::Mismatch(field)
-            if field.starts_with("tenant_ingress_reload_not_supported:") =>
+            if field.starts_with(crate::signing_service::RELOAD_NOT_SUPPORTED_REFUSAL) =>
         {
             (
                 StatusCode::BAD_REQUEST,
@@ -410,7 +410,7 @@ pub(crate) fn signing_error_response(
             }
             // The artifact claims the reload script for a profile or TLS
             // mode that never has it.
-            if body.starts_with("tenant_ingress_reload_not_supported:") {
+            if body.starts_with(crate::signing_service::RELOAD_NOT_SUPPORTED_REFUSAL) {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({"error": "tenant_ingress_reload_not_supported"})),
@@ -575,17 +575,16 @@ pub(crate) async fn resolve_signed_policy_artifact(
         supports_pod_supplemental_groups: false,
         tenant_ingress_reload: None,
     };
-    let generated = match submitted_reload {
-        Some(_) => {
-            signing_service
-                .agent_policy_for_artifact(&mut agent_policy_request, submitted_reload)
-                .await
-        }
-        None => {
-            signing_service
-                .agent_policy_for_descriptor(&mut agent_policy_request)
-                .await
-        }
+    // Only an absent artifact leaves the variant to the signed hash: a present
+    // one that does not decode is reported as such below.
+    let generated = if provided_artifact.is_none() {
+        signing_service
+            .agent_policy_for_descriptor(&mut agent_policy_request)
+            .await
+    } else {
+        signing_service
+            .agent_policy_for_artifact(&mut agent_policy_request, submitted_reload)
+            .await
     }
     .map_err(|e| signing_error_response(e, operation_id))?;
 

@@ -2634,6 +2634,40 @@ async fn submitted_artifact_selects_the_reload_variant_across_the_signer_setting
         // The customer-signed artifact always ends at /sign, last.
         assert_eq!(requests.last().unwrap().0, "/sign", "{case}");
     }
+
+    // A present but undecodable artifact: one generation, then its own error,
+    // even where the default does not match the signed hash.
+    let mut artifacts = stored.clone();
+    artifacts.descriptor.expected_agent_policy_hash =
+        Sha256::digest(reload_variant_policy_text(false).as_bytes()).into();
+    artifacts.descriptor_core_hash = descriptor_core_hash(&artifacts.descriptor);
+    artifacts.descriptor_signature = deployer
+        .sign(&enclava_common::descriptor::descriptor_canonical_bytes(
+            &artifacts.descriptor,
+        ))
+        .to_bytes();
+    let signer = ReloadSigner {
+        generation_setting: true,
+        signing_setting: true,
+        honors_request: true,
+        artifacts: artifacts.clone(),
+        requests: Default::default(),
+    };
+    let requests = signer.requests.clone();
+    state.signing_service = Some(signer.spawn().await);
+    let (status, body) = crate::routes::deployments::resolve_signed_policy_artifact(
+        &state,
+        &artifacts,
+        Some("{not an artifact".to_string()),
+        Some(&platform_pubkey_hex),
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(body.0["error"], "signed_artifact_invalid");
+    assert_eq!(requests.lock().unwrap().len(), 1);
     crate::test_support::drop_isolated_database("cap_reload_variant", pool).await;
 }
 
@@ -2723,11 +2757,55 @@ async fn preflight_refuses_a_marked_policy_this_api_does_not_render() {
     tx.rollback().await.unwrap();
 
     use enclava_engine::types::CaddyTlsMode;
-    for (tls_mode, marked, accepted) in [
-        (CaddyTlsMode::Acme, true, false),
-        (CaddyTlsMode::Acme, false, true),
-        (CaddyTlsMode::Dns01Broker, true, true),
+    // (TLS mode, marked, stored app: auto-unlock, stored profile, accepted)
+    for (tls_mode, marked, stored_unlock, stored_profile, accepted) in [
+        (CaddyTlsMode::Acme, true, "password", "restricted", false),
+        (CaddyTlsMode::Acme, false, "password", "restricted", true),
+        (
+            CaddyTlsMode::Dns01Broker,
+            true,
+            "password",
+            "restricted",
+            true,
+        ),
+        // A deploy replaces the stored profile with the descriptor's.
+        (
+            CaddyTlsMode::Dns01Broker,
+            true,
+            "password",
+            "rootful-sudo",
+            true,
+        ),
+        // The auto-unlock conversion redeploys with the stored one.
+        (CaddyTlsMode::Dns01Broker, true, "auto", "restricted", true),
+        (
+            CaddyTlsMode::Dns01Broker,
+            true,
+            "auto",
+            "rootful-sudo",
+            false,
+        ),
+        (
+            CaddyTlsMode::Dns01Broker,
+            false,
+            "auto",
+            "rootful-sudo",
+            true,
+        ),
     ] {
+        let case = format!("{tls_mode:?} marked={marked} {stored_unlock} stored={stored_profile}");
+        sqlx::query("UPDATE apps SET unlock_mode = $2::unlock_enum WHERE id = $1")
+            .bind(app.id)
+            .bind(stored_unlock)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE app_containers SET workload_security_profile = $2 WHERE app_id = $1")
+            .bind(app.id)
+            .bind(stored_profile)
+            .execute(&pool)
+            .await
+            .unwrap();
         state.attestation.as_mut().unwrap().caddy_tls_mode = tls_mode;
         let signer = ReloadSigner {
             generation_setting: marked,
@@ -2757,9 +2835,9 @@ async fn preflight_refuses_a_marked_policy_this_api_does_not_render() {
         )
         .await;
         match result {
-            Ok(_) => assert!(accepted, "{tls_mode:?} marked={marked}"),
+            Ok(_) => assert!(accepted, "{case}"),
             Err((status, body)) => {
-                assert!(!accepted, "{tls_mode:?} marked={marked}: {body:?}");
+                assert!(!accepted, "{case}: {body:?}");
                 assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
                 assert_eq!(body.0["error"], "tenant_ingress_reload_not_supported");
             }

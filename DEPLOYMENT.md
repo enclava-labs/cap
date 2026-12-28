@@ -989,8 +989,15 @@ the app has no check, and nothing fails.
 A signed agent policy either selects the tenant-ingress reload script or the
 restart script (see `crates/enclava-init/TLS_CERTIFICATE_VALIDATION.md`). When
 CAP has a submitted artifact's policy regenerated, it states that artifact's
-variant to the signing service in `tenant_ingress_reload`. The field is only
-sent when a reload marker is involved.
+variant to the signing service in `tenant_ingress_reload`.
+
+Requests and policies with no reload marker involved are unchanged, with two
+exceptions after a mismatch:
+
+- A descriptor submitted without an artifact whose regenerated policy does not
+  match the signed hash is asked for once more, stating the other variant.
+- A `/sign` refused on the descriptor's policy hash is retried once, stating the
+  variant CAP accepted (`false` for an unmarked one).
 
 - New CAP, older signing service: the field is ignored. With
   `TENANT_INGRESS_RELOAD_MARKER` unset there, behaviour is unchanged.
