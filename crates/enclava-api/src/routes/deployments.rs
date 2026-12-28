@@ -577,7 +577,9 @@ pub(crate) async fn resolve_signed_policy_artifact(
     };
     // Only an absent artifact leaves the variant to the signed hash: a present
     // one that does not decode is reported as such below.
-    let generated = if provided_artifact.is_none() {
+    // `reload` is the variant to sign: the submitted artifact's, or without
+    // one the variant that matched the signed hash.
+    let (generated, reload) = if provided_artifact.is_none() {
         signing_service
             .agent_policy_for_descriptor(&mut agent_policy_request)
             .await
@@ -585,6 +587,7 @@ pub(crate) async fn resolve_signed_policy_artifact(
         signing_service
             .agent_policy_for_artifact(&mut agent_policy_request, submitted_reload)
             .await
+            .map(|generated| (generated, submitted_reload))
     }
     .map_err(|e| signing_error_response(e, operation_id))?;
 
@@ -624,17 +627,6 @@ pub(crate) async fn resolve_signed_policy_artifact(
         }
     }
 
-    // Without an artifact, the variant is known once it matched the signed hash.
-    let reload = submitted_reload.or_else(|| {
-        (<[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(
-            generated.agent_policy_text.as_bytes(),
-        )) == artifacts.descriptor.expected_agent_policy_hash)
-            .then(|| {
-                enclava_engine::manifest::volumes::policy_selects_tenant_ingress_reload(
-                    &generated.agent_policy_text,
-                )
-            })
-    });
     let mut sign_request = artifacts.sign_request(log_encryption);
     sign_request.tenant_ingress_reload = agent_policy_request.tenant_ingress_reload;
     let mut artifact = signing_service
