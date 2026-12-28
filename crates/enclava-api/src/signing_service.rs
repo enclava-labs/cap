@@ -12,6 +12,7 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use enclava_common::canonical::{ce_v1_bytes, ce_v1_hash};
 use enclava_common::descriptor::{DeploymentDescriptor, descriptor_core_hash};
 use enclava_engine::manifest::containers::ENCLAVA_WAIT_EXEC_PATH;
+use enclava_engine::manifest::volumes::policy_selects_tenant_ingress_reload;
 use enclava_engine::types::{GeneratedAgentPolicy, LogEncryptionConfig, WorkloadArtifactBinding};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -382,6 +383,31 @@ impl SigningServiceClient {
         Ok(response.json().await?)
     }
 
+    /// Regenerate the policy to compare a deploy's artifact with, asking for
+    /// the variant the submitted artifact carries. `request` is left stating
+    /// what was asked for, for the matching `/sign` call.
+    ///
+    /// The variant is stated only when a reload marker is involved: a marked
+    /// artifact asks for it, and an unmarked one asks again without it when
+    /// the service's default turned out to be marked. Without any marker the
+    /// request is the same as before the field existed.
+    pub async fn agent_policy_for_artifact(
+        &self,
+        request: &mut AgentPolicyRequest,
+        submitted_policy_text: Option<&str>,
+    ) -> Result<AgentPolicyResponse, SigningServiceError> {
+        let submitted = submitted_policy_text.map(policy_selects_tenant_ingress_reload);
+        request.tenant_ingress_reload = submitted.filter(|reload| *reload);
+        let generated = self.agent_policy(request).await?;
+        if submitted != Some(false)
+            || !policy_selects_tenant_ingress_reload(&generated.agent_policy_text)
+        {
+            return Ok(generated);
+        }
+        request.tenant_ingress_reload = Some(false);
+        self.agent_policy(request).await
+    }
+
     pub async fn bootstrap_org(
         &self,
         request: &BootstrapOrgRequest,
@@ -477,6 +503,11 @@ pub struct AgentPolicyRequest {
     /// older signing service stays byte-for-byte.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_pod_supplemental_groups: bool,
+    /// The tenant-ingress variant of a submitted artifact, so the service
+    /// regenerates that one whatever its own setting. `None` (omitted) takes
+    /// the service's default; older services ignore the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_ingress_reload: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -559,6 +590,9 @@ pub struct SignRequest {
     pub org_keyring_blob: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_encryption: Option<LogEncryptionConfig>,
+    /// Same as [`AgentPolicyRequest::tenant_ingress_reload`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_ingress_reload: Option<bool>,
 }
 
 // NOTE: deny_unknown_fields is deliberately NOT set on SignedPolicyArtifact /
@@ -634,6 +668,7 @@ impl DeploymentSigningArtifacts {
             customer_descriptor_blob: self.customer_descriptor_blob.clone(),
             org_keyring_blob: self.org_keyring_blob.clone(),
             log_encryption,
+            tenant_ingress_reload: None,
         }
     }
 

@@ -335,6 +335,8 @@ pub async fn generate_agent_policy(
             // would fail verification under a pre-change init image).
             supports_pod_supplemental_groups: body.supports_pod_supplemental_groups
                 && crate::routes::platform::pod_supplemental_groups_supported(),
+            // A new policy: the service's default decides the variant.
+            tenant_ingress_reload: None,
         })
         .await
         .map_err(|e| signing_error_response(e, None))?;

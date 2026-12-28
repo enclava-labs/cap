@@ -117,8 +117,12 @@ for a 90-day Let's Encrypt certificate).
   or disabled. Its messages go to
   the container's stderr, which the guest discards; the served-TLS readiness
   check above is what shows an expired leaf. The signing service mirrors the script
-  text byte for byte. Rollout order: every CAP renderer first, then the signing
-  service emits the marker. A CAP build without marker support breaks
+  text byte for byte. The variant belongs to the signed artifact: to check a
+  submitted one, CAP asks the signing service to regenerate the variant its
+  policy carries (`tenant_ingress_reload`), so the service's
+  `TENANT_INGRESS_RELOAD_MARKER` only decides new policies and can be switched
+  at any time. Rollout order: CAP and signing-service builds with that field
+  first, then the setting. A CAP build without marker support breaks
   re-renders of marked deployments, so rollback builds must keep it.
 - In broker mode readiness is re-evaluated continuously from the
   certificate tenant-ingress actually serves, not any file: a dedicated

@@ -400,6 +400,14 @@ pub(crate) fn signing_error_response(
                     })),
                 );
             }
+            // The artifact claims the reload script for a profile or TLS
+            // mode that never has it.
+            if body.starts_with("tenant_ingress_reload_not_supported:") {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "tenant_ingress_reload_not_supported"})),
+                );
+            }
             let _ = status;
             (StatusCode::BAD_GATEWAY, "signing_service_unavailable")
         }
@@ -537,29 +545,38 @@ pub(crate) async fn resolve_signed_policy_artifact(
         })),
     ))?;
 
+    // Decoded before generation: the submitted artifact selects the variant
+    // to regenerate. Its decode errors are still reported after generation.
+    let provided_artifact = provided_artifact
+        .map(|artifact| crate::signing_service::decode_optional_policy_artifact(Some(artifact)));
+    let submitted_policy_text = match &provided_artifact {
+        Some(Ok(Some(artifact))) => Some(artifact.agent_policy_text.as_str()),
+        _ => None,
+    };
     // The hosted preflight carries no CLI capability signal (the CLI
     // broker route is the discovery entrypoint), so it requests the
     // legacy generation: a guest-pull group failure surfaces the typed
     // structured error through signing_error_response.
+    let mut agent_policy_request = crate::signing_service::AgentPolicyRequest {
+        descriptor: artifacts.descriptor.clone(),
+        log_encryption: log_encryption.clone(),
+        supports_pod_supplemental_groups: false,
+        tenant_ingress_reload: None,
+    };
     let generated = signing_service
-        .agent_policy(&crate::signing_service::AgentPolicyRequest {
-            descriptor: artifacts.descriptor.clone(),
-            log_encryption: log_encryption.clone(),
-            supports_pod_supplemental_groups: false,
-        })
+        .agent_policy_for_artifact(&mut agent_policy_request, submitted_policy_text)
         .await
         .map_err(|e| signing_error_response(e, operation_id))?;
 
     if let Some(provided_artifact) = provided_artifact {
-        let mut artifact =
-            crate::signing_service::decode_optional_policy_artifact(Some(provided_artifact))
-                .map_err(|e| signing_error_response(e, operation_id))?
-                .ok_or_else(|| {
-                    signing_error_response(
-                        crate::signing_service::SigningServiceError::ArtifactWithoutBlobs,
-                        operation_id,
-                    )
-                })?;
+        let mut artifact = provided_artifact
+            .map_err(|e| signing_error_response(e, operation_id))?
+            .ok_or_else(|| {
+                signing_error_response(
+                    crate::signing_service::SigningServiceError::ArtifactWithoutBlobs,
+                    operation_id,
+                )
+            })?;
         match artifacts.validate_signed_artifact(&artifact, policy_authority_pubkey_hex) {
             Ok(()) => {
                 validate_artifact_rego_is_publishable(&artifact, operation_id)?;
@@ -587,8 +604,10 @@ pub(crate) async fn resolve_signed_policy_artifact(
         }
     }
 
+    let mut sign_request = artifacts.sign_request(log_encryption);
+    sign_request.tenant_ingress_reload = agent_policy_request.tenant_ingress_reload;
     let mut artifact = signing_service
-        .sign(&artifacts.sign_request(log_encryption))
+        .sign(&sign_request)
         .await
         .map_err(|e| signing_error_response(e, operation_id))?;
     artifacts

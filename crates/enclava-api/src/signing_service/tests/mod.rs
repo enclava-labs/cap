@@ -200,10 +200,20 @@ fn signed_policy_artifact(
     artifacts: &DeploymentSigningArtifacts,
     signing_key: &SigningKey,
 ) -> SignedPolicyArtifact {
+    signed_policy_artifact_with(
+        artifacts,
+        signing_key,
+        "package agent_policy\n\ndefault CreateContainerRequest := true\n".to_string(),
+    )
+}
+
+fn signed_policy_artifact_with(
+    artifacts: &DeploymentSigningArtifacts,
+    signing_key: &SigningKey,
+    agent_policy_text: String,
+) -> SignedPolicyArtifact {
     let rego_text = "package policy\n\ndefault allow := false\n".to_string();
     let rego_hash: [u8; 32] = Sha256::digest(rego_text.as_bytes()).into();
-    let agent_policy_text =
-        "package agent_policy\n\ndefault CreateContainerRequest := true\n".to_string();
     let agent_policy_hash: [u8; 32] = Sha256::digest(agent_policy_text.as_bytes()).into();
     let metadata = PolicyMetadata {
         app_id: artifacts.descriptor.app_id.to_string(),
@@ -2350,4 +2360,177 @@ async fn signed_acceptance_rolls_back_artifact_and_generation_together() {
     );
 
     crate::test_support::drop_isolated_database("cap340_accept_rollback", pool).await;
+}
+
+fn reload_variant_policy_text(reload: bool) -> String {
+    let marker = if reload {
+        "# enclava-cap-tenant-ingress: reload-v1\n"
+    } else {
+        ""
+    };
+    format!(
+        "# enclava-cap-volume-layout: guest-memory-v2\n{marker}package agent_policy\n\n\
+         default CreateContainerRequest := true\n"
+    )
+}
+
+/// A signing service with its own reload setting. `honors_request` is the
+/// service that reads `tenant_ingress_reload`; without it, an older one.
+#[derive(Clone)]
+struct ReloadSigner {
+    setting: bool,
+    honors_request: bool,
+    artifacts: DeploymentSigningArtifacts,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<(&'static str, serde_json::Value)>>>,
+}
+
+impl ReloadSigner {
+    fn generate(&self, path: &'static str, request: serde_json::Value) -> bool {
+        let requested = request["tenant_ingress_reload"].as_bool();
+        self.requests.lock().unwrap().push((path, request));
+        requested
+            .filter(|_| self.honors_request)
+            .unwrap_or(self.setting)
+    }
+
+    async fn spawn(self) -> SigningServiceClient {
+        use axum::{Json, Router, extract::State, routing::post};
+        let router =
+            Router::new()
+                .route(
+                    "/agent-policy",
+                    post(
+                        |State(signer): State<ReloadSigner>,
+                         Json(request): Json<serde_json::Value>| async move {
+                            let text = reload_variant_policy_text(
+                                signer.generate("/agent-policy", request),
+                            );
+                            Json(AgentPolicyResponse {
+                                agent_policy_sha256: hex::encode(Sha256::digest(text.as_bytes())),
+                                agent_policy_text: text,
+                                genpolicy_version_pin: "kata-containers/genpolicy@3.28.0+test"
+                                    .to_string(),
+                                log_encryption: None,
+                                pod_supplemental_groups: None,
+                            })
+                        },
+                    ),
+                )
+                .route(
+                    "/sign",
+                    post(
+                        |State(signer): State<ReloadSigner>,
+                         Json(request): Json<serde_json::Value>| async move {
+                            let text =
+                                reload_variant_policy_text(signer.generate("/sign", request));
+                            Json(signed_policy_artifact_with(
+                                &signer.artifacts,
+                                &SigningKey::from_bytes(&[0x52; 32]),
+                                text,
+                            ))
+                        },
+                    ),
+                )
+                .with_state(self);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        SigningServiceClient::new(url, None).unwrap()
+    }
+}
+
+/// The variant of a submitted artifact survives a signing service whose
+/// `TENANT_INGRESS_RELOAD_MARKER` says otherwise, on both of its routes.
+#[tokio::test]
+async fn submitted_artifact_selects_the_reload_variant_across_the_signer_setting() {
+    let (_db_cleanup, pool) =
+        crate::test_support::isolated_database_test_pool("cap_reload_variant").await;
+    let (app, deployment_id, _setup_handle, payload) =
+        crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    let mut state = crate::test_support::lazy_state();
+    state.db = pool.clone();
+    crate::deployment_jobs::tests::replace_job_with_valid_signed_binding(
+        &pool,
+        deployment_id,
+        payload,
+        &mut state,
+    )
+    .await;
+    let mut tx = pool.begin().await.unwrap();
+    let stored = load_stored_customer_authority_in_tx(&mut tx, app.id, deployment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.rollback().await.unwrap();
+    // The fixture's deployer and platform signing-service keys.
+    let deployer = SigningKey::from_bytes(&[0x41; 32]);
+    let platform_pubkey_hex = hex::encode(
+        SigningKey::from_bytes(&[0x52; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+
+    // (artifact marked, signer setting, signer reads the field,
+    //  accepted, what each request states)
+    let (yes, no) = (Some(true), Some(false));
+    for (marked, setting, honors_request, accepted, stated) in [
+        (false, false, true, true, &[None, None][..]),
+        (false, false, false, true, &[None, None]),
+        (true, false, true, true, &[yes, yes]),
+        (true, true, true, true, &[yes, yes]),
+        (false, true, true, true, &[None, no, no]),
+        (true, false, false, false, &[yes, yes]),
+        (false, true, false, false, &[None, no, no]),
+    ] {
+        let case = format!("marked={marked} setting={setting} honors={honors_request}");
+        let text = reload_variant_policy_text(marked);
+        let mut artifacts = stored.clone();
+        artifacts.descriptor.expected_agent_policy_hash = Sha256::digest(text.as_bytes()).into();
+        artifacts.descriptor_core_hash = descriptor_core_hash(&artifacts.descriptor);
+        artifacts.descriptor_signature = deployer
+            .sign(&enclava_common::descriptor::descriptor_canonical_bytes(
+                &artifacts.descriptor,
+            ))
+            .to_bytes();
+        // Signed by the customer, so CAP has the platform sign its own copy.
+        let submitted = signed_policy_artifact_with(&artifacts, &deployer, text.clone());
+        let signer = ReloadSigner {
+            setting,
+            honors_request,
+            artifacts: artifacts.clone(),
+            requests: Default::default(),
+        };
+        let requests = signer.requests.clone();
+        state.signing_service = Some(signer.spawn().await);
+
+        let result = crate::routes::deployments::resolve_signed_policy_artifact(
+            &state,
+            &artifacts,
+            Some(serde_json::to_string(&submitted).unwrap()),
+            Some(&platform_pubkey_hex),
+            None,
+            None,
+        )
+        .await;
+        match result {
+            Ok(artifact) => {
+                assert!(accepted, "{case}");
+                assert_eq!(artifact.agent_policy_text, text, "{case}");
+            }
+            Err((_, body)) => assert!(!accepted, "{case}: {body:?}"),
+        }
+        let requests = requests.lock().unwrap();
+        let sent: Vec<Option<bool>> = requests
+            .iter()
+            .map(|(_, request)| {
+                request
+                    .get("tenant_ingress_reload")
+                    .map(|value| value.as_bool().unwrap())
+            })
+            .collect();
+        assert_eq!(sent, stated, "{case}");
+        // The customer-signed artifact always ends at /sign, last.
+        assert_eq!(requests.last().unwrap().0, "/sign", "{case}");
+    }
+    crate::test_support::drop_isolated_database("cap_reload_variant", pool).await;
 }
