@@ -3,7 +3,7 @@ use enclava_engine::manifest::ingress::{
     render_caddyfile, render_caddyfile_with_retiring_hosts,
 };
 use enclava_engine::testutil::sample_app;
-use enclava_engine::types::CaddyTlsMode;
+use enclava_engine::types::{CaddyTlsMode, ProxyProtocol};
 
 #[test]
 fn ingress_configmap_name() {
@@ -288,6 +288,29 @@ fn empty_retiring_hosts_render_is_byte_identical() {
     assert_ne!(baseline, window);
 }
 
+/// The whole file, so that a change of the listener work cannot alter what an
+/// installation without the setting renders.
+#[test]
+fn caddyfile_without_the_proxy_protocol_setting_is_unchanged() {
+    let expected = "{\n  admin off\n  persist_config off\n  auto_https disable_redirects\n  \
+email infra@enclava.dev\n  storage file_system /run/enclava/caddy-runtime\n}\n\
+test-app.abcd1234.enclava.dev:10443 {\n  tls {\n    issuer acme {\n      \
+dir https://acme-v02.api.letsencrypt.org/directory\n      disable_http_challenge\n    }\n  }\n  \
+@attestation-proxy path /v1/attestation /v1/attestation/* /unlock\n  \
+handle @attestation-proxy {\n    reverse_proxy 127.0.0.1:8081\n  }\n  \
+@encrypted-logs path /.well-known/confidential/logs\n  \
+handle @encrypted-logs {\n    reverse_proxy 127.0.0.1:8082\n  }\n  \
+@confidential path /.well-known/confidential/*\n  \
+handle @confidential {\n    reverse_proxy 127.0.0.1:8081\n  }\n  \
+handle /health {\n    reverse_proxy 127.0.0.1:3000\n  }\n  \
+handle {\n    reverse_proxy 127.0.0.1:3000\n  }\n}\n";
+    let mut app = sample_app();
+    for setting in [ProxyProtocol::Unset, ProxyProtocol::Withdraw] {
+        app.attestation.ingress_proxy_protocol = setting;
+        assert_eq!(render_caddyfile(&app).unwrap(), expected);
+    }
+}
+
 #[test]
 fn caddyfile_accepts_proxy_protocol_only_from_configured_ranges() {
     let mut app = sample_app();
@@ -296,7 +319,7 @@ fn caddyfile_accepts_proxy_protocol_only_from_configured_ranges() {
     assert!(!off.contains("servers"));
 
     app.attestation.ingress_proxy_protocol =
-        Some(vec!["10.0.0.7/32".to_string(), "fd00::7/128".to_string()]);
+        ProxyProtocol::Accept(vec!["10.0.0.7/32".to_string(), "fd00::7/128".to_string()]);
     let on = render_caddyfile(&app).unwrap();
     let block = "  servers {\n    listener_wrappers {\n      proxy_protocol {\n        \
                  allow 10.0.0.7/32 fd00::7/128\n      }\n      tls\n    }\n  }\n";
@@ -305,7 +328,7 @@ fn caddyfile_accepts_proxy_protocol_only_from_configured_ranges() {
     assert_eq!(on.replace(block, ""), off);
 
     // No ranges: the header is still taken, nobody's address is used.
-    app.attestation.ingress_proxy_protocol = Some(Vec::new());
+    app.attestation.ingress_proxy_protocol = ProxyProtocol::Accept(Vec::new());
     let on = render_caddyfile(&app).unwrap();
     assert!(on.contains("      proxy_protocol\n      tls\n"), "{on}");
     assert!(!on.contains("allow"));
@@ -323,7 +346,7 @@ fn caddyfile_rejects_unusable_proxy_source_ranges() {
         "edge/32",
     ] {
         let mut app = sample_app();
-        app.attestation.ingress_proxy_protocol = Some(vec![range.to_string()]);
+        app.attestation.ingress_proxy_protocol = ProxyProtocol::Accept(vec![range.to_string()]);
         assert!(
             matches!(
                 render_caddyfile(&app),
@@ -348,8 +371,12 @@ fn the_accepting_listener_is_mounted_from_its_own_configmap() {
     };
     let mut app = sample_app();
     for (listener, name) in [
-        (None, "test-app-tenant-ingress"),
-        (Some(Vec::new()), "test-app-tenant-ingress-proxy"),
+        (ProxyProtocol::Unset, "test-app-tenant-ingress"),
+        (ProxyProtocol::Withdraw, "test-app-tenant-ingress"),
+        (
+            ProxyProtocol::Accept(Vec::new()),
+            "test-app-tenant-ingress-proxy",
+        ),
     ] {
         app.attestation.ingress_proxy_protocol = listener;
         assert_eq!(mounted(&app), name);

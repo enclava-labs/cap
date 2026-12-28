@@ -179,7 +179,7 @@ pub fn build_volumes(app: &ConfidentialApp) -> Vec<Volume> {
             config_map: Some(ConfigMapVolumeSource {
                 name: super::ingress::configmap_name(
                     &app.name,
-                    app.attestation.ingress_proxy_protocol.is_some(),
+                    app.attestation.ingress_proxy_protocol.accept().is_some(),
                 ),
                 default_mode: Some(0o444),
                 ..Default::default()

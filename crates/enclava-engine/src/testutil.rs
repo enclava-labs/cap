@@ -63,7 +63,7 @@ pub fn sample_app() -> ConfidentialApp {
         api_url: "https://api.enclava.dev".to_string(),
         resources: ResourceLimits::default(),
         attestation: AttestationConfig {
-            ingress_proxy_protocol: None,
+            ingress_proxy_protocol: Default::default(),
             proxy_image: ImageRef::parse(
                 "ghcr.io/enclava-labs/attestation-proxy@sha256:\
                  1111111111111111111111111111111111111111111111111111111111111111",

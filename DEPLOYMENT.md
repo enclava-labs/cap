@@ -259,7 +259,7 @@ exhaustive reference: the source of truth is the startup code in
 | `TENANT_HAPROXY_NAMESPACE` | `tenant-envoy` | Namespace of the tenant edge HAProxy that CAP reconciles. |
 | `TENANT_HAPROXY_CONFIGMAP` | `haproxy-tenant` | ConfigMap holding the tenant edge HAProxy configuration. |
 | `TENANT_HAPROXY_DAEMONSET` | `haproxy-tenant` | DaemonSet whose top-level `config.enclava.dev/haproxy-sha256` annotation CAP merge-patches after each tenant-edge config publication. The pod template is static: config changes reach the running HAProxy as in-place reloads driven by the in-pod watcher sidecar (see the haproxy-tenant substrate role in enclava-infra). **Upgrade order is forced:** see [Tenant edge HAProxy upgrade order](#tenant-edge-haproxy-upgrade-order) - the substrate before this CAP image. The RBAC keeps `update` alongside `patch` for the rollback window - an image-only rollback to a pre-patch CAP leaves the old binary PUTting (update) the DaemonSet, and without the verb its route writes would fail; it may be dropped once operators no longer support rollback to a pre-patch image. |
-| `TENANT_INGRESS_PROXY_PROTOCOL_FROM` | unset | Comma-separated CIDRs the tenant edge connects to workloads from. Turns on the client address for tenant apps, see [Client address for tenant apps](#client-address-for-tenant-apps). |
+| `TENANT_INGRESS_PROXY_PROTOCOL_FROM` | unset | Comma-separated CIDRs the tenant edge connects to workloads from, which turns on the client address for tenant apps, or `withdraw` to turn it off again. See [Client address for tenant apps](#client-address-for-tenant-apps). |
 | `TENANT_TEE_CA_CERT_PEM` or `TENANT_TEE_CA_CERT_PATH` | unset | Additional root certificates for the API's tenant TEE client. |
 | `TLS_CERTIFICATE_TRUST_ANCHORS_PEM` | unset | Fallback TLS trust anchors rendered into `cc_init_data` when the signed release installs none. Absent, the guest uses the public WebPKI roots. |
 | `CLUSTER_POD_CIDR`, `CLUSTER_SERVICE_CIDR` | unset | Comma-separated CIDRs added to the outbound-request blocklist, so tenant-chosen registry hosts cannot resolve into the cluster. |
@@ -610,14 +610,11 @@ remain an operator path; see
 With `TENANT_INGRESS_PROXY_PROTOCOL_FROM` set, apps receive the caller's address
 in `X-Forwarded-For`, carried from the edge by the PROXY protocol.
 
-**Do not set it yet.** Turning the header off again relies on every edge pod
-reporting that it reloaded its configuration. The edge's reload sidecar
-(`haproxy-tenant` role in enclava-infra) has a crash-recovery defect: after a
-crash it can report a configuration as applied although HAProxy is still running
-the previous one. CAP cannot tell the two apart, and an app whose ingress was
-switched back while the edge still sends the header would not be reachable. Leave
-the variable unset until that defect is fixed in the infrastructure repository
-and the fixed edge is deployed on the installation.
+**Before setting it, check the edge.** Withdrawing the header relies on each
+edge pod's reload confirmation being reliable across a restart of its reload
+sidecar. The installation's edge (`haproxy-tenant` role in enclava-infra) must
+run a release whose reload sidecar guarantees this. Confirm it in the release
+notes of the infrastructure repository before you set the variable.
 
 ### What the ranges mean
 
@@ -641,15 +638,19 @@ never as input to anything confidentiality or attestation depends on.
   app's backend only while the StatefulSet template and the ingress container of
   every pod the app's Service selects mount it. Apps that were not deployed since
   are unchanged. TEE hostnames never get the header.
-- After the variable is unset, the next deployment of an app that had the
-  accepting configuration first takes the header off the edge. Until every edge
-  pod confirms, or while the StatefulSet cannot be read, the deployment is
-  requeued with backoff and holds no lock; like other transient conditions it
-  fails only once the retry window is exhausted.
-- Unsetting the variable and restarting CAP removes `send-proxy-v2` from every
+- To turn it off again, set the variable to `withdraw`. **Do not just remove
+  it.** Unset means CAP reads and writes nothing about the feature, which is
+  right only for an installation that never set ranges.
+- With `withdraw`, the next deployment of an app that had the accepting
+  configuration first takes the header off the edge. Until every edge pod
+  confirms, or while the StatefulSet cannot be read, the deployment is requeued
+  with backoff and holds no lock; like other transient conditions it fails only
+  once the retry window is exhausted.
+- Setting `withdraw` and restarting CAP removes `send-proxy-v2` from every
   backend at startup. It does **not** yet revoke trust inside running guests:
   each app keeps trusting the old ranges until its next deployment (or
-  custom-domain change).
+  custom-domain change). Keep `withdraw` set until every such app has been
+  deployed again.
 - A custom-domain change does not switch an app between the two configurations;
   only a deployment does.
 - If CAP cannot read an app's StatefulSet, Service or pods, that app is routed without the header

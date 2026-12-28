@@ -437,7 +437,7 @@ pub(crate) fn confidential_app_for_cc_hash(
             memory: app_config.resources.memory.clone(),
         },
         attestation: AttestationConfig {
-            ingress_proxy_protocol: None,
+            ingress_proxy_protocol: Default::default(),
             proxy_image: enclava_common::image::ImageRef::parse(&release.attestation_proxy_image)?,
             caddy_image: enclava_common::image::ImageRef::parse(&release.caddy_ingress_image)?,
             acme_ca_url: release.tenant_caddy_acme_ca.clone(),

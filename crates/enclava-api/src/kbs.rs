@@ -13798,7 +13798,7 @@ resource_bindings := {
                     memory: "512Mi".into(),
                 },
                 attestation: AttestationConfig {
-                    ingress_proxy_protocol: None,
+                    ingress_proxy_protocol: Default::default(),
                     proxy_image: enclava_common::image::ImageRef::parse(&format!(
                         "ghcr.io/enclava-labs/attestation-proxy@{dummy_digest}"
                     ))

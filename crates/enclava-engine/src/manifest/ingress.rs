@@ -110,7 +110,11 @@ impl CaddyfileSpec {
         }
         let contact_email = "infra@enclava.dev".to_string();
         validate_email(&contact_email)?;
-        let proxy_protocol = app.attestation.ingress_proxy_protocol.clone();
+        let proxy_protocol = app
+            .attestation
+            .ingress_proxy_protocol
+            .accept()
+            .map(<[String]>::to_vec);
         for range in proxy_protocol.iter().flatten() {
             validate_proxy_source_cidr(range)?;
         }
@@ -248,7 +252,7 @@ pub fn generate_ingress_configmap_with_retiring_hosts(
         metadata: ObjectMeta {
             name: Some(configmap_name(
                 &app.name,
-                app.attestation.ingress_proxy_protocol.is_some(),
+                app.attestation.ingress_proxy_protocol.accept().is_some(),
             )),
             namespace: Some(app.namespace.clone()),
             labels: Some(labels),

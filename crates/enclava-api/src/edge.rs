@@ -655,7 +655,7 @@ async fn load_desired_haproxy_routes(
     let send_proxy_protocol = state
         .attestation
         .as_ref()
-        .is_some_and(|config| config.ingress_proxy_protocol.is_some());
+        .is_some_and(|config| config.ingress_proxy_protocol.accept().is_some());
     let mut routes = Vec::new();
     let mut lookups = Vec::new();
     for app in apps {
@@ -1425,6 +1425,24 @@ fn caddy_mounts_proxy_listener(pod: &PodSpec, app_name: &str) -> bool {
                     .is_some_and(|source| source.name == accepting)
         })
     })
+}
+
+/// Whether the app's live pod template mounts the accepting listener. A read
+/// that outlives the deadline is an error: the caller holds fences.
+pub(crate) async fn mounts_proxy_listener(
+    client: &Client,
+    app_name: &str,
+    namespace: &str,
+) -> Result<bool, kube::Error> {
+    let api: Api<StatefulSet> = Api::namespaced(client.clone(), namespace);
+    match tokio::time::timeout(PROXY_LISTENER_LOOKUP_DEADLINE, api.get(app_name)).await {
+        Ok(Ok(statefulset)) => Ok(template_mounts_proxy_listener(&statefulset, app_name)),
+        Ok(Err(kube::Error::Api(error))) if error.code == 404 => Ok(false),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(kube::Error::Service(
+            "StatefulSet read exceeded its deadline".into(),
+        )),
+    }
 }
 
 /// Whether a pod created from this template would accept the header.

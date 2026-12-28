@@ -308,7 +308,7 @@ async fn setup_test_state_with_mode(management_mode: CapManagementMode) -> (AppS
             enclava_api::state::TeeProbeFailureCache::default(),
         )),
         attestation: Some(AttestationConfig {
-            ingress_proxy_protocol: None,
+            ingress_proxy_protocol: Default::default(),
             proxy_image: ImageRef::parse(
                 "ghcr.io/enclava-labs/attestation-proxy@sha256:1111111111111111111111111111111111111111111111111111111111111111",
             )

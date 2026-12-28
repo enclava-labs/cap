@@ -2,6 +2,7 @@
 // rebuilds. A fake API server keeps every object, records what the app's pod
 // mounts, and checks after every write that the edge never sends the header
 // to a pod that cannot take it.
+use enclava_engine::types::ProxyProtocol;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sha2::Digest;
@@ -11,6 +12,26 @@ use std::collections::BTreeMap;
 /// setting unset.
 const DEPLOY_READS: u64 = 2;
 const DOMAIN_READS: u64 = 2;
+const EDGE_CONFIG_WITHOUT_THE_FEATURE: &str = "frontend fe_443
+  bind :443
+  use_backend be_cap_8f346820_queued_app_app if { req.ssl_sni -i queued-app.8f346820.enclava.dev }
+  use_backend be_cap_8f346820_queued_app_tee if { req.ssl_sni -i queued-app.8f346820.tee.enclava.dev }
+  default_backend be_reject
+
+backend be_reject
+
+backend be_cap_8f346820_queued_app_app
+  # Generated from CAP caddy-sni-route ConfigMap.
+  timeout tunnel 1860s
+  option srvtcpka
+  srvtcpka-idle 30s
+  srvtcpka-intvl 10s
+  server tenant 10.43.1.2:443 check tcp-ut 60s
+
+backend be_cap_8f346820_queued_app_tee
+  # Generated from CAP caddy-sni-route ConfigMap.
+  server tenant 10.43.1.2:8081 check
+";
 const HAPROXY_CM: &str = "/api/v1/namespaces/tenant-envoy/configmaps/haproxy-tenant";
 const HAPROXY_DS: &str = "/apis/apps/v1/namespaces/tenant-envoy/daemonsets/haproxy-tenant";
 
@@ -28,6 +49,8 @@ struct Cluster {
     fail_statefulset_reads: bool,
     /// Every StatefulSet and pod read asked of the API server.
     workload_reads: u64,
+    /// Every request made of the API server.
+    requests: Vec<String>,
     /// Silence the first StatefulSet read that arrives; delay the others.
     hang_first_statefulset_read: bool,
     /// The edge watcher has not stamped the current config.
@@ -401,6 +424,7 @@ impl Harness {
                     }
                     let (code, value) = {
                         let mut cluster = cluster.lock().unwrap();
+                        cluster.requests.push(format!("{method} {path}"));
                         if method == http::Method::GET && path == HAPROXY_DS {
                             (200, cluster.daemonset())
                         } else {
@@ -439,7 +463,11 @@ impl Harness {
             .attestation
             .as_mut()
             .unwrap()
-            .ingress_proxy_protocol = on.then(|| vec!["10.0.0.7/32".to_string()]);
+            .ingress_proxy_protocol = if on {
+            ProxyProtocol::Accept(vec!["10.0.0.7/32".to_string()])
+        } else {
+            ProxyProtocol::Withdraw
+        };
     }
 
     async fn lease(&self) -> crate::mutation_leases::AppMutationLease {
@@ -704,7 +732,9 @@ impl Harness {
 
 fn stored_with(on: bool) -> AttestationConfig {
     let mut config = test_attestation_config();
-    config.ingress_proxy_protocol = on.then(|| vec!["10.9.9.9/32".to_string()]);
+    if on {
+        config.ingress_proxy_protocol = ProxyProtocol::Accept(vec!["10.9.9.9/32".to_string()]);
+    }
     config
 }
 
@@ -856,7 +886,7 @@ async fn a_lookup_that_does_not_answer_drops_only_the_header() {
         .as_str()
         .unwrap()
         .to_string();
-    assert!(config.contains("server tenant 10.43.1.2:443 check\n"), "{config}");
+    assert!(config.contains("server tenant 10.43.1.2:443 check tcp-ut 60s\n"), "{config}");
 
     // The next pass asks again.
     h.cluster.lock().unwrap().hang_statefulset_reads = false;
@@ -909,13 +939,19 @@ async fn ordinary_route_writes_keep_the_header_for_an_accepting_app() {
 }
 
 #[tokio::test]
-async fn an_unset_setting_reads_no_more_of_the_cluster() {
+async fn an_unset_setting_behaves_as_without_the_feature() {
     let h = Harness::new().await;
+    // Without the table, any query about listeners fails the test.
+    sqlx::query("DROP TABLE app_proxy_listeners")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
     let deployment_id = Uuid::new_v4();
     h.accept(deployment_id).await;
-    let before = h.workload_reads();
+    let before = h.cluster.lock().unwrap().requests.len();
     h.preflight(1).await.unwrap();
-    assert_eq!(h.workload_reads(), before, "the preflight asks the cluster nothing");
+    assert_eq!(h.cluster.lock().unwrap().requests.len(), before);
+    let before = h.workload_reads();
     h.apply(deployment_id, stored_with(true)).await.unwrap();
     let deploy = h.workload_reads() - before;
     h.roll_out();
@@ -931,23 +967,51 @@ async fn an_unset_setting_reads_no_more_of_the_cluster() {
     assert_eq!((deploy, rebuild, domain), (DEPLOY_READS, 0, DOMAIN_READS));
     {
         let cluster = h.cluster.lock().unwrap();
-        let config = cluster.objects[HAPROXY_CM]["data"]["haproxy.cfg"]
-            .as_str()
-            .unwrap();
-        assert!(
-            config.contains("server tenant 10.43.1.2:443 check\n"),
-            "{config}"
+        let named: Vec<_> = cluster
+            .requests
+            .iter()
+            .filter(|request| request.contains("-tenant-ingress-proxy"))
+            .collect();
+        assert!(named.is_empty(), "{named:?}");
+        // Byte for byte what the edge gets without the feature.
+        assert_eq!(
+            cluster.objects[HAPROXY_CM]["data"]["haproxy.cfg"]
+                .as_str()
+                .unwrap(),
+            EDGE_CONFIG_WITHOUT_THE_FEATURE
         );
         assert_eq!(
             cluster.template_mounts().as_deref(),
             Some("queued-app-tenant-ingress")
         );
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn a_locked_listener_table_requeues_within_the_deadline() {
+    let mut h = Harness::new().await;
+    let mut lock = h.state.db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE app_proxy_listeners IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    // Recording and looking up are both bounded; unset asks nothing.
+    h.preflight(1).await.unwrap();
+    for on in [true, false] {
+        h.setting(on);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(20), h.preflight(1))
+            .await
+            .expect("the preflight is bounded");
         assert!(
-            !cluster
-                .caddyfile("queued-app-tenant-ingress")
-                .contains("proxy_protocol")
+            matches!(
+                result,
+                Err(crate::deployment_jobs::DeploymentJobError::ProxyListenerUnsettled)
+            ),
+            "{result:?}"
         );
     }
+    lock.rollback().await.unwrap();
     h.finish().await;
 }
 

@@ -17,7 +17,8 @@ use enclava_engine::apply::{
 use enclava_engine::manifest::generate_all_manifests;
 use enclava_engine::types::{
     AttestationConfig, BindMount, ConfidentialApp, Container, DomainSpec, EgressMode,
-    LogEncryptionConfig, StorageSpec, WorkloadArtifactBinding, WorkloadSecurityProfile,
+    LogEncryptionConfig, ProxyProtocol, StorageSpec, WorkloadArtifactBinding,
+    WorkloadSecurityProfile,
 };
 use k8s_openapi::api::core::v1::{Namespace, Secret, ServiceAccount};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -7357,16 +7358,17 @@ pub async fn reapply_tenant_ingress(
     .await?;
     // This path leaves the pod template alone, so it writes the listener the
     // template mounts. Only a deployment changes the listener; the address
-    // ranges are the current ones (none once the setting is unset). The read
-    // is the one that tells whether the app is deployed at all.
-    let statefulset = read_statefulset(client, &app_spec.namespace, &app_spec.name).await?;
-    let ranges = app_spec.attestation.ingress_proxy_protocol.take();
-    let mounts_listener = statefulset.as_ref().is_some_and(|statefulset| {
-        crate::edge::template_mounts_proxy_listener(statefulset, &app_spec.name)
-    });
-    if mounts_listener {
-        app_spec.attestation.ingress_proxy_protocol = Some(ranges.unwrap_or_default());
-    }
+    // ranges are the current ones (none once turned off).
+    let mounts_listener = attestation_config.ingress_proxy_protocol != ProxyProtocol::Unset
+        && crate::edge::mounts_proxy_listener(client, &app_spec.name, &app_spec.namespace)
+            .await
+            .map_err(enclava_engine::apply::engine::ApplyError::Kube)?;
+    app_spec.attestation.ingress_proxy_protocol = if mounts_listener {
+        let ranges = app_spec.attestation.ingress_proxy_protocol.accept();
+        ProxyProtocol::Accept(ranges.unwrap_or_default().to_vec())
+    } else {
+        ProxyProtocol::Unset
+    };
     keep_active_health_route(
         client,
         &app_spec.namespace,
@@ -7403,12 +7405,7 @@ pub async fn reapply_tenant_ingress(
     let engine = ApplyEngine::new(client.clone(), ApplyConfig::default())
         .with_creation_ledger(ledger)
         .with_compensation_sink(sink);
-    if statefulset.is_none() {
-        return Err(DeployError::NotDeployed(format!(
-            "StatefulSet {}/{} not found",
-            app_spec.namespace, app_spec.name
-        )));
-    }
+    ensure_statefulset_exists(&engine, &app_spec.namespace, &app_spec.name).await?;
     let generation = MutationGeneration::new(kubernetes_mutation_generation)?;
     // No infinite namespace fence here, unlike a real deployment apply.
     // This domain-only reapply never deletes the namespace and its only
@@ -7480,30 +7477,20 @@ async fn keep_active_health_route(
     Ok(())
 }
 
-async fn read_statefulset(
-    client: &kube::Client,
-    namespace: &str,
-    name: &str,
-) -> Result<Option<k8s_openapi::api::apps::v1::StatefulSet>, DeployError> {
-    use k8s_openapi::api::apps::v1::StatefulSet;
-    use kube::Api;
-
-    let api: Api<StatefulSet> = Api::namespaced(client.clone(), namespace);
-    match api.get(name).await {
-        Ok(statefulset) => Ok(Some(statefulset)),
-        Err(kube::Error::Api(ae)) if ae.code == 404 => Ok(None),
-        Err(e) => Err(enclava_engine::apply::engine::ApplyError::Kube(e).into()),
-    }
-}
-
 async fn statefulset_exists(
     engine: &ApplyEngine,
     namespace: &str,
     name: &str,
 ) -> Result<bool, DeployError> {
-    Ok(read_statefulset(engine.client(), namespace, name)
-        .await?
-        .is_some())
+    use k8s_openapi::api::apps::v1::StatefulSet;
+    use kube::Api;
+
+    let api: Api<StatefulSet> = Api::namespaced(engine.client().clone(), namespace);
+    match api.get(name).await {
+        Ok(_) => Ok(true),
+        Err(kube::Error::Api(ae)) if ae.code == 404 => Ok(false),
+        Err(e) => Err(enclava_engine::apply::engine::ApplyError::Kube(e).into()),
+    }
 }
 
 /// Probe under the app deployment lane: terminal SQL rows cannot prove a
@@ -7556,6 +7543,20 @@ pub fn statefulset_rollout_settled(sts: &k8s_openapi::api::apps::v1::StatefulSet
         && ready >= desired
         && current >= desired
         && updated >= desired
+}
+
+async fn ensure_statefulset_exists(
+    engine: &ApplyEngine,
+    namespace: &str,
+    name: &str,
+) -> Result<(), DeployError> {
+    if statefulset_exists(engine, namespace, name).await? {
+        Ok(())
+    } else {
+        Err(DeployError::NotDeployed(format!(
+            "StatefulSet {namespace}/{name} not found"
+        )))
+    }
 }
 
 async fn restart_statefulset_for_ingress(
@@ -8777,7 +8778,7 @@ pub async fn apply_deployment_manifests(
         };
         routes.push(crate::edge::SniRoute::new(&host, &backend, target)?);
     }
-    if attestation_config.ingress_proxy_protocol.is_some() {
+    if attestation_config.ingress_proxy_protocol.accept().is_some() {
         crate::edge::mark_proxy_protocol(
             client,
             &mut routes,

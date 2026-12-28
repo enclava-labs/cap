@@ -81,7 +81,10 @@ fn crd_api_resource(
     }
 }
 
-fn adopted_namespace_sweep_targets(app: &App) -> Vec<AdoptedNamespaceSweep> {
+fn adopted_namespace_sweep_targets(
+    app: &App,
+    proxy_listener_configured: bool,
+) -> Vec<AdoptedNamespaceSweep> {
     let mut targets = Vec::new();
     // Tenant image-pull secret (GHCR credentials): the most security-
     // sensitive object. Deletion is still evidence-gated
@@ -141,7 +144,6 @@ fn adopted_namespace_sweep_targets(app: &App) -> Vec<AdoptedNamespaceSweep> {
         "secure-pv-bootstrap-script".to_string(),
         format!("{}-startup", app.name),
         enclava_engine::manifest::ingress::configmap_name(&app.name, false),
-        enclava_engine::manifest::ingress::configmap_name(&app.name, true),
         enclava_engine::manifest::enclava_init_config::configmap_name(&app.name),
         enclava_engine::manifest::verification_material::configmap_name(&app.name),
         format!("{}-sni-route", app.name),
@@ -149,6 +151,12 @@ fn adopted_namespace_sweep_targets(app: &App) -> Vec<AdoptedNamespaceSweep> {
         targets.push(AdoptedNamespaceSweep {
             kind: "ConfigMap",
             name,
+        });
+    }
+    if proxy_listener_configured {
+        targets.push(AdoptedNamespaceSweep {
+            kind: "ConfigMap",
+            name: enclava_engine::manifest::ingress::configmap_name(&app.name, true),
         });
     }
     targets
@@ -436,7 +444,10 @@ pub(crate) async fn sweep_published_objects_from_adopted_namespace(
         }
     };
     let mut failures = 0usize;
-    let mut targets = adopted_namespace_sweep_targets(app);
+    let proxy_listener_configured = state.attestation.as_ref().is_some_and(|config| {
+        config.ingress_proxy_protocol != enclava_engine::types::ProxyProtocol::Unset
+    });
+    let mut targets = adopted_namespace_sweep_targets(app, proxy_listener_configured);
     // Codex P2 (renamed pull secrets): candidate Secret discovery must not
     // depend on the CURRENT process's `TENANT_IMAGE_PULL_SECRET_NAME`. An
     // incomplete adopted-namespace cleanup can survive a restart into a
@@ -3481,6 +3492,54 @@ mod tests {
         );
 
         delete_cleanup_fixture(&pool, app_id).await;
+    }
+
+    #[test]
+    fn the_proxy_listener_configmap_is_swept_only_with_the_setting() {
+        let org_id = Uuid::new_v4();
+        let app_id = Uuid::new_v4();
+        let app = crate::models::App {
+            health_check: None,
+            id: app_id,
+            org_id,
+            name: "demo".to_string(),
+            namespace: "cap-demo".to_string(),
+            instance_id: "demo-inst".to_string(),
+            tenant_id: "tenant1".to_string(),
+            service_account: "cap-demo-sa".to_string(),
+            bootstrap_owner_pubkey_hash: "11".repeat(32),
+            tenant_instance_identity_hash: "22".repeat(32),
+            unlock_mode: crate::models::UnlockMode::Auto,
+            domain: "demo.example.test".to_string(),
+            // Null tee_domain: apply falls back to the platform domain for the
+            // TEE route, so cleanup must remove that exact host too.
+            tee_domain: None,
+            custom_domain: Some(String::new()),
+            status: crate::models::AppStatus::Creating,
+            signer_identity_subject: None,
+            signer_identity_issuer: None,
+            signer_identity_set_at: None,
+            signer_rotation_generation: 0,
+            source_provider: None,
+            source_repository: None,
+            egress_allowlist: serde_json::from_str("[]").unwrap(),
+            egress_mode: "restricted".to_string(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+
+        let names = |configured| -> Vec<String> {
+            adopted_namespace_sweep_targets(&app, configured)
+                .into_iter()
+                .map(|target| target.name)
+                .collect()
+        };
+        let unset = names(false);
+        assert!(unset.contains(&"demo-tenant-ingress".to_string()));
+        let mut with_listener = names(true);
+        with_listener.retain(|name| name != "demo-tenant-ingress-proxy");
+        assert_eq!(with_listener, unset);
+        assert_eq!(names(true).len(), unset.len() + 1);
     }
 
     #[test]

@@ -22,7 +22,7 @@ use crate::deploy::{
 use crate::models::{App, AppStatus, DeployStatus};
 use crate::state::AppState;
 use enclava_engine::apply::{engine::ApplyEngine, types::ApplyConfig};
-use enclava_engine::types::{AttestationConfig, LogEncryptionConfig};
+use enclava_engine::types::{AttestationConfig, LogEncryptionConfig, ProxyProtocol};
 
 pub const DEPLOYMENT_SETUP_STATE: &str = "setup_state";
 pub const DEPLOYMENT_SETUP_DNS_PENDING: &str = "dns_pending";
@@ -3186,13 +3186,24 @@ enum JobApplyOutcome {
 
 const LISTENER_PREFLIGHT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// A preflight query, under the same deadline as its cluster lookup.
+async fn listener_query<T>(
+    query: impl std::future::Future<Output = Result<T, sqlx::Error>>,
+) -> Result<T, DeploymentJobError> {
+    match tokio::time::timeout(crate::edge::PROXY_LISTENER_LOOKUP_DEADLINE, query).await {
+        Ok(result) => Ok(result?),
+        Err(_) => Err(DeploymentJobError::ProxyListenerUnsettled),
+    }
+}
+
 /// Under-fence preflight for the ingress listener this apply is about to mount.
 ///
-/// Setting set: record that the app gets the accepting one. No cluster call.
-/// Setting unset: only for an app with that record, and only while its template
+/// Unset: nothing is read or written.
+/// Accepting: record that the app gets that listener. No cluster call.
+/// Withdrawing: only for an app with that record, and only while its template
 /// still mounts it, take the header off the edge before the template changes.
-/// Anything inconclusive is an error the job requeues on, with the fences
-/// released.
+/// Every wait has a deadline; anything inconclusive is an error the job
+/// requeues on, with the fences released.
 pub(crate) async fn settle_proxy_listener(
     pool: &PgPool,
     client: &kube::Client,
@@ -3200,18 +3211,27 @@ pub(crate) async fn settle_proxy_listener(
     live: Option<&AttestationConfig>,
     edge_config_generation: i64,
 ) -> Result<(), DeploymentJobError> {
-    if live.is_some_and(|config| config.ingress_proxy_protocol.is_some()) {
-        sqlx::query("INSERT INTO app_proxy_listeners (app_id) VALUES ($1) ON CONFLICT DO NOTHING")
-            .bind(app.id)
-            .execute(pool)
+    match live.map(|config| &config.ingress_proxy_protocol) {
+        None | Some(ProxyProtocol::Unset) => return Ok(()),
+        Some(ProxyProtocol::Accept(_)) => {
+            listener_query(
+                sqlx::query(
+                    "INSERT INTO app_proxy_listeners (app_id) VALUES ($1) ON CONFLICT DO NOTHING",
+                )
+                .bind(app.id)
+                .execute(pool),
+            )
             .await?;
-        return Ok(());
+            return Ok(());
+        }
+        Some(ProxyProtocol::Withdraw) => {}
     }
-    let recorded: bool =
+    let recorded: bool = listener_query(
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM app_proxy_listeners WHERE app_id = $1)")
             .bind(app.id)
-            .fetch_one(pool)
-            .await?;
+            .fetch_one(pool),
+    )
+    .await?;
     if !recorded {
         return Ok(());
     }
@@ -3235,10 +3255,12 @@ pub(crate) async fn settle_proxy_listener(
     if !mounted {
         return Ok(());
     }
-    let org_slug: String = sqlx::query_scalar("SELECT cust_slug FROM organizations WHERE id = $1")
-        .bind(app.org_id)
-        .fetch_one(pool)
-        .await?;
+    let org_slug: String = listener_query(
+        sqlx::query_scalar("SELECT cust_slug FROM organizations WHERE id = $1")
+            .bind(app.org_id)
+            .fetch_one(pool),
+    )
+    .await?;
     let backend = crate::edge::backend_name_for(&org_slug, &app.name, crate::edge::BackendTag::App)
         .map_err(|error| DeploymentJobError::Apply(error.into()))?;
     // Cancelling is safe: both edge writes carry the resourceVersion they read.
@@ -3273,7 +3295,9 @@ pub(crate) fn attestation_for_apply(
     live: Option<&AttestationConfig>,
 ) -> Option<AttestationConfig> {
     stored.map(|mut config| {
-        config.ingress_proxy_protocol = live.and_then(|live| live.ingress_proxy_protocol.clone());
+        config.ingress_proxy_protocol = live
+            .map(|live| live.ingress_proxy_protocol.clone())
+            .unwrap_or_default();
         config
     })
 }
@@ -3803,9 +3827,10 @@ async fn acquire_apply_permit_and_revalidate(
         Err(error) => {
             // No provider write can still be in flight (the only one before
             // this point, the listener preflight's, is resourceVersion
-            // guarded), so releasing this claim is safe and avoids quarantining KBS/namespace resources for a
-            // stale job, a transient final evidence read, or a deterministic
-            // authority rejection.
+            // guarded), so releasing this claim is safe and avoids
+            // quarantining KBS/namespace resources for a stale job, a
+            // transient final evidence read, or a deterministic authority
+            // rejection.
             mutation.finish_in_tx(&mut authority_lane).await?;
             authority_lane.commit().await?;
             drop(apply_permit);
@@ -6106,7 +6131,7 @@ pub(crate) mod tests {
 
     fn render_fixture_attestation() -> AttestationConfig {
         AttestationConfig {
-            ingress_proxy_protocol: None,
+            ingress_proxy_protocol: Default::default(),
             proxy_image: enclava_common::image::ImageRef::parse(&format!(
                 "ghcr.io/enclava-labs/attestation-proxy@sha256:{}",
                 "bb".repeat(32)
@@ -9979,6 +10004,11 @@ pub(crate) mod tests {
         state.db = pool.clone();
         state.side_effect_admission = Arc::new(tokio::sync::Semaphore::new(2));
         replace_job_with_valid_signed_binding(&pool, deployment_id, payload, &mut state).await;
+        state
+            .attestation
+            .as_mut()
+            .expect("attestation config")
+            .ingress_proxy_protocol = ProxyProtocol::Withdraw;
         let setup = claim_job(&pool, "setup_pending", "setting_up", Some(deployment_id))
             .await
             .expect("claim setup")
@@ -10045,6 +10075,23 @@ pub(crate) mod tests {
         .await
         .expect("read fences");
         assert_eq!(held, 0);
+
+        // The suite shares this database: leave no signed pending job behind.
+        for (table, id) in [
+            ("app_proxy_listeners", app.id),
+            ("organizations", app.org_id),
+        ] {
+            let column = if table == "organizations" {
+                "id"
+            } else {
+                "app_id"
+            };
+            sqlx::query(&format!("DELETE FROM {table} WHERE {column} = $1"))
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect("remove the fixture");
+        }
     }
 
     #[tokio::test]

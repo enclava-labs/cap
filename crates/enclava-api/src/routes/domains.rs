@@ -266,7 +266,7 @@ pub(crate) async fn ensure_custom_domain_haproxy_route(
     if state
         .attestation
         .as_ref()
-        .is_some_and(|config| config.ingress_proxy_protocol.is_some())
+        .is_some_and(|config| config.ingress_proxy_protocol.accept().is_some())
     {
         crate::edge::mark_proxy_protocol(
             &state.kube_client,

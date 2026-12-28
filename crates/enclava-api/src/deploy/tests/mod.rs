@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 fn test_attestation_config() -> AttestationConfig {
     AttestationConfig {
-            ingress_proxy_protocol: None,
+            ingress_proxy_protocol: Default::default(),
             proxy_image: ImageRef::parse(
                 "ghcr.io/enclava-labs/attestation-proxy@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             )
@@ -1214,7 +1214,7 @@ fn descriptor_runtime_overrides_stale_primary_container_fields() {
                 memory: "1Gi".to_string(),
             },
             attestation: AttestationConfig {
-                ingress_proxy_protocol: None,
+                ingress_proxy_protocol: Default::default(),
                 proxy_image: ImageRef::parse(
                     "ghcr.io/enclava-labs/attestation-proxy@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 )
@@ -1303,7 +1303,7 @@ fn signed_descriptor_without_subpath_mounts_clears_stale_storage_paths() {
                 memory: "1Gi".to_string(),
             },
             attestation: AttestationConfig {
-                ingress_proxy_protocol: None,
+                ingress_proxy_protocol: Default::default(),
                 proxy_image: ImageRef::parse(
                     "ghcr.io/enclava-labs/attestation-proxy@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 )

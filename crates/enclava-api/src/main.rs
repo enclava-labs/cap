@@ -4,7 +4,7 @@ use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::DecodePrivateKey;
 use enclava_common::image::ImageRef;
 use enclava_engine::apply::{engine::ApplyEngine, types::ApplyConfig};
-use enclava_engine::types::{AttestationConfig, CaddyTlsMode};
+use enclava_engine::types::{AttestationConfig, CaddyTlsMode, ProxyProtocol};
 use rand::TryRng;
 use rand::rngs::SysRng;
 use std::sync::Arc;
@@ -490,14 +490,18 @@ fn load_policy_authority_pubkeys(
 }
 
 /// `TENANT_INGRESS_PROXY_PROTOCOL_FROM`: comma-separated CIDRs the edge proxy
-/// connects from. Unset or empty leaves the PROXY protocol off.
-fn proxy_protocol_from_env() -> anyhow::Result<Option<Vec<String>>> {
+/// connects from, or `withdraw` to turn the header off again. Unset or empty
+/// leaves the PROXY protocol alone.
+fn proxy_protocol_from_env() -> anyhow::Result<ProxyProtocol> {
     parse_proxy_protocol_from(
         &std::env::var("TENANT_INGRESS_PROXY_PROTOCOL_FROM").unwrap_or_default(),
     )
 }
 
-fn parse_proxy_protocol_from(value: &str) -> anyhow::Result<Option<Vec<String>>> {
+fn parse_proxy_protocol_from(value: &str) -> anyhow::Result<ProxyProtocol> {
+    if value.trim() == "withdraw" {
+        return Ok(ProxyProtocol::Withdraw);
+    }
     let ranges = value
         .split(',')
         .map(str::trim)
@@ -507,7 +511,11 @@ fn parse_proxy_protocol_from(value: &str) -> anyhow::Result<Option<Vec<String>>>
             Ok(range.to_string())
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(Some(ranges).filter(|ranges| !ranges.is_empty()))
+    Ok(if ranges.is_empty() {
+        ProxyProtocol::Unset
+    } else {
+        ProxyProtocol::Accept(ranges)
+    })
 }
 
 fn load_attestation_config(
@@ -1358,15 +1366,16 @@ mod tests {
 
     #[test]
     fn proxy_protocol_ranges_parse_and_refuse_bad_entries() {
-        assert_eq!(super::parse_proxy_protocol_from(" , ").unwrap(), None);
+        let parse = super::parse_proxy_protocol_from;
+        assert_eq!(parse(" , ").unwrap(), ProxyProtocol::Unset);
+        assert_eq!(parse(" withdraw ").unwrap(), ProxyProtocol::Withdraw);
         assert_eq!(
-            super::parse_proxy_protocol_from(" 10.0.0.7/32, ,fd00::/64 ")
-                .unwrap()
-                .unwrap(),
-            ["10.0.0.7/32", "fd00::/64"]
+            parse(" 10.0.0.7/32, ,fd00::/64 ").unwrap(),
+            ProxyProtocol::Accept(vec!["10.0.0.7/32".into(), "fd00::/64".into()])
         );
-        assert!(super::parse_proxy_protocol_from("10.0.0.7/32,0.0.0.0/0").is_err());
-        assert!(super::parse_proxy_protocol_from("10.0.0.7").is_err());
+        assert!(parse("10.0.0.7/32,0.0.0.0/0").is_err());
+        assert!(parse("10.0.0.7/32,withdraw").is_err());
+        assert!(parse("10.0.0.7").is_err());
     }
 
     #[test]
