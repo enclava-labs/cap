@@ -3186,14 +3186,73 @@ enum JobApplyOutcome {
 
 const LISTENER_PREFLIGHT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// A preflight query, under the same deadline as its cluster lookup.
+/// A transaction for one preflight statement. PostgreSQL itself gives up on a
+/// lock or a slow statement, so the connection is free again; a client-side
+/// timeout alone leaves the server waiting on it.
+async fn listener_transaction(
+    pool: &PgPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL statement_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// PostgreSQL's lock_not_available and query_canceled are those two limits.
+fn listener_query_error(error: sqlx::Error) -> DeploymentJobError {
+    match error.as_database_error().and_then(|error| error.code()) {
+        Some(code) if code == "55P03" || code == "57014" => {
+            DeploymentJobError::ProxyListenerUnsettled
+        }
+        _ => error.into(),
+    }
+}
+
+/// The deadline for what the server limits do not cover: getting a connection
+/// and a database that does not answer.
+const LISTENER_QUERY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
+
 async fn listener_query<T>(
     query: impl std::future::Future<Output = Result<T, sqlx::Error>>,
 ) -> Result<T, DeploymentJobError> {
-    match tokio::time::timeout(crate::edge::PROXY_LISTENER_LOOKUP_DEADLINE, query).await {
-        Ok(result) => Ok(result?),
+    match tokio::time::timeout(LISTENER_QUERY_DEADLINE, query).await {
+        Ok(result) => result.map_err(listener_query_error),
         Err(_) => Err(DeploymentJobError::ProxyListenerUnsettled),
     }
+}
+
+async fn record_proxy_listener(pool: &PgPool, app_id: Uuid) -> Result<(), sqlx::Error> {
+    let mut tx = listener_transaction(pool).await?;
+    sqlx::query("INSERT INTO app_proxy_listeners (app_id) VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(app_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+async fn proxy_listener_recorded(pool: &PgPool, app_id: Uuid) -> Result<bool, sqlx::Error> {
+    let mut tx = listener_transaction(pool).await?;
+    let recorded =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM app_proxy_listeners WHERE app_id = $1)")
+            .bind(app_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    Ok(recorded)
+}
+
+async fn organization_slug(pool: &PgPool, org_id: Uuid) -> Result<String, sqlx::Error> {
+    let mut tx = listener_transaction(pool).await?;
+    let slug = sqlx::query_scalar("SELECT cust_slug FROM organizations WHERE id = $1")
+        .bind(org_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(slug)
 }
 
 /// Under-fence preflight for the ingress listener this apply is about to mount.
@@ -3214,24 +3273,11 @@ pub(crate) async fn settle_proxy_listener(
     match live.map(|config| &config.ingress_proxy_protocol) {
         None | Some(ProxyProtocol::Unset) => return Ok(()),
         Some(ProxyProtocol::Accept(_)) => {
-            listener_query(
-                sqlx::query(
-                    "INSERT INTO app_proxy_listeners (app_id) VALUES ($1) ON CONFLICT DO NOTHING",
-                )
-                .bind(app.id)
-                .execute(pool),
-            )
-            .await?;
-            return Ok(());
+            return listener_query(record_proxy_listener(pool, app.id)).await;
         }
         Some(ProxyProtocol::Withdraw) => {}
     }
-    let recorded: bool = listener_query(
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM app_proxy_listeners WHERE app_id = $1)")
-            .bind(app.id)
-            .fetch_one(pool),
-    )
-    .await?;
+    let recorded = listener_query(proxy_listener_recorded(pool, app.id)).await?;
     if !recorded {
         return Ok(());
     }
@@ -3255,12 +3301,7 @@ pub(crate) async fn settle_proxy_listener(
     if !mounted {
         return Ok(());
     }
-    let org_slug: String = listener_query(
-        sqlx::query_scalar("SELECT cust_slug FROM organizations WHERE id = $1")
-            .bind(app.org_id)
-            .fetch_one(pool),
-    )
-    .await?;
+    let org_slug = listener_query(organization_slug(pool, app.org_id)).await?;
     let backend = crate::edge::backend_name_for(&org_slug, &app.name, crate::edge::BackendTag::App)
         .map_err(|error| DeploymentJobError::Apply(error.into()))?;
     // Cancelling is safe: both edge writes carry the resourceVersion they read.

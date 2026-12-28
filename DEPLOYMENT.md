@@ -655,9 +655,13 @@ never as input to anything confidentiality or attestation depends on.
   only a deployment does.
 - If CAP cannot read an app's StatefulSet, Service or pods, that app is routed without the header
   until a later reconcile pass succeeds.
-- After rolling CAP back to a release without this setting, redeploy apps that
-  accept the header before changing their custom domains: the older release does
-  not write the ConfigMap those pods mount.
+- A CAP image from before migration `0098` does not start against a database
+  that has it: the startup migration check refuses a version it does not know.
+  Rolling CAP back therefore needs an image that includes `0098`, whether or not
+  the setting was ever used.
+- After rolling CAP back to an image that includes `0098` but not this setting,
+  redeploy apps that accept the header before changing their custom domains:
+  that release does not write the ConfigMap those pods mount.
 
 ## Owner Rotation Recovery
 

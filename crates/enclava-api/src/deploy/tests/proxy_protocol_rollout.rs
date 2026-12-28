@@ -51,8 +51,8 @@ struct Cluster {
     workload_reads: u64,
     /// Every request made of the API server.
     requests: Vec<String>,
-    /// Silence the first StatefulSet read that arrives; delay the others.
-    hang_first_statefulset_read: bool,
+    /// Silence this many of the next StatefulSet reads; delay the others.
+    hang_next_statefulset_reads: usize,
     /// The edge watcher has not stamped the current config.
     edge_stamp_stale: bool,
     violations: Vec<String>,
@@ -413,10 +413,13 @@ impl Harness {
                     let hang = method == http::Method::GET
                         && path.contains("/statefulsets/")
                         && cluster.lock().unwrap().hang_statefulset_reads;
-                    let first = method == http::Method::GET
-                        && path.contains("/statefulsets/")
-                        && std::mem::take(&mut cluster.lock().unwrap().hang_first_statefulset_read);
-                    if hang || first {
+                    let next = method == http::Method::GET && path.contains("/statefulsets/") && {
+                        let mut cluster = cluster.lock().unwrap();
+                        let hang = cluster.hang_next_statefulset_reads > 0;
+                        cluster.hang_next_statefulset_reads -= usize::from(hang);
+                        hang
+                    };
+                    if hang || next {
                         std::future::pending::<()>().await;
                     }
                     if method == http::Method::GET && path.contains("/statefulsets/") {
@@ -1010,6 +1013,15 @@ async fn a_locked_listener_table_requeues_within_the_deadline() {
             ),
             "{result:?}"
         );
+        // The server gave up too: nothing of this attempt still waits.
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+        assert_eq!(waiting, 0);
     }
     lock.rollback().await.unwrap();
     h.finish().await;
@@ -1081,7 +1093,7 @@ async fn the_pods_decide_not_the_template() {
 }
 
 #[tokio::test]
-async fn one_silent_lookup_does_not_starve_the_others() {
+async fn silent_lookups_do_not_starve_the_others() {
     let mut h = Harness::new().await;
     h.setting(true);
     h.deploy(stored_with(true)).await.unwrap();
@@ -1148,13 +1160,23 @@ async fn one_silent_lookup_does_not_starve_the_others() {
             cluster.objects.insert(path, object);
         }
     }
-    h.cluster.lock().unwrap().hang_first_statefulset_read = true;
+    let sent = |h: &Harness| {
+        h.cluster.lock().unwrap().objects[HAPROXY_CM]["data"]["haproxy.cfg"]
+            .as_str()
+            .unwrap()
+            .matches(" send-proxy-v2")
+            .count()
+    };
+    h.cluster.lock().unwrap().hang_next_statefulset_reads = 1;
     h.rebuild().await;
-    let sent = h.cluster.lock().unwrap().objects[HAPROXY_CM]["data"]["haproxy.cfg"]
-        .as_str()
-        .unwrap()
-        .matches(" send-proxy-v2")
-        .count();
-    assert_eq!(sent, 16, "every app but the silent one");
+    assert_eq!(sent(&h), 16, "every app but the silent one");
+
+    // As many silent apps as there are lookups at once, ahead of the last one
+    // on each of two passes: it is still asked.
+    for _ in 0..2 {
+        h.cluster.lock().unwrap().hang_next_statefulset_reads = 16;
+        h.rebuild().await;
+        assert_eq!(sent(&h), 1, "the app behind the silent ones");
+    }
     h.finish().await;
 }

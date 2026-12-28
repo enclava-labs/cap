@@ -713,12 +713,13 @@ async fn load_desired_haproxy_routes(
     let deadline = tokio::time::Instant::now() + PROXY_LISTENER_LOOKUP_DEADLINE;
     let mut reads = Vec::with_capacity(lookups.len());
     for (_, _, name, namespace) in &lookups {
-        reads.push(pods_accept_proxy_protocol(
-            client.clone(),
-            name.clone(),
-            namespace.clone(),
-            deadline,
-        ));
+        let (client, name, namespace) = (client.clone(), name.clone(), namespace.clone());
+        reads.push(async move {
+            // Its own limit, from when it starts: silent apps free their
+            // slots while the shared deadline still has time for the rest.
+            let own = tokio::time::Instant::now() + PROXY_LISTENER_APP_DEADLINE;
+            pods_accept_proxy_protocol(client, name, namespace, deadline.min(own)).await
+        });
     }
     // Unordered, so a silent lookup holds one slot and not the answers behind it.
     let mut answers = futures::stream::iter(
@@ -1402,6 +1403,7 @@ async fn resolve_existing_service_address(
 
 pub(crate) const PROXY_LISTENER_LOOKUP_DEADLINE: std::time::Duration =
     std::time::Duration::from_secs(5);
+const PROXY_LISTENER_APP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether a pod spec takes its Caddyfile from the ConfigMap that accepts the
 /// PROXY protocol: the volume behind the ingress container's `/etc/caddy`.
