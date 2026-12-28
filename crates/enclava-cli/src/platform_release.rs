@@ -9,7 +9,9 @@ use std::path::Path;
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use enclava_common::canonical::ce_v1_bytes;
+use enclava_common::large_vm::{LargeVmApproval, LargeVmApprovalError};
 use enclava_common::release_profiles::{self, ProfileError, ReleaseProfile, ReleaseProfiles};
+use enclava_engine::manifest::shape;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -62,6 +64,8 @@ pub enum PlatformReleaseError {
     BadSignature(String),
     #[error("policy_template_sha256 does not match policy_template_text")]
     TemplateHashMismatch,
+    #[error("platform release {0}")]
+    LargeVm(#[from] LargeVmApprovalError),
     #[error(
         "platform release downgrade refused: override is {override_version} ({override_created}) but the CLI bundles {bundled_version} ({bundled_created}); refusing a validly-signed stale release"
     )]
@@ -88,6 +92,10 @@ pub struct PlatformReleaseEnvelope {
     pub payload: PlatformRelease,
     pub signature: String,
     pub signing_pubkey: String,
+    /// The release root's approval of the large VM (cap#586), absent where the
+    /// platform runs the standard VM only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub large_vm: Option<LargeVmApproval>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +129,10 @@ pub struct PlatformRelease {
     #[serde(default)]
     pub luks2_header_seal: String,
     pub created_at: String,
+    /// Measurement of the approved large VM. Not payload data: only verifying
+    /// an envelope's `large_vm` approval sets it.
+    #[serde(skip)]
+    pub large_vm_measurement: Option<[u8; 32]>,
 }
 
 impl PlatformRelease {
@@ -137,6 +149,28 @@ impl PlatformRelease {
             "expected_firmware_measurement",
             &self.expected_firmware_measurement,
         )
+    }
+
+    /// Measurement the guest of an app with this CPU limit and RuntimeClass
+    /// reports. An error when it needs the large VM and the release does not
+    /// approve one.
+    pub fn app_firmware_measurement_bytes(
+        &self,
+        cpu_limit: &str,
+        runtime_class: &str,
+        legacy_bootstrap: bool,
+    ) -> Result<[u8; 32], PlatformReleaseError> {
+        if !shape::boots_large_snp_vm(cpu_limit, runtime_class, legacy_bootstrap) {
+            return self.expected_firmware_measurement_bytes();
+        }
+        self.large_vm_measurement
+            .ok_or_else(|| PlatformReleaseError::InvalidField {
+                field: "large_vm",
+                message: format!(
+                    "this release approves no {}-vCPU VM, which cpu limit {cpu_limit} needs",
+                    shape::LARGE_SNP_VM_VCPUS
+                ),
+            })
     }
 
     pub fn signing_service_pubkey_bytes(&self) -> Result<[u8; 32], PlatformReleaseError> {
@@ -184,8 +218,8 @@ impl PlatformReleaseEnvelope {
             .map(|path| std::fs::read_to_string(Path::new(path)))
             .transpose()?;
         let raw = override_raw.as_deref().unwrap_or(profile.baseline.get());
-        let envelope: PlatformReleaseEnvelope = serde_json::from_str(raw)?;
-        verify_envelope(envelope.clone(), profile)?;
+        let mut envelope: PlatformReleaseEnvelope = serde_json::from_str(raw)?;
+        envelope.payload = verify_envelope(envelope.clone(), profile)?;
         if override_path.is_some() {
             enforce_release_not_older_than_bundled(&envelope.payload, profile)?;
         }
@@ -280,7 +314,17 @@ pub fn verify_envelope_with_root(
     }
     refuse_fixture_keys_outside_fixture_root(&envelope.payload, &signing)?;
     validate_release_payload(&envelope.payload)?;
-    Ok(envelope.payload)
+    let mut release = envelope.payload;
+    release.large_vm_measurement = match envelope.large_vm {
+        Some(approval) => approval.verify(
+            &canonical,
+            &release.expected_firmware_measurement_bytes()?,
+            &signing,
+            shape::LARGE_SNP_VM_VCPUS,
+        )?,
+        None => None,
+    };
+    Ok(release)
 }
 
 /// A verified rollback floor cannot be used as runtime release authority.
@@ -772,6 +816,7 @@ mod tests {
             genpolicy_version: "0".into(),
             luks2_header_seal: String::new(),
             created_at: created_at.into(),
+            large_vm_measurement: None,
         }
     }
 
@@ -1352,7 +1397,56 @@ mod tests {
             payload,
             signature: hex::encode(key.sign(&canonical).to_bytes()),
             signing_pubkey: hex::encode(key.verifying_key().as_bytes()),
+            large_vm: None,
         }
+    }
+
+    /// cap#586 (CLI twin of the API's tests): the signed measurement follows
+    /// the app's CPU limit, and only an approval of this very release adds
+    /// the large one.
+    #[test]
+    fn large_vm_measurement_comes_from_this_releases_approval_only() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let mut envelope =
+            sign_with_dev_fixture_key(valid_test_payload("r-large", "2026-10-01T00:00:00Z"));
+        let standard_only = verify_envelope(envelope.clone(), test_profile()).unwrap();
+        assert!(
+            standard_only
+                .app_firmware_measurement_bytes("2", "kata-qemu-snp", false)
+                .is_err()
+        );
+
+        let canonical = canonical_platform_release_bytes(&envelope.payload).unwrap();
+        let message = LargeVmApproval::signed_bytes(&canonical, 8, &[8; 32]);
+        envelope.large_vm = Some(LargeVmApproval {
+            vcpus: 8,
+            expected_firmware_measurement: hex::encode([8; 32]),
+            signature: hex::encode(
+                SigningKey::from_bytes(&DEV_FIXTURE_SEED)
+                    .sign(&message)
+                    .to_bytes(),
+            ),
+        });
+        let release = verify_envelope(envelope.clone(), test_profile()).unwrap();
+        for (cpu, expected) in [("1.5", [0; 32]), ("1501m", [8; 32]), ("4", [8; 32])] {
+            assert_eq!(
+                release
+                    .app_firmware_measurement_bytes(cpu, "kata-qemu-snp", false)
+                    .unwrap(),
+                expected,
+                "cpu={cpu}"
+            );
+        }
+
+        let mut newer =
+            sign_with_dev_fixture_key(valid_test_payload("r-newer", "2026-10-02T00:00:00Z"));
+        newer.large_vm = envelope.large_vm;
+        assert!(matches!(
+            verify_envelope(newer, test_profile()),
+            Err(PlatformReleaseError::LargeVm(
+                LargeVmApprovalError::BadSignature
+            ))
+        ));
     }
 
     fn sealed_test_envelope() -> PlatformReleaseEnvelope {

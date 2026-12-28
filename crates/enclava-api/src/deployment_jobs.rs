@@ -279,9 +279,26 @@ pub fn customer_config_roll_hold_decision(
     CustomerConfigRollHoldDecision::Unheld
 }
 const DEPLOYMENT_APPLY_FAILED_MESSAGE: &str = "deployment_apply_failed";
+/// Version 1: the snapshot records no render inputs and renders formula 0,
+/// the shape derived from the memory limit. Every payload written today.
 const JOB_PAYLOAD_VERSION: i32 = 1;
-const MIN_SUPPORTED_JOB_PAYLOAD_VERSION: i32 = 1;
-const MAX_SUPPORTED_JOB_PAYLOAD_VERSION: i32 = JOB_PAYLOAD_VERSION;
+/// Version 2: the snapshot carries the render inputs resolved when the
+/// deployment was accepted. A worker that only knows version 1 never claims
+/// one (the claim filters on the supported range), so it cannot render such
+/// a deployment with the wrong shape.
+const JOB_PAYLOAD_VERSION_WITH_RENDER: i32 = 2;
+const MIN_SUPPORTED_JOB_PAYLOAD_VERSION: i32 = JOB_PAYLOAD_VERSION;
+const MAX_SUPPORTED_JOB_PAYLOAD_VERSION: i32 = JOB_PAYLOAD_VERSION_WITH_RENDER;
+
+/// The version a payload is written and validated with: decided by whether
+/// its snapshot recorded render inputs, never chosen independently of it.
+fn job_payload_version_for(snapshot: &DeploymentApplySnapshot) -> i32 {
+    if snapshot.render.is_some() {
+        JOB_PAYLOAD_VERSION_WITH_RENDER
+    } else {
+        JOB_PAYLOAD_VERSION
+    }
+}
 const LEASE_INTERVAL_SQL: &str = "90 seconds";
 const SETUP_RECOVERY_DELAY_SQL: &str = "5 seconds";
 const CLEANUP_RETRY_INTERVAL_SQL: &str = "30 seconds";
@@ -379,7 +396,7 @@ impl DeploymentApplyJobPayload {
         delete_app_on_setup_failure: bool,
     ) -> Self {
         Self {
-            version: JOB_PAYLOAD_VERSION,
+            version: job_payload_version_for(&snapshot),
             app,
             snapshot,
             attestation_config,
@@ -392,8 +409,28 @@ impl DeploymentApplyJobPayload {
         }
     }
 
+    /// The same payload with other recorded render inputs, and the version
+    /// that goes with them. Fixtures use it to store a deployment that
+    /// recorded its shape.
+    #[cfg(test)]
+    pub(crate) fn with_snapshot_render(
+        mut self,
+        render: Option<enclava_engine::manifest::shape::RenderInputs>,
+    ) -> Self {
+        self.snapshot.render = render;
+        self.version = job_payload_version_for(&self.snapshot);
+        self
+    }
+
     fn validate_for_app(&self, app_id: Uuid, org_id: Uuid) -> Result<(), DeploymentJobError> {
-        if self.version != JOB_PAYLOAD_VERSION {
+        if self.version != job_payload_version_for(&self.snapshot) {
+            return Err(DeploymentJobError::InvalidPayload);
+        }
+        // Recorded inputs are rendered verbatim, so inputs the engine cannot
+        // render are refused here, before anything is built from them.
+        if let Some(render) = self.snapshot.render.as_ref()
+            && render.check(&self.snapshot.resources.memory_limit).is_err()
+        {
             return Err(DeploymentJobError::InvalidPayload);
         }
         if self.app.id != app_id || self.app.org_id != org_id {
@@ -744,7 +781,7 @@ pub async fn insert_setup_job(
     .bind(app_id)
     .bind(org_id)
     .bind(source_deployment_id)
-    .bind(JOB_PAYLOAD_VERSION)
+    .bind(payload.version)
     .bind(payload_value)
     .bind(payload_sha256.to_vec())
     .bind(payload.delete_app_on_setup_failure)
@@ -1009,7 +1046,7 @@ pub async fn insert_ready_job(
     .bind(app_id)
     .bind(org_id)
     .bind(source_deployment_id)
-    .bind(JOB_PAYLOAD_VERSION)
+    .bind(payload.version)
     .bind(payload_value)
     .bind(payload_sha256.to_vec())
     .bind(payload.delete_app_on_setup_failure)
@@ -3616,12 +3653,18 @@ async fn acquire_apply_permit_and_revalidate(
         // releases this claim's leases, so accepted work requeues without
         // leaking ownership.
         let fresh_volume_claims = read_fresh_volume_claims(payload, engine).await?;
-        crate::routes::deployments::enforce_authoritative_entitlement(
+        crate::routes::deployments::enforce_authoritative_entitlement_for(
             &mut authority_lane,
             job.org_id,
             &payload.snapshot.resources,
             false,
             fresh_volume_claims,
+            payload
+                .snapshot
+                .render
+                .as_ref()
+                .map(|render| render.runtime_class.as_str()),
+            state.large_vm_approved(),
         )
         .await
         .map_err(|_| DeploymentJobError::Authority)?;
@@ -3745,7 +3788,9 @@ async fn validate_apply_artifacts(
             signing_service_pubkey_hex,
             &crate::signing_service::descriptor_platform_binding_for(
                 state,
-                &payload.snapshot.resources.memory_limit,
+                &crate::deploy::RenderSource::from_snapshot(&payload.snapshot)
+                    .descriptor_runtime_class(state, &payload.snapshot.resources.memory_limit),
+                &payload.snapshot.resources.cpu_limit,
             )
             .map_err(|_| DeploymentJobError::Artifact)?,
         )
@@ -3768,7 +3813,21 @@ async fn validate_apply_artifacts(
         return Err(DeploymentJobError::Artifact);
     }
     let mut binding = loaded.binding.clone();
-    validate_signed_render(job, payload, &loaded, &mut binding)?;
+    // cap#517 round 2 (GAP C fix, plan C-D1, R3.2): the job-time render
+    // reads the PINNED retiring-host list of the deployment row it is
+    // validating — the exact Vec the admission's render consumed — so a
+    // marker settling between sign and validation cannot reject an
+    // ACCEPTED deploy. Round 3 (R3-A2 + the round-2 review's NIT): the
+    // validator calls the SAME shared resolution the applier calls —
+    // `retiring_hosts_for_deployment` — whose absent-pin arm is the EMPTY
+    // list (never the live markers: a main-admitted deployment still in
+    // the job queue must validate byte-identical while a window is open),
+    // and a PRESENT pin of `[]` renders the EMPTY list (R3.4).
+    let retiring_hosts =
+        crate::deploy::retiring_hosts_for_deployment(&state.db, payload.app.id, job.deployment_id)
+            .await
+            .map_err(|_| DeploymentJobError::Artifact)?;
+    validate_signed_render(job, payload, &loaded, &mut binding, retiring_hosts)?;
     Ok(ValidatedApplyArtifacts {
         workload_artifact_binding: Some(binding),
         signed_policy_artifact: Some(loaded.signed_policy_artifact),
@@ -3879,6 +3938,7 @@ fn validate_signed_render(
     payload: &DeploymentApplyJobPayload,
     loaded: &crate::signing_service::LoadedWorkloadArtifacts,
     binding: &mut enclava_engine::types::WorkloadArtifactBinding,
+    retiring_hosts: Vec<String>,
 ) -> Result<(), DeploymentJobError> {
     let attestation = payload
         .attestation_config
@@ -3892,6 +3952,8 @@ fn validate_signed_render(
         &payload.api_url,
         &payload.snapshot.containers,
         &payload.snapshot.resources,
+        retiring_hosts,
+        crate::deploy::RenderSource::from_snapshot(&payload.snapshot),
     )
     .map_err(|_| DeploymentJobError::Artifact)?;
     app_spec.workload_artifact_binding = Some(loaded.binding.clone());
@@ -4702,7 +4764,6 @@ pub(crate) mod tests {
                 .boxed(),
         )
     }
-
     #[test]
     fn deferred_pull_secret_reconciliation_requeues_after_apply() {
         let deferred =
@@ -4756,10 +4817,86 @@ pub(crate) mod tests {
         )));
     }
 
-    /// Production 2026-11-10: Trustee not Ready within 180 s during an apply
-    /// failed the deployment terminally and left the global KBS fence owned
-    /// for 540 s. The apply is requeued with back-off instead, and its
-    /// fences are free for the next deployment at once.
+    /// cap#517 round 2 (R5, plan C-D1): the retiring_hosts pin rides the
+    /// existing `deployments.spec_snapshot` jsonb, and the job's own
+    /// snapshot writes are single-key `jsonb_set` calls (setup_state and
+    /// kin) — this pins that the pin is byte-identical before and after
+    /// the job's snapshot writes, so no code path mutates it after the
+    /// INSERT (immutability without a migration this round; the 0038
+    /// trigger extension is a named follow-up for the next
+    /// migration-bearing PR).
+    #[tokio::test]
+    async fn the_retiring_hosts_pin_survives_the_job_snapshot_writes_byte_identically() {
+        let pool = crate::test_support::database_test_pool().await;
+        // The shared fixture: an app, a deployment row with
+        // setup_state = DNS pending, and its durable apply job.
+        let (_app, deployment_id, _lease, _payload) = insert_job_fixture(&pool).await;
+        // R3.1's write shape: the pin rides the snapshot.
+        let pinned = r#"["old-a.example.test", "old-b.example.test"]"#;
+        sqlx::query(
+            r#"UPDATE deployments
+                  SET spec_snapshot = jsonb_set(
+                        spec_snapshot,
+                        '{retiring_hosts}',
+                        $1::jsonb,
+                        true
+                      )
+                WHERE id = $2"#,
+        )
+        .bind(pinned)
+        .bind(deployment_id)
+        .execute(&pool)
+        .await
+        .expect("pin the fixture deployment");
+
+        let read_pin = |pool: PgPool, deployment_id: Uuid| async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT spec_snapshot->>'retiring_hosts' FROM deployments WHERE id = $1",
+            )
+            .bind(deployment_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the pin")
+        };
+        let before = read_pin(pool.clone(), deployment_id).await;
+        assert_eq!(before.as_deref(), Some(pinned));
+
+        // The job's own write: the accepted-transition single-key
+        // jsonb_set, driven through the real helper (the job is claimed:
+        // state 'setting_up' with the worker's lock token).
+        let lock_token = Uuid::new_v4();
+        sqlx::query(
+            "UPDATE deployment_apply_jobs
+                SET state = 'setting_up', lock_token = $2, locked_until = clock_timestamp() + interval '60 seconds'
+              WHERE deployment_id = $1",
+        )
+        .bind(deployment_id)
+        .bind(lock_token)
+        .execute(&pool)
+        .await
+        .expect("claim the fixture job");
+        let mut tx = pool.begin().await.expect("begin");
+        mark_setup_accepted_in_tx(&mut tx, deployment_id, lock_token)
+            .await
+            .expect("mark setup accepted");
+        tx.commit().await.expect("commit");
+
+        let after = read_pin(pool.clone(), deployment_id).await;
+        assert_eq!(
+            before, after,
+            "the pin is byte-identical after the job's snapshot writes"
+        );
+        // And the write really happened (the state key moved).
+        let setup_state: String = sqlx::query_scalar(
+            "SELECT spec_snapshot->>'setup_state' FROM deployments WHERE id = $1",
+        )
+        .bind(deployment_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read setup state");
+        assert_eq!(setup_state, DEPLOYMENT_SETUP_ACCEPTED);
+    }
+
     #[tokio::test]
     async fn trustee_rollout_timeout_requeues_the_apply_and_frees_its_fences() {
         let _kbs_fence_guard = KBS_FENCE_TEST_LOCK.lock().await;
@@ -5598,6 +5735,8 @@ pub(crate) mod tests {
             &payload.api_url,
             &payload.snapshot.containers,
             &payload.snapshot.resources,
+            Vec::new(),
+            crate::deploy::RenderSource::from_snapshot(&payload.snapshot),
         )
         .expect("build signed fixture runtime");
         app_spec.workload_artifact_binding = Some(WorkloadArtifactBinding {
@@ -5797,6 +5936,260 @@ pub(crate) mod tests {
         assert!(matches!(
             payload.validate_for_app(payload.app.id, payload.app.org_id),
             Err(DeploymentJobError::InvalidPayload)
+        ));
+    }
+
+    fn render_fixture_attestation() -> AttestationConfig {
+        AttestationConfig {
+            proxy_image: enclava_common::image::ImageRef::parse(&format!(
+                "ghcr.io/enclava-labs/attestation-proxy@sha256:{}",
+                "bb".repeat(32)
+            ))
+            .expect("proxy image"),
+            caddy_image: enclava_common::image::ImageRef::parse(&format!(
+                "ghcr.io/enclava-labs/caddy-ingress@sha256:{}",
+                "cc".repeat(32)
+            ))
+            .expect("caddy image"),
+            acme_ca_url: enclava_engine::types::default_acme_ca_url(),
+            caddy_tls_mode: Default::default(),
+            trustee_policy_read_available: false,
+            workload_artifacts_url: None,
+            tls_certificate_broker_url: None,
+            amd_kds_base_url: None,
+            trustee_policy_url: None,
+            local_workload_artifacts_json: None,
+            local_trustee_policy_json: None,
+            platform_trustee_policy_pubkey_hex: None,
+            signing_service_pubkey_hex: None,
+            verification_material: None,
+        }
+    }
+
+    /// The row a worker claims for `payload`, exactly as acceptance stores it.
+    fn stored_job(payload: &DeploymentApplyJobPayload) -> ClaimedJob {
+        let (value, hash) = payload
+            .canonical_value_and_hash()
+            .expect("hash accepted runtime payload");
+        let deployment_id = Uuid::new_v4();
+        ClaimedJob {
+            deployment_id,
+            app_id: payload.app.id,
+            org_id: payload.app.org_id,
+            source_deployment_id: deployment_id,
+            payload_version: payload.version,
+            lock_token: Uuid::new_v4(),
+            payload: value,
+            payload_sha256: hash.to_vec(),
+            cleanup_app_on_setup_failure: false,
+            signed_required: false,
+            artifact_deployment_id: None,
+            artifact_descriptor_core_hash: None,
+            log_encryption: None,
+        }
+    }
+
+    fn render_from_stored_payload(
+        payload: &DeploymentApplyJobPayload,
+    ) -> enclava_engine::types::ConfidentialApp {
+        crate::deploy::build_confidential_app_from_rows(
+            &payload.app,
+            Uuid::new_v4(),
+            &render_fixture_attestation(),
+            &payload.api_signing_pubkey,
+            &payload.api_url,
+            &payload.snapshot.containers,
+            &payload.snapshot.resources,
+            Vec::new(),
+            crate::deploy::RenderSource::from_snapshot(&payload.snapshot),
+        )
+        .expect("render the stored payload")
+    }
+
+    /// Every payload written before deployments recorded their render inputs,
+    /// and every payload this release writes, is version 1: no `render` in
+    /// the stored document, and a shape derived from the memory limit exactly
+    /// as before.
+    #[test]
+    fn v1_payload_without_render_renders_legacy() {
+        use enclava_engine::manifest::shape::{RenderInputs, SMALL_RUNTIME_CLASS};
+
+        let app = test_app(Uuid::new_v4(), Uuid::new_v4());
+        let default_class = enclava_engine::manifest::cc_init_data::runtime_class();
+        for (limit, class) in [
+            ("1Gi", default_class.as_str()),
+            ("512Mi", default_class.as_str()),
+            ("256Mi", SMALL_RUNTIME_CLASS),
+        ] {
+            let mut payload = test_payload(&app);
+            payload.snapshot.resources.memory_limit = limit.to_string();
+            assert_eq!(payload.version, JOB_PAYLOAD_VERSION);
+            assert_eq!(payload.version, 1);
+            payload
+                .validate_for_app(app.id, app.org_id)
+                .expect("version 1 payload validates");
+
+            // The stored document is the one written before the field
+            // existed: the snapshot holds its two row sets and nothing else.
+            let job = stored_job(&payload);
+            assert_eq!(job.payload_version, 1);
+            assert_eq!(job.payload["version"], serde_json::json!(1));
+            let snapshot_keys: Vec<&str> = job.payload["snapshot"]
+                .as_object()
+                .expect("snapshot object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(snapshot_keys, ["containers", "resources"], "limit={limit}");
+
+            let decoded = job.decode_payload().expect("version 1 payload decodes");
+            assert!(decoded.snapshot.render.is_none());
+            let spec = render_from_stored_payload(&decoded);
+            assert!(spec.render.is_none(), "limit={limit}");
+            assert_eq!(
+                spec.render_inputs(),
+                RenderInputs::legacy(limit, &default_class),
+                "limit={limit}"
+            );
+            assert_eq!(
+                enclava_engine::manifest::shape::resolved_runtime_class(&spec),
+                class,
+                "limit={limit}"
+            );
+            enclava_engine::validate::validate_app(&spec).expect("legacy render validates");
+        }
+    }
+
+    /// Recorded inputs the engine cannot render make the whole payload
+    /// invalid, even with a matching hash.
+    #[test]
+    fn v2_payload_with_an_empty_runtime_class_is_invalid() {
+        use enclava_engine::manifest::shape::{InitMemoryProfile, Recipe, RenderInputs};
+
+        let app = test_app(Uuid::new_v4(), Uuid::new_v4());
+        let payload = test_payload(&app);
+        let mut render = RenderInputs::v1(
+            Recipe::Tuned,
+            InitMemoryProfile::Pbkdf2,
+            &payload.snapshot.resources.memory_limit,
+            "kata-qemu-snp",
+        );
+        render.runtime_class = String::new();
+        let payload = payload.with_snapshot_render(Some(render));
+
+        assert!(matches!(
+            payload.validate_for_app(app.id, app.org_id),
+            Err(DeploymentJobError::InvalidPayload)
+        ));
+        assert!(matches!(
+            stored_job(&payload).decode_payload(),
+            Err(DeploymentJobError::InvalidPayload)
+        ));
+    }
+
+    /// A payload that carries render inputs is version 2, and the inputs sit
+    /// inside the hashed document: nothing about the recorded shape can be
+    /// changed, dropped or relabelled after acceptance.
+    #[test]
+    fn v2_payload_hash_binds_render() {
+        use enclava_engine::manifest::shape::{
+            InitMemoryProfile, Recipe, RenderInputs, SMALL_RUNTIME_CLASS,
+        };
+
+        let app = test_app(Uuid::new_v4(), Uuid::new_v4());
+        let legacy = test_payload(&app);
+        let render = RenderInputs::v1(
+            Recipe::Tuned,
+            InitMemoryProfile::Pbkdf2,
+            &legacy.snapshot.resources.memory_limit,
+            "kata-qemu-snp",
+        );
+        let mut snapshot = legacy.snapshot.clone();
+        snapshot.render = Some(render.clone());
+        let payload = DeploymentApplyJobPayload::new(
+            app.clone(),
+            snapshot,
+            None,
+            legacy.api_signing_pubkey.clone(),
+            legacy.api_url.clone(),
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(payload.version, JOB_PAYLOAD_VERSION_WITH_RENDER);
+        assert_eq!(payload.version, 2);
+        payload
+            .validate_for_app(app.id, app.org_id)
+            .expect("version 2 payload validates");
+
+        let job = stored_job(&payload);
+        assert_eq!(job.payload_version, 2);
+        assert_eq!(
+            job.payload["snapshot"]["render"],
+            serde_json::to_value(&render).expect("render json")
+        );
+        assert_ne!(
+            job.payload_sha256,
+            stored_job(&legacy).payload_sha256,
+            "the render is part of the hashed payload"
+        );
+        let decoded = job.decode_payload().expect("version 2 payload decodes");
+        assert_eq!(decoded.snapshot.render.as_ref(), Some(&render));
+
+        // Rendered verbatim: the class is the recorded one, at a memory limit
+        // formula 0 would render on the default class.
+        let spec = render_from_stored_payload(&decoded);
+        assert_eq!(spec.render_inputs(), render);
+        assert_eq!(
+            enclava_engine::manifest::shape::resolved_runtime_class(&spec),
+            SMALL_RUNTIME_CLASS
+        );
+        enclava_engine::validate::validate_app(&spec).expect("recorded render validates");
+
+        // Changing or dropping the recorded shape breaks the stored hash.
+        let mut tampered = stored_job(&payload);
+        tampered.payload["snapshot"]["render"]["runtime_class"] =
+            serde_json::json!("kata-qemu-snp");
+        assert!(matches!(
+            tampered.decode_payload(),
+            Err(DeploymentJobError::InvalidPayload)
+        ));
+        let mut stripped = stored_job(&payload);
+        stripped.payload["snapshot"]
+            .as_object_mut()
+            .expect("snapshot object")
+            .remove("render");
+        assert!(matches!(
+            stripped.decode_payload(),
+            Err(DeploymentJobError::InvalidPayload)
+        ));
+
+        // The version and the snapshot must agree even when the document is
+        // re-hashed: version 1 cannot carry a render, version 2 cannot lack it.
+        let mut relabelled = payload.clone();
+        relabelled.version = JOB_PAYLOAD_VERSION;
+        assert!(matches!(
+            relabelled.validate_for_app(app.id, app.org_id),
+            Err(DeploymentJobError::InvalidPayload)
+        ));
+        assert!(matches!(
+            stored_job(&relabelled).decode_payload(),
+            Err(DeploymentJobError::InvalidPayload)
+        ));
+        let mut renderless = legacy.clone();
+        renderless.version = JOB_PAYLOAD_VERSION_WITH_RENDER;
+        assert!(matches!(
+            stored_job(&renderless).decode_payload(),
+            Err(DeploymentJobError::InvalidPayload)
+        ));
+
+        // A version this build does not know is left for a worker that does.
+        let mut future = stored_job(&payload);
+        future.payload_version = MAX_SUPPORTED_JOB_PAYLOAD_VERSION + 1;
+        assert!(matches!(
+            future.decode_payload(),
+            Err(DeploymentJobError::UnsupportedPayloadVersion)
         ));
     }
 
@@ -8715,12 +9108,12 @@ pub(crate) mod tests {
         let pool = database_test_pool().await;
         let (app, deployment_id, _setup_handle, payload) = insert_job_fixture(&pool).await;
         let mut future_payload = serde_json::to_value(payload).expect("serialize future payload");
-        future_payload["version"] = serde_json::json!(JOB_PAYLOAD_VERSION + 1);
+        future_payload["version"] = serde_json::json!(MAX_SUPPORTED_JOB_PAYLOAD_VERSION + 1);
         replace_job_with_raw_payload(
             &pool,
             deployment_id,
             future_payload,
-            JOB_PAYLOAD_VERSION + 1,
+            MAX_SUPPORTED_JOB_PAYLOAD_VERSION + 1,
             false,
             "setup_pending",
         )
@@ -8751,6 +9144,49 @@ pub(crate) mod tests {
             .execute(&pool)
             .await
             .expect("delete malformed payload fixture");
+    }
+
+    /// Version 2 is inside this worker's supported range: a job stored with
+    /// recorded render inputs is claimed and decodes with them, where the
+    /// version after it (above) is left alone.
+    #[tokio::test]
+    async fn render_payload_version_is_claimed_by_this_worker() {
+        use enclava_engine::manifest::shape::{InitMemoryProfile, Recipe, RenderInputs};
+
+        let pool = database_test_pool().await;
+        let (app, deployment_id, _setup_handle, mut payload) = insert_job_fixture(&pool).await;
+        let render = RenderInputs::v1(
+            Recipe::Tuned,
+            InitMemoryProfile::Pbkdf2,
+            &payload.snapshot.resources.memory_limit,
+            "kata-qemu-snp",
+        );
+        payload.snapshot.render = Some(render.clone());
+        payload.version = job_payload_version_for(&payload.snapshot);
+        assert_eq!(payload.version, JOB_PAYLOAD_VERSION_WITH_RENDER);
+        replace_job_with_raw_payload(
+            &pool,
+            deployment_id,
+            serde_json::to_value(&payload).expect("serialize render payload"),
+            payload.version,
+            false,
+            "setup_pending",
+        )
+        .await;
+
+        let claimed = claim_job(&pool, "setup_pending", "setting_up", Some(deployment_id))
+            .await
+            .expect("render payload claim query")
+            .expect("a version 2 job is claimed");
+        assert_eq!(claimed.payload_version, JOB_PAYLOAD_VERSION_WITH_RENDER);
+        let decoded = claimed.decode_payload().expect("decode render payload");
+        assert_eq!(decoded.snapshot.render, Some(render));
+
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(app.org_id)
+            .execute(&pool)
+            .await
+            .expect("delete render payload fixture");
     }
 
     #[test]

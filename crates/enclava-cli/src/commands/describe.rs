@@ -3,9 +3,10 @@ use std::path::PathBuf;
 use clap::Args;
 use enclava_common::descriptor::DeploymentDescriptor;
 use enclava_verifier::{
-    observed_artifact_anchors, parse_amd_endorsements, parse_proof_bundle, parse_snp_report,
-    report_data_matches, tls_leaf_spki_sha256, verify_amd_certificate_chain, verify_snp_signature,
-    verify_vcek_report_binding, verify_workload_artifacts,
+    ProvenanceIdentities, observed_artifact_anchors, parse_amd_endorsements, parse_proof_bundle,
+    parse_snp_report, provenance_identities, report_data_matches, tls_leaf_spki_sha256,
+    verify_amd_certificate_chain, verify_snp_signature, verify_vcek_report_binding,
+    verify_workload_artifacts,
 };
 use rand::TryRng;
 use rand::rngs::SysRng;
@@ -110,6 +111,9 @@ pub async fn run(args: DescribeArgs) -> Result<(), Box<dyn std::error::Error>> {
         if live_ctx.is_none() {
             eprintln!("Historical evidence: this saved bundle does not prove current liveness.");
         }
+        // After the observed-anchors block, with every existing line where it
+        // was (cap#549 piece 3).
+        print_observed_provenance(&observation);
     }
     if let Some(path) = &args.policy_skeleton {
         let skeleton = policy_skeleton(&observation)?;
@@ -138,6 +142,22 @@ struct Observation {
     amd: AmdView,
     evidence_authenticity: AuthenticityView,
     observed_anchors: AnchorsView,
+    /// The Sigstore provenance identities the shared selector reads in the
+    /// bundle's provenance material (cap#549 piece 3). Recorded, never
+    /// endorsed; `None` when no statement is selected or the selector refuses
+    /// the material - describe is an observation and does not fail on it.
+    observed_provenance: Option<ObservedProvenanceView>,
+}
+
+/// From the FIRST selected statement in bundle order (never a later one);
+/// `statements` is the number of selected statements, and a value is `None`
+/// when that first statement lacks the field.
+#[derive(serde::Serialize)]
+struct ObservedProvenanceView {
+    statements: usize,
+    source_repository: Option<String>,
+    workflow_ref: Option<String>,
+    builder_id: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -280,6 +300,13 @@ fn observe(
         tls_channel_leaf: *channel_spki == leaf_spki,
     });
 
+    // Observed, not appraised (cap#549 piece 3): the same selector verify
+    // reads, with the same expected image digest (the bundle's descriptor).
+    // The selector's Malformed / InvalidProvenance make the block absent and
+    // change nothing else: an observation never fails on material it reports.
+    let observed_provenance =
+        observe_provenance(bundle.provenance_oci_material, &descriptor.image_digest);
+
     Ok(Observation {
         schema_version: "enclava-proof-bundle-v1",
         observation_not_appraisal: true,
@@ -319,6 +346,38 @@ fn observe(
             org_keyring_sha256: keyring_sha256,
             policy_signing_pubkey,
         },
+        observed_provenance,
+    })
+}
+
+fn observe_provenance(
+    material: &[u8],
+    expected_image_digest: &str,
+) -> Option<ObservedProvenanceView> {
+    let identities = provenance_identities(material, expected_image_digest).ok()?;
+    let statements = identities.len();
+    // The FIRST selected statement in bundle order, never a later one. Under
+    // the wrapper's contract (cap#549 D1) a statement that lacks any of the
+    // three fields reads as None: the block stays, with the count and null
+    // values, so a partial statement is reported, never erased.
+    let first = identities.into_iter().next()?;
+    let (source_repository, workflow_ref, builder_id) = match first {
+        Some(ProvenanceIdentities {
+            source_repository,
+            workflow_ref,
+            builder_id,
+        }) => (
+            Some(source_repository),
+            Some(workflow_ref),
+            Some(builder_id),
+        ),
+        None => (None, None, None),
+    };
+    Some(ObservedProvenanceView {
+        statements,
+        source_repository,
+        workflow_ref,
+        builder_id,
     })
 }
 
@@ -422,6 +481,46 @@ fn print_human(observation: &Observation) {
         "  policy signing pubkey  {}",
         observation.observed_anchors.policy_signing_pubkey
     );
+}
+
+/// Three lines under their own heading after the observed-anchors block.
+/// A missing value prints `None` - the one form, JSON and human alike.
+fn print_observed_provenance(observation: &Observation) {
+    println!();
+    println!("Observed provenance (recorded, not endorsed)");
+    let absent = "None";
+    let shown = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(terminal_safe)
+            .unwrap_or_else(|| absent.to_owned())
+    };
+    let (source_repository, workflow_ref, builder_id) = match &observation.observed_provenance {
+        Some(provenance) => (
+            shown(&provenance.source_repository),
+            shown(&provenance.workflow_ref),
+            shown(&provenance.builder_id),
+        ),
+        None => (absent.to_owned(), absent.to_owned(), absent.to_owned()),
+    };
+    println!("  source repository      {}", source_repository);
+    println!("  workflow ref           {}", workflow_ref);
+    println!("  builder id             {}", builder_id);
+}
+
+/// A bundle-derived string for the terminal: control characters (terminal
+/// escape sequences among them) print as their escapes, so material that is
+/// only reported cannot rewrite what the terminal shows.
+fn terminal_safe(value: &str) -> String {
+    let mut shown = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_control() {
+            shown.push_str(&format!("\\u{{{:x}}}", character as u32));
+        } else {
+            shown.push(character);
+        }
+    }
+    shown
 }
 
 fn policy_skeleton(
@@ -579,5 +678,166 @@ mod tests {
             .expect("skeleton must satisfy the trust-policy structure");
         assert_eq!(parsed.required_checks.len(), 25);
         assert_eq!(parsed.amd.allowed_measurements.len(), 1);
+    }
+
+    /// Main's `describe --json` on the fixture bundle, byte for byte: computed
+    /// at cap main 3ac78e3f6bce622095cd0bfdd730d0c6ec0cd73b (before this key
+    /// existed) with the binary built from that commit.
+    const MAIN_OBSERVATION_JSON: &str =
+        include_str!("../../tests/fixtures/describe-observation-main-3ac78e3f.json");
+
+    #[test]
+    fn observed_provenance_carries_the_fixture_values() {
+        let observation = observe(&fixture_bytes(), None).unwrap();
+        let provenance = observation
+            .observed_provenance
+            .as_ref()
+            .expect("the fixture's provenance material holds one selected statement");
+        assert_eq!(provenance.statements, 1);
+        assert_eq!(
+            provenance.source_repository.as_deref(),
+            Some("aljazceru/prove-it")
+        );
+        assert_eq!(
+            provenance.workflow_ref.as_deref(),
+            Some(
+                "aljazceru/prove-it/.github/workflows/image.yml@refs/heads/feat/independent-verification"
+            )
+        );
+        assert_eq!(
+            provenance.builder_id.as_deref(),
+            Some("https://github.com/aljazceru/prove-it/actions/runs/30857701854/attempts/1")
+        );
+    }
+
+    /// Main's `Observation`, key for key in main's order, read off the head's
+    /// observation: serializing it must give main's bytes exactly.
+    #[derive(serde::Serialize)]
+    struct MainObservation<'a> {
+        schema_version: &'a str,
+        observation_not_appraisal: bool,
+        historical: bool,
+        target_origin: &'a str,
+        bundle_sha256: &'a str,
+        created_at_unix_seconds: u64,
+        workload: &'a WorkloadView,
+        platform: &'a PlatformView,
+        amd: &'a AmdView,
+        evidence_authenticity: &'a AuthenticityView,
+        observed_anchors: &'a AnchorsView,
+    }
+
+    #[test]
+    fn observation_without_observed_provenance_is_main_byte_for_byte() {
+        let observation = observe(&fixture_bytes(), None).unwrap();
+        let head = serde_json::to_string(&observation).unwrap();
+        let main_view = MainObservation {
+            schema_version: observation.schema_version,
+            observation_not_appraisal: observation.observation_not_appraisal,
+            historical: observation.historical,
+            target_origin: &observation.target_origin,
+            bundle_sha256: &observation.bundle_sha256,
+            created_at_unix_seconds: observation.created_at_unix_seconds,
+            workload: &observation.workload,
+            platform: &observation.platform,
+            amd: &observation.amd,
+            evidence_authenticity: &observation.evidence_authenticity,
+            observed_anchors: &observation.observed_anchors,
+        };
+        let without = serde_json::to_string(&main_view).unwrap();
+        assert_eq!(
+            without,
+            MAIN_OBSERVATION_JSON.trim(),
+            "every pre-existing key, its order and its value is main's"
+        );
+        let block = serde_json::to_string(&observation.observed_provenance).unwrap();
+        let spliced = format!(
+            "{},\"observed_provenance\":{}}}",
+            &without[..without.len() - 1],
+            block
+        );
+        assert_eq!(
+            head, spliced,
+            "at the head the new key is the LAST one and nothing else moved"
+        );
+    }
+
+    /// Two selected statements, the FIRST lacking its workflow ref: the block
+    /// stays with the count and null values (the wrapper's contract reads a
+    /// partial statement as None), and never the later statement's values.
+    #[test]
+    fn a_partial_first_statement_is_reported_not_replaced_by_a_later_one() {
+        use enclava_common::canonical::{ce_v1_bytes, ce_v1_decode};
+        use sha2::{Digest, Sha256};
+        let digest = |bytes: &[u8]| format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+        let original = fixture_bytes();
+        let decoded = ce_v1_decode(&original).unwrap();
+        let material = ce_v1_decode(decoded[13].value).unwrap();
+        let mut index: serde_json::Value = serde_json::from_slice(material[2].value).unwrap();
+        let complete_manifest = material[3].value;
+        let mut partial: serde_json::Value = serde_json::from_slice(material[4].value).unwrap();
+        partial
+            .pointer_mut("/predicate/buildDefinition/internalParameters")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("github_workflow_ref");
+        let partial_blob = serde_json::to_vec(&partial).unwrap();
+        let mut partial_manifest: serde_json::Value =
+            serde_json::from_slice(complete_manifest).unwrap();
+        partial_manifest["layers"][0]["digest"] = digest(&partial_blob).into();
+        partial_manifest["layers"][0]["size"] = partial_blob.len().into();
+        let partial_manifest = serde_json::to_vec(&partial_manifest).unwrap();
+        // the index binds the second attestation manifest too
+        let descriptor = index["manifests"][1].clone();
+        index["manifests"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "mediaType": descriptor["mediaType"],
+                "digest": digest(&partial_manifest),
+                "size": partial_manifest.len(),
+                "annotations": descriptor["annotations"],
+            }));
+        let index = serde_json::to_vec(&index).unwrap();
+        // the partial statement first in bundle order
+        let new_material = ce_v1_bytes(&[
+            (material[0].label, material[0].value),
+            (material[1].label, material[1].value),
+            ("image_manifest", &index),
+            ("provenance_manifest", &partial_manifest),
+            ("provenance_blob", &partial_blob),
+            ("provenance_manifest", complete_manifest),
+            ("provenance_blob", material[4].value),
+        ]);
+        // the descriptor names the new index digest (the artifacts consistency
+        // flag is not what this test reads)
+        let mut workload: serde_json::Value = serde_json::from_slice(decoded[10].value).unwrap();
+        workload["descriptor_payload"]["image_digest"] = digest(&index).into();
+        let workload = serde_json::to_vec(&workload).unwrap();
+        let mut records: Vec<(&str, &[u8])> = decoded
+            .iter()
+            .map(|record| (record.label, record.value))
+            .collect();
+        records[10] = ("workload_artifacts_json", &workload);
+        records[13] = ("provenance_oci_material", &new_material);
+        let observation = observe(&ce_v1_bytes(&records), None).unwrap();
+        let provenance = observation
+            .observed_provenance
+            .as_ref()
+            .expect("the block stays for a partial first statement");
+        assert_eq!(provenance.statements, 2);
+        assert_eq!(provenance.source_repository, None);
+        assert_eq!(provenance.workflow_ref, None);
+        assert_eq!(provenance.builder_id, None);
+    }
+
+    #[test]
+    fn terminal_safe_escapes_control_characters_only() {
+        assert_eq!(
+            terminal_safe("a\u{1b}]0;rewritten\u{7f}b\n"),
+            "a\\u{1b}]0;rewritten\\u{7f}b\\u{a}"
+        );
+        assert_eq!(terminal_safe("aljazceru/prove-it"), "aljazceru/prove-it");
     }
 }

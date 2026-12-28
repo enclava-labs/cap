@@ -148,6 +148,7 @@ jobs:
           cosign sign --yes \
             ${{{{ env.REGISTRY }}}}/${{{{ env.IMAGE_NAME }}}}@${{{{ steps.build.outputs.digest }}}}
 
+      # This statement is NOT the one the verifier appraises: the policy's sigstore identities name the BuildKit statement in the image index (docs/verification/INDEPENDENT-VERIFICATION-PLAN.md, Sigstore provenance identities).
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:

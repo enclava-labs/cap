@@ -20,8 +20,8 @@
 //! wait-exec helpers first, then this mounter sidecar bind-mounts the decrypted
 //! paths into their mount namespaces and stays alive for the pod lifetime.
 //! Fresh LUKS2 volumes are formatted AES-256-XTS with hmac-sha256
-//! (dm-integrity) tags, 4096-byte sectors and a fixed Argon2id keyslot
-//! profile (4 passes, 256 MiB, 1 lane, no benchmark) (cap#248) and then
+//! (dm-integrity) tags, 4096-byte sectors and a fixed PBKDF2-SHA256 keyslot
+//! (1000 iterations, no benchmark; the passphrase is seed-derived) and then
 //! ext4 before the first mount, so the runtime image must include
 //! `mkfs.ext4`.
 
@@ -82,12 +82,16 @@ const WIPE_BLOCK_BYTES: usize = 1024 * 1024;
 /// CLI spelling of the integrity algorithm.
 const INTEGRITY_CLI: &str = "hmac-sha256";
 
-// A fixed memory/work budget avoids calibrating against throttled startup CPU.
-// Keep this below the 512-MiB container limit without reducing password-unlock costs.
-const LUKS2_PBKDF_CLI: &str = "argon2id";
-const LUKS2_PBKDF_PASSES: u32 = 4;
-const LUKS2_PBKDF_MEMORY_KIB: u32 = 262144;
-const LUKS2_PBKDF_PARALLEL: u32 = 1;
+// Keyslot KDF for fresh volumes: PBKDF2-SHA256 at cryptsetup's floor, no
+// benchmark. The passphrase is an HKDF branch of the 32-byte random owner
+// seed, so the KDF adds no guessing cost and a memory-hard one only pins
+// guest RAM (see `luks2_seal::KeyslotKdf`).
+const LUKS2_PBKDF_CLI: &str = "pbkdf2";
+const LUKS2_PBKDF_HASH: &str = "sha256";
+const LUKS2_PBKDF_ITERATIONS: u32 = luks2_seal::KEYSLOT_PBKDF2_ITERATIONS as u32;
+/// Working memory one open of an older Argon2id keyslot needs: the 256-MiB
+/// arena plus cryptsetup itself (277 MiB measured in the guest).
+const ARGON2ID_KEYSLOT_OPEN_BYTES: u64 = 320 * 1024 * 1024;
 
 /// Path to the activated mapper device.
 #[derive(Debug, Clone)]
@@ -265,6 +269,7 @@ fn authenticated_open(
     policy: &LuksOpenPolicy,
 ) -> Result<()> {
     let seal = luks2_seal::verify_header_seal(region, &keys.header_mac_key)?;
+    refuse_argon2id_keyslot_without_memory(device, region, container_memory_limit_bytes())?;
     let detached_path = detached_header_path(mapping_name);
 
     // Remove detached header copies orphaned by earlier (crashed/killed)
@@ -332,6 +337,42 @@ fn authenticated_open(
 
     luks2_seal::wipe_detached_copy(&detached_path, region.bytes.len());
     result
+}
+
+/// This container's cgroup v2 memory limit; `None` when unlimited or unreadable.
+fn container_memory_limit_bytes() -> Option<u64> {
+    std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// An older Argon2id keyslot needs its 256-MiB arena to open. Under a smaller
+/// container limit cryptsetup is OOM-killed mid-derivation, which reads as an
+/// unexplained crash loop; say what is wrong instead. Nothing is weakened: the
+/// volume stays closed.
+fn refuse_argon2id_keyslot_without_memory(
+    device: &Path,
+    region: &Luks2Region,
+    memory_limit: Option<u64>,
+) -> Result<()> {
+    let Some(limit) = memory_limit.filter(|limit| {
+        argon2id_keyslot_exceeds_limit(luks2_seal::region_keyslot_kdf(region).ok(), *limit)
+    }) else {
+        return Ok(());
+    };
+    Err(InitError::Luks(format!(
+        "volume {} was formatted with the 256-MiB Argon2id keyslot and cannot be opened \
+         within this workload's {}-MiB enclava-init memory limit; deploy the app with a \
+         memory limit of 512Mi or more, or recreate it",
+        device.display(),
+        limit / (1024 * 1024)
+    )))
+}
+
+fn argon2id_keyslot_exceeds_limit(kdf: Option<luks2_seal::KeyslotKdf>, limit: u64) -> bool {
+    kdf == Some(luks2_seal::KeyslotKdf::Argon2id) && limit < ARGON2ID_KEYSLOT_OPEN_BYTES
 }
 
 fn activate_detached(
@@ -507,11 +548,11 @@ fn verify_stacked_integrity_mapper(
     // JSON payload offset actually lives for the stacked layout.
     let dif = sysfs_dm_by_name(&dif_name)?;
     let dif_uuid = read_sysfs_trim(&format!("{}/uuid", dif.display()))?;
-    let expected_dif = format!("CRYPT-INTEGRITY-{expected_uuid}-{dif_name}");
-    if dif_uuid != expected_dif {
+    if !integrity_subdevice_uuid_matches(&dif_uuid, &expected_uuid, &dif_name) {
         return Err(InitError::Luks(format!(
-            "integrity sub-mapper {dif_name} dm UUID {dif_uuid:?} != expected \
-             {expected_dif:?}; refusing to reuse the mapper"
+            "integrity sub-mapper {dif_name} dm UUID {dif_uuid:?} is not \
+             CRYPT-INTEGRITY-{expected_uuid}-{dif_name} or \
+             CRYPT-SUBDEV-{expected_uuid}-{dif_name}; refusing to reuse the mapper"
         )));
     }
     let dif_slaves = read_sysfs_dir(&format!("{}/../slaves", dif.display()))?;
@@ -527,7 +568,8 @@ fn verify_stacked_integrity_mapper(
     // container-local bind mount of the same node (e.g. /dev/csi0). Both
     // resolve to the same major:minor in sysfs, which is the identity the
     // kernel actually uses (cap#244 review).
-    if !same_block_device(&dif_slaves[0], device) {
+    let slaves_dir = PathBuf::from(format!("{}/../slaves", dif.display()));
+    if !slave_is_device(&slaves_dir, &dif_slaves[0], dev_number(device)) {
         return Err(InitError::Luks(format!(
             "integrity sub-mapper {dif_name} is backed by kernel device {}, which is not \
              the device opened as {} (major/minor mismatch)",
@@ -542,6 +584,22 @@ fn verify_stacked_integrity_mapper(
         "existing stacked integrity mapper bound to authenticated header via kernel dm state"
     );
     Ok(())
+}
+
+/// dm UUID types cryptsetup has given the integrity sub-device of a LUKS2
+/// volume: `INTEGRITY` in older releases, `SUBDEV` (its marker for private
+/// sub-devices) in newer ones. A guest can meet either, depending on the
+/// cryptsetup that activated the mapper.
+const INTEGRITY_SUBDEVICE_UUID_TYPES: [&str; 2] = ["INTEGRITY", "SUBDEV"];
+
+/// Whether `dif_uuid` is the kernel dm UUID cryptsetup assigns to the
+/// `<name>_dif` sub-device of the LUKS2 header `luks_uuid_hex` (the header
+/// UUID without hyphens). The match is exact apart from the type: the UUID
+/// still binds the sub-device to the MAC-verified header and to its name.
+fn integrity_subdevice_uuid_matches(dif_uuid: &str, luks_uuid_hex: &str, dif_name: &str) -> bool {
+    INTEGRITY_SUBDEVICE_UUID_TYPES
+        .iter()
+        .any(|kind| dif_uuid == format!("CRYPT-{kind}-{luks_uuid_hex}-{dif_name}"))
 }
 
 /// Resolve the sysfs `/sys/block/dm-N` directory of an active mapper by its
@@ -875,7 +933,7 @@ fn format_with_libcryptsetup(
     profile.run(Stage::Keyslot, |_| {
         // Keyslot creation reads device-level settings, not the format parameters.
         dev.settings_handle()
-            .set_pbkdf_type(&fixed_argon2id_pbkdf())
+            .set_pbkdf_type(&fixed_keyslot_pbkdf())
             .map_err(|e| InitError::Luks(format!("set_pbkdf_type: {e}")))?;
         dev.keyslot_handle()
             .add_by_key(
@@ -895,7 +953,7 @@ fn format_with_libcryptsetup(
 fn luks2_format_params() -> CryptParamsLuks2 {
     CryptParamsLuks2 {
         // Apply the same budget to format and subsequent keyslot creation.
-        pbkdf: Some(fixed_argon2id_pbkdf()),
+        pbkdf: Some(fixed_keyslot_pbkdf()),
         integrity: Some(INTEGRITY_LIB.to_string()),
         // Let libcryptsetup derive dm-integrity defaults; the binding emits
         // empty CStrings for CryptParamsIntegrity fields.
@@ -908,15 +966,14 @@ fn luks2_format_params() -> CryptParamsLuks2 {
     }
 }
 
-// The C API calls Argon2 passes "iterations" and validates the hash at format.
-fn fixed_argon2id_pbkdf() -> CryptPbkdfType {
+fn fixed_keyslot_pbkdf() -> CryptPbkdfType {
     CryptPbkdfType {
-        type_: CryptKdf::Argon2Id,
-        hash: "sha256".to_string(),
+        type_: CryptKdf::Pbkdf2,
+        hash: LUKS2_PBKDF_HASH.to_string(),
         time_ms: 0,
-        iterations: LUKS2_PBKDF_PASSES,
-        max_memory_kb: LUKS2_PBKDF_MEMORY_KIB,
-        parallel_threads: LUKS2_PBKDF_PARALLEL,
+        iterations: LUKS2_PBKDF_ITERATIONS,
+        max_memory_kb: 0,
+        parallel_threads: 0,
         flags: CryptPbkdf::NO_BENCHMARK,
     }
 }
@@ -1043,15 +1100,13 @@ fn format_with_cryptsetup_cli(device: &Path, key: &DerivedSeed) -> Result<()> {
             "--integrity".to_string(),
             INTEGRITY_CLI.to_string(),
             // --pbkdf-force-iterations disables the benchmark (cryptsetup
-            // requires --pbkdf alongside it); memory is in KiB.
+            // requires --pbkdf alongside it).
             "--pbkdf".to_string(),
             LUKS2_PBKDF_CLI.to_string(),
+            "--hash".to_string(),
+            LUKS2_PBKDF_HASH.to_string(),
             "--pbkdf-force-iterations".to_string(),
-            LUKS2_PBKDF_PASSES.to_string(),
-            "--pbkdf-memory".to_string(),
-            LUKS2_PBKDF_MEMORY_KIB.to_string(),
-            "--pbkdf-parallel".to_string(),
-            LUKS2_PBKDF_PARALLEL.to_string(),
+            LUKS2_PBKDF_ITERATIONS.to_string(),
             "--batch-mode".to_string(),
         ];
         run_command(luks2_seal::CRYPTSETUP_BIN, &args)
@@ -1218,17 +1273,19 @@ fn dev_number(path: &Path) -> Option<(u64, u64)> {
     Some((major, minor))
 }
 
-/// Kernel-identity block-device comparison: two paths name the same device
-/// when their `stat` device numbers (major:minor) match — independent of
-/// the path spelling (kernel name vs container-local bind mount).
-fn same_block_device(kernel_name: &str, device: &Path) -> bool {
-    let slave = PathBuf::from("/dev").join(kernel_name);
-    match (dev_number(&slave), dev_number(device)) {
-        (Some(a), Some(b)) => a == b,
-        // If either side cannot be stat'ed as a block device (unexpected),
-        // fall back to path equivalence rather than silently passing.
-        _ => paths_equivalent(&slave, device),
-    }
+/// Whether the block device a dm table lists as `<slaves_dir>/<kernel_name>`
+/// is the one numbered `given`. The slave's number is read from sysfs, never
+/// from `/dev/<kernel_name>`: a confidential guest's container has nodes for
+/// the devices its spec lists, under the spec's names, and none under the
+/// kernel's. A number that cannot be read is no match.
+fn slave_is_device(slaves_dir: &Path, kernel_name: &str, given: Option<(u64, u64)>) -> bool {
+    let slave = std::fs::read_to_string(slaves_dir.join(kernel_name).join("dev"))
+        .ok()
+        .and_then(|numbers| {
+            let (major, minor) = numbers.trim().split_once(':')?;
+            Some((major.parse::<u64>().ok()?, minor.parse::<u64>().ok()?))
+        });
+    slave.is_some() && slave == given
 }
 
 fn paths_equivalent(left: &Path, right: &Path) -> bool {
@@ -1543,6 +1600,41 @@ fn truncate_output(value: &str) -> String {
     }
 }
 
+/// Whether `mount_point` already shows the filesystem on `mapper_path`.
+///
+/// "No" is an answer only when it was seen: the mount point does not
+/// exist, the mapper is no block device, or the mount point is on another
+/// device. A mapper or mount point that cannot be looked at is an error,
+/// and is never taken for "not mounted".
+pub fn mounted_from(mapper_path: &Path, mount_point: &Path) -> Result<bool> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let mapper = std::fs::metadata(mapper_path)
+        .map_err(|e| InitError::Luks(format!("stat {}: {e}", mapper_path.display())))?;
+    if !mapper.file_type().is_block_device() {
+        return Ok(false);
+    }
+    match std::fs::metadata(mount_point) {
+        Ok(mount) => Ok(mapper.rdev() == mount.dev()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(InitError::Luks(format!(
+            "stat {}: {e}",
+            mount_point.display()
+        ))),
+    }
+}
+
+/// [`mount`], unless `mount_point` already shows that filesystem. A
+/// restarted enclava-init worker finds its volumes mounted; mounting again
+/// would stack one more copy in every container on each restart. Returns
+/// whether a mount was made.
+pub fn mount_once(mapper_path: &Path, mount_point: &Path) -> Result<bool> {
+    if mounted_from(mapper_path, mount_point)? {
+        return Ok(false);
+    }
+    mount(mapper_path, mount_point)?;
+    Ok(true)
+}
+
 /// Mount `mapper_path` (a filesystem) at `mount_point`.
 pub fn mount(mapper_path: &Path, mount_point: &Path) -> Result<()> {
     use nix::mount::{MsFlags, mount as nix_mount};
@@ -1564,9 +1656,93 @@ pub fn mount(mapper_path: &Path, mount_point: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Unmount the filesystem at `mount_point`. Fails while it is in use.
+pub fn unmount(mount_point: &Path) -> Result<()> {
+    nix::mount::umount(mount_point)
+        .map_err(|e| InitError::Luks(format!("umount {}: {e}", mount_point.display())))
+}
+
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn integrity_subdevice_uuid_accepts_both_cryptsetup_types() {
+        let uuid = "0123456789abcdef0123456789abcdef";
+        for kind in ["INTEGRITY", "SUBDEV"] {
+            assert!(
+                integrity_subdevice_uuid_matches(
+                    &format!("CRYPT-{kind}-{uuid}-cap-state_dif"),
+                    uuid,
+                    "cap-state_dif"
+                ),
+                "{kind}"
+            );
+        }
+        for other in [
+            // Another header, another name, another type, a prefix match.
+            "CRYPT-SUBDEV-ffffffffffffffffffffffffffffffff-cap-state_dif".to_string(),
+            format!("CRYPT-SUBDEV-{uuid}-cap-tls-state_dif"),
+            format!("CRYPT-INTEGRITY-{uuid}-cap-state"),
+            format!("CRYPT-LUKS2-{uuid}-cap-state_dif"),
+            format!("CRYPT-SUBDEV-{uuid}-cap-state_dif-extra"),
+            format!("SUBDEV-{uuid}-cap-state_dif"),
+            String::new(),
+        ] {
+            assert!(
+                !integrity_subdevice_uuid_matches(&other, uuid, "cap-state_dif"),
+                "{other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stacked_mapper_slave_is_identified_without_a_dev_node() {
+        let slaves = tempfile::tempdir().unwrap();
+        let slave = slaves.path().join("no-such-node");
+        std::fs::create_dir(&slave).unwrap();
+        std::fs::write(slave.join("dev"), "8:16\n").unwrap();
+        let is = |name, given| slave_is_device(slaves.path(), name, given);
+        assert!(is("no-such-node", Some((8, 16))));
+        assert!(!is("no-such-node", Some((8, 0))));
+        assert!(!is("no-such-node", None));
+        assert!(!is("absent", Some((8, 16))));
+        assert!(!is("absent", None));
+    }
+
+    #[test]
+    fn mounted_from_needs_a_block_device_backing_the_mount_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_device = dir.path().join("mapper");
+        std::fs::write(&not_a_device, b"").unwrap();
+        assert!(!mounted_from(&not_a_device, dir.path()).unwrap());
+        assert!(!mounted_from(&not_a_device, &dir.path().join("absent")).unwrap());
+    }
+
+    #[test]
+    fn mounted_from_does_not_answer_when_it_cannot_look() {
+        let dir = tempfile::tempdir().unwrap();
+        // A mapper that cannot be looked at.
+        assert!(mounted_from(&dir.path().join("absent"), dir.path()).is_err());
+        // A mount point that cannot be looked at, under a real block
+        // device where this machine has one to stat.
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let Some(device) = std::fs::read_dir("/sys/class/block")
+            .ok()
+            .and_then(|mut entries| entries.next())
+            .and_then(|entry| entry.ok())
+            .map(|entry| Path::new("/dev").join(entry.file_name()))
+            .filter(|device| std::fs::metadata(device).is_ok())
+        else {
+            return;
+        };
+        // No such mount point is seen: an answer. A path through a file is
+        // not: the lookup itself fails.
+        assert!(!mounted_from(&device, &dir.path().join("absent")).unwrap());
+        assert!(mounted_from(&device, &file.join("below")).is_err());
+        assert!(mount_once(&device, &file.join("below")).is_err());
+    }
 
     struct WipeAbort {
         profile: VolumeProfile,
@@ -1634,6 +1810,17 @@ mod unit_tests {
             "partial progress must be counted on failure"
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn argon2id_keyslot_is_refused_only_under_a_limit_it_cannot_fit() {
+        use luks2_seal::KeyslotKdf::{Argon2id, Pbkdf2};
+        const MIB: u64 = 1024 * 1024;
+        assert!(argon2id_keyslot_exceeds_limit(Some(Argon2id), 128 * MIB));
+        assert!(!argon2id_keyslot_exceeds_limit(Some(Argon2id), 512 * MIB));
+        assert!(!argon2id_keyslot_exceeds_limit(Some(Argon2id), 768 * MIB));
+        assert!(!argon2id_keyslot_exceeds_limit(Some(Pbkdf2), 128 * MIB));
+        assert!(!argon2id_keyslot_exceeds_limit(None, 128 * MIB));
     }
 
     #[test]
@@ -1915,20 +2102,11 @@ mod tests {
             Some(LUKS2_PBKDF_CLI),
             "keyslot KDF type"
         );
+        assert_eq!(kdf["hash"].as_str(), Some(LUKS2_PBKDF_HASH), "pbkdf2 hash");
         assert_eq!(
-            kdf["time"].as_u64(),
-            Some(u64::from(LUKS2_PBKDF_PASSES)),
-            "argon2id passes"
-        );
-        assert_eq!(
-            kdf["memory"].as_u64(),
-            Some(u64::from(LUKS2_PBKDF_MEMORY_KIB)),
-            "argon2id memory KiB"
-        );
-        assert_eq!(
-            kdf["cpus"].as_u64(),
-            Some(u64::from(LUKS2_PBKDF_PARALLEL)),
-            "argon2id lanes"
+            kdf["iterations"].as_u64(),
+            Some(u64::from(LUKS2_PBKDF_ITERATIONS)),
+            "pbkdf2 iterations"
         );
         Ok(())
     }
@@ -2056,7 +2234,7 @@ mod tests {
     }
 
     /// The libcryptsetup fallback must land the identical on-disk profile
-    /// (sector size + fixed Argon2id) as the CLI formatter and produce a
+    /// (sector size + fixed PBKDF2 keyslot) as the CLI formatter and produce a
     /// volume that opens normally (adopted + sealed — the library path
     /// itself does not seal).
     #[test]
@@ -2101,9 +2279,12 @@ mod tests {
         format(&device, &keys, &mut VolumeProfile::default()).expect("format+seal");
 
         // Flip one byte inside the keyslots area (host-tamper simulation).
-        let mut f = OpenOptions::new().write(true).open(&device)?;
+        // Flip it: a fixed value is what is there already once in 256 runs.
+        let mut f = OpenOptions::new().read(true).write(true).open(&device)?;
+        let mut byte = [0u8; 1];
+        f.read_exact_at(&mut byte, 0x80000)?;
         f.seek(SeekFrom::Start(0x80000))?;
-        f.write_all(&[0xAA])?;
+        f.write_all(&[!byte[0]])?;
         drop(f);
 
         let err = open(&device, "enclava-init-test-tamper", &keys)
@@ -2179,6 +2360,13 @@ mod tests {
         let (_dir, img) = make_backing_file(64)?;
         let device = attach_loop_device(&img);
         let keys = volume_keys();
+        // A desktop storage daemon (udisks) probes a block device each time
+        // a writer closes it. Its header load repairs a copy whose checksum
+        // fails from the other one, which erases that copy's MAC slot: the
+        // state this test sets up on purpose. udev leaves a block device
+        // alone while it is locked, so the device stays locked to the end.
+        let probe_lock = File::open(&device)?;
+        probe_lock.lock()?;
         close_mapper("enclava-init-test-interrupted");
         format(&device, &keys, &mut VolumeProfile::default()).expect("format+seal");
 
@@ -2234,6 +2422,48 @@ mod tests {
         detach_loop_device(&device);
         Ok(())
     }
+    /// As in a confidential guest: the container has a node for the device
+    /// its spec lists, under the spec's name, and none under the kernel's.
+    #[test]
+    fn existing_mapper_is_reused_without_a_kernel_named_node() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        if !can_write_run_enclava() {
+            eprintln!("skipping: cannot write /run/enclava (needs root)");
+            return Ok(());
+        }
+        const MAPPER: &str = "enclava-init-test-alias";
+        let (_dir, img) = make_backing_file(64)?;
+        let device = attach_loop_device(&img);
+        let keys = volume_keys();
+        close_mapper(MAPPER);
+        format(&device, &keys, &mut VolumeProfile::default()).expect("format+seal");
+
+        let numbers = std::fs::metadata(&device).expect("stat loop node").rdev();
+        let alias = PathBuf::from("/dev/enclava-init-test-csi0");
+        let mknod = |node: &Path| {
+            let _ = std::fs::remove_file(node);
+            nix::sys::stat::mknod(
+                node,
+                nix::sys::stat::SFlag::S_IFBLK,
+                nix::sys::stat::Mode::from_bits_truncate(0o600),
+                numbers,
+            )
+            .expect("mknod")
+        };
+        mknod(&alias);
+        std::fs::remove_file(&device).expect("remove the kernel-named node");
+        let opened = open(&alias, MAPPER, &keys);
+        let reopened = open(&alias, MAPPER, &keys);
+        // Put the host's node back before judging the result.
+        mknod(&device);
+        close_mapper(MAPPER);
+        detach_loop_device(&device);
+        std::fs::remove_file(&alias).expect("remove the alias node");
+        opened.expect("open through the alias");
+        reopened.expect("the live mapper is reused through the alias");
+        Ok(())
+    }
+
     /// Rollout gate (cap#242 review): with the signed policy requiring the
     /// seal, an unsealed header (host restored a pre-seal header / zeroed
     /// both MAC slots) must be rejected instead of re-adopted.
@@ -2324,14 +2554,16 @@ mod tests {
             LUKS2_SECTOR_SIZE.to_string(),
             "--integrity".to_string(),
             INTEGRITY_CLI.to_string(),
+            // The keyslot profile of volumes formatted before PBKDF2: the
+            // callers prove such a volume still opens and is adopted.
             "--pbkdf".to_string(),
-            LUKS2_PBKDF_CLI.to_string(),
+            "argon2id".to_string(),
             "--pbkdf-force-iterations".to_string(),
-            LUKS2_PBKDF_PASSES.to_string(),
+            "4".to_string(),
             "--pbkdf-memory".to_string(),
-            LUKS2_PBKDF_MEMORY_KIB.to_string(),
+            "262144".to_string(),
             "--pbkdf-parallel".to_string(),
-            LUKS2_PBKDF_PARALLEL.to_string(),
+            "1".to_string(),
             "--batch-mode".to_string(),
         ]
     }

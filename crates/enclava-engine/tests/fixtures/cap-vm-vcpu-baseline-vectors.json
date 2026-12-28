@@ -1,6 +1,6 @@
 {
-  "description": "Golden vectors for the Kata default_vcpus annotation CAP renders to keep a low-CPU confidential VM on the approved vCPU count (cap#392). This file is mirrored byte-for-byte between enclava-labs/cap (crates/enclava-engine/tests/fixtures/) and enclava-labs/policy-templates (fixtures/): the signing service must render the same annotation into the pod it generates the agent policy from. Change both copies together.",
-  "layout": "non-legacy pod: attestation-proxy 500m + tenant-ingress 500m + enclava-init 500m, Kata baseline 1 vCPU, approved count 4",
+  "description": "Golden vectors for the Kata default_vcpus annotation CAP renders to keep a confidential VM on an approved vCPU count (cap#392, cap#586). This file is mirrored byte-for-byte between enclava-labs/cap (crates/enclava-engine/tests/fixtures/) and enclava-labs/policy-templates (fixtures/): the signing service must render the same annotation into the pod it generates the agent policy from. Change both copies together.",
+  "layout": "non-legacy pod: attestation-proxy 500m + tenant-ingress 500m + enclava-init 500m, Kata baseline 1 vCPU, approved count 4; above an app limit of 1500m tenant-ingress has 2 and the approved count is 8",
   "vectors": [
     { "cpu_limit": "1m", "default_vcpus": "1.999" },
     { "cpu_limit": "0.0001", "default_vcpus": "1.999" },
@@ -17,7 +17,14 @@
     { "cpu_limit": "1", "default_vcpus": null },
     { "cpu_limit": "1.5", "default_vcpus": null },
     { "cpu_limit": "1500m", "default_vcpus": null },
-    { "cpu_limit": "2", "default_vcpus": null },
+    { "cpu_limit": "1500.5m", "default_vcpus": "2.999" },
+    { "cpu_limit": "1501m", "default_vcpus": "2.999" },
+    { "cpu_limit": "2", "default_vcpus": "2.5" },
+    { "cpu_limit": "2.5", "default_vcpus": "2" },
+    { "cpu_limit": "3", "default_vcpus": "1.5" },
+    { "cpu_limit": "3000.5m", "default_vcpus": null },
+    { "cpu_limit": "4", "default_vcpus": null },
+    { "cpu_limit": "5", "default_vcpus": null },
     { "cpu_limit": "bogus", "default_vcpus": null }
   ]
 }

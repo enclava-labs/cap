@@ -23,7 +23,8 @@
 //!    operation (test-passphrase, activate) uses `--header <copy>`, so there
 //!    is no verify-then-use window on host-controlled bytes.
 //! 3. **Strict metadata validation** at format, open, and adoption: exactly
-//!    one keyslot (0, luks2, argon2id, raw area `aes-xts-plain64`), no
+//!    one keyslot (0, luks2, pbkdf2 or the older argon2id profile, raw area
+//!    `aes-xts-plain64`), no
 //!    tokens, exactly one crypt segment (`aes-xts-plain64`, sector 4096),
 //!    one digest bound to keyslot 0 and segment 0, and a layout where
 //!    `data_offset == 2*hdr_size + keyslots_size`. A `cipher_null`-swapped
@@ -333,7 +334,8 @@ pub fn parse_layout(json: &Value) -> Result<Luks2Layout> {
 }
 
 /// Strict validation of LUKS2 metadata against the exact shape enclava-init
-/// formats: single keyslot 0 (argon2id, raw `aes-xts-plain64` area), no
+/// formats: single keyslot 0 (pbkdf2, or the older argon2id profile; raw
+/// `aes-xts-plain64` area), no
 /// tokens, single `aes-xts-plain64` crypt segment at 4096-byte sectors, one
 /// sha256 digest binding keyslot 0 to segment 0.
 ///
@@ -417,13 +419,7 @@ pub fn validate_metadata_strict(json: &Value, layout: &Luks2Layout) -> Result<()
     }
 
     let kdf = object_field(ks, "kdf", "keyslot 0 kdf")?;
-    expect_str(kdf, "type", "argon2id", "keyslot 0 kdf type").map_err(|_| {
-        luks_error(
-            "strict header validation: keyslot KDF must be argon2id (weaker/unknown KDF \
-                 refused)"
-                .into(),
-        )
-    })?;
+    keyslot_kdf(kdf)?;
 
     let tokens = json
         .get("tokens")
@@ -480,6 +476,59 @@ pub fn validate_metadata_strict(json: &Value, layout: &Luks2Layout) -> Result<()
     expect_str_list(digest, "segments", &["0"], "digest 0 segments")?;
 
     Ok(())
+}
+
+/// The two keyslot KDF profiles enclava-init has ever formatted.
+///
+/// The keyslot passphrase is an HKDF branch of the 32-byte random owner seed
+/// (`seeds.rs`), never a human password: password hardening happens once, in
+/// the attestation proxy's seed envelope. A memory-hard keyslot KDF therefore
+/// buys nothing against the host that holds the disk, and costs 256 MiB of
+/// guest RAM per volume at every unlock. New volumes use the PBKDF2 floor;
+/// volumes formatted before that keep their Argon2id keyslot and still open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyslotKdf {
+    /// PBKDF2-SHA256 at exactly [`KEYSLOT_PBKDF2_ITERATIONS`].
+    Pbkdf2,
+    /// The older Argon2id keyslot (256 MiB at the fixed profile).
+    Argon2id,
+}
+
+/// cryptsetup's minimum PBKDF2 iteration count; pinned exactly so the header
+/// cannot name any other cost.
+pub const KEYSLOT_PBKDF2_ITERATIONS: u64 = 1000;
+fn keyslot_kdf(kdf: &Value) -> Result<KeyslotKdf> {
+    match kdf.get("type").and_then(|v| v.as_str()) {
+        Some("pbkdf2") => {
+            expect_str(kdf, "hash", "sha256", "keyslot 0 kdf")?;
+            expect_u64(
+                kdf,
+                "iterations",
+                KEYSLOT_PBKDF2_ITERATIONS,
+                "keyslot 0 kdf",
+            )?;
+            Ok(KeyslotKdf::Pbkdf2)
+        }
+        // Parameters are not pinned here, as before: volumes formatted
+        // before the fixed profile (cap#248) carry benchmarked values.
+        Some("argon2id") => Ok(KeyslotKdf::Argon2id),
+        _ => Err(luks_error(
+            "strict header validation: keyslot KDF must be pbkdf2 at the fixed \
+             profile or argon2id (unknown KDF refused)"
+                .into(),
+        )),
+    }
+}
+
+/// KDF profile of keyslot 0 in an already [`validate_region`]-checked region.
+pub fn region_keyslot_kdf(region: &Luks2Region) -> Result<KeyslotKdf> {
+    let json = parse_json_copy(&region.bytes[..LUKS2_METADATA_COPY_SIZE])?;
+    let kdf = json
+        .get("keyslots")
+        .and_then(|k| k.get("0"))
+        .and_then(|k| k.get("kdf"))
+        .ok_or_else(|| luks_error("LUKS2 metadata missing keyslot 0 kdf".into()))?;
+    keyslot_kdf(kdf)
 }
 
 /// Region-level validation: both metadata copies must parse, carry the LUKS2
@@ -1012,11 +1061,37 @@ mod tests {
     }
 
     #[test]
-    fn non_argon2id_kdf_is_refused() {
+    fn unknown_keyslot_kdf_is_refused() {
         assert_rejects(
-            &edited_json(|v| v["keyslots"]["0"]["kdf"]["type"] = "pbkdf2".into()),
-            "argon2id",
+            &edited_json(|v| v["keyslots"]["0"]["kdf"]["type"] = "argon2i".into()),
+            "unknown KDF refused",
         );
+    }
+
+    #[test]
+    fn pbkdf2_keyslot_is_accepted_only_at_the_fixed_profile() {
+        let pbkdf2 = |iterations: u64, hash: &str| {
+            let hash = hash.to_string();
+            edited_json(move |v| {
+                v["keyslots"]["0"]["kdf"] = serde_json::json!({
+                    "type": "pbkdf2", "hash": hash, "iterations": iterations, "salt": "AA=="
+                })
+            })
+        };
+        let region = synth_region(&pbkdf2(1000, "sha256"));
+        validate_metadata_strict(
+            &parse_json_copy(&region.bytes[..LUKS2_METADATA_COPY_SIZE]).unwrap(),
+            &region.layout,
+        )
+        .expect("fixed pbkdf2 profile validates");
+        assert_eq!(region_keyslot_kdf(&region).unwrap(), KeyslotKdf::Pbkdf2);
+        assert_eq!(
+            region_keyslot_kdf(&synth_region(VALID_JSON)).unwrap(),
+            KeyslotKdf::Argon2id
+        );
+        assert_rejects(&pbkdf2(999, "sha256"), "iterations");
+        assert_rejects(&pbkdf2(1001, "sha256"), "iterations");
+        assert_rejects(&pbkdf2(1000, "sha1"), "hash");
     }
 
     #[test]

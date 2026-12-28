@@ -73,7 +73,7 @@ RUN if [ "${BUILD_PROFILE}" = "release" ]; then \
       exit 1; \
     fi
 
-FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
+FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS runtime-root
 
 # cap#242: cryptsetup >= 2.8.1 floor (null keyslot ciphers rejected for
 # nonempty passwords). Debian bookworm ships 2.6.x and the trixie/sid debs
@@ -172,5 +172,80 @@ RUN set -eux; \
             exit 1; \
         fi; \
     done
+
+# The published image carries only what the guest runs. Every unpacked image
+# byte sits in pinned guest RAM (guest pull keeps layers on a tmpfs), and the
+# Debian userland was about 70 of this image's 100 MiB there. The stage above
+# stays the place where packages are installed, upgraded and proven with ldd;
+# this step collects the runtime closure from it:
+#   - the three binaries, cryptsetup and mkfs.ext4 with every NEEDED library
+#     (resolved by ldd, so the loader and glibc come from the same upgraded
+#     userland), plus OpenSSL's provider modules, which libcrypto dlopens;
+#   - the loader cache (libcryptsetup lives in /usr/local/lib), mke2fs.conf,
+#     the CA bundle and the dpkg status of the packages the
+#     copied files belong to, so image scanners still see their versions.
+RUN set -eux; \
+    root=/rootfs; \
+    mkdir -p "$root/usr/local/bin" "$root/usr/local/sbin" "$root/usr/sbin" "$root/etc/ssl/certs" \
+             "$root/var/lib/dpkg/status.d" "$root/tmp" "$root/run" "$root/bin"; \
+    chmod 1777 "$root/tmp"; \
+    cp -a /usr/local/bin/enclava-init /usr/local/bin/enclava-log-relay /usr/local/bin/enclava-wait-exec "$root/usr/local/bin/"; \
+    cp -a /usr/local/sbin/cryptsetup "$root/usr/local/sbin/"; \
+    cp -L /usr/sbin/mkfs.ext4 "$root/usr/sbin/mkfs.ext4"; \
+    cp -a /etc/mke2fs.conf "$root/etc/"; \
+    cp -a /etc/ld.so.cache "$root/etc/"; \
+    cp -L /etc/ssl/certs/ca-certificates.crt "$root/etc/ssl/certs/"; \
+    printf 'root:x:0:0:root:/:/bin/sh\n' > "$root/etc/passwd"; \
+    printf 'root:x:0:\n' > "$root/etc/group"; \
+    : > /tmp/libs; \
+    for bin in /usr/local/bin/enclava-init /usr/local/bin/enclava-log-relay \
+               /usr/local/sbin/cryptsetup /usr/sbin/mkfs.ext4; do \
+        ldd "$bin" | awk '$2 == "=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}' >> /tmp/libs; \
+    done; \
+    ossl="$(dirname "$(grep -m1 'libcrypto\.so' /tmp/libs)")/ossl-modules"; \
+    if [ -d "$ossl" ]; then find "$ossl" -name '*.so' >> /tmp/libs; fi; \
+    sort -u /tmp/libs | while read -r lib; do \
+        mkdir -p "$root$(dirname "$lib")"; \
+        cp -L "$lib" "$root$lib"; \
+    done; \
+    : > /tmp/pkgs; \
+    for path in $(sort -u /tmp/libs) /sbin/mke2fs /usr/sbin/update-ca-certificates; do \
+        if ! owner="$(dpkg -S "$path" 2>/dev/null)" && \
+           ! owner="$(dpkg -S "/usr$path" 2>/dev/null)" && \
+           ! owner="$(dpkg -S "${path#/usr}" 2>/dev/null)"; then \
+            echo "no package owns $path (built from source in this stage)" >&2; \
+            continue; \
+        fi; \
+        printf '%s\n' "$owner" | cut -d: -f1 >> /tmp/pkgs; \
+    done; \
+    sort -u /tmp/pkgs | while read -r pkg; do \
+        dpkg-query -s "$pkg" > "$root/var/lib/dpkg/status.d/$pkg"; \
+    done; \
+    ls "$root/var/lib/dpkg/status.d" | tr '\n' ' '; \
+    du -sh "$root"
+
+FROM busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d AS busybox
+
+FROM scratch
+
+# Static busybox: /bin/sh and the handful of applets the enclava-tools init
+# container and enclava-init use (cp, chmod, install, printf, mkfifo).
+COPY --from=busybox /bin/busybox /bin/busybox
+RUN ["/bin/busybox", "--install", "-s", "/bin"]
+COPY --from=runtime-root /rootfs/ /
+
+# The same proof as above, in the image that ships: the loader resolves every
+# NEEDED library of each dynamic binary, and the two tools run.
+RUN set -eux; \
+    for bin in /usr/local/bin/enclava-init /usr/local/bin/enclava-log-relay \
+               /usr/local/sbin/cryptsetup /usr/sbin/mkfs.ext4; do \
+        if LD_TRACE_LOADED_OBJECTS=1 "$bin" | tee /dev/stderr | grep -q "not found"; then \
+            echo "missing NEEDED library for $bin" >&2; exit 1; \
+        fi; \
+    done; \
+    /usr/local/sbin/cryptsetup --version; \
+    /usr/sbin/mkfs.ext4 -V; \
+    test -x /usr/local/bin/enclava-wait-exec; \
+    for applet in sh cp chmod install printf mkfifo; do test -x "/bin/$applet"; done
 
 ENTRYPOINT ["/usr/local/bin/enclava-init"]

@@ -127,6 +127,8 @@ fn platform_binding() -> DescriptorPlatformBinding {
         caddy_digest: Some(
             "sha256:2222222222222222222222222222222222222222222222222222222222222222".to_string(),
         ),
+        cpu_limit: None,
+        large_vm_approved: false,
     }
 }
 
@@ -622,8 +624,13 @@ fn test_attestation_config() -> AttestationConfig {
 fn from_runtime_resolves_sidecar_and_release_fields() {
     let release = test_platform_release();
     let attestation = test_attestation_config();
-    let binding =
-        DescriptorPlatformBinding::from_runtime(Some(&release), Some(&attestation), "1Gi").unwrap();
+    let binding = DescriptorPlatformBinding::from_runtime(
+        Some(&release),
+        Some(&attestation),
+        &legacy_descriptor_runtime_class(Some(&release), "1Gi"),
+        "1",
+    )
+    .unwrap();
     assert_eq!(
         binding.attestation_proxy_digest.as_deref(),
         Some(attestation.proxy_image.digest())
@@ -650,7 +657,13 @@ fn from_runtime_resolves_sidecar_and_release_fields() {
 #[test]
 fn from_runtime_small_memory_limit_selects_small_runtime_class() {
     let release = test_platform_release();
-    let binding = DescriptorPlatformBinding::from_runtime(Some(&release), None, "256Mi").unwrap();
+    let binding = DescriptorPlatformBinding::from_runtime(
+        Some(&release),
+        None,
+        &legacy_descriptor_runtime_class(Some(&release), "256Mi"),
+        "1",
+    )
+    .unwrap();
     assert_eq!(
         binding.expected_runtime_class.as_deref(),
         Some(enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS)
@@ -661,6 +674,125 @@ fn from_runtime_small_memory_limit_selects_small_runtime_class() {
     assert_eq!(
         binding.platform_release_version.as_deref(),
         Some(release.platform_release_version.as_str())
+    );
+}
+
+/// cap#586: the descriptor must name the measurement of the VM size its CPU
+/// limit boots, so a standard measurement signed for a large app is refused.
+#[test]
+fn from_runtime_binds_the_measurement_of_the_apps_vm_size() {
+    let class = "kata-qemu-snp";
+    let mut release = test_platform_release();
+    let standard = release.expected_firmware_measurement_bytes().unwrap();
+    let bind = |release: &crate::platform_release::PlatformRelease, cpu: &str| {
+        DescriptorPlatformBinding::from_runtime(Some(release), None, class, cpu)
+    };
+
+    assert!(!bind(&release, "1.5").unwrap().large_vm_approved);
+    assert!(matches!(
+        bind(&release, "2"),
+        Err(SigningServiceError::Blob(message)) if message.contains("approves no 8-vCPU VM")
+    ));
+
+    release.large_vm_measurement = Some([8; 32]);
+    let small = bind(&release, "1.5").unwrap();
+    assert_eq!(small.expected_firmware_measurement, Some(standard));
+    let large = bind(&release, "2").unwrap();
+    assert_eq!(large.expected_firmware_measurement, Some([8; 32]));
+    assert!(large.large_vm_approved);
+
+    let mut platform = platform_binding();
+    platform.expected_firmware_measurement = Some([8; 32]);
+    let descriptor = descriptor();
+    let app = api_app_for_descriptor(&descriptor, crate::models::UnlockMode::Password);
+    let err = signing_artifacts(descriptor.clone())
+        .validate_deployment_inputs(
+            &app,
+            &descriptor.image_digest,
+            &descriptor.api_signing_pubkey,
+            &platform,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, SigningServiceError::Mismatch(field) if field == "expected_firmware_measurement"),
+        "{err:?}"
+    );
+}
+
+/// cap#586 review: 2 and 4 CPUs share the large VM's measurement but not its
+/// `default_vcpus` annotation, so the measurement alone does not catch a
+/// descriptor signed for one and rendered for the other.
+#[test]
+fn descriptor_cpu_limit_must_give_the_rendered_vm() {
+    let mut release = test_platform_release();
+    release.large_vm_measurement = Some([8; 32]);
+    let validate = |signed: Option<&str>, app_cpu: &str, class: &str| {
+        let platform =
+            DescriptorPlatformBinding::from_runtime(Some(&release), None, class, app_cpu).unwrap();
+        let mut descriptor = descriptor();
+        descriptor.expected_runtime_class = class.to_string();
+        descriptor.expected_firmware_measurement =
+            enclava_common::descriptor::FirmwareMeasurement::Legacy(
+                platform.expected_firmware_measurement.unwrap(),
+            );
+        descriptor.oci_runtime_spec.resources.limits = signed
+            .map(|value| enclava_common::descriptor::EnvVar {
+                name: "cpu".to_string(),
+                value: value.to_string(),
+            })
+            .into_iter()
+            .collect();
+        platform.validate_vm(&descriptor)
+    };
+    let snp = "kata-qemu-snp";
+    for (signed, app_cpu) in [
+        (Some("2"), "2"),
+        (Some("2000m"), "2"),
+        (Some("1"), "1.5"),
+        (None, "1"),
+    ] {
+        validate(signed, app_cpu, snp).unwrap_or_else(|err| panic!("{signed:?} {app_cpu}: {err}"));
+    }
+    for (signed, app_cpu) in [(Some("4"), "2"), (Some("2"), "4"), (Some("250m"), "1")] {
+        assert!(
+            matches!(
+                validate(signed, app_cpu, snp),
+                Err(SigningServiceError::Mismatch(field))
+                    if field == "oci_runtime_spec.resources.limits.cpu"
+            ),
+            "{signed:?} {app_cpu}"
+        );
+    }
+    validate(
+        Some("4"),
+        "2",
+        enclava_engine::manifest::cc_init_data::COCO_DEV_RUNTIME_CLASS,
+    )
+    .expect("the simulated dev class carries no annotation");
+}
+
+/// The binding names the class it is given, whatever any memory limit would
+/// select, and only enforces it when a release is configured.
+#[test]
+fn from_runtime_binds_the_class_it_is_given() {
+    let release = test_platform_release();
+    let small = enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS;
+    let binding =
+        DescriptorPlatformBinding::from_runtime(Some(&release), None, small, "1").unwrap();
+    assert_eq!(binding.expected_runtime_class.as_deref(), Some(small));
+
+    let unbound = DescriptorPlatformBinding::from_runtime(None, None, small, "1").unwrap();
+    assert_eq!(unbound.expected_runtime_class, None);
+
+    // Formula 0 stays total without a release; its value is then unused.
+    assert_eq!(
+        legacy_descriptor_runtime_class(None, "1Gi"),
+        enclava_engine::manifest::cc_init_data::DEFAULT_RUNTIME_CLASS
+    );
+    assert_eq!(legacy_descriptor_runtime_class(None, "256Mi"), small);
+    assert_eq!(
+        legacy_descriptor_runtime_class(Some(&release), "512Mi"),
+        release.expected_runtime_class
     );
 }
 
@@ -1548,6 +1680,7 @@ fn rejects_rendered_cc_init_data_hash_mismatch() {
 fn confidential_app_for_descriptor(descriptor: &DeploymentDescriptor) -> ConfidentialApp {
     let image = format!("ghcr.io/enclava-labs/demo@{}", descriptor.image_digest);
     ConfidentialApp {
+        render: None,
         pod_supplemental_groups: None,
         app_id: descriptor.app_id,
         deployment_id: descriptor.deploy_id,
@@ -1597,6 +1730,7 @@ fn confidential_app_for_descriptor(descriptor: &DeploymentDescriptor) -> Confide
             platform_domain: descriptor.app_domain.clone(),
             tee_domain: descriptor.tee_domain.clone(),
             custom_domain: None,
+            retiring_hosts: Vec::new(),
         },
         api_signing_pubkey: String::new(),
         api_url: String::new(),

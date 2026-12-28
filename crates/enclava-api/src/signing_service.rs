@@ -38,10 +38,18 @@ pub struct DescriptorPlatformBinding {
     pub platform_release_version: Option<String>,
     pub policy_template_id: Option<String>,
     pub policy_template_sha256: Option<[u8; 32]>,
+    /// The measurement the app's own VM size reports: the release's standard
+    /// one, or its large-VM one for a CPU limit that needs that VM.
     pub expected_firmware_measurement: Option<[u8; 32]>,
     pub expected_runtime_class: Option<String>,
     pub attestation_proxy_digest: Option<String>,
     pub caddy_digest: Option<String>,
+    /// The app's effective CPU limit, which the pod is rendered from. The
+    /// descriptor's own limit must give the same VM.
+    pub cpu_limit: Option<String>,
+    /// Whether the release approves the large VM at all. Not a descriptor
+    /// field: admission reads it to check an app's CPU limit.
+    pub large_vm_approved: bool,
 }
 
 impl DescriptorPlatformBinding {
@@ -57,16 +65,22 @@ impl DescriptorPlatformBinding {
         expected_runtime_class: None,
         attestation_proxy_digest: None,
         caddy_digest: None,
+        cpu_limit: None,
+        large_vm_approved: false,
     };
 
     /// Derive the binding from the API runtime: the verified platform release
-    /// (when enabled) plus the attestation sidecar configuration. The expected
-    /// runtime class is resolved from the app's memory limit the same way the
-    /// manifest renderer resolves it for the pod.
+    /// (when enabled) plus the attestation sidecar configuration.
+    /// `runtime_class` is the class the pod is rendered with; the caller
+    /// resolves it the same way the renderer does. Together with `cpu_limit`
+    /// it decides which VM size, and so which approved measurement, the
+    /// descriptor must name. Like every release-backed field both are only
+    /// enforced when a release is configured.
     pub fn from_runtime(
         release: Option<&PlatformRelease>,
         attestation: Option<&AttestationConfig>,
-        memory_limit: &str,
+        runtime_class: &str,
+        cpu_limit: &str,
     ) -> Result<Self, SigningServiceError> {
         let decode = |field: &'static str, value: Result<[u8; 32], _>| {
             value.map_err(|err| SigningServiceError::Blob(format!("{field}: {err}")))
@@ -85,15 +99,21 @@ impl DescriptorPlatformBinding {
             expected_firmware_measurement: match release {
                 Some(release) => Some(decode(
                     "platform_release.expected_firmware_measurement",
-                    release.expected_firmware_measurement_bytes(),
+                    release.app_firmware_measurement_bytes(
+                        cpu_limit,
+                        runtime_class,
+                        enclava_engine::manifest::containers::legacy_bootstrap_enabled(),
+                    ),
                 )?),
                 None => None,
             },
-            expected_runtime_class: release
-                .map(|release| runtime_class_for(memory_limit, &release.expected_runtime_class)),
+            expected_runtime_class: release.map(|_| runtime_class.to_string()),
             attestation_proxy_digest: attestation
                 .map(|config| config.proxy_image.digest().to_string()),
             caddy_digest: attestation.map(|config| config.caddy_image.digest().to_string()),
+            cpu_limit: release.map(|_| cpu_limit.to_string()),
+            large_vm_approved: release
+                .is_some_and(|release| release.large_vm_measurement.is_some()),
         })
     }
 }
@@ -101,12 +121,75 @@ impl DescriptorPlatformBinding {
 const DEFAULT_SIGNING_SERVICE_TIMEOUT_SECONDS: u64 = 120;
 pub(crate) const ORG_SIGNING_AUTHORITY_LANE_DOMAIN: i32 = 0x5349_474e;
 
+/// The class formula 0 expects a signed descriptor to name: the release's
+/// default class, or the small class for a memory limit below 512Mi. With no
+/// release configured the class is not enforced, and the platform default
+/// stands in so the function stays total.
+pub fn legacy_descriptor_runtime_class(
+    release: Option<&PlatformRelease>,
+    memory_limit: &str,
+) -> String {
+    runtime_class_for(
+        memory_limit,
+        release.map_or(
+            enclava_engine::manifest::cc_init_data::DEFAULT_RUNTIME_CLASS,
+            |release| release.expected_runtime_class.as_str(),
+        ),
+    )
+}
+
+impl DescriptorPlatformBinding {
+    /// Whether the descriptor was signed for the VM this app's pod boots:
+    /// its launch measurement, its RuntimeClass and its `default_vcpus`
+    /// annotation. The signing service derives that annotation from the
+    /// descriptor's CPU limit while the pod gets it from the app's, and the
+    /// agent policy refuses a pod whose annotation differs.
+    pub(crate) fn validate_vm(
+        &self,
+        descriptor: &DeploymentDescriptor,
+    ) -> Result<(), SigningServiceError> {
+        use enclava_engine::manifest::{cc_init_data::COCO_DEV_RUNTIME_CLASS, containers, shape};
+        let mismatch = |field: &'static str| SigningServiceError::Mismatch(field.into());
+        if let Some(expected) = self.expected_firmware_measurement
+            && descriptor.expected_firmware_measurement.as_bytes() != expected.as_slice()
+        {
+            return Err(mismatch("expected_firmware_measurement"));
+        }
+        if let Some(expected) = self.expected_runtime_class.as_deref()
+            && descriptor.expected_runtime_class != expected
+        {
+            return Err(mismatch("expected_runtime_class"));
+        }
+        if let Some(cpu_limit) = self.cpu_limit.as_deref()
+            && descriptor.expected_runtime_class != COCO_DEV_RUNTIME_CLASS
+        {
+            // A descriptor without a CPU limit gets no annotation.
+            let signed = descriptor
+                .oci_runtime_spec
+                .resources
+                .limits
+                .iter()
+                .find(|limit| limit.name == "cpu")
+                .map_or("", |limit| limit.value.as_str());
+            let annotation = |cpu: &str| {
+                shape::vm_vcpu_baseline_annotation(cpu, containers::legacy_bootstrap_enabled())
+            };
+            if annotation(signed) != annotation(cpu_limit) {
+                return Err(mismatch("oci_runtime_spec.resources.limits.cpu"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Build the platform binding for descriptor validation from the API runtime
-/// state and the app's persisted memory limit (which selects the small vs
-/// standard runtime class exactly like the manifest renderer).
+/// state, the RuntimeClass the deployment renders with
+/// ([`crate::deploy::RenderSource::descriptor_runtime_class`]) and the app's
+/// CPU limit.
 pub fn descriptor_platform_binding_for(
     state: &crate::state::AppState,
-    memory_limit: &str,
+    runtime_class: &str,
+    cpu_limit: &str,
 ) -> Result<DescriptorPlatformBinding, SigningServiceError> {
     DescriptorPlatformBinding::from_runtime(
         state
@@ -114,7 +197,8 @@ pub fn descriptor_platform_binding_for(
             .as_ref()
             .map(|envelope| &envelope.payload),
         state.attestation.as_ref(),
-        memory_limit,
+        runtime_class,
+        cpu_limit,
     )
 }
 
@@ -660,16 +744,7 @@ impl DeploymentSigningArtifacts {
         {
             return Err(mismatch("policy_template_sha256"));
         }
-        if let Some(expected) = platform.expected_firmware_measurement
-            && self.descriptor.expected_firmware_measurement.as_bytes() != expected.as_slice()
-        {
-            return Err(mismatch("expected_firmware_measurement"));
-        }
-        if let Some(expected) = platform.expected_runtime_class.as_deref()
-            && self.descriptor.expected_runtime_class != expected
-        {
-            return Err(mismatch("expected_runtime_class"));
-        }
+        platform.validate_vm(&self.descriptor)?;
         if let Some(expected) = platform.attestation_proxy_digest.as_deref()
             && self.descriptor.sidecars.attestation_proxy_digest != expected
         {

@@ -308,6 +308,12 @@ The proxy receipt key is authenticated per bundle by its hash in `REPORT_DATA`; 
 
 Appraiser keys are trusted only through independently distributed policy. Policies give each accepted key an identifier, public key, validity interval, and optional revocation status. Rotation uses an overlap window in which old and new keys are both independently authorized; after the old key's expiry or revocation, its new receipts fail with a stable key-expired or key-revoked reason. A key or rotation statement carried only in an appraisal response is never trusted.
 
+### 3.9 Sigstore provenance identities
+
+The trust policy's `sigstore.source_repository`, `sigstore.workflow_ref` and `sigstore.provenance_builder_id` are declared in [schema/trust-policy-v1.schema.json](schema/trust-policy-v1.schema.json), each with a description carrying its form.
+
+> **`sigstore.source_repository`, `sigstore.workflow_ref`, `sigstore.provenance_builder_id`** name the ONE SLSA v1 provenance statement the verifier appraises: the statement BuildKit attaches to the pushed image index (the attestation manifest the index references), not the `actions/attest-build-provenance` statement pushed beside the image - that one carries none of the three fields, and a builder id copied from `cosign verify-attestation` (`https://github.com/<owner>/<repo>/.github/workflows/<file>@refs/heads/<branch>`) fails the whole check as `SUPPLY_CHAIN_SIGNATURE_INVALID`. Each value is compared by exact string equality with the statement: `source_repository` is `buildDefinition.internalParameters.github_repository` (`<owner>/<repo>`); `workflow_ref` is `internalParameters.github_workflow_ref` (`<owner>/<repo>/.github/workflows/<file>@refs/heads/<branch>`); `provenance_builder_id` is `runDetails.builder.id` (`https://github.com/<owner>/<repo>/actions/runs/<run id>/attempts/<attempt>`). An independent verifier reads them on the build's run page: the repository and the workflow file with its branch are the run header, the run id is the page URL, the attempt is the re-run number - or, without GitHub, `enclava describe --json` prints the three values it observed once cap#549's describe piece lands. The builder id names ONE run attempt: a policy is edited for every image build and every re-run attempt. That is intended (the policy pins the build that produced the digest); a policy that needs to accept several builds lists several images, each with its own policy.
+
 ## 4. One canonical verifier
 
 Create `crates/enclava-verifier` as the only implementation of verification semantics.
@@ -334,6 +340,8 @@ struct VerificationContext {
 ```
 
 Native online adapters populate `observed_channel_spki_sha256` from the peer leaf certificate observed on the same TLS connection that returns the bundle, while retaining normal Web PKI hostname and chain validation. Browser and offline adapters set it to `None` because they did not observe such a channel.
+
+Because Web PKI validation stays on, a target whose certificate chains to a non-public CA (a test environment issuing from Let's Encrypt staging, a private PKI) cannot be fetched until the verifying machine trusts that root: the system trust store, or on Linux `SSL_CERT_FILE` naming a PEM bundle. That bundle replaces the trusted roots for the one invocation, so it must hold every root the invocation needs: through an HTTPS proxy on a private CA, both the proxy's root and the target's. `enclava describe` and `enclava verify` report a certificate that chains to no trusted root (`UnknownIssuer`, or `errSecNotTrusted` on macOS) as a certificate rejection with this remedy; other certificate failures (expired, wrong name, revoked) keep their own cause. They never skip the chain check.
 
 An appraiser that receives uploaded bundle bytes also sets the field to `None`. An appraiser fetch mode may populate it only when that same appraiser opened the target TLS connection and observed the peer leaf certificate; the `transport.tls_channel_spki` outcome makes the difference explicit.
 

@@ -382,6 +382,7 @@ pub(crate) fn confidential_app_for_cc_hash(
     };
 
     Ok(ConfidentialApp {
+        render: None,
         app_id: parse_app_id(&app.id)?,
         deployment_id,
         name: app.name.clone(),
@@ -413,6 +414,21 @@ pub(crate) fn confidential_app_for_cc_hash(
             platform_domain: app.domain.clone(),
             tee_domain: app.tee_domain.clone().unwrap_or_else(|| app.domain.clone()),
             custom_domain: app.custom_domain.clone(),
+            // cap#436 follow-up (dual-host window): this app's live swap
+            // markers, installed from the API's published
+            // deployment-context value — the same rows, same order, the
+            // API's marker-sourced render joins — so both producers of
+            // expected_cc_init_data_hash render identical bytes (the
+            // tls_certificate_trust_anchors_pem pattern). An older API or
+            // a marker-free org yields an empty list and a byte-identical
+            // pre-change render. The app's own entries only: another app
+            // mid-swap in the same org does not move this app's render.
+            retiring_hosts: deployment_context
+                .custom_domain_swaps
+                .iter()
+                .filter(|entry| entry.app_name == app.name)
+                .map(|entry| entry.outgoing_domain.clone())
+                .collect(),
         },
         api_signing_pubkey,
         api_url: String::new(),
@@ -975,6 +991,26 @@ pub(crate) fn unsigned_deploy(
         }
     };
 
+    let expected_runtime_class = enclava_engine::manifest::shape::runtime_class_for(
+        &app_config.resources.memory,
+        &release.expected_runtime_class,
+    );
+    // Refuse a CPU limit no approved VM holds before anything is signed: the
+    // hosted API's own refusal arrives as a bare error code. Signed deploys
+    // never use the legacy bootstrap layout.
+    enclava_engine::manifest::shape::check_vm_cpu_shape(
+        &app_config.resources.cpu,
+        &expected_runtime_class,
+        false,
+        release.large_vm_measurement.is_some(),
+    )
+    .map_err(|err| format!("unsupported_cpu_shape: {err}"))?;
+    let expected_firmware_measurement = release.app_firmware_measurement_bytes(
+        &app_config.resources.cpu,
+        &expected_runtime_class,
+        false,
+    )?;
+
     let descriptor = build_descriptor(DeploymentDescriptorBuildInput {
         org_id,
         org_slug: org_name.clone(),
@@ -1009,11 +1045,8 @@ pub(crate) fn unsigned_deploy(
         },
         api_signing_pubkey,
         independent_verification: true,
-        expected_firmware_measurement: release.expected_firmware_measurement_bytes()?,
-        expected_runtime_class: enclava_engine::manifest::shape::runtime_class_for(
-            &app_config.resources.memory,
-            &release.expected_runtime_class,
-        ),
+        expected_firmware_measurement,
+        expected_runtime_class,
         kbs_resource_path: format!(
             "default/{}-{}-owner/seed-encrypted",
             app.namespace, app.name

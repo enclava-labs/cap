@@ -25,7 +25,7 @@ as the template for your own overlay, together with
 | `ingress.yaml` | Host `cap.enclava.dev`, issuer `letsencrypt-prod`, class `nginx` | Your hostname, certificate issuer, and ingress class. |
 | `network-policy.yaml` | Ingress rule for the `enclava-paas` namespace | Remove it unless you run a service that calls `/internal/paas/*`. |
 | `network-policy.yaml` | Ingress rule for the `ingress-nginx` namespace | The namespace and labels of your ingress controller. |
-| `rbac.yaml` | Role in namespace `tenant-envoy` for `haproxy-tenant` | The namespace and object names of your tenant edge. |
+| `rbac.yaml` | ClusterRole `enclava-api-service-reader` with cluster-scoped `get` on Services and `get`/`list` on RuntimeClasses, plus a Role in namespace `tenant-envoy` for `haproxy-tenant` | The namespace and object names of your tenant edge. |
 
 ## What the overlay does not include
 
@@ -40,8 +40,12 @@ as the template for your own overlay, together with
   to start against a schema that is not current. Run `cap-migrate` from the API
   image with `DATABASE_URL` set before each rollout, or remove the variable to
   let the API migrate at startup.
-- **RBAC for tenant resources.** `rbac.yaml` grants only `get` on Services and
-  access to the tenant edge objects. The API also creates and updates
+- **RBAC for tenant resources.** `rbac.yaml` grants cluster-scoped `get` on
+  Services and `get`/`list` on RuntimeClasses (the small workload shape is
+  admitted only where the cluster lists its class), and access to the tenant
+  edge objects. Apply it before you roll out the new API image: until the
+  grant is in place, every deploy below 512Mi is refused fail-closed with the
+  reason `runtime_class_unreadable`. The API also creates and updates
   Namespaces, StatefulSets, Services, ServiceAccounts, Secrets, ConfigMaps,
   ResourceQuotas, `CiliumNetworkPolicy`, `Gateway`, `TLSRoute`, and
   `EnvoyProxy` objects for tenants, and can manage the Trustee policy

@@ -159,6 +159,19 @@ pub struct Config {
     #[serde(default)]
     pub tls_certificate_hostnames: Vec<String>,
 
+    /// The swap window's OUTGOING hostnames (cap#517 round 3, R3-D1):
+    /// rendered under `tls-certificate-retiring-hostnames` by the same
+    /// signed cc_init_data that carries the required list, so the digest
+    /// still covers them (D5) — but they are OPPORTUNISTIC at issuance:
+    /// when the broker refuses the whole order for one of them
+    /// (`acme_delegation_missing` or `hostname_not_attested`), the init
+    /// retries once with the required set only (R3-D2). Absent in every
+    /// pre-window render — the lenient parse (no deny_unknown_fields)
+    /// keeps old TOMLs loading with an empty list, and an old init
+    /// against a new TOML simply ignores the key.
+    #[serde(default)]
+    pub tls_certificate_retiring_hostnames: Vec<String>,
+
     /// PEM trust anchors for workload TLS certificate validation. When
     /// set, the bundle REPLACES the public webpki-roots store for every
     /// chain check (TLS_CERTIFICATE_VALIDATION.md: pinned, reviewed roots
@@ -304,6 +317,50 @@ hkdf-info = "tls-state-luks-key"
             Some("http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate")
         );
         assert_eq!(c.tls_certificate_hostnames, vec!["app.example.test"]);
+        // cap#517 round 3 (R3-D2, test 2): an OLD TOML (rendered before the
+        // split) carries no retiring key and parses with an empty list.
+        assert!(c.tls_certificate_retiring_hostnames.is_empty());
+    }
+
+    #[test]
+    fn parses_tls_certificate_retiring_hostnames() {
+        // R3-D2: the new key parses (kebab-case, mirroring the required
+        // list's naming) and carries the window's outgoing hosts.
+        let dir = tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        std::fs::write(
+            &p,
+            r#"
+mode = "autounlock"
+kbs-url = "http://kbs"
+kbs-resource-path = "default/x/wrap-owner"
+tls-certificate-broker-url = "http://cap-api.cap.svc.cluster.local/api/v1/workload/tls/dns01-certificate"
+tls-certificate-hostnames = ["app.example.test", "new.example.test"]
+tls-certificate-retiring-hostnames = ["old.example.test"]
+
+[state]
+device = "/dev/csi0"
+mapping-name = "cap-state"
+mount-path = "/state/app-data"
+hkdf-info = "state-luks-key"
+
+[tls-state]
+device = "/dev/csi1"
+mapping-name = "cap-tls-state"
+mount-path = "/state/tls-state"
+hkdf-info = "tls-state-luks-key"
+"#,
+        )
+        .unwrap();
+        let c = Config::load(&p).unwrap();
+        assert_eq!(
+            c.tls_certificate_hostnames,
+            vec!["app.example.test", "new.example.test"]
+        );
+        assert_eq!(
+            c.tls_certificate_retiring_hostnames,
+            vec!["old.example.test"]
+        );
     }
 
     #[test]

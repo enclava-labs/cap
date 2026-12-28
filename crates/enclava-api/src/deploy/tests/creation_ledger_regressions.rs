@@ -65,6 +65,8 @@ fn regression_manifests() -> enclava_engine::manifest::GeneratedManifests {
         "https://api.enclava.dev",
         &snapshot.containers,
         &snapshot.resources,
+        Vec::new(),
+        crate::deploy::RenderSource::from_snapshot(&snapshot),
     )
     .unwrap();
     spec.attestation.local_workload_artifacts_json = Some("{}".to_string());

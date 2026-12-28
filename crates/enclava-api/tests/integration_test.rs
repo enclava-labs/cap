@@ -2034,6 +2034,7 @@ async fn paas_internal_create_app_persists_cli_signer_identity() {
         &attestation,
         &api_signing_pubkey,
         &api_url,
+        enclava_api::deploy::RenderSource::Legacy,
     )
     .await
     .expect("confidential app spec");
@@ -3308,7 +3309,14 @@ async fn rejected_signed_deployments_leave_existing_and_candidate_container_rows
 
 #[tokio::test]
 async fn paas_internal_agent_policy_route_reaches_cap_policy_broker() {
-    let (state, pool) = setup_paas_managed_test_state().await;
+    let (mut state, pool) = setup_paas_managed_test_state().await;
+    let release = enclava_api::platform_release::PlatformReleaseEnvelope::load_verified()
+        .expect("bundled test release");
+    let standard_measurement = release
+        .payload
+        .expected_firmware_measurement_bytes()
+        .expect("release measurement");
+    state.platform_release_envelope = Some(std::sync::Arc::new(release));
     let app = test_router(state);
     let server = axum_test::TestServer::builder().http_transport().build(app);
     let suffix = Uuid::new_v4().simple().to_string();
@@ -3445,6 +3453,51 @@ async fn paas_internal_agent_policy_route_reaches_cap_policy_broker() {
     response.assert_status(StatusCode::SERVICE_UNAVAILABLE);
     let body: Value = response.json();
     assert_eq!(body["error"], "platform signing service is not configured");
+
+    // cap#586 review: `enclava auto-unlock disable` removes auto-unlock in the
+    // guest right after this call, so a conversion descriptor signed for
+    // another VM than the deployed resources boot has to be refused here.
+    let mut descriptor = descriptor;
+    descriptor.expected_firmware_measurement = standard_measurement.into();
+    let mut answers = Vec::new();
+    for (step, app_mode, signed_cpu) in [
+        ("conversion", "auto", "1"),
+        ("edited-conversion", "auto", "250m"),
+        ("deploy", "password", "250m"),
+    ] {
+        sqlx::query("UPDATE apps SET unlock_mode = $2::unlock_enum WHERE id = $1")
+            .bind(cap_app_id)
+            .bind(app_mode)
+            .execute(&pool)
+            .await
+            .expect("set the app's unlock mode");
+        descriptor.oci_runtime_spec.resources.limits = vec![EnvVar {
+            name: "cpu".to_string(),
+            value: signed_cpu.to_string(),
+        }];
+        let response = add_internal_actor_headers(
+            server.post(&format!(
+                "/internal/paas/orgs/{paas_org_id}/apps/{app_name}/agent-policy"
+            )),
+            &format!("hosted-agent-policy-{step}-{suffix}"),
+            &paas_user_id,
+        )
+        .json(&serde_json::json!({ "descriptor": descriptor }))
+        .await;
+        let status = response.status_code();
+        let body: Value = response.json();
+        answers.push((step, status, body["error"].as_str().unwrap().to_string()));
+    }
+    // Past the check, both others stop at the missing signing service.
+    assert_eq!(answers[0].1, StatusCode::SERVICE_UNAVAILABLE, "{answers:?}");
+    assert_eq!(answers[1].1, StatusCode::BAD_REQUEST, "{answers:?}");
+    assert!(
+        answers[1]
+            .2
+            .contains("keeps the deployed resources (cpu 1, "),
+        "{answers:?}"
+    );
+    assert_eq!(answers[2].1, StatusCode::SERVICE_UNAVAILABLE, "{answers:?}");
 }
 
 #[tokio::test]
@@ -4384,6 +4437,95 @@ async fn existing_app_storage_resize_is_refused_before_persistence() {
             "expected storage_resize_unsupported for {resources}: {body}"
         );
     }
+
+    // A rendered standard-shape app may hold Argon2id-keyslot volumes that
+    // the small shape's enclava-init cannot open: lowering its memory limit
+    // below the standard request is refused before anything is written.
+    let downsize = server
+        .post(&format!("/apps/{app_name}/deploy"))
+        .add_header("x-forwarded-for", "127.0.0.1")
+        .authorization_bearer(&session_token)
+        .json(&serde_json::json!({ "image": image, "resources": { "memory": "256Mi" } }))
+        .await;
+    downsize.assert_status(StatusCode::CONFLICT);
+    let downsize_body: Value = downsize.json();
+    assert_eq!(
+        downsize_body["reason"], "small_shape_downsize_unsupported",
+        "expected small_shape_downsize_unsupported: {downsize_body}"
+    );
+
+    // The shape is read from the app's first rendered deployment, where its
+    // volumes were formatted, not from the resource row or from later
+    // deployments: neither an unapplied candidate that raised the row nor a
+    // later standard deployment (upsize, then rollback) makes a small-born
+    // app's own limit a downsize.
+    let small_app_name = format!("small-{}", &suffix[..12]);
+    server
+        .post("/apps")
+        .add_header("x-forwarded-for", "127.0.0.1")
+        .authorization_bearer(&session_token)
+        .json(&serde_json::json!({
+            "name": small_app_name,
+            "unlock_mode": "password",
+            "bootstrap_pubkey_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        }))
+        .await
+        .assert_status(StatusCode::CREATED);
+    let small_app_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM apps WHERE org_id = $1 AND name = $2")
+            .bind(org_id)
+            .bind(&small_app_name)
+            .fetch_one(&pool)
+            .await
+            .expect("small app");
+    sqlx::query(
+        "INSERT INTO deployments (
+             id, org_id, app_id, trigger, status, spec_snapshot, image_digest, manifest_hash
+         ) VALUES (
+             $1, $2, $3, 'api', 'healthy',
+             '{\"resolved_resources\": {\"memory\": \"256Mi\"}}'::jsonb, $4, 'seeded-small-hash'
+         )",
+    )
+    .bind(Uuid::new_v4())
+    .bind(org_id)
+    .bind(small_app_id)
+    .bind("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    .execute(&pool)
+    .await
+    .expect("seed rendered small deployment");
+    sqlx::query(
+        "INSERT INTO deployments (
+             id, org_id, app_id, trigger, status, spec_snapshot, image_digest, manifest_hash,
+             created_at
+         ) VALUES (
+             $1, $2, $3, 'api', 'healthy',
+             '{\"resolved_resources\": {\"memory\": \"1Gi\"}}'::jsonb, $4, 'seeded-upsize-hash',
+             now() + interval '1 second'
+         )",
+    )
+    .bind(Uuid::new_v4())
+    .bind(org_id)
+    .bind(small_app_id)
+    .bind("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    .execute(&pool)
+    .await
+    .expect("seed a later standard deployment");
+    sqlx::query("UPDATE app_resources SET memory_limit = '1Gi' WHERE app_id = $1")
+        .bind(small_app_id)
+        .execute(&pool)
+        .await
+        .expect("leave an unapplied standard candidate in the resource row");
+    let small_redeploy = server
+        .post(&format!("/apps/{small_app_name}/deploy"))
+        .add_header("x-forwarded-for", "127.0.0.1")
+        .authorization_bearer(&session_token)
+        .json(&serde_json::json!({ "image": image, "resources": { "memory": "256Mi" } }))
+        .await;
+    let small_redeploy_body: Value = small_redeploy.json();
+    assert_ne!(
+        small_redeploy_body["reason"], "small_shape_downsize_unsupported",
+        "a small app's own limit was refused as a downsize: {small_redeploy_body}"
+    );
 
     // Numerically equal quantities are not resizes and must pass the guard.
     let same_size = server

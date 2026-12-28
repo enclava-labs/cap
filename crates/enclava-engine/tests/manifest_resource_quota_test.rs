@@ -19,7 +19,7 @@ fn resource_quota_has_memory_limits() {
     let rq = generate_resource_quota(&app);
     let hard = rq.spec.as_ref().unwrap().hard.as_ref().unwrap();
     assert_eq!(hard.get("requests.memory").unwrap().0, "4928Mi");
-    // 6400Mi: sum includes shape::INIT_MEMORY_LIMIT (768Mi) — raised from
+    // 6400Mi: sum includes shape::STANDARD_INIT_MEMORY_LIMIT (768Mi) — raised from
     // 512Mi so two concurrent volume pipelines fit their argon2id budgets.
     assert_eq!(hard.get("limits.memory").unwrap().0, "6400Mi");
 }
@@ -37,7 +37,7 @@ fn resource_quota_is_unchanged_by_encrypted_log_relay() {
     let rq = generate_resource_quota(&app);
     let hard = rq.spec.as_ref().unwrap().hard.as_ref().unwrap();
     assert_eq!(hard.get("requests.memory").unwrap().0, "4928Mi");
-    // 6400Mi: sum includes shape::INIT_MEMORY_LIMIT (768Mi) — raised from
+    // 6400Mi: sum includes shape::STANDARD_INIT_MEMORY_LIMIT (768Mi) — raised from
     // 512Mi so two concurrent volume pipelines fit their argon2id budgets.
     assert_eq!(hard.get("limits.memory").unwrap().0, "6400Mi");
 }
@@ -80,4 +80,38 @@ fn resource_quota_serializes_to_yaml() {
     let yaml = serde_yaml::to_string(&rq).unwrap();
     assert!(yaml.contains("tenant-quota"));
     assert!(yaml.contains("services.loadbalancers"));
+}
+
+/// The quota is summed from the deployment's recorded render inputs, not
+/// re-derived from the memory limit: a tuned app at 1Gi is charged the small
+/// class's overhead and what each container pins.
+#[test]
+fn resource_quota_follows_recorded_render_inputs() {
+    use enclava_engine::manifest::shape::{InitMemoryProfile, Recipe, RenderInputs};
+
+    let mut app = sample_app();
+    assert_eq!(app.resources.memory, "1Gi");
+    app.render = Some(RenderInputs::v1(
+        Recipe::Tuned,
+        InitMemoryProfile::Pbkdf2,
+        "1Gi",
+        "kata-qemu-snp",
+    ));
+    let rq = generate_resource_quota(&app);
+    let hard = rq.spec.as_ref().unwrap().hard.as_ref().unwrap();
+    // 1024 + 128 + 128 + 128 + 704, requested and limited alike.
+    assert_eq!(hard.get("requests.memory").unwrap().0, "2112Mi");
+    assert_eq!(hard.get("limits.memory").unwrap().0, "2112Mi");
+
+    // The same app on the standard recipe keeps today's sums.
+    app.render = Some(RenderInputs::v1(
+        Recipe::Standard,
+        InitMemoryProfile::Unknown,
+        "1Gi",
+        "kata-qemu-snp",
+    ));
+    let rq = generate_resource_quota(&app);
+    let hard = rq.spec.as_ref().unwrap().hard.as_ref().unwrap();
+    assert_eq!(hard.get("requests.memory").unwrap().0, "4928Mi");
+    assert_eq!(hard.get("limits.memory").unwrap().0, "6400Mi");
 }

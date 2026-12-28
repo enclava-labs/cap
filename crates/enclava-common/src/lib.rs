@@ -5,6 +5,8 @@ pub mod descriptor;
 pub mod hostnames;
 #[cfg(feature = "runtime")]
 pub mod image;
+#[cfg(feature = "release-profiles")]
+pub mod large_vm;
 #[cfg(feature = "runtime")]
 pub mod log_encryption;
 #[cfg(feature = "runtime")]

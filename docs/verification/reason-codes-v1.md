@@ -11,5 +11,7 @@ Reason codes are the stable machine interface. `OK` means a check passed.
 | Runtime and supply chain | `INVALID_TLS_LEAF_CERTIFICATE`, `ARTIFACT_SIGNATURE_INVALID`, `ARTIFACT_RELATIONSHIP_INVALID`, `DESCRIPTOR_MEASUREMENT_MISMATCH`, `DEPLOYMENT_IDENTITY_REJECTED`, `IMAGE_DIGEST_REJECTED`, `RUNTIME_CLASS_REJECTED`, `SIDECAR_DIGEST_REJECTED`, `PLATFORM_RELEASE_REJECTED`, `PORTABLE_SUPPLY_CHAIN_MATERIAL_INVALID`, `SUPPLY_CHAIN_SIGNATURE_INVALID` |
 | Appraiser receipt | `APPRAISER_RESPONSE_MALFORMED`, `APPRAISER_RESULT_HASH_MISMATCH`, `APPRAISER_RECEIPT_MISSING`, `APPRAISER_KEY_UNTRUSTED`, `APPRAISER_KEY_REVOKED`, `APPRAISER_KEY_NOT_YET_VALID`, `APPRAISER_KEY_EXPIRED`, `APPRAISER_RECEIPT_TIME_INVALID`, `APPRAISER_RECEIPT_EXPIRED`, `APPRAISER_RECEIPT_SIGNATURE_INVALID` |
 
+`SUPPLY_CHAIN_SIGNATURE_INVALID` is unchanged as a code; on one failure class - a SLSA v1 provenance statement bound to the expected image digest whose `source_repository`, `workflow_ref` or `provenance_builder_id` is not the policy's - the check's `observed` and `expected` carry the statement's three values and the policy's, so a reader sees which condition failed.
+
 Warnings are human-facing and non-authoritative. `LIVE_TLS_CHANNEL_BINDING_NOT_CHECKED`
 accompanies `CHANNEL_SPKI_UNAVAILABLE`; it is not a substitute for the check outcome.

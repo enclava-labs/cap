@@ -4,6 +4,10 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// The plan enclava-init publishes for a `web` container that takes no
+/// storage paths. The launcher starts nothing its plan does not name.
+const PLAN_WITHOUT_STORAGE_PATHS: &str = r#"{"version":1,"containers":[{"container":"web","takes_storage_paths":false,"pid":0,"start_time_ticks":0,"binds":[]}]}"#;
+
 // Without an encrypted-log recipient the wrapper must not leave the workload
 // on inherited stdio: the generated Kata guest policy blocks ReadStream, so a
 // runtime pipe that is never drained back-pressures the first workload that
@@ -30,6 +34,9 @@ fn no_recipient_stdio_is_discarded_not_backpressured() {
     let progress = dir.join("progress");
     fs::create_dir_all(&started).unwrap();
     fs::write(&ready, "ready\n").unwrap();
+    // enclava-init publishes the storage plan beside the ready file; a
+    // container with no storage paths starts on an empty plan.
+    fs::write(dir.join("storage-plan"), PLAN_WITHOUT_STORAGE_PATHS).unwrap();
 
     // ~170 KiB of alternating stdout/stderr lines, then a completion marker
     // and a successful exit.

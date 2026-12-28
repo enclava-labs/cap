@@ -94,13 +94,36 @@ fn resource_limit_error_response(
 /// SNP launch measurement (cap#392).
 ///
 /// Kata sizes the guest from the pod's CPU limits, and the platform approves
-/// the launch measurement of exactly one vCPU count. Outside it the workload
-/// still attests, but the KBS resource policy denies every key release with a
-/// bare `PolicyDeny`, so the deploy wedges at the first owner-seed fetch with
-/// no named cause. Refuse the shape at admission instead.
+/// the launch measurement of one vCPU count, or of two when the signed release
+/// approves the large VM as well (`large_vm_approved`). Outside them the
+/// workload still attests, but the KBS resource policy denies every key
+/// release with a bare `PolicyDeny`, so the deploy wedges at the first
+/// owner-seed fetch with no named cause. Refuse the shape at admission
+/// instead.
 pub(crate) fn validate_vm_cpu_shape(
     resources: &AppResources,
+    large_vm_approved: bool,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    validate_vm_cpu_shape_for(resources, None, large_vm_approved)
+}
+
+/// [`validate_vm_cpu_shape`] for a deployment that may have recorded its pod
+/// shape. The pod binds the recorded class, so that class is the one checked;
+/// without one the class is derived from the memory limit as before.
+pub(crate) fn validate_vm_cpu_shape_for(
+    resources: &AppResources,
+    recorded_runtime_class: Option<&str>,
+    large_vm_approved: bool,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if let Some(runtime_class) = recorded_runtime_class {
+        return enclava_engine::manifest::shape::check_vm_cpu_shape(
+            &resources.cpu_limit,
+            runtime_class,
+            enclava_engine::manifest::containers::legacy_bootstrap_enabled(),
+            large_vm_approved,
+        )
+        .map_err(vm_cpu_shape_error_response);
+    }
     // Startup already refused an invalid runtime class; treat a late failure
     // as the measured default rather than skipping the check.
     let default_runtime_class = enclava_engine::manifest::cc_init_data::try_runtime_class()
@@ -111,6 +134,7 @@ pub(crate) fn validate_vm_cpu_shape(
         resources,
         &default_runtime_class,
         enclava_engine::manifest::containers::legacy_bootstrap_enabled(),
+        large_vm_approved,
     )
     .map_err(vm_cpu_shape_error_response)
 }
@@ -123,6 +147,7 @@ fn vm_cpu_shape_for_default_class(
     resources: &AppResources,
     default_runtime_class: &str,
     legacy_bootstrap: bool,
+    large_vm_approved: bool,
 ) -> Result<(), enclava_engine::manifest::shape::UnapprovedVmCpuShape> {
     let bound_runtime_class = enclava_engine::manifest::shape::runtime_class_for(
         &resources.memory_limit,
@@ -132,6 +157,7 @@ fn vm_cpu_shape_for_default_class(
         &resources.cpu_limit,
         &bound_runtime_class,
         legacy_bootstrap,
+        large_vm_approved,
     )
 }
 
@@ -157,6 +183,31 @@ pub(crate) async fn enforce_authoritative_entitlement(
     resources: &AppResources,
     creating_app: bool,
     fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims,
+    large_vm_approved: bool,
+) -> Result<crate::entitlements::AuthoritativeEntitlement, (StatusCode, Json<serde_json::Value>)> {
+    enforce_authoritative_entitlement_for(
+        tx,
+        org_id,
+        resources,
+        creating_app,
+        fresh_volume_claims,
+        None,
+        large_vm_approved,
+    )
+    .await
+}
+
+/// [`enforce_authoritative_entitlement`] for a stored deployment:
+/// `recorded_runtime_class` is the class its snapshot recorded, if any, and
+/// the CPU shape is checked against it.
+pub(crate) async fn enforce_authoritative_entitlement_for(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: Uuid,
+    resources: &AppResources,
+    creating_app: bool,
+    fresh_volume_claims: enclava_engine::apply::orchestrator::FreshVolumeClaims,
+    recorded_runtime_class: Option<&str>,
+    large_vm_approved: bool,
 ) -> Result<crate::entitlements::AuthoritativeEntitlement, (StatusCode, Json<serde_json::Value>)> {
     let authority = crate::entitlements::authoritative_entitlement_in_tx(tx, org_id)
         .await
@@ -180,7 +231,7 @@ pub(crate) async fn enforce_authoritative_entitlement(
     })?;
     crate::entitlements::validate_resource_limits(resources, limits)
         .map_err(resource_limit_error_response)?;
-    validate_vm_cpu_shape(resources)?;
+    validate_vm_cpu_shape_for(resources, recorded_runtime_class, large_vm_approved)?;
     // The 32 MiB LUKS2 fresh-format floor (shared with enclava-init's
     // MIN_VOLUME_BYTES), enforced per claim: only sizes that would
     // provision a NEW PVC are checked. Surviving sub-floor claims are
@@ -1117,6 +1168,7 @@ async fn build_accepted_apply_payload(
     artifact_descriptor_core_hash: Option<[u8; 32]>,
     log_encryption: Option<LogEncryptionConfig>,
     delete_app_on_setup_failure: bool,
+    render: Option<enclava_engine::manifest::shape::RenderInputs>,
 ) -> Result<DeploymentApplyJobPayload, sqlx::Error> {
     let accepted_app: App = sqlx::query_as("SELECT * FROM apps WHERE id = $1")
         .bind(app_id)
@@ -1135,7 +1187,8 @@ async fn build_accepted_apply_payload(
             .await?;
     Ok(DeploymentApplyJobPayload::new(
         accepted_app,
-        crate::deploy::DeploymentApplySnapshot::new(accepted_containers, accepted_resources),
+        crate::deploy::DeploymentApplySnapshot::new(accepted_containers, accepted_resources)
+            .with_render(render),
         attestation_config,
         api_signing_pubkey,
         api_url,
@@ -1512,6 +1565,51 @@ async fn deploy_app_candidate(
                         ));
                     }
                 }
+                // Volumes keep the keyslot they were formatted with, at the
+                // app's first rendered deployment. If that one was on the
+                // standard shape they may carry the 256-MiB Argon2id keyslot,
+                // which the small shape's 128Mi enclava-init cannot open; the
+                // keyslot profile is not visible outside the TEE, so the move
+                // is refused for every such app, before the serving pod is
+                // replaced by one that cannot unlock its storage. An app
+                // first rendered on the small shape can change shape freely.
+                // The limit comes from that deployment's own snapshot, not
+                // from the mutable resource row; a snapshot without the
+                // resolved limit predates the small shape.
+                let requests_small = resources
+                    .memory
+                    .as_deref()
+                    .is_some_and(crate::shape_admission::is_small_shape);
+                let downsizes_to_small = requests_small && {
+                    let first_rendered_limit: Option<Option<String>> = sqlx::query_scalar(
+                        "SELECT spec_snapshot->'resolved_resources'->>'memory'
+                           FROM deployments
+                          WHERE app_id = $1
+                            AND (status <> 'failed'::deploy_status_enum
+                                 OR manifest_hash IS NOT NULL)
+                          ORDER BY created_at ASC, id ASC
+                          LIMIT 1",
+                    )
+                    .bind(app.id)
+                    .fetch_optional(&state.db)
+                    .await
+                    .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+                    first_rendered_limit.is_some_and(|limit| {
+                        !limit
+                            .as_deref()
+                            .is_some_and(crate::shape_admission::is_small_shape)
+                    })
+                };
+                if downsizes_to_small {
+                    return Err(deploy_blocked_response(
+                        StatusCode::CONFLICT,
+                        "small_shape_downsize_unsupported",
+                        format!(
+                            "this app's storage was provisioned with a memory limit of {} or more; lowering it below that would start its storage sidecar with too little memory to open volumes formatted before the PBKDF2 keyslot; create a new app instead",
+                            enclava_engine::manifest::shape::STANDARD_APP_MEMORY_REQUEST
+                        ),
+                    ));
+                }
             }
         }
         if let Some(cpu) = resources.cpu.as_ref() {
@@ -1531,6 +1629,15 @@ async fn deploy_app_candidate(
     // Fail fast on malformed or over-limit candidate values. Acceptance
     // repeats this check under the entitlement lane against the latest
     // management/entitlement generation.
+    // cap#545: the small shape is admitted only where the cluster lists its
+    // RuntimeClass, read live here — after the candidate resources are final, before the org read, any signing and any write.
+    // The standard shape makes no call.
+    let admission =
+        crate::shape_admission::admit_shape(&state.kube_client, &candidate_resources.memory_limit)
+            .await;
+    if let Some(refusal) = crate::shape_admission::refusal_response(admission) {
+        return Err(refusal);
+    }
     let org: crate::models::Organization =
         sqlx::query_as("SELECT * FROM organizations WHERE id = $1")
             .bind(auth.org_id)
@@ -1562,7 +1669,7 @@ async fn deploy_app_candidate(
     })?;
     crate::entitlements::validate_resource_limits(&candidate_resources, early_limits)
         .map_err(resource_limit_error_response)?;
-    validate_vm_cpu_shape(&candidate_resources)?;
+    validate_vm_cpu_shape(&candidate_resources, state.large_vm_approved())?;
     let candidate_container = if let Some(container) = candidate_containers
         .iter_mut()
         .find(|row| row.name == container_name)
@@ -1601,6 +1708,24 @@ async fn deploy_app_candidate(
         .as_ref()
         .map(|artifacts| artifacts.descriptor.deploy_id)
         .unwrap_or_else(Uuid::new_v4);
+    // cap#517 round 2 (GAP C fix, plan C-D1, R3.1): the admission's
+    // retiring list, read ONCE here — the signed render below consumes the
+    // SAME Vec and the spec_snapshot pins it in the same INSERT, so the
+    // digest chain (validation and apply re-render the PIN, R3.2) cannot
+    // drift when a marker settles between sign and apply. ALWAYS written,
+    // `[]` when the live list is empty (R3.4: a deployment admitted before
+    // the window opens must validate against the EMPTY list even after the
+    // marker lands).
+    let admission_retiring_hosts = crate::deploy::retiring_hosts_for_app(&state.db, app.id)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "custom domain swap state could not be read"
+                })),
+            )
+        })?;
     let mut signed_policy_artifact = None;
     if let Some(artifacts) = signing_artifacts.as_ref() {
         let api_signing_pubkey = crate::auth::jwt::public_key_base64(&state.signing_key);
@@ -1611,7 +1736,9 @@ async fn deploy_app_candidate(
                 &api_signing_pubkey,
                 &crate::signing_service::descriptor_platform_binding_for(
                     &state,
-                    &candidate_resources.memory_limit,
+                    &crate::deploy::RenderSource::Legacy
+                        .descriptor_runtime_class(&state, &candidate_resources.memory_limit),
+                    &candidate_resources.cpu_limit,
                 )
                 .map_err(|e| signing_error_response(e, operation_id))?,
             )
@@ -1631,6 +1758,8 @@ async fn deploy_app_candidate(
             &state.api_url,
             &candidate_containers,
             &candidate_resources,
+            admission_retiring_hosts.clone(),
+            crate::deploy::RenderSource::Legacy,
         )
         .map_err(|e| {
             (
@@ -1780,6 +1909,7 @@ async fn deploy_app_candidate(
         "workload_security_profile": workload_security_profile.as_str(),
         "log_encryption": &log_encryption,
         "setup_state": DEPLOYMENT_SETUP_DNS_PENDING,
+        "retiring_hosts": &admission_retiring_hosts,
     });
 
     // Fresh-volume floor: which sub-floor claims lack positive
@@ -1920,6 +2050,7 @@ async fn deploy_app_candidate(
         &candidate_resources,
         app_mutation == AppMutation::Insert,
         fresh_volume_claims,
+        state.large_vm_approved(),
     )
     .await?;
     if let Some(artifacts) = signing_artifacts.as_ref() {
@@ -2124,6 +2255,7 @@ async fn deploy_app_candidate(
             .map(|artifacts| artifacts.descriptor_core_hash),
         log_encryption,
         app_mutation == AppMutation::Insert,
+        None,
     )
     .await
     .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
@@ -2657,6 +2789,243 @@ mod tests {
     /// #424 T1: a stable per-app snapshot of every table a signed deploy
     /// writes before commit, so a refused admission is provably
     /// byte-identical.
+    /// A deploy request for the digest-pinned fixture image with this memory
+    /// limit (the shape input of cap#545).
+    fn small_shape_deploy_request(memory: &str) -> DeployRequest {
+        serde_json::from_value(serde_json::json!({
+            "image": format!("ghcr.io/enclava-labs/test@sha256:{}", "aa".repeat(32)),
+            "resources": {"cpu": "1", "memory": memory},
+        }))
+        .expect("decode deploy request")
+    }
+
+    fn admission_auth(app: &App, org_name: &str) -> AuthContext {
+        AuthContext {
+            user_id: Uuid::new_v4(),
+            org_id: app.org_id,
+            org_name: org_name.to_string(),
+            role: crate::models::Role::Owner,
+            api_key: None,
+            management_origin: crate::auth::middleware::ManagementOrigin::Public,
+        }
+    }
+
+    // cap#545: the small shape is admitted only where the cluster lists its
+    // RuntimeClass, read live before anything is signed or written.
+
+    #[tokio::test]
+    async fn small_shape_is_refused_when_the_runtime_class_is_absent() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.require_customer_signed_policy_artifact = false;
+        state.attestation = None;
+        // The setup fixture writes no app_resources row; the deploy handler
+        // loads it before the admission, so the test supplies it.
+        sqlx::query(
+            "INSERT INTO app_resources (app_id) VALUES ($1) ON CONFLICT (app_id) DO NOTHING",
+        )
+        .bind(app.id)
+        .execute(&pool)
+        .await
+        .expect("fixture app_resources row");
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(vec![
+            crate::shape_admission::fake::Listed::Names(vec!["kata-qemu-snp", "runc"]),
+        ]);
+        state.kube_client = kube;
+        let before = deploy_row_snapshot(&pool, app.id).await;
+        let error = deploy_app_candidate(
+            admission_auth(&app, "cap545-absent-test"),
+            state,
+            app.clone(),
+            small_shape_deploy_request("128Mi"),
+            AppMutation::None,
+            false,
+            None,
+        )
+        .await
+        .expect_err("a small-shape deploy must be refused where the class is absent");
+        assert_eq!(error.0, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", error.1.0);
+        assert_eq!(
+            error.1.0["error"], "deployment_validation_error",
+            "the existing validation code, no new one"
+        );
+        assert_eq!(error.1.0["reason"], "small_runtime_class_unavailable");
+        assert_eq!(
+            deploy_row_snapshot(&pool, app.id).await,
+            before,
+            "a refused deploy must leave every row byte-identical"
+        );
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(
+                seen.seen
+                    .iter()
+                    .map(|(_, path)| path.as_str())
+                    .collect::<Vec<_>>(),
+                vec![crate::shape_admission::fake::RUNTIME_CLASSES_PATH],
+                "exactly one cluster call, the list: no namespace write, no step-1 call"
+            );
+        }
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    #[tokio::test]
+    async fn small_shape_is_refused_when_the_runtime_class_read_fails() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.require_customer_signed_policy_artifact = false;
+        state.attestation = None;
+        // The setup fixture writes no app_resources row; the deploy handler
+        // loads it before the admission, so the test supplies it.
+        sqlx::query(
+            "INSERT INTO app_resources (app_id) VALUES ($1) ON CONFLICT (app_id) DO NOTHING",
+        )
+        .bind(app.id)
+        .execute(&pool)
+        .await
+        .expect("fixture app_resources row");
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(vec![
+            crate::shape_admission::fake::Listed::Status(503),
+        ]);
+        state.kube_client = kube;
+        let before = deploy_row_snapshot(&pool, app.id).await;
+        let error = deploy_app_candidate(
+            admission_auth(&app, "cap545-unreadable-test"),
+            state,
+            app.clone(),
+            small_shape_deploy_request("128Mi"),
+            AppMutation::None,
+            false,
+            None,
+        )
+        .await
+        .expect_err("a failed read must refuse the small shape too");
+        assert_eq!(error.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error.1.0["reason"], "runtime_class_unreadable");
+        assert!(
+            error.1.0["detail"].as_str().unwrap().contains("(HTTP 503)"),
+            "the detail names the API server's status"
+        );
+        assert_eq!(
+            deploy_row_snapshot(&pool, app.id).await,
+            before,
+            "a refused deploy must leave every row byte-identical"
+        );
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.seen.len(), 1, "one list call, then the refusal");
+        }
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    #[tokio::test]
+    async fn small_shape_is_accepted_when_the_class_exists() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.require_customer_signed_policy_artifact = false;
+        state.attestation = None;
+        // The setup fixture writes no app_resources row; the deploy handler
+        // loads it before the admission, so the test supplies it.
+        sqlx::query(
+            "INSERT INTO app_resources (app_id) VALUES ($1) ON CONFLICT (app_id) DO NOTHING",
+        )
+        .bind(app.id)
+        .execute(&pool)
+        .await
+        .expect("fixture app_resources row");
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(vec![
+            crate::shape_admission::fake::Listed::Names(vec![
+                "runc",
+                enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS,
+            ]),
+        ]);
+        state.kube_client = kube;
+        // The fixture is not a complete deploy: with the class listed the
+        // request passes the admission and fails for some later reason —
+        // never the admission's, and after exactly one list.
+        match deploy_app_candidate(
+            admission_auth(&app, "cap545-present-test"),
+            state,
+            app.clone(),
+            small_shape_deploy_request("128Mi"),
+            AppMutation::None,
+            false,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("the fixture's later stages must refuse this deploy"),
+            Err((_, Json(error_body))) => {
+                assert_eq!(
+                    seen.lock().unwrap().seen.len(),
+                    1,
+                    "one list before the later stages; error body: {error_body}"
+                );
+                assert_ne!(
+                    error_body["reason"], "small_runtime_class_unavailable",
+                    "the admission passed: {error_body}"
+                );
+                assert_ne!(error_body["reason"], "runtime_class_unreadable");
+            }
+        }
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(
+                seen.seen
+                    .iter()
+                    .map(|(_, path)| path.as_str())
+                    .collect::<Vec<_>>(),
+                vec![crate::shape_admission::fake::RUNTIME_CLASSES_PATH],
+                "one list, then the later stages"
+            );
+        }
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
+    #[tokio::test]
+    async fn standard_shape_never_lists_runtime_classes_on_deploy() {
+        let pool = database_test_pool().await;
+        let app = insert_setup_test_app(&pool).await;
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        state.require_customer_signed_policy_artifact = false;
+        state.attestation = None;
+        // The setup fixture writes no app_resources row; the deploy handler
+        // loads it before the admission, so the test supplies it.
+        sqlx::query(
+            "INSERT INTO app_resources (app_id) VALUES ($1) ON CONFLICT (app_id) DO NOTHING",
+        )
+        .bind(app.id)
+        .execute(&pool)
+        .await
+        .expect("fixture app_resources row");
+        let (kube, seen) = crate::shape_admission::fake::runtime_class_kube(Vec::new());
+        state.kube_client = kube;
+        // A standard-shape deploy with a fake that answers nothing: the
+        // admission must not ask it anything, whatever the later stages do.
+        let _ = deploy_app_candidate(
+            admission_auth(&app, "cap545-standard-test"),
+            state,
+            app.clone(),
+            small_shape_deploy_request("512Mi"),
+            AppMutation::None,
+            false,
+            None,
+        )
+        .await;
+        assert!(
+            seen.lock().unwrap().seen.is_empty(),
+            "the standard shape performs no cluster call"
+        );
+        delete_setup_test_org(&pool, app.org_id).await;
+    }
+
     async fn deploy_row_snapshot(pool: &sqlx::PgPool, app_id: Uuid) -> serde_json::Value {
         let snapshot: sqlx::types::Json<serde_json::Value> = sqlx::query_scalar(
             "SELECT jsonb_build_object(
@@ -3243,22 +3612,61 @@ mod tests {
 
         // On a simulated-CoCo deployment a standard-memory app binds the
         // unmeasured dev class, so any CPU limit is fine.
-        super::vm_cpu_shape_for_default_class(&resources("2", "1Gi"), dev, false)
+        super::vm_cpu_shape_for_default_class(&resources("2", "1Gi"), dev, false, false)
             .expect("the simulated dev class has no launch measurement");
 
         // A small-memory app binds kata-qemu-snp-small regardless of the
         // deployment default, so it is measured and must be checked.
-        let rejected = super::vm_cpu_shape_for_default_class(&resources("2", "128Mi"), dev, false)
-            .expect_err("a small-shape app binds the measured small SNP class");
-        assert_eq!(rejected.vm_vcpus, Some(5));
-        super::vm_cpu_shape_for_default_class(&resources("1", "128Mi"), dev, false)
+        let rejected =
+            super::vm_cpu_shape_for_default_class(&resources("2", "128Mi"), dev, false, false)
+                .expect_err("a small-shape app binds the measured small SNP class");
+        assert_eq!(rejected.vm_vcpus, Some(8));
+        super::vm_cpu_shape_for_default_class(&resources("1", "128Mi"), dev, false, false)
             .expect("the approved vCPU count passes under the small class");
 
         // The measured default is checked for both shapes.
         for memory in ["1Gi", "128Mi"] {
-            super::vm_cpu_shape_for_default_class(&resources("2", memory), snp, false)
+            super::vm_cpu_shape_for_default_class(&resources("2", memory), snp, false, false)
                 .expect_err("SNP classes are always checked");
         }
+
+        // An approved large VM covers the standard class, not the small one.
+        super::vm_cpu_shape_for_default_class(&resources("2", "1Gi"), snp, false, true)
+            .expect("the release approves the large VM");
+        super::vm_cpu_shape_for_default_class(&resources("2", "128Mi"), snp, false, true)
+            .expect_err("the small class keeps the standard VM");
+    }
+
+    /// A recorded class is the one the pod binds, so it decides the check
+    /// whatever the memory limit and the deployment default would derive.
+    #[test]
+    fn vm_cpu_shape_check_uses_a_recorded_runtime_class() {
+        let resources = crate::models::AppResources {
+            app_id: Uuid::nil(),
+            cpu_limit: "2".to_string(),
+            memory_limit: "1Gi".to_string(),
+            app_data_size: "5Gi".to_string(),
+            tls_data_size: "2Gi".to_string(),
+        };
+        let dev = enclava_engine::manifest::cc_init_data::COCO_DEV_RUNTIME_CLASS;
+
+        // Derived from 1Gi on a simulated-CoCo default this is the dev class
+        // and passes; recorded on the small SNP class it needs eight vCPUs.
+        super::vm_cpu_shape_for_default_class(&resources, dev, false, true)
+            .expect("the derived dev class is exempt");
+        let (status, Json(body)) = super::validate_vm_cpu_shape_for(
+            &resources,
+            Some(enclava_engine::manifest::shape::SMALL_RUNTIME_CLASS),
+            true,
+        )
+        .expect_err("the recorded small SNP class is measured");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "unsupported_cpu_shape");
+        assert_eq!(body["vm_vcpus"], 8);
+
+        // The recorded dev class keeps its exemption.
+        super::validate_vm_cpu_shape_for(&resources, Some(dev), false)
+            .expect("the recorded dev class has no launch measurement");
     }
 
     #[test]
@@ -3275,19 +3683,19 @@ mod tests {
         // baseline; lower limits are padded up to it (cap#392: hello-tee
         // ships cpu = "0.5").
         for cpu in ["1", "1.5", "0.5", "250m", "50m"] {
-            super::validate_vm_cpu_shape(&resources(cpu))
+            super::validate_vm_cpu_shape(&resources(cpu), false)
                 .unwrap_or_else(|_| panic!("cpu {cpu} boots the approved vCPU count"));
         }
 
         // A limit that needs more vCPUs than the approved measurement covers
         // would attest and then be denied its keys; refuse it by name before
         // anything is signed or applied.
-        let (status, Json(body)) = super::validate_vm_cpu_shape(&resources("2"))
+        let (status, Json(body)) = super::validate_vm_cpu_shape(&resources("2"), false)
             .expect_err("a high cpu limit boots an unapproved vCPU count");
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "unsupported_cpu_shape");
         assert_eq!(body["cpu"], "2");
-        assert_eq!(body["vm_vcpus"], 5);
+        assert_eq!(body["vm_vcpus"], 8);
         assert_eq!(body["approved_vm_vcpus"], 4);
         assert_eq!(body["max_cpu"], "1500m");
         assert!(
@@ -3296,6 +3704,18 @@ mod tests {
                 .is_some_and(|message| message.contains("at most 1500m")),
             "{body}"
         );
+
+        // cap#586: a release that approves the large VM moves the bound.
+        for cpu in ["2", "4"] {
+            super::validate_vm_cpu_shape(&resources(cpu), true)
+                .unwrap_or_else(|_| panic!("cpu {cpu} boots the approved large VM"));
+        }
+        let (_, Json(body)) = super::validate_vm_cpu_shape(&resources("4001m"), true)
+            .expect_err("no measurement covers nine vCPUs");
+        assert_eq!(body["error"], "unsupported_cpu_shape");
+        assert_eq!(body["vm_vcpus"], 9);
+        assert_eq!(body["approved_vm_vcpus"], 8);
+        assert_eq!(body["max_cpu"], "4000m");
     }
 
     #[tokio::test]
@@ -3322,6 +3742,7 @@ mod tests {
             &sub_floor,
             true,
             enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+            false,
         )
         .await
         .expect_err("fresh sub-floor volume size must be rejected at admission");
@@ -3347,6 +3768,7 @@ mod tests {
             &sub_floor,
             false,
             enclava_engine::apply::orchestrator::FreshVolumeClaims::NONE,
+            false,
         )
         .await
         .expect("provisioned pre-floor size must keep operating on apply paths");
@@ -3371,6 +3793,7 @@ mod tests {
                 app_data: true,
                 tls_data: false,
             },
+            false,
         )
         .await
         .expect("a provisioned sub-floor tls claim must be waived");
@@ -3391,6 +3814,7 @@ mod tests {
             &at_floor,
             true,
             enclava_engine::apply::orchestrator::FreshVolumeClaims::ALL,
+            false,
         )
         .await
         .expect("32Mi must be accepted for fresh provisioning");
@@ -3636,6 +4060,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .expect("build payload from accepted rows");

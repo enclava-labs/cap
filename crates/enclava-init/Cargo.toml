@@ -14,7 +14,6 @@ path = "src/bin/enclava-log-relay.rs"
 
 [dependencies]
 anyhow = { workspace = true }
-argon2 = { workspace = true }
 hkdf = "0.12"
 sha2 = { workspace = true }
 hmac = { workspace = true }

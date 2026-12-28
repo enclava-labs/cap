@@ -831,7 +831,7 @@ fn enclava_init_container_has_memory_for_unlock_verification_and_certificate_pro
     // argon2id keyslot derivation peaks at the fixed 256-MiB PBKDF budget.
     assert_eq!(
         limits.get("memory").unwrap().0,
-        enclava_engine::manifest::shape::INIT_MEMORY_LIMIT
+        enclava_engine::manifest::shape::STANDARD_INIT_MEMORY_LIMIT
     );
 }
 

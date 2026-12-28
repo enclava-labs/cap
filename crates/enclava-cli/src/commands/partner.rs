@@ -971,6 +971,69 @@ mod tests {
         assert!(other_user.contains("--service-user-id"), "{other_user}");
     }
 
+    /// cap#586: a descriptor names the measurement of the VM its own CPU
+    /// limit boots, and none is built for a size the release does not approve.
+    #[test]
+    fn descriptor_names_the_measurement_of_the_apps_vm_size() {
+        let keys = KeysDir::new();
+        let paths = keys.paths();
+        let build = |cpu: &str, large_vm_measurement: Option<[u8; 32]>| {
+            let mut answers = inputs_json();
+            let app: AppResponse = serde_json::from_value(answers["app"].take()).unwrap();
+            let template: HostedTemplate =
+                serde_json::from_value(answers["template"].take()).unwrap();
+            let context: DeploymentContextResponse =
+                serde_json::from_value(answers["deployment_context"].take()).unwrap();
+            let mut app_config = template_app_config(&template, APP);
+            app_config.resources.cpu = cpu.to_string();
+            app_config.resources.memory = "1Gi".to_string();
+            let mut release = PlatformRelease::load_verified(API_URL).unwrap();
+            release.large_vm_measurement = large_vm_measurement;
+            let anchors = release_anchors(&context, &release).unwrap();
+            unsigned_deploy(UnsignedDeployParams {
+                paths: &paths,
+                app: &app,
+                app_config: &app_config,
+                image_ref: ImageRef::parse(&template.image).unwrap(),
+                deploy_unlock_mode: &template.unlock_mode,
+                workload_security_profile: template_workload_security_profile(&template).unwrap(),
+                deployment_context: context,
+                release,
+                anchors,
+                org_id: ORG_ID,
+                org_name: "acme".to_string(),
+                key_org: "acme",
+                deployer_key: keys.owner(),
+                deploy_id: Uuid::from_u128(7),
+                created_at: now(),
+            })
+            .map(|unsigned| {
+                let signed = unsigned.descriptor.expected_firmware_measurement;
+                signed.as_bytes().to_vec()
+            })
+            .map_err(|err| err.to_string())
+        };
+        let standard = PlatformRelease::load_verified(API_URL)
+            .unwrap()
+            .expected_firmware_measurement_bytes()
+            .unwrap()
+            .to_vec();
+
+        for approved in [None, Some([8; 32])] {
+            assert_eq!(build("1.5", approved).unwrap(), standard);
+        }
+        for cpu in ["1501m", "2", "4"] {
+            assert_eq!(build(cpu, Some([8; 32])).unwrap(), [8; 32], "cpu={cpu}");
+        }
+        for (cpu, approved, limit) in [("2", None, "1500m"), ("5", Some([8; 32]), "4000m")] {
+            let refused = build(cpu, approved).unwrap_err();
+            assert!(
+                refused.starts_with("unsupported_cpu_shape: ") && refused.contains(limit),
+                "{refused}"
+            );
+        }
+    }
+
     #[test]
     fn signed_artifacts_verify_and_match_the_interactive_path_byte_for_byte() {
         let keys = KeysDir::new();

@@ -55,9 +55,18 @@
         "rekor_spki_der_base64": { "$ref": "#/$defs/nonemptyStrings" },
         "certificate_identity": { "$ref": "#/$defs/nonemptyString" },
         "oidc_issuer": { "$ref": "#/$defs/nonemptyString" },
-        "source_repository": { "$ref": "#/$defs/nonemptyString" },
-        "workflow_ref": { "$ref": "#/$defs/nonemptyString" },
-        "provenance_builder_id": { "$ref": "#/$defs/nonemptyString" }
+        "source_repository": {
+          "$ref": "#/$defs/nonemptyString",
+          "description": "The GitHub repository of the build, compared by exact string equality with the SLSA v1 provenance statement's buildDefinition.internalParameters.github_repository (the statement BuildKit attaches to the pushed image index - not the actions/attest-build-provenance statement, which carries none of the three sigstore identity fields). Form: <owner>/<repo>; the repository fixture's is aljazceru/prove-it. A mismatch fails the whole supply_chain.signatures check as SUPPLY_CHAIN_SIGNATURE_INVALID."
+        },
+        "workflow_ref": {
+          "$ref": "#/$defs/nonemptyString",
+          "description": "The workflow file and branch that built the image, compared by exact string equality with the statement's buildDefinition.internalParameters.github_workflow_ref. Form: <owner>/<repo>/.github/workflows/<file>@refs/heads/<branch>; the repository fixture's is aljazceru/prove-it/.github/workflows/image.yml@refs/heads/feat/independent-verification."
+        },
+        "provenance_builder_id": {
+          "$ref": "#/$defs/nonemptyString",
+          "description": "The builder identity of ONE workflow run attempt, compared by exact string equality with the statement's runDetails.builder.id. Form: https://github.com/<owner>/<repo>/actions/runs/<run id>/attempts/<attempt>; the repository fixture's is https://github.com/aljazceru/prove-it/actions/runs/30857701854/attempts/1. NOT the value cosign verify-attestation shows for the actions/attest-build-provenance statement (<owner>/<repo>/.github/workflows/<file>@refs/heads/<branch>) - that one fails the whole check. A policy is edited for every image build and every re-run attempt; that is intended. See docs/verification/INDEPENDENT-VERIFICATION-PLAN.md, Sigstore provenance identities."
+        }
       }
     },
     "transport": {
