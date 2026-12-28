@@ -1423,7 +1423,7 @@ fn render_route_into(config: &str, route: &SniRoute) -> String {
     };
     let server = format!("  server tenant {target} check{server_options}");
     let backend = format!(
-        "backend {backend_name}\n  # Generated from CAP caddy-sni-route ConfigMap.\n  # TLS termination remains inside the confidential workload.\n{inactivity}{server}\n"
+        "backend {backend_name}\n  # Generated from CAP caddy-sni-route ConfigMap.\n{inactivity}{server}\n"
     );
 
     let mut out = cleaned;
@@ -3345,11 +3345,15 @@ mod tests {
 
         let rebuilt = render_authoritative_haproxy_config(current, &routes);
 
-        let expected = current.replace(
+        let expected = current
+            .replace("  # TLS termination remains inside the confidential workload.\n", "")
+            .replace(
             "  server tenant 10.0.0.1:443 check",
             "  timeout tunnel 1860s\n  option srvtcpka\n  srvtcpka-idle 30s\n  srvtcpka-intvl 10s\n  server tenant 10.0.0.1:443 check tcp-ut 60s",
         );
         assert_eq!(rebuilt, expected);
+        // An edge near the ConfigMap size budget must still start this API.
+        assert!(rebuilt.len() < current.len());
         assert_eq!(
             render_authoritative_haproxy_config(&rebuilt, &routes),
             rebuilt
