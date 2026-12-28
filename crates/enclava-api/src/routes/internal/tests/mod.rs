@@ -5297,6 +5297,11 @@ async fn app_delete_retry_finishes_after_namespace_removal() {
         policy_probe: None,
         publish_quiescence: std::time::Duration::ZERO,
     });
+    sqlx::query("INSERT INTO app_proxy_listeners (app_id) VALUES ($1)")
+        .bind(app_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
     for _ in 0..2 {
         let (status, _) = delete_paas_app(
             internal_test_auth(),
@@ -5319,6 +5324,13 @@ async fn app_delete_retry_finishes_after_namespace_removal() {
     .await
     .unwrap();
     assert_eq!(final_rows, (0, 1));
+    let listener_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM app_proxy_listeners WHERE app_id = $1")
+            .bind(app_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(listener_rows, 0, "the listener row goes with the app");
     // Legacy-install guard (fresh schema: no signed acceptance ever ran,
     // so signed-policy mode was never active). The post-delete
     // reconciliation must not activate signed mode here — publishing an
