@@ -692,7 +692,7 @@ impl DeploymentSigningArtifacts {
                 "independent_verification".into(),
             ));
         }
-        if self.descriptor.unlock_mode != app_unlock_mode(app.unlock_mode) {
+        if self.descriptor.unlock_mode != app.unlock_mode.as_str() {
             return Err(SigningServiceError::Mismatch("unlock_mode".into()));
         }
         if self.descriptor.signer_identity.subject
@@ -1168,13 +1168,6 @@ impl DeploymentSigningArtifacts {
             policy_sha256,
             genpolicy_version_pin: artifact.metadata.genpolicy_version_pin.clone(),
         })
-    }
-}
-
-fn app_unlock_mode(mode: crate::models::UnlockMode) -> &'static str {
-    match mode {
-        crate::models::UnlockMode::Auto => "auto",
-        crate::models::UnlockMode::Password => "password",
     }
 }
 
