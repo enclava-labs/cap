@@ -412,23 +412,55 @@ impl SigningServiceClient {
         self.agent_policy(request).await
     }
 
-    /// `/sign` for the same artifact. An unmarked one whose request stated no
-    /// variant is signed again, once, stating `false` when the service refuses
-    /// the descriptor's policy hash: during a rollout the signing replica may
-    /// have the setting on where the generating one had it off.
+    /// Regenerate the policy for a descriptor submitted without an artifact,
+    /// whose variant only its signed policy hash tells: the service's default
+    /// first, and the other variant once if that one does not match. When
+    /// neither does, the default is returned and `request` states nothing.
+    pub async fn agent_policy_for_descriptor(
+        &self,
+        request: &mut AgentPolicyRequest,
+    ) -> Result<AgentPolicyResponse, SigningServiceError> {
+        let expected = request.descriptor.expected_agent_policy_hash;
+        let matches = |response: &AgentPolicyResponse| {
+            <[u8; 32]>::from(Sha256::digest(response.agent_policy_text.as_bytes())) == expected
+        };
+        request.tenant_ingress_reload = None;
+        let generated = self.agent_policy(request).await?;
+        if matches(&generated) {
+            return Ok(generated);
+        }
+        request.tenant_ingress_reload = Some(!policy_selects_tenant_ingress_reload(
+            &generated.agent_policy_text,
+        ));
+        match self.agent_policy(request).await {
+            Ok(other) if matches(&other) => return Ok(other),
+            Ok(_) => {}
+            // No reload variant exists for this descriptor.
+            Err(SigningServiceError::Upstream { body, .. })
+                if body.starts_with("tenant_ingress_reload_not_supported:") => {}
+            Err(error) => return Err(error),
+        }
+        request.tenant_ingress_reload = None;
+        Ok(generated)
+    }
+
+    /// `/sign` for the same deployment, whose variant is `reload` when known.
+    /// A request that stated none is signed again, once, stating it when the
+    /// service refuses the descriptor's policy hash: during a rollout the
+    /// signing replica may have another setting than the generating one.
     pub async fn sign_for_artifact(
         &self,
         request: &mut SignRequest,
-        submitted_reload: Option<bool>,
+        reload: Option<bool>,
     ) -> Result<SignedPolicyArtifact, SigningServiceError> {
         match self.sign(request).await {
             Err(SigningServiceError::Upstream { status, body })
-                if submitted_reload == Some(false)
+                if reload.is_some()
                     && request.tenant_ingress_reload.is_none()
                     && status == reqwest::StatusCode::BAD_REQUEST
                     && body == AGENT_POLICY_HASH_REFUSAL =>
             {
-                request.tenant_ingress_reload = Some(false);
+                request.tenant_ingress_reload = reload;
                 self.sign(request).await
             }
             result => result,

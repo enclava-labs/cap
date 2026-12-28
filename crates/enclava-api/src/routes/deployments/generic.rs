@@ -325,6 +325,17 @@ pub async fn generate_agent_policy(
         StatusCode::SERVICE_UNAVAILABLE,
         Json(serde_json::json!({"error": "platform signing service is not configured"})),
     ))?;
+    // Whether a marked policy could be deployed here at all.
+    let renders_reload = state
+        .attestation
+        .as_ref()
+        .zip(signed_descriptor_profile(&descriptor))
+        .is_some_and(|(attestation, profile)| {
+            enclava_engine::manifest::containers::renders_reload_when_signed(
+                attestation.caddy_tls_mode,
+                profile,
+            )
+        });
     let response = signing_service
         .agent_policy(&crate::signing_service::AgentPolicyRequest {
             descriptor,
@@ -340,6 +351,21 @@ pub async fn generate_agent_policy(
         })
         .await
         .map_err(|e| signing_error_response(e, None))?;
+
+    // Refuse here: the CLI acts on this answer (auto-unlock conversion) before
+    // the deployment that would refuse it.
+    if !renders_reload
+        && enclava_engine::manifest::volumes::policy_selects_tenant_ingress_reload(
+            &response.agent_policy_text,
+        )
+    {
+        return Err(signing_error_response(
+            crate::signing_service::SigningServiceError::Mismatch(
+                enclava_engine::validate::ValidationError::ReloadSelectionNotRendered.to_string(),
+            ),
+            None,
+        ));
+    }
 
     Ok(Json(AgentPolicyResponse {
         agent_policy_text: response.agent_policy_text,

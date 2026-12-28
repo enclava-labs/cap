@@ -575,10 +575,19 @@ pub(crate) async fn resolve_signed_policy_artifact(
         supports_pod_supplemental_groups: false,
         tenant_ingress_reload: None,
     };
-    let generated = signing_service
-        .agent_policy_for_artifact(&mut agent_policy_request, submitted_reload)
-        .await
-        .map_err(|e| signing_error_response(e, operation_id))?;
+    let generated = match submitted_reload {
+        Some(_) => {
+            signing_service
+                .agent_policy_for_artifact(&mut agent_policy_request, submitted_reload)
+                .await
+        }
+        None => {
+            signing_service
+                .agent_policy_for_descriptor(&mut agent_policy_request)
+                .await
+        }
+    }
+    .map_err(|e| signing_error_response(e, operation_id))?;
 
     if let Some(provided_artifact) = provided_artifact {
         let mut artifact = provided_artifact
@@ -616,10 +625,21 @@ pub(crate) async fn resolve_signed_policy_artifact(
         }
     }
 
+    // Without an artifact, the variant is known once it matched the signed hash.
+    let reload = submitted_reload.or_else(|| {
+        (<[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(
+            generated.agent_policy_text.as_bytes(),
+        )) == artifacts.descriptor.expected_agent_policy_hash)
+            .then(|| {
+                enclava_engine::manifest::volumes::policy_selects_tenant_ingress_reload(
+                    &generated.agent_policy_text,
+                )
+            })
+    });
     let mut sign_request = artifacts.sign_request(log_encryption);
     sign_request.tenant_ingress_reload = agent_policy_request.tenant_ingress_reload;
     let mut artifact = signing_service
-        .sign_for_artifact(&mut sign_request, submitted_reload)
+        .sign_for_artifact(&mut sign_request, reload)
         .await
         .map_err(|e| signing_error_response(e, operation_id))?;
     artifacts
