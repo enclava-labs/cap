@@ -284,3 +284,35 @@ allow = [{ host = "ghcr.io", ports = [443] }]
     .unwrap();
     assert_eq!(config.egress.allowlist_for_request()[0].host, "ghcr.io");
 }
+
+#[test]
+fn unknown_key_in_unlock_is_an_error_that_names_it() {
+    let err = enclava_cli::app_config::AppConfig::parse(
+        r#"
+[app]
+name = "demo"
+port = 3000
+
+[unlock]
+mode = "password"
+endpoint = "https://unlock.example"
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("unknown field `endpoint`"), "{err}");
+    assert!(err.contains("expected `mode`"), "{err}");
+}
+
+#[test]
+fn unlock_mode_is_kept_and_defaults_when_the_section_is_absent() {
+    let base = "[app]\nname = \"demo\"\nport = 3000\n";
+    let parse = |toml: &str| {
+        enclava_cli::app_config::AppConfig::parse(toml)
+            .unwrap()
+            .unlock
+            .mode
+    };
+    assert_eq!(parse(&format!("{base}[unlock]\nmode = \"auto\"\n")), "auto");
+    assert_eq!(parse(base), "password");
+}
