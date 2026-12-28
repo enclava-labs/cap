@@ -97,8 +97,12 @@ jobs:
       # and no release version compiled in, so they come before the profile
       # bundle is put in place. A failure stops the release job below.
       - name: Run CLI unit tests
-        shell: bash
-        run: env -u ENCLAVA_RELEASE_VERSION -u ENCLAVA_PLATFORM_RELEASE_PROFILES_JSON cargo test --locked -p enclava-cli --target x86_64-pc-windows-msvc
+        # Not bash: Git Bash puts its own Perl first, which lacks modules the
+        # vendored OpenSSL build needs.
+        shell: pwsh
+        run: |
+          Remove-Item Env:ENCLAVA_RELEASE_VERSION, Env:ENCLAVA_PLATFORM_RELEASE_PROFILES_JSON -ErrorAction Ignore
+          cargo test --locked -p enclava-cli --target x86_64-pc-windows-msvc
         env:
           RUSTFLAGS: -C target-feature=+crt-static
 
