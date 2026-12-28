@@ -274,17 +274,41 @@ const CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT: &str = concat!(
     "done"
 );
 
+/// Whether a deployment with this TLS mode and primary profile renders the
+/// reload script when its signed policy selects it: broker TLS, the restricted
+/// profile, not the legacy bootstrap. The signing service makes the same choice
+/// from the signed security context; the two must agree or the guest refuses
+/// the container.
+pub fn renders_reload_when_signed(
+    tls_mode: CaddyTlsMode,
+    primary_profile: WorkloadSecurityProfile,
+) -> bool {
+    let restricted = match primary_profile {
+        WorkloadSecurityProfile::Restricted => true,
+        WorkloadSecurityProfile::PlatformManagedSshRelay | WorkloadSecurityProfile::RootfulSudo => {
+            false
+        }
+    };
+    restricted && tls_mode == CaddyTlsMode::Dns01Broker && !legacy_bootstrap_enabled()
+}
+
+fn app_renders_reload_when_signed(app: &ConfidentialApp) -> bool {
+    app.primary_container().is_some_and(|primary| {
+        renders_reload_when_signed(
+            app.attestation.caddy_tls_mode,
+            primary.workload_security_profile,
+        )
+    })
+}
+
+/// Whether the signed policy selects a reload script this deployment would not
+/// render. Such a deployment could not start.
+pub fn reload_selection_is_not_rendered(app: &ConfidentialApp) -> bool {
+    reload_pickup_signed(app) && !app_renders_reload_when_signed(app)
+}
+
 fn broker_tls_script(app: &ConfidentialApp) -> &'static str {
-    // The signing service makes the same choice from the signed security
-    // context; the two must agree or the guest refuses the container.
-    let reload_profile =
-        app.primary_container()
-            .is_some_and(|primary| match primary.workload_security_profile {
-                WorkloadSecurityProfile::Restricted => true,
-                WorkloadSecurityProfile::PlatformManagedSshRelay
-                | WorkloadSecurityProfile::RootfulSudo => false,
-            });
-    if reload_profile && reload_pickup_signed(app) {
+    if app_renders_reload_when_signed(app) && reload_pickup_signed(app) {
         CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT
     } else {
         CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT

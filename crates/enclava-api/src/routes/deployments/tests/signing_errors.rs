@@ -435,3 +435,26 @@ fn acceptance_refuses_artifacts_whose_rego_text_is_not_rego() {
         body.0["detail"]
     );
 }
+
+/// A reload marker the signing service would never emit is the caller's
+/// artifact at fault, not an unavailable service.
+#[test]
+fn impossible_reload_variant_is_a_clear_client_error() {
+    // The literal the signing service pins in its table test
+    // (policy-templates, `signing-service/src/genpolicy.rs`).
+    assert_eq!(
+        crate::signing_service::RELOAD_NOT_SUPPORTED_REFUSAL,
+        "tenant_ingress_reload_not_supported:"
+    );
+    let (status, body) = signing_error_response(
+        SigningServiceError::Upstream {
+            status: reqwest::StatusCode::BAD_REQUEST,
+            body: "tenant_ingress_reload_not_supported: the reload script needs \
+                   TENANT_CADDY_TLS_MODE=dns01-broker and the restricted profile"
+                .to_string(),
+        },
+        None,
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body.0["error"], "tenant_ingress_reload_not_supported");
+}

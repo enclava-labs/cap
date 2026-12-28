@@ -984,6 +984,33 @@ can neither claim that job, roll back to it nor re-render it. An older API
 omits the stored check from the app lookup, and the CLI then signs without it:
 the app has no check, and nothing fails.
 
+## Rollout Compatibility: certificate pickup by reload
+
+A signed agent policy either selects the tenant-ingress reload script or the
+restart script (see `crates/enclava-init/TLS_CERTIFICATE_VALIDATION.md`). When
+CAP has a submitted artifact's policy regenerated, it states that artifact's
+variant to the signing service in `tenant_ingress_reload`.
+
+Requests and policies with no reload marker involved are unchanged, with two
+exceptions after a mismatch:
+
+- A descriptor submitted without an artifact whose regenerated policy does not
+  match the signed hash is asked for once more, stating the other variant.
+- A `/sign` refused on the descriptor's policy hash is retried once, stating the
+  variant CAP accepted (`false` for an unmarked one).
+
+- New CAP, older signing service: the field is ignored. With
+  `TENANT_INGRESS_RELOAD_MARKER` unset there, behaviour is unchanged.
+- Older CAP, new signing service: the field is absent and the service uses its
+  own setting, as before.
+
+Before setting `TENANT_INGRESS_RELOAD_MARKER=1`, **every CAP instance** must run
+a release that states the artifact's variant to the signing service. A release
+that only renders the reload script is not enough: it asks for no variant, so it
+rejects artifacts signed with the other setting. Order: first all signing-service
+and all CAP instances, then the setting. After that it can be switched at any
+time, and rollback builds must keep both behaviours.
+
 ## TEE Teardown Authentication
 
 The TEE leaf is self-signed and boot-scoped. Before minting a teardown bearer

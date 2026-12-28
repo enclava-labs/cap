@@ -200,10 +200,20 @@ fn signed_policy_artifact(
     artifacts: &DeploymentSigningArtifacts,
     signing_key: &SigningKey,
 ) -> SignedPolicyArtifact {
+    signed_policy_artifact_with(
+        artifacts,
+        signing_key,
+        "package agent_policy\n\ndefault CreateContainerRequest := true\n".to_string(),
+    )
+}
+
+fn signed_policy_artifact_with(
+    artifacts: &DeploymentSigningArtifacts,
+    signing_key: &SigningKey,
+    agent_policy_text: String,
+) -> SignedPolicyArtifact {
     let rego_text = "package policy\n\ndefault allow := false\n".to_string();
     let rego_hash: [u8; 32] = Sha256::digest(rego_text.as_bytes()).into();
-    let agent_policy_text =
-        "package agent_policy\n\ndefault CreateContainerRequest := true\n".to_string();
     let agent_policy_hash: [u8; 32] = Sha256::digest(agent_policy_text.as_bytes()).into();
     let metadata = PolicyMetadata {
         app_id: artifacts.descriptor.app_id.to_string(),
@@ -2350,4 +2360,488 @@ async fn signed_acceptance_rolls_back_artifact_and_generation_together() {
     );
 
     crate::test_support::drop_isolated_database("cap340_accept_rollback", pool).await;
+}
+
+fn reload_variant_policy_text(reload: bool) -> String {
+    let marker = if reload {
+        "# enclava-cap-tenant-ingress: reload-v1\n"
+    } else {
+        ""
+    };
+    format!(
+        "# enclava-cap-volume-layout: guest-memory-v2\n{marker}package agent_policy\n\n\
+         default CreateContainerRequest := true\n"
+    )
+}
+
+/// A signing service whose two routes each have their own reload setting, as
+/// two replicas during a rollout do. `/sign` checks the descriptor envelope as
+/// the real one does. `honors_request` is the service that reads
+/// `tenant_ingress_reload`; without it, an older one.
+#[derive(Clone)]
+struct ReloadSigner {
+    generation_setting: bool,
+    signing_setting: bool,
+    honors_request: bool,
+    artifacts: DeploymentSigningArtifacts,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<(&'static str, serde_json::Value)>>>,
+}
+
+impl ReloadSigner {
+    fn generate(&self, path: &'static str, request: serde_json::Value) -> String {
+        let requested = request["tenant_ingress_reload"].as_bool();
+        self.requests.lock().unwrap().push((path, request));
+        let setting = if path == "/sign" {
+            self.signing_setting
+        } else {
+            self.generation_setting
+        };
+        reload_variant_policy_text(requested.filter(|_| self.honors_request).unwrap_or(setting))
+    }
+
+    fn sign(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<axum::Json<SignedPolicyArtifact>, (axum::http::StatusCode, String)> {
+        let blob = |name: &str| -> serde_json::Value {
+            serde_json::from_str(request[name].as_str().unwrap()).expect("a signed envelope")
+        };
+        let envelope = blob("customer_descriptor_blob");
+        let keyring_envelope = blob("org_keyring_blob");
+        let descriptor: DeploymentDescriptor =
+            serde_json::from_value(envelope["descriptor"].clone()).unwrap();
+        let keyring: OrgKeyring =
+            serde_json::from_value(keyring_envelope["keyring"].clone()).unwrap();
+        let key = |value: &serde_json::Value| {
+            VerifyingKey::from_bytes(
+                &hex::decode(value.as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let signature = |value: &serde_json::Value| {
+            ed25519_dalek::Signature::from_slice(&hex::decode(value.as_str().unwrap()).unwrap())
+                .unwrap()
+        };
+        assert_eq!(descriptor.org_id, keyring.org_id);
+        // The bootstrapped owner of the fixture org.
+        let owner = SigningKey::from_bytes(&[0x41; 32]).verifying_key();
+        assert_eq!(key(&keyring_envelope["signing_pubkey"]), owner);
+        owner
+            .verify_strict(
+                &canonical_keyring_bytes_test(&keyring),
+                &signature(&keyring_envelope["signature"]),
+            )
+            .expect("keyring signature");
+        let deployer = key(&envelope["signing_pubkey"]);
+        assert!(
+            keyring
+                .members
+                .iter()
+                .any(|member| member.pubkey == deployer.to_bytes()),
+            "descriptor signer is a keyring member"
+        );
+        deployer
+            .verify_strict(
+                &enclava_common::descriptor::descriptor_canonical_bytes(&descriptor),
+                &signature(&envelope["signature"]),
+            )
+            .expect("descriptor signature");
+        let text = self.generate("/sign", request);
+        if descriptor.expected_agent_policy_hash != <[u8; 32]>::from(Sha256::digest(&text)) {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                "descriptor expected_agent_policy_hash does not match generated agent policy"
+                    .to_string(),
+            ));
+        }
+        Ok(axum::Json(signed_policy_artifact_with(
+            &self.artifacts,
+            &SigningKey::from_bytes(&[0x52; 32]),
+            text,
+        )))
+    }
+
+    async fn spawn(self) -> SigningServiceClient {
+        use axum::{Json, Router, extract::State, routing::post};
+        let router =
+            Router::new()
+                .route(
+                    "/agent-policy",
+                    post(
+                        |State(signer): State<ReloadSigner>,
+                         Json(request): Json<serde_json::Value>| async move {
+                            let text = signer.generate("/agent-policy", request);
+                            Json(AgentPolicyResponse {
+                                agent_policy_sha256: hex::encode(Sha256::digest(text.as_bytes())),
+                                agent_policy_text: text,
+                                genpolicy_version_pin: "kata-containers/genpolicy@3.28.0+test"
+                                    .to_string(),
+                                log_encryption: None,
+                                pod_supplemental_groups: None,
+                            })
+                        },
+                    ),
+                )
+                .route(
+                    "/sign",
+                    post(
+                        |State(signer): State<ReloadSigner>,
+                         Json(request): Json<serde_json::Value>| async move {
+                            signer.sign(request)
+                        },
+                    ),
+                )
+                .with_state(self);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        SigningServiceClient::new(url, None).unwrap()
+    }
+}
+
+/// The variant of a submitted artifact survives a signing service whose
+/// `TENANT_INGRESS_RELOAD_MARKER` says otherwise, on both of its routes.
+#[tokio::test]
+async fn submitted_artifact_selects_the_reload_variant_across_the_signer_setting() {
+    let (_db_cleanup, pool) =
+        crate::test_support::isolated_database_test_pool("cap_reload_variant").await;
+    let (app, deployment_id, _setup_handle, payload) =
+        crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    let mut state = crate::test_support::lazy_state();
+    state.db = pool.clone();
+    crate::deployment_jobs::tests::replace_job_with_valid_signed_binding(
+        &pool,
+        deployment_id,
+        payload,
+        &mut state,
+    )
+    .await;
+    let mut tx = pool.begin().await.unwrap();
+    let stored = load_stored_customer_authority_in_tx(&mut tx, app.id, deployment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.rollback().await.unwrap();
+    // The fixture's deployer and platform signing-service keys.
+    let deployer = SigningKey::from_bytes(&[0x41; 32]);
+    let platform_pubkey_hex = hex::encode(
+        SigningKey::from_bytes(&[0x52; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+
+    // (artifact marked, generation setting, signing setting, signer reads the
+    //  field, accepted, what each request states)
+    let (yes, no) = (Some(true), Some(false));
+    let with_artifact = [
+        (false, false, false, true, true, &[None, None][..]),
+        (false, false, false, false, true, &[None, None]),
+        (true, false, false, true, true, &[yes, yes]),
+        (true, true, true, true, true, &[yes, yes]),
+        (true, true, false, true, true, &[yes, yes]),
+        (true, false, true, true, true, &[yes, yes]),
+        (false, true, true, true, true, &[None, no, no]),
+        // The setting toggles between generation and signing, both ways.
+        (false, false, true, true, true, &[None, None, no]),
+        (false, true, false, true, true, &[None, no, no]),
+        // An older service ignores the field: at most one retry, then refusal.
+        (true, false, false, false, false, &[yes, yes]),
+        (false, true, true, false, false, &[None, no, no]),
+        (false, false, true, false, false, &[None, None, no]),
+    ];
+    // A descriptor and keyring alone: only the signed hash tells the variant.
+    let descriptor_only = [
+        (false, false, false, true, true, &[None, None][..]),
+        (true, true, true, true, true, &[None, None]),
+        (true, false, false, true, true, &[None, yes, yes]),
+        (false, true, true, true, true, &[None, no, no]),
+        (true, true, false, true, true, &[None, None, yes]),
+        (false, false, true, true, true, &[None, None, no]),
+        // An older service: two generations, one signing request, refused.
+        (true, false, false, false, false, &[None, yes, None]),
+        (false, true, true, false, false, &[None, no, None]),
+    ];
+    for (
+        submits_artifact,
+        (marked, generation_setting, signing_setting, honors_request, accepted, stated),
+    ) in with_artifact
+        .into_iter()
+        .map(|case| (true, case))
+        .chain(descriptor_only.into_iter().map(|case| (false, case)))
+    {
+        let case = format!(
+            "marked={marked} generation={generation_setting} signing={signing_setting} \
+             honors={honors_request} artifact={submits_artifact}"
+        );
+        let text = reload_variant_policy_text(marked);
+        let mut artifacts = stored.clone();
+        artifacts.descriptor.expected_agent_policy_hash = Sha256::digest(text.as_bytes()).into();
+        artifacts.descriptor_core_hash = descriptor_core_hash(&artifacts.descriptor);
+        artifacts.descriptor_signature = deployer
+            .sign(&enclava_common::descriptor::descriptor_canonical_bytes(
+                &artifacts.descriptor,
+            ))
+            .to_bytes();
+        artifacts.customer_descriptor_blob = serde_json::json!({
+            "descriptor": artifacts.descriptor,
+            "signature": hex::encode(artifacts.descriptor_signature),
+            "signing_key_id": "durable-owner",
+            "signing_pubkey": hex::encode(deployer.verifying_key().to_bytes()),
+        })
+        .to_string();
+        artifacts.org_keyring_blob = artifacts.org_keyring_envelope.to_string();
+        // Signed by the customer, so CAP has the platform sign its own copy.
+        let submitted = signed_policy_artifact_with(&artifacts, &deployer, text.clone());
+        let signer = ReloadSigner {
+            generation_setting,
+            signing_setting,
+            honors_request,
+            artifacts: artifacts.clone(),
+            requests: Default::default(),
+        };
+        let requests = signer.requests.clone();
+        state.signing_service = Some(signer.spawn().await);
+
+        let result = crate::routes::deployments::resolve_signed_policy_artifact(
+            &state,
+            &artifacts,
+            submits_artifact.then(|| serde_json::to_string(&submitted).unwrap()),
+            Some(&platform_pubkey_hex),
+            None,
+            None,
+        )
+        .await;
+        match result {
+            Ok(artifact) => {
+                assert!(accepted, "{case}");
+                assert_eq!(artifact.agent_policy_text, text, "{case}");
+            }
+            Err((_, body)) => assert!(!accepted, "{case}: {body:?}"),
+        }
+        let requests = requests.lock().unwrap();
+        let sent: Vec<Option<bool>> = requests
+            .iter()
+            .map(|(_, request)| {
+                request
+                    .get("tenant_ingress_reload")
+                    .map(|value| value.as_bool().unwrap())
+            })
+            .collect();
+        assert_eq!(sent, stated, "{case}");
+        // The customer-signed artifact always ends at /sign, last.
+        assert_eq!(requests.last().unwrap().0, "/sign", "{case}");
+    }
+
+    // A present but undecodable artifact: one generation, then its own error,
+    // even where the default does not match the signed hash.
+    let mut artifacts = stored.clone();
+    artifacts.descriptor.expected_agent_policy_hash =
+        Sha256::digest(reload_variant_policy_text(false).as_bytes()).into();
+    artifacts.descriptor_core_hash = descriptor_core_hash(&artifacts.descriptor);
+    artifacts.descriptor_signature = deployer
+        .sign(&enclava_common::descriptor::descriptor_canonical_bytes(
+            &artifacts.descriptor,
+        ))
+        .to_bytes();
+    let signer = ReloadSigner {
+        generation_setting: true,
+        signing_setting: true,
+        honors_request: true,
+        artifacts: artifacts.clone(),
+        requests: Default::default(),
+    };
+    let requests = signer.requests.clone();
+    state.signing_service = Some(signer.spawn().await);
+    let (status, body) = crate::routes::deployments::resolve_signed_policy_artifact(
+        &state,
+        &artifacts,
+        Some("{not an artifact".to_string()),
+        Some(&platform_pubkey_hex),
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(body.0["error"], "signed_artifact_invalid");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    crate::test_support::drop_isolated_database("cap_reload_variant", pool).await;
+}
+
+/// Only the descriptor-hash refusal is retried.
+#[tokio::test]
+async fn sign_for_artifact_does_not_retry_other_refusals() {
+    use axum::{Router, http::StatusCode, routing::post};
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = calls.clone();
+    let router = Router::new().route(
+        "/sign",
+        post(move || async move {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (
+                StatusCode::BAD_REQUEST,
+                "descriptor signature verification failed",
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = SigningServiceClient::new(url, None).unwrap();
+    let mut request = signing_artifacts(descriptor()).sign_request(None);
+
+    assert!(
+        client
+            .sign_for_artifact(&mut request, Some(false))
+            .await
+            .is_err()
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(request.tenant_ingress_reload, None);
+}
+
+/// A marked policy is refused when this API's renderer would not run the reload
+/// script, both at acceptance (and stored re-render) and before an apply.
+#[test]
+fn marked_policy_is_refused_unless_the_renderer_takes_the_reload_script() {
+    use enclava_engine::types::CaddyTlsMode;
+    let mut app = confidential_app_for_descriptor(&descriptor());
+    let text = reload_variant_policy_text(true);
+    app.generated_agent_policy = Some(GeneratedAgentPolicy {
+        policy_sha256: Sha256::digest(text.as_bytes()).into(),
+        policy_text: text,
+        genpolicy_version_pin: "kata-containers/genpolicy@3.28.0+test".to_string(),
+    });
+
+    app.attestation.caddy_tls_mode = CaddyTlsMode::Acme;
+    let error = signing_artifacts(descriptor())
+        .validate_and_pin_cc_init_data_render(&mut app)
+        .unwrap_err();
+    let (status, body) = crate::routes::deployments::signing_error_response(error, None);
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(body.0["error"], "tenant_ingress_reload_not_supported");
+    assert!(matches!(
+        enclava_engine::validate::validate_app(&app),
+        Err(enclava_engine::validate::ValidationError::ReloadSelectionNotRendered)
+    ));
+
+    app.attestation.caddy_tls_mode = CaddyTlsMode::Dns01Broker;
+    assert!(!enclava_engine::manifest::containers::reload_selection_is_not_rendered(&app));
+}
+
+/// The preflight refuses a marked policy this API would not render, before the
+/// CLI acts on it.
+#[tokio::test]
+async fn preflight_refuses_a_marked_policy_this_api_does_not_render() {
+    let (_db_cleanup, pool) =
+        crate::test_support::isolated_database_test_pool("cap_reload_preflight").await;
+    let (app, deployment_id, _setup_handle, payload) =
+        crate::deployment_jobs::tests::insert_job_fixture(&pool).await;
+    let mut state = crate::test_support::lazy_state();
+    state.db = pool.clone();
+    crate::deployment_jobs::tests::replace_job_with_valid_signed_binding(
+        &pool,
+        deployment_id,
+        payload,
+        &mut state,
+    )
+    .await;
+    let mut tx = pool.begin().await.unwrap();
+    let artifacts = load_stored_customer_authority_in_tx(&mut tx, app.id, deployment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.rollback().await.unwrap();
+
+    use enclava_engine::types::CaddyTlsMode;
+    // (TLS mode, marked, stored app: auto-unlock, stored profile, accepted)
+    for (tls_mode, marked, stored_unlock, stored_profile, accepted) in [
+        (CaddyTlsMode::Acme, true, "password", "restricted", false),
+        (CaddyTlsMode::Acme, false, "password", "restricted", true),
+        (
+            CaddyTlsMode::Dns01Broker,
+            true,
+            "password",
+            "restricted",
+            true,
+        ),
+        // A deploy replaces the stored profile with the descriptor's.
+        (
+            CaddyTlsMode::Dns01Broker,
+            true,
+            "password",
+            "rootful-sudo",
+            true,
+        ),
+        // The auto-unlock conversion redeploys with the stored one.
+        (CaddyTlsMode::Dns01Broker, true, "auto", "restricted", true),
+        (
+            CaddyTlsMode::Dns01Broker,
+            true,
+            "auto",
+            "rootful-sudo",
+            false,
+        ),
+        (
+            CaddyTlsMode::Dns01Broker,
+            false,
+            "auto",
+            "rootful-sudo",
+            true,
+        ),
+    ] {
+        let case = format!("{tls_mode:?} marked={marked} {stored_unlock} stored={stored_profile}");
+        sqlx::query("UPDATE apps SET unlock_mode = $2::unlock_enum WHERE id = $1")
+            .bind(app.id)
+            .bind(stored_unlock)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE app_containers SET workload_security_profile = $2 WHERE app_id = $1")
+            .bind(app.id)
+            .bind(stored_profile)
+            .execute(&pool)
+            .await
+            .unwrap();
+        state.attestation.as_mut().unwrap().caddy_tls_mode = tls_mode;
+        let signer = ReloadSigner {
+            generation_setting: marked,
+            signing_setting: marked,
+            honors_request: true,
+            artifacts: artifacts.clone(),
+            requests: Default::default(),
+        };
+        state.signing_service = Some(signer.spawn().await);
+        let auth = crate::auth::middleware::AuthContext {
+            user_id: Uuid::new_v4(),
+            org_id: app.org_id,
+            org_name: "org".to_string(),
+            role: crate::models::Role::Owner,
+            api_key: None,
+            management_origin: crate::auth::middleware::ManagementOrigin::Public,
+        };
+        let result = crate::routes::deployments::generate_agent_policy(
+            auth,
+            axum::extract::State(state.clone()),
+            axum::extract::Path(app.name.clone()),
+            axum::Json(crate::routes::deployments::AgentPolicyRequest {
+                descriptor: artifacts.descriptor.clone(),
+                log_encryption: None,
+                supports_pod_supplemental_groups: false,
+            }),
+        )
+        .await;
+        match result {
+            Ok(_) => assert!(accepted, "{case}"),
+            Err((status, body)) => {
+                assert!(!accepted, "{case}: {body:?}");
+                assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+                assert_eq!(body.0["error"], "tenant_ingress_reload_not_supported");
+            }
+        }
+    }
+    crate::test_support::drop_isolated_database("cap_reload_preflight", pool).await;
 }

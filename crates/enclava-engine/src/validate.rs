@@ -53,11 +53,20 @@ pub enum ValidationError {
     AutoUnlockDisabled,
     #[error("invalid render inputs: {0}")]
     InvalidRenderInputs(String),
+    #[error(
+        "tenant_ingress_reload_not_supported: the signed agent policy selects certificate \
+         pickup by reload, which this deployment does not render (it needs broker TLS and \
+         the restricted profile); sign it without the reload marker"
+    )]
+    ReloadSelectionNotRendered,
 }
 
 /// Validates that a ConfidentialApp spec is well-formed.
 /// Does NOT check cluster state or tier limits -- those are API-level concerns.
 pub fn validate_app(app: &ConfidentialApp) -> Result<(), ValidationError> {
+    if crate::manifest::containers::reload_selection_is_not_rendered(app) {
+        return Err(ValidationError::ReloadSelectionNotRendered);
+    }
     // Runtime backstop for every engine caller: auto-unlock is hard-disabled,
     // so no auto workload may reach manifest rendering or cluster mutation.
     if app.unlock_mode == enclava_common::types::UnlockMode::Auto {

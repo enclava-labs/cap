@@ -294,7 +294,19 @@ pub async fn generate_agent_policy(
     // The CLI removes auto-unlock inside the guest after this call and only
     // then asks for the mode change, which keeps the deployed resources. A
     // descriptor signed for another VM size would be refused too late there.
+    // It also keeps the stored workload profile, not the descriptor's.
+    let mut render_profile = signed_descriptor_profile(&descriptor);
     if app.unlock_mode == crate::models::UnlockMode::Auto && descriptor.unlock_mode == "password" {
+        let stored_profile: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT workload_security_profile FROM app_containers
+              WHERE app_id = $1 AND is_primary",
+        )
+        .bind(app.id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+        render_profile = stored_profile
+            .and_then(|profile| profile.as_deref().unwrap_or("restricted").parse().ok());
         let resources: AppResources =
             sqlx::query_as("SELECT * FROM app_resources WHERE app_id = $1")
                 .bind(app.id)
@@ -325,6 +337,18 @@ pub async fn generate_agent_policy(
         StatusCode::SERVICE_UNAVAILABLE,
         Json(serde_json::json!({"error": "platform signing service is not configured"})),
     ))?;
+    // Whether a marked policy could be deployed here at all.
+    let renders_reload =
+        state
+            .attestation
+            .as_ref()
+            .zip(render_profile)
+            .is_some_and(|(attestation, profile)| {
+                enclava_engine::manifest::containers::renders_reload_when_signed(
+                    attestation.caddy_tls_mode,
+                    profile,
+                )
+            });
     let response = signing_service
         .agent_policy(&crate::signing_service::AgentPolicyRequest {
             descriptor,
@@ -335,9 +359,26 @@ pub async fn generate_agent_policy(
             // would fail verification under a pre-change init image).
             supports_pod_supplemental_groups: body.supports_pod_supplemental_groups
                 && crate::routes::platform::pod_supplemental_groups_supported(),
+            // A new policy: the service's default decides the variant.
+            tenant_ingress_reload: None,
         })
         .await
         .map_err(|e| signing_error_response(e, None))?;
+
+    // Refuse here: the CLI acts on this answer (auto-unlock conversion) before
+    // the deployment that would refuse it.
+    if !renders_reload
+        && enclava_engine::manifest::volumes::policy_selects_tenant_ingress_reload(
+            &response.agent_policy_text,
+        )
+    {
+        return Err(signing_error_response(
+            crate::signing_service::SigningServiceError::Mismatch(
+                enclava_engine::validate::ValidationError::ReloadSelectionNotRendered.to_string(),
+            ),
+            None,
+        ));
+    }
 
     Ok(Json(AgentPolicyResponse {
         agent_policy_text: response.agent_policy_text,
