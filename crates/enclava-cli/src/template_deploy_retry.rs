@@ -266,14 +266,19 @@ impl StoredTemplateDeployAttempt {
             && self.signed_domain_matches(stable.custom_domain.as_deref())
     }
 
-    fn signed_domain_matches(&self, current: Option<&str>) -> bool {
+    /// The custom domains the stored request was signed with. `None` for a
+    /// legacy file whose descriptor cannot be read: that says nothing about
+    /// the domain, and the resume path reports it when it parses the blob.
+    fn signed_domains(&self) -> Option<Vec<String>> {
         if self.custom_domain_recorded {
-            return self.custom_domain.as_deref() == current;
+            return Some(self.custom_domain.iter().cloned().collect());
         }
-        // A descriptor that cannot be read says nothing about the domain;
-        // the resume path reports it when it parses the same blob.
-        crate::descriptor::custom_domains_from_descriptor_blob(&self.customer_descriptor_blob)
-            .map_or(true, |signed| signed.iter().map(String::as_str).eq(current))
+        crate::descriptor::custom_domains_from_descriptor_blob(&self.customer_descriptor_blob).ok()
+    }
+
+    fn signed_domain_matches(&self, current: Option<&str>) -> bool {
+        self.signed_domains()
+            .is_none_or(|signed| signed.iter().map(String::as_str).eq(current))
     }
 
     /// Whether every stable input except the custom domain matches, used to
@@ -939,6 +944,13 @@ fn select_same_app_attempt(
     // can still be missing while that request runs. Keep the saved attempt
     // authoritative until it is past the replay window.
     if !stored.completed && replay_within_window(&stored, now_unix) {
+        if stored.matches_inputs_except_domain(stable) {
+            return TemplateDeployAttempt::Refuse(unlisted_domain_change_message(
+                &stored,
+                stable,
+                &DeploymentListing::Listed(Vec::new()),
+            ));
+        }
         return TemplateDeployAttempt::Refuse(format!(
             "a previous template deploy for `{}` was signed on this machine and is not visible in deployment history yet. This command's settings differ from that signed request, so a new deployment was not started (the first request may still be running). Retry the original command to resume it.",
             stable.instance_name
@@ -993,6 +1005,53 @@ fn select_unproven_app_mismatch(
         ));
     }
     TemplateDeployAttempt::Fresh
+}
+
+/// Refusal for a stored request that differs only in the custom domain, is
+/// still inside the replay window, and is not in deployment history. The CLI
+/// cannot tell whether it ever reached the platform, so it stays blocking
+/// until the window ends.
+fn unlisted_domain_change_message(
+    stored: &StoredTemplateDeployAttempt,
+    stable: &StableTemplateDeployInputs,
+    deployments: &DeploymentListing,
+) -> String {
+    let name = |domains: &[String]| match domains {
+        [] => "no custom domain".to_string(),
+        domains => format!("`{}`", domains.join("`, `")),
+    };
+    let signed = stored.signed_domains().unwrap_or_default();
+    let current: Vec<String> = stable.custom_domain.iter().cloned().collect();
+    let restore = match (signed.as_slice(), current.as_slice()) {
+        ([domain], _) => {
+            format!("restore the custom domain `{domain}` and run this command again, or ")
+        }
+        ([], [domain]) => {
+            format!("remove the custom domain `{domain}` and run this command again, or ")
+        }
+        _ => String::new(),
+    };
+    let until = stored
+        .created_at_unix
+        .saturating_add(TEMPLATE_DEPLOY_REPLAY_WINDOW_SECS);
+    let until = i64::try_from(until)
+        .ok()
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        .map(|time| time.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| format!("unix time {until}"));
+    let (history, listing) = match deployments {
+        DeploymentListing::Listed(_) => ("it is not visible in deployment history yet", ""),
+        DeploymentListing::Unavailable => (
+            "deployments could not be listed",
+            " once deployment status is available",
+        ),
+    };
+    format!(
+        "the app's custom domain changed since the stored template deploy request for `{}` was signed on this machine (signed with {}, the app now has {}). That request may still be running and {history}, so a new deployment was not started. Either {restore}wait until after {until}, when the stored request stops blocking, and run this command again{listing}.",
+        stable.instance_name,
+        name(&signed),
+        name(&current),
+    )
 }
 
 fn absent_or_unproven_message(
@@ -1058,6 +1117,18 @@ fn attempt_without_listing(
             return TemplateDeployAttempt::Refuse(format!(
                 "the stored template deploy request for `{}` is outside the platform's replay window, or it has no timestamp, and deployments could not be listed. Replaying it could start another rollout with the original deployment id.{accepted} A new deployment was not started. Retry when deployment status is available.",
                 stable.instance_name
+            ));
+        }
+        // A finished request, or one past the window, has no deadline to wait
+        // for here: only a successful listing unblocks it.
+        if !stored.completed
+            && replay_within_window(&stored, now_unix)
+            && stored.matches_inputs_except_domain(stable)
+        {
+            return TemplateDeployAttempt::Refuse(unlisted_domain_change_message(
+                &stored,
+                stable,
+                &DeploymentListing::Unavailable,
             ));
         }
         return TemplateDeployAttempt::Refuse(format!(
@@ -3562,24 +3633,43 @@ mod tests {
         assert!(legacy.matches_inputs(&stable()));
     }
 
+    /// A legacy file holding a real signed descriptor, under that
+    /// descriptor's deploy id as the resume path requires.
+    fn legacy_signed_file(domains: &[&str]) -> StoredTemplateDeployAttempt {
+        let mut descriptor = crate::descriptor::tests::fixed_descriptor();
+        descriptor.custom_domains = domains.iter().map(|d| d.to_string()).collect();
+        let deploy_id = descriptor.deploy_id.to_string();
+        let key = crate::keys::UserSigningKey::from_seed(uuid::Uuid::nil(), [1; 32]);
+        let mut file = legacy_file(stored(&stable(), &deploy_id));
+        file.customer_descriptor_blob =
+            serde_json::to_string(&crate::descriptor::sign(&key, descriptor, "k".to_string()))
+                .unwrap();
+        file
+    }
+
+    fn select_file(
+        file: StoredTemplateDeployAttempt,
+        app: &StableTemplateDeployInputs,
+        deployments: &DeploymentListing,
+    ) -> TemplateDeployAttempt {
+        select(
+            LoadedTemplateDeployAttempt::Ready(Box::new(file)),
+            app,
+            deployments,
+        )
+    }
+
     #[test]
     fn a_legacy_file_is_compared_on_its_signed_domain() {
         // cap#466: a file without the domain fields still carries the signed
         // descriptor, so a domain swap since signing is visible there.
-        let envelope = |domains: &[&str]| {
-            let mut descriptor = crate::descriptor::tests::fixed_descriptor();
-            descriptor.custom_domains = domains.iter().map(|d| d.to_string()).collect();
-            let key = crate::keys::UserSigningKey::from_seed(uuid::Uuid::nil(), [1; 32]);
-            serde_json::to_string(&crate::descriptor::sign(&key, descriptor, "k".to_string()))
-                .unwrap()
-        };
         let run = |signed: &[&str], app: &StableTemplateDeployInputs| {
-            let mut file = legacy_file(stored(&stable(), "deploy-1"));
-            file.customer_descriptor_blob = envelope(signed);
-            select(
-                LoadedTemplateDeployAttempt::Ready(Box::new(file)),
+            let file = legacy_signed_file(signed);
+            let deploy_id = file.deploy_id.clone();
+            select_file(
+                file,
                 app,
-                &listed(vec![row("deploy-1", "watching", Some("watching"))]),
+                &listed(vec![row(&deploy_id, "watching", Some("watching"))]),
             )
         };
         let app = with_domain_stable();
@@ -3587,6 +3677,8 @@ mod tests {
             (&["old.example.com"][..], &app),
             (&[][..], &app),
             (&["app.example.com"][..], &stable()),
+            (&["app.example.com", "old.example.com"][..], &app),
+            (&["App.Example.com"][..], &app),
         ] {
             let TemplateDeployAttempt::Refuse(message) = run(signed, now) else {
                 panic!("signed {signed:?}: a domain change must not replay");
@@ -3600,6 +3692,62 @@ mod tests {
         assert!(matches!(
             run(&[], &stable()),
             TemplateDeployAttempt::Replay { .. }
+        ));
+    }
+
+    #[test]
+    fn a_never_submitted_request_with_a_changed_domain_names_the_way_out() {
+        // The CLI stopped before the POST, then the domain changed. The file
+        // looks the same as one whose POST outcome is unknown, so it blocks
+        // until the window ends and the refusal says so.
+        let app = with_domain_stable();
+        let file = legacy_signed_file(&["old.example.com"]);
+        for (deployments, ending) in [
+            (listed(vec![]), "run this command again."),
+            (
+                DeploymentListing::Unavailable,
+                "run this command again once deployment status is available.",
+            ),
+        ] {
+            let TemplateDeployAttempt::Refuse(message) =
+                select_file(file.clone(), &app, &deployments)
+            else {
+                panic!("an unproven request must stay blocking");
+            };
+            for part in [
+                "custom domain changed",
+                "signed with `old.example.com`, the app now has `app.example.com`",
+                "restore the custom domain `old.example.com`",
+                // NOW (2023-11-14 22:13:20) plus the 23 h window.
+                "wait until after 2023-11-15 21:13:20 UTC",
+            ] {
+                assert!(message.contains(part), "{part}: {message}");
+            }
+            assert!(message.ends_with(ending), "{message}");
+        }
+        // Signed without a domain: the way back is removing the new one.
+        let TemplateDeployAttempt::Refuse(message) =
+            select_file(legacy_signed_file(&[]), &app, &listed(vec![]))
+        else {
+            panic!("an unproven request must stay blocking");
+        };
+        assert!(
+            message.contains("remove the custom domain `app.example.com`"),
+            "{message}"
+        );
+        // Restoring the original domain resumes the stored request.
+        let mut restored = stable();
+        restored.custom_domain = Some("old.example.com".to_string());
+        assert!(matches!(
+            select_file(file.clone(), &restored, &listed(vec![])),
+            TemplateDeployAttempt::Replay { .. }
+        ));
+        // Past the window it stops blocking.
+        let mut expired = file;
+        expired.created_at_unix = NOW - TEMPLATE_DEPLOY_REPLAY_WINDOW_SECS - 1;
+        assert!(matches!(
+            select_file(expired, &app, &listed(vec![])),
+            TemplateDeployAttempt::Fresh
         ));
     }
 
