@@ -1,4 +1,25 @@
 //! Deterministic, I/O-free verification primitives shared by native and WASM adapters.
+//!
+//! `enclava-verifier` evaluates a captured Enclava proof bundle against an independently supplied
+//! [`TrustPolicy`] and [`VerificationContext`] without making network or filesystem calls.
+//!
+//! # Quick example
+//!
+//! ```
+//! use enclava_verifier::{Verdict, VerificationContext, verify};
+//!
+//! let context = VerificationContext {
+//!     challenge_nonce: [0u8; 32],
+//!     expected_target_origin: "https://example.com".into(),
+//!     now_unix_seconds: 1_785_844_800,
+//!     observed_channel_spki_sha256: None,
+//! };
+//!
+//! // Malformed input never panics and produces a structured FAIL appraisal.
+//! let result = verify(b"not-a-bundle", b"{}", context);
+//! assert_eq!(result.verdict, Verdict::Fail);
+//! assert!(result.checks.iter().any(|c| c.id == "bundle.structure"));
+//! ```
 
 mod amd;
 mod artifacts;

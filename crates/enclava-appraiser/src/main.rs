@@ -108,11 +108,12 @@ async fn appraise(
     headers: axum::http::HeaderMap,
     Json(request): Json<AppraisalRequest>,
 ) -> Result<Response, ApiError> {
-    if headers
+    if !headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
-        != Some(REQUEST_MEDIA_TYPE)
+        .map(str::trim)
+        .is_some_and(|ct| ct.eq_ignore_ascii_case(REQUEST_MEDIA_TYPE))
     {
         return Err(ApiError::UnsupportedMediaType);
     }
@@ -229,9 +230,26 @@ impl ReceiptSigner {
 
 impl AppState {
     fn from_env() -> Result<Self, String> {
-        let policies = env::var("ENCLAVA_APPRAISER_POLICIES_JSON")
-            .ok()
-            .map(|value| serde_json::from_str::<HashMap<String, String>>(&value))
+        Self::from_parts(
+            env::var("ENCLAVA_APPRAISER_POLICIES_JSON").ok().as_deref(),
+            env::var("ENCLAVA_APPRAISER_SIGNING_KEY_BASE64")
+                .ok()
+                .as_deref(),
+            env::var("ENCLAVA_APPRAISER_KEY_ID").ok().as_deref(),
+            env::var("ENCLAVA_APPRAISER_RECEIPT_LIFETIME_SECONDS")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    fn from_parts(
+        policies_json: Option<&str>,
+        signing_key_base64: Option<&str>,
+        key_id: Option<&str>,
+        lifetime_seconds_raw: Option<&str>,
+    ) -> Result<Self, String> {
+        let policies = policies_json
+            .map(serde_json::from_str::<HashMap<String, String>>)
             .transpose()
             .map_err(|error| error.to_string())?
             .unwrap_or_default()
@@ -243,21 +261,31 @@ impl AppState {
                     .map_err(|error| error.to_string())
             })
             .collect::<Result<_, _>>()?;
-        let signer = match env::var("ENCLAVA_APPRAISER_SIGNING_KEY_BASE64").ok() {
+        let signer = match signing_key_base64 {
             Some(encoded) => {
                 let seed: [u8; 32] = general_purpose::STANDARD
                     .decode(encoded)
                     .map_err(|error| error.to_string())?
                     .try_into()
                     .map_err(|_| "signing key must be a 32-byte Ed25519 seed".to_string())?;
-                let key_id = env::var("ENCLAVA_APPRAISER_KEY_ID")
-                    .map_err(|_| "ENCLAVA_APPRAISER_KEY_ID is required with a signing key")?;
-                let lifetime_seconds = env::var("ENCLAVA_APPRAISER_RECEIPT_LIFETIME_SECONDS")
-                    .ok()
-                    .map(|value| value.parse::<u64>())
+                let key_id = key_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "ENCLAVA_APPRAISER_KEY_ID must be non-empty when a signing key is set"
+                            .to_string()
+                    })?
+                    .to_string();
+                let lifetime_seconds = lifetime_seconds_raw
+                    .map(str::parse::<u64>)
                     .transpose()
                     .map_err(|error| error.to_string())?
                     .unwrap_or(300);
+                if lifetime_seconds == 0 {
+                    return Err(
+                        "ENCLAVA_APPRAISER_RECEIPT_LIFETIME_SECONDS must be >= 1".to_string()
+                    );
+                }
                 Some(Arc::new(ReceiptSigner {
                     key_id,
                     key: SigningKey::from_bytes(&seed),
@@ -672,5 +700,48 @@ mod tests {
                 &signature,
             )
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn healthz_returns_no_content() {
+        let app = router(AppState::default());
+        let response = app
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn content_type_matching_trims_whitespace_and_ignores_case() {
+        let app = router(AppState::default());
+        let body = format!(
+            r#"{{"bundle_base64":"","policy_base64":"e30=","challenge_nonce_base64url":"{}","expected_target_origin":"https://example.com"}}"#,
+            "A".repeat(43),
+        );
+        for ct in [
+            "Application/Vnd.Enclava.Appraisal-Request.V1+Json",
+            "application/vnd.enclava.appraisal-request.v1+json; charset=utf-8",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/v1/appraise")
+                        .header(header::CONTENT_TYPE, ct)
+                        .body(Body::from(body.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "rejected header: {ct}");
+        }
+    }
+
+    #[test]
+    fn from_parts_rejects_empty_key_id_and_zero_lifetime() {
+        let seed_b64 = general_purpose::STANDARD.encode([7u8; 32]);
+        assert!(AppState::from_parts(None, Some(&seed_b64), Some("  "), None).is_err());
+        assert!(AppState::from_parts(None, Some(&seed_b64), Some("k1"), Some("0")).is_err());
+        assert!(AppState::from_parts(None, Some(&seed_b64), Some("k1"), Some("60")).is_ok());
     }
 }
