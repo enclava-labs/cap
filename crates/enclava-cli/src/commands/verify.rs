@@ -1,14 +1,14 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64::Engine as _;
 use clap::Args;
 use enclava_verifier::{
-    MAX_PROOF_BUNDLE_BYTES, MAX_STATIC_VERIFICATION_MATERIAL_BYTES, PROOF_BUNDLE_MEDIA_TYPE,
-    PROOF_BUNDLE_V2_MEDIA_TYPE, ParsedBundle, ProofMaterial, Verdict, VerificationContext,
-    parse_bundle, tls_leaf_spki_sha256, verify, verify_v2,
+    AppraisalResult, MAX_PROOF_BUNDLE_BYTES, MAX_STATIC_VERIFICATION_MATERIAL_BYTES,
+    PROOF_BUNDLE_MEDIA_TYPE, PROOF_BUNDLE_V2_MEDIA_TYPE, ParsedBundle, ProofMaterial, Verdict,
+    VerificationContext, parse_bundle, tls_leaf_spki_sha256, verify, verify_v2,
 };
 use futures::StreamExt;
 use rand::TryRng;
@@ -36,52 +36,22 @@ pub struct VerifyArgs {
 
 pub async fn run(args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>> {
     let policy = tokio::fs::read(&args.policy).await?;
+    let client = proof_client().build()?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let (bundle, context, historical) = match (args.origin.as_deref(), args.bundle.as_ref()) {
         (Some(origin), None) => {
-            let origin = normalize_origin(origin)?;
-            let mut nonce = [0; 32];
-            SysRng
-                .try_fill_bytes(&mut nonce)
-                .map_err(|err| format!("os entropy unavailable: {err}"))?;
-            let (bundle, media, channel_spki) = fetch_bundle(
-                &origin,
-                &nonce,
-                media_to_advertise(args.save_bundle.is_some()),
+            let result = appraise_live(
+                &client,
+                &normalize_origin(origin)?,
+                &policy,
+                args.save_bundle.as_deref(),
             )
             .await?;
-            if let Some(path) = &args.save_bundle {
-                if media != BundleMedia::V1 {
-                    return Err(
-                        "the endpoint answered a v1-only request with a v2 proof bundle; nothing was saved".into(),
-                    );
-                }
-                tokio::fs::write(path, &bundle).await?;
+            report_result(&result, args.json, false)?;
+            if result.verdict != Verdict::Pass {
+                return Err(format!("verification result: {:?}", result.verdict).into());
             }
-            if media == BundleMedia::V2 {
-                let context = VerificationContext {
-                    challenge_nonce: nonce,
-                    expected_target_origin: origin.clone(),
-                    now_unix_seconds: now,
-                    observed_channel_spki_sha256: Some(channel_spki),
-                };
-                let result = verify_v2_bundle(&origin, &bundle, context, &policy).await?;
-                report_result(&result, args.json, false)?;
-                if result.verdict != Verdict::Pass {
-                    return Err(format!("verification result: {:?}", result.verdict).into());
-                }
-                return Ok(());
-            }
-            (
-                bundle,
-                VerificationContext {
-                    challenge_nonce: nonce,
-                    expected_target_origin: origin,
-                    now_unix_seconds: now,
-                    observed_channel_spki_sha256: Some(channel_spki),
-                },
-                false,
-            )
+            return Ok(());
         }
         (None, Some(path)) => {
             let bundle = tokio::fs::read(path).await?;
@@ -98,7 +68,7 @@ pub async fn run(args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>> {
                         now_unix_seconds: now,
                         observed_channel_spki_sha256: None,
                     };
-                    let result = verify_v2_bundle("", &bundle, context, &policy).await?;
+                    let result = verify_v2_bundle(&client, "", &bundle, context, &policy).await?;
                     report_result(&result, args.json, true)?;
                     if result.verdict != Verdict::Pass {
                         return Err(format!("verification result: {:?}", result.verdict).into());
@@ -129,6 +99,72 @@ pub async fn run(args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("verification result: {:?}", result.verdict).into());
     }
     Ok(())
+}
+
+/// Appraise a live origin. If the proxy no longer holds a blob the v2 bundle
+/// named (it restarted, or the blob left its keep window), request new
+/// evidence once, as `docs/verification/contracts-v2.md` describes: a fresh
+/// nonce, a fresh bundle and the full verification.
+async fn appraise_live(
+    client: &reqwest::Client,
+    origin: &str,
+    policy: &[u8],
+    save_bundle: Option<&Path>,
+) -> Result<AppraisalResult, Box<dyn std::error::Error>> {
+    match appraise_once(client, origin, policy, save_bundle).await {
+        Err(error) if error.is::<MaterialGone>() => {
+            appraise_once(client, origin, policy, save_bundle)
+                .await
+                .map_err(|retry| {
+                    format!(
+                        "{error}; retried once with a fresh nonce and proof bundle, \
+                         and the retry also failed: {retry}"
+                    )
+                    .into()
+                })
+        }
+        outcome => outcome,
+    }
+}
+
+/// One live appraisal under its own nonce.
+async fn appraise_once(
+    client: &reqwest::Client,
+    origin: &str,
+    policy: &[u8],
+    save_bundle: Option<&Path>,
+) -> Result<AppraisalResult, Box<dyn std::error::Error>> {
+    let mut nonce = [0; 32];
+    SysRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|err| format!("os entropy unavailable: {err}"))?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let (bundle, media, channel_spki) = fetch_bundle_with(
+        client,
+        origin,
+        &nonce,
+        media_to_advertise(save_bundle.is_some()),
+    )
+    .await?;
+    if let Some(path) = save_bundle {
+        if media != BundleMedia::V1 {
+            return Err(
+                "the endpoint answered a v1-only request with a v2 proof bundle; nothing was saved"
+                    .into(),
+            );
+        }
+        tokio::fs::write(path, &bundle).await?;
+    }
+    let context = VerificationContext {
+        challenge_nonce: nonce,
+        expected_target_origin: origin.to_owned(),
+        now_unix_seconds: now,
+        observed_channel_spki_sha256: Some(channel_spki),
+    };
+    match media {
+        BundleMedia::V2 => verify_v2_bundle(client, origin, &bundle, context, policy).await,
+        BundleMedia::V1 => Ok(verify(&bundle, policy, context)),
+    }
 }
 
 fn report_result(
@@ -245,6 +281,14 @@ async fn fetch_bundle_with(
         .send()
         .await
         .map_err(|error| proof_request_error(&error))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        return Err(match refusal_code(response).await {
+            Some(code) => format!("proof endpoint returned {status} (error code: {code})"),
+            None => format!("proof endpoint returned {status} or an invalid response"),
+        }
+        .into());
+    }
     let media = bundle_media_from_content_type(
         response
             .headers()
@@ -257,10 +301,9 @@ async fn fetch_bundle_with(
             response.status()
         )
     })?;
-    if !response.status().is_success()
-        || response
-            .content_length()
-            .is_some_and(|length| length > MAX_PROOF_BUNDLE_BYTES as u64)
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_PROOF_BUNDLE_BYTES as u64)
     {
         return Err(format!(
             "proof endpoint returned {} or an invalid response",
@@ -287,12 +330,48 @@ async fn fetch_bundle_with(
     Ok((body, media, channel_spki))
 }
 
+const MAX_REFUSAL_BODY_BYTES: usize = 1_024;
+const MAX_REFUSAL_CODE_BYTES: usize = 64;
+
+/// The `error` code of a refusal body. The body comes from the unverified
+/// target, so the read is bounded and only a short code from a fixed character
+/// set is ever shown.
+async fn refusal_code(response: reqwest::Response) -> Option<String> {
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.ok()?;
+        if body.len().saturating_add(chunk.len()) > MAX_REFUSAL_BODY_BYTES {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let body: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    let code = body.get("error")?.as_str().filter(|code| {
+        (1..=MAX_REFUSAL_CODE_BYTES).contains(&code.len())
+            && code
+                .bytes()
+                .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+    });
+    Some(code.unwrap_or("unrecognised").to_owned())
+}
+
+/// The material route answered 404: the proxy does not hold a blob the
+/// response named. Only new evidence helps; the digest is not asked again.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "material {0} is no longer served (HTTP 404 Not Found); the proxy keep window \
+     may have moved past this digest"
+)]
+struct MaterialGone(String);
+
 /// Fetch one content-addressed material blob from the proxy's material
 /// route (cap#459): `GET {origin}/.well-known/confidential/proof-material/
 /// <sha256-hex>`. The blob is immutable and digest-checked, so the TLS
 /// channel is only a transport; a 404 means the keep window no longer
 /// serves this digest.
-pub(crate) async fn fetch_material(
+async fn fetch_material(
+    client: &reqwest::Client,
     origin: &str,
     digest: &[u8; 32],
     name: &str,
@@ -302,15 +381,15 @@ pub(crate) async fn fetch_material(
         "{origin}/.well-known/confidential/proof-material/{}",
         hex::encode(digest)
     );
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
-        .build()?;
     let response = client.get(url).send().await?;
     let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err(MaterialGone(name.to_owned()).into());
+    }
     if !status.is_success() {
         return Err(format!(
-            "material {name} is no longer served (HTTP {status}); the proxy keep window              may have moved past this digest"
+            "material {name} is no longer served (HTTP {status}); the proxy keep window \
+             may have moved past this digest"
         )
         .into());
     }
@@ -352,7 +431,8 @@ pub(crate) const MAX_AMD_ENDORSEMENTS_BLOB_BYTES: usize = 131_072;
 /// Verify a v2 bundle: parse it, fetch the three content-addressed
 /// blobs, and run the v2 verification. Returns the parsed bundle's
 /// target origin and challenge nonce for the caller's context.
-pub(crate) async fn verify_v2_bundle(
+async fn verify_v2_bundle(
+    client: &reqwest::Client,
     origin: &str,
     bundle_v2_bytes: &[u8],
     context: VerificationContext,
@@ -371,6 +451,7 @@ pub(crate) async fn verify_v2_bundle(
         origin
     };
     let tls_leaf_der = fetch_material(
+        client,
         material_origin,
         &v2.tls_leaf_sha256,
         "tls_leaf_der",
@@ -378,6 +459,7 @@ pub(crate) async fn verify_v2_bundle(
     )
     .await?;
     let amd_endorsements = fetch_material(
+        client,
         material_origin,
         &v2.amd_endorsements_sha256,
         "amd_endorsements",
@@ -385,6 +467,7 @@ pub(crate) async fn verify_v2_bundle(
     )
     .await?;
     let static_material = fetch_material(
+        client,
         material_origin,
         &v2.static_material_sha256,
         "static_material",
@@ -751,5 +834,188 @@ mod tests {
             trust_hint(&std::io::Error::other("connection refused")),
             None
         );
+    }
+
+    /// One scripted loopback answer, given the request target.
+    type Answer = Box<dyn FnOnce(&str) -> (u16, &'static str, Vec<u8>) + Send>;
+
+    fn answer(status: u16, content_type: &'static str, body: impl Into<Vec<u8>>) -> Answer {
+        let body = body.into();
+        Box::new(move |_| (status, content_type, body))
+    }
+
+    /// Serves the answers in order, one TLS connection each, and records
+    /// every request target.
+    async fn scripted_server(
+        answers: Vec<Answer>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("https://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let acceptor = untrusted_issuer_acceptor();
+        tokio::spawn(async move {
+            for answer in answers {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = acceptor.accept(stream).await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap();
+                let target = request.split(' ').nth(1).unwrap().to_owned();
+                let (status, content_type, body) = answer(&target);
+                record.lock().unwrap().push(target);
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        (origin, seen)
+    }
+
+    /// The scripted server's certificate is untrusted on purpose elsewhere in
+    /// these tests; these ones are about what happens after the handshake.
+    fn scripted_client() -> reqwest::Client {
+        proof_client()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap()
+    }
+
+    async fn refused(body: &str) -> String {
+        let (origin, _) =
+            scripted_server(vec![answer(400, "application/json", body.as_bytes())]).await;
+        fetch_bundle_with(&scripted_client(), &origin, &[7; 32], BundleMedia::V1)
+            .await
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_refusal_names_the_proxy_error_code() {
+        for code in [
+            "nonce_invalid",
+            "target_origin_missing",
+            "quote_busy",
+            "attestation-agent-unreachable",
+        ] {
+            assert_eq!(
+                refused(&format!(r#"{{"error":"{code}"}}"#)).await,
+                format!("proof endpoint returned 400 Bad Request (error code: {code})")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_body_is_never_echoed() {
+        for body in [
+            r#"{"error":"Visit https://example.test"}"#.to_owned(),
+            r#"{"error":"\u001b[31mred"}"#.to_owned(),
+            format!(r#"{{"error":"{}"}}"#, "a".repeat(65)),
+            r#"{"error":{"nested":"value"}}"#.to_owned(),
+        ] {
+            assert_eq!(
+                refused(&body).await,
+                "proof endpoint returned 400 Bad Request (error code: unrecognised)"
+            );
+        }
+        for body in [
+            "<html>secret page</html>".to_owned(),
+            format!(r#"{{"error":"x","pad":"{}"}}"#, "a".repeat(2_000)),
+        ] {
+            assert_eq!(
+                refused(&body).await,
+                "proof endpoint returned 400 Bad Request or an invalid response"
+            );
+        }
+    }
+
+    const BLOBS: [&[u8]; 3] = [b"leaf", b"endorsements", b"static"];
+
+    /// A well-formed v2 response for the nonce in the request, naming BLOBS.
+    /// It does not pass appraisal; it only has to be appraised.
+    fn v2_answer() -> Answer {
+        Box::new(|target| {
+            use sha2::Digest as _;
+            let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(target.split_once("nonce=").unwrap().1)
+                .unwrap();
+            let [leaf, amd, fixed] = BLOBS.map(|blob| sha2::Sha256::digest(blob).to_vec());
+            let bundle = enclava_common::canonical::ce_v1_bytes(&[
+                ("purpose", b"enclava-proof-bundle"),
+                ("schema_version", b"2"),
+                ("target_origin", b"https://app.example"),
+                ("challenge_nonce", &nonce),
+                ("created_at_unix_seconds", b"1"),
+                ("snp_report", b"report"),
+                ("nonce_tree_size", b"1"),
+                ("nonce_leaf_index", b"0"),
+                ("nonce_inclusion_path", b""),
+                ("proxy_receipt_public_key", b"key"),
+                ("tls_leaf_sha256", &leaf),
+                ("amd_endorsements_sha256", &amd),
+                ("static_material_sha256", &fixed),
+            ]);
+            (200, PROOF_BUNDLE_V2_MEDIA_TYPE, bundle)
+        })
+    }
+
+    fn blob(index: usize) -> Answer {
+        answer(200, "application/octet-stream", BLOBS[index])
+    }
+
+    fn gone() -> Answer {
+        answer(404, "application/json", r#"{"error":"not_found"}"#)
+    }
+
+    #[tokio::test]
+    async fn lost_material_is_retried_once_with_new_evidence() {
+        let (origin, seen) = scripted_server(vec![
+            v2_answer(),
+            gone(),
+            v2_answer(),
+            blob(0),
+            blob(1),
+            blob(2),
+        ])
+        .await;
+
+        let result = appraise_live(&scripted_client(), &origin, b"{}", None).await;
+
+        assert!(result.is_ok(), "{:?}", result.err());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 6, "{seen:?}");
+        assert!(seen[2].contains("proof-bundle?nonce="), "{seen:?}");
+        assert_ne!(seen[0], seen[2], "the retry carries a fresh nonce");
+    }
+
+    #[tokio::test]
+    async fn material_lost_twice_fails_after_one_retry() {
+        let (origin, seen) =
+            scripted_server(vec![v2_answer(), gone(), v2_answer(), blob(0), gone()]).await;
+
+        let error = appraise_live(&scripted_client(), &origin, b"{}", None)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.starts_with("material tls_leaf_der is no longer served"),
+            "{error}"
+        );
+        assert!(
+            error.contains("the retry also failed: material amd_endorsements"),
+            "{error}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 5);
     }
 }
