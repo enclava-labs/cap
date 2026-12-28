@@ -7,6 +7,7 @@ use enclava_engine::manifest::containers::{
     ENCLAVA_WAIT_EXEC_PATH, build_app_container, build_attestation_proxy_container,
     build_caddy_container, build_enclava_init_container, build_enclava_tools_init_container,
 };
+use enclava_engine::manifest::ingress::render_caddyfile;
 use enclava_engine::manifest::volumes::build_volumes;
 use enclava_engine::testutil::sample_app;
 use enclava_engine::types::{
@@ -601,6 +602,447 @@ fn caddy_container_dns01_broker_waits_for_tls_handoff_before_starting_caddy() {
     // restart caddy on change.
     assert!(args[2].contains("cksum '/run/enclava/caddy-runtime/certificates/tls.crt'"));
     assert!(args[2].contains("kill \"$caddy_pid\""));
+}
+
+const RELOAD_MARKER: &str = "# enclava-cap-tenant-ingress: reload-v1\n";
+
+fn broker_app(policy_text: String) -> enclava_engine::types::ConfidentialApp {
+    let mut app = v2_app();
+    app.attestation.caddy_tls_mode = CaddyTlsMode::Dns01Broker;
+    let policy = app.generated_agent_policy.as_mut().unwrap();
+    policy.policy_sha256 = Sha256::digest(policy_text.as_bytes()).into();
+    policy.policy_text = policy_text;
+    app
+}
+
+fn broker_script(policy_text: String) -> String {
+    let mut args = build_caddy_container(&broker_app(policy_text))
+        .args
+        .unwrap();
+    args.remove(2)
+}
+
+#[test]
+fn caddy_container_without_reload_marker_keeps_the_signed_restart_script() {
+    let v2 = V2_LAYOUT_MARKER;
+    let marker = RELOAD_MARKER;
+    let line = marker.trim_end();
+    // Policies signed without the marker pin these exact bytes. The marker
+    // counts only as the LF-terminated line directly after a layout marker.
+    for policy in [
+        format!("{v2}package agent_policy\n"),
+        format!("{marker}{v2}package agent_policy\n"),
+        format!("{marker}package agent_policy\n"),
+        format!("{v2}# other\n{marker}package agent_policy\n"),
+        format!("{v2}\n{marker}package agent_policy\n"),
+        format!("{v2}package agent_policy\n{marker}"),
+        format!("{v2}{line} \npackage agent_policy\n"),
+        format!("{v2}{line}\r\npackage agent_policy\n"),
+        format!("{v2} {marker}package agent_policy\n"),
+        format!("{v2}{line}"),
+    ] {
+        assert_eq!(
+            hex::encode(Sha256::digest(broker_script(policy.clone()).as_bytes())),
+            "8404b33588c79674827a39dfe2444325c77b63a5f7c03fabae27388b0541d29d",
+            "{policy:?}"
+        );
+    }
+}
+
+#[test]
+fn caddy_container_reload_marker_after_either_layout_marker_selects_reload() {
+    for layout in [
+        V2_LAYOUT_MARKER,
+        "# enclava-cap-volume-layout: guest-memory-v1\n",
+    ] {
+        let script = broker_script(format!("{layout}{RELOAD_MARKER}package agent_policy\n"));
+        assert!(script.contains("/usr/bin/caddy reload --force"));
+        assert!(script.contains("timeout -s KILL 60 /usr/bin/caddy reload"));
+        // The signing service carries these exact bytes.
+        assert_eq!(
+            hex::encode(Sha256::digest(script.as_bytes())),
+            "9b22e2edf5be955011219153506c7cc6239219593215497159f549953f4678bc"
+        );
+    }
+}
+
+#[test]
+fn caddy_container_selects_reload_only_for_the_restricted_profile() {
+    let marked = format!("{V2_LAYOUT_MARKER}{RELOAD_MARKER}package agent_policy\n");
+    let unmarked = format!("{V2_LAYOUT_MARKER}package agent_policy\n");
+    let restart = "8404b33588c79674827a39dfe2444325c77b63a5f7c03fabae27388b0541d29d";
+    let reload = "9b22e2edf5be955011219153506c7cc6239219593215497159f549953f4678bc";
+    for (profile, marked_script) in [
+        (WorkloadSecurityProfile::Restricted, reload),
+        (WorkloadSecurityProfile::PlatformManagedSshRelay, restart),
+        (WorkloadSecurityProfile::RootfulSudo, restart),
+    ] {
+        for (policy, expected) in [(&marked, marked_script), (&unmarked, restart)] {
+            let mut app = broker_app(policy.clone());
+            app.containers[0].workload_security_profile = profile;
+            let args = build_caddy_container(&app).args.unwrap();
+            assert_eq!(
+                hex::encode(Sha256::digest(args[2].as_bytes())),
+                expected,
+                "{profile:?} {policy:?}"
+            );
+        }
+    }
+}
+
+/// The signed reload script running under `sh -e`, with stubs for caddy, curl
+/// and sleep (which shortens every tick) and the rendered Caddyfile.
+struct Wrapper {
+    dir: tempfile::TempDir,
+    child: std::process::Child,
+}
+
+impl Wrapper {
+    fn start(caddyfile: impl Fn(String) -> String) -> Self {
+        Self::start_with(&[], caddyfile)
+    }
+
+    /// `flags` exist before the script starts.
+    fn start_with(flags: &[&str], caddyfile: impl Fn(String) -> String) -> Self {
+        use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display().to_string();
+        let app = broker_app(format!(
+            "{V2_LAYOUT_MARKER}{RELOAD_MARKER}package agent_policy\n"
+        ));
+        let stub = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\nd={root}\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        stub("sleep", "exec /bin/sleep 0.01");
+        // `served` is what the listener presents.
+        stub(
+            "caddy",
+            r#"echo "$*" >> $d/calls
+case $1 in
+adapt) a=$(sed -n 's/^ *admin \([^ ]*\) *$/\1/p' "$3")
+  case $a in
+  off) echo '{"admin":{"disabled":true,"config":{"persist":false}}}' ;;
+  *) printf '{"admin":{"listen":"%s","config":{"persist":false}}}\n' "$a" ;;
+  esac ;;
+validate) [ ! -e $d/reject ] ;;
+run)
+  [ "$3" = /dev/stdin ] || [ ! -e $d/nosock ] || exit 1
+  cat "$3" > $d/ran; cp $d/tls.crt $d/served; trap 'exit 0' TERM; while :; do /bin/sleep 0.01; done ;;
+reload)
+  [ ! -e $d/hang ] || exec /bin/sleep 30
+  [ ! -e $d/ignore ] || exit 0
+  [ ! -e $d/dead ] || { : > $d/served; exit 1; }
+  cp $d/tls.crt $d/served ;;
+esac"#,
+        );
+        stub(
+            "curl",
+            r#"echo "$*" >> $d/curls
+[ ! -e $d/flaky ] || { rm $d/flaky; exit 28; }
+[ -s $d/served ] || exit 7
+printf 'Subject:CN = x\nExpire date:x\nCert:'; cat $d/served"#,
+        );
+        // Only the `-D` form reads the served leaf's expiry.
+        stub(
+            "date",
+            r#"case "$*" in
+*-D*) if [ -e $d/expiring ]; then echo 1000100; else echo 2000000000; fi ;;
+*) echo 1000000 ;;
+esac"#,
+        );
+        std::fs::write(
+            dir.path().join("Caddyfile"),
+            caddyfile(render_caddyfile(&app).unwrap()),
+        )
+        .unwrap();
+        let script = build_caddy_container(&app)
+            .args
+            .unwrap()
+            .remove(2)
+            .replace("/run/enclava/caddy-runtime/certificates", &root)
+            .replace("/etc/caddy/Caddyfile", &format!("{root}/Caddyfile"))
+            .replace("/usr/bin/caddy", &format!("{root}/caddy"))
+            .replace("/tmp/enclava-caddy", &format!("{root}/run"))
+            // The deadline itself is asserted on the unmodified script.
+            .replace("timeout -s KILL 60 ", "timeout -s KILL 1 ");
+        for flag in flags {
+            std::fs::write(dir.path().join(flag), "").unwrap();
+        }
+        Self::write_cert(dir.path(), "one");
+        std::fs::write(dir.path().join("tls.key"), "key").unwrap();
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-ec", &script])
+            .env("PATH", format!("{root}:/usr/bin:/bin"))
+            .stderr(std::fs::File::create(dir.path().join("log")).unwrap())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        Self { dir, child }
+    }
+
+    fn write_cert(dir: &std::path::Path, body: &str) {
+        std::fs::write(
+            dir.join("tls.crt"),
+            format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n"),
+        )
+        .unwrap();
+    }
+
+    /// Caddy has been started `runs` times and serves tls.crt. Renewing before
+    /// that would race the start.
+    fn started(&self, runs: usize) {
+        self.wait("start", |w| w.calls("run").len() == runs && w.serves_file());
+    }
+
+    fn renew(&self, body: &str) {
+        Self::write_cert(self.dir.path(), body);
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.dir.path().join(name).display().to_string()
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.path(name)).unwrap_or_default()
+    }
+
+    fn flag(&self, name: &str, set: bool) {
+        if set {
+            std::fs::write(self.path(name), "").unwrap();
+        } else {
+            std::fs::remove_file(self.path(name)).unwrap();
+        }
+    }
+
+    fn calls(&self, verb: &str) -> Vec<String> {
+        self.read("calls")
+            .lines()
+            .filter(|line| line.split(' ').next() == Some(verb))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn wait(&self, what: &str, done: impl Fn(&Self) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !done(self) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}; log:\n{}",
+                self.read("log")
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn wait_log(&self, text: &str, count: usize) {
+        self.wait(text, |w| w.read("log").matches(text).count() >= count);
+    }
+
+    /// The listener presents what is in tls.crt.
+    fn serves_file(&self) -> bool {
+        self.read("served") == self.read("tls.crt")
+    }
+}
+
+impl Drop for Wrapper {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-9", "--", &format!("-{}", self.child.id())])
+            .status();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn caddy_wrapper_with_reload_marker_keeps_serving_until_the_new_leaf_is_served() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let w = Wrapper::start(|caddyfile| caddyfile);
+    w.started(1);
+
+    // Rejected replacement: no reload, no restart.
+    w.flag("reject", true);
+    w.renew("two");
+    w.wait_log("rejected; keeping the running caddy", 2);
+    assert!(w.calls("reload").is_empty());
+    assert!(!w.serves_file());
+    w.flag("reject", false);
+    w.wait_log("serving the new TLS certificate", 1);
+    assert!(w.serves_file());
+
+    // One failed probe is asked again.
+    w.flag("flaky", true);
+    w.renew("flaky");
+    w.wait_log("serving the new TLS certificate", 2);
+    assert_eq!(w.calls("run").len(), 1);
+
+    // A reload that succeeds without serving the new leaf is retried.
+    w.flag("ignore", true);
+    w.renew("three");
+    w.wait_log("not served after reload; keeping", 2);
+    w.flag("ignore", false);
+    w.wait_log("serving the new TLS certificate", 3);
+    assert!(w.serves_file());
+
+    // A reload client that does not return is killed.
+    w.flag("hang", true);
+    w.renew("four");
+    w.wait_log("not served after reload; keeping", 3);
+    w.flag("hang", false);
+    w.wait_log("serving the new TLS certificate", 4);
+
+    // Once recorded, a renewal is not picked up again.
+    let reloads = w.calls("reload").len();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(w.calls("reload").len(), reloads);
+    assert_eq!(w.calls("run").len(), 1);
+    assert_eq!(
+        w.calls("reload")[0],
+        format!(
+            "reload --force --config {} --adapter caddyfile --address unix/{}",
+            w.path("run/Caddyfile"),
+            w.path("run/admin.sock")
+        )
+    );
+    // The copy is written once, not for each certificate.
+    assert_eq!(w.calls("adapt").len(), 1);
+
+    let mode = std::fs::metadata(w.path("run"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+    let derived = w.read("run/Caddyfile");
+    assert!(derived.contains(&format!("\n  admin unix/{}\n", w.path("run/admin.sock"))));
+    assert!(!derived.contains("admin off"));
+    let upstreams = derived.matches("reverse_proxy ").count();
+    assert!(upstreams > 0);
+    assert_eq!(
+        derived.matches("stream_close_delay 24h\n").count(),
+        upstreams
+    );
+    let host = sample_app().primary_domain().to_string();
+    assert!(
+        w.read("curls")
+            .contains(&format!("--connect-to {host}:10443:127.0.0.1:10443"))
+    );
+
+    // Restart only when nothing is served any more.
+    w.flag("dead", true);
+    w.renew("five");
+    w.wait("restart", |w| w.calls("run").len() == 2);
+    assert!(
+        w.read("log")
+            .contains("not serving after reload; restarting")
+    );
+}
+
+#[test]
+fn caddy_wrapper_restarts_when_reloads_never_serve_the_new_leaf() {
+    let w = Wrapper::start(|caddyfile| caddyfile);
+    w.started(1);
+    w.flag("ignore", true);
+    w.renew("two");
+    w.wait("restart", |w| w.calls("run").len() == 2);
+    assert_eq!(w.calls("reload").len(), 3);
+    w.wait("new leaf", Wrapper::serves_file);
+}
+
+#[test]
+fn caddy_wrapper_restarts_at_once_when_the_stale_leaf_is_about_to_expire() {
+    let w = Wrapper::start(|caddyfile| caddyfile);
+    w.started(1);
+    w.flag("ignore", true);
+    w.flag("expiring", true);
+    w.renew("two");
+    w.wait("restart", |w| w.calls("run").len() == 2);
+    assert_eq!(w.calls("reload").len(), 1);
+    w.wait("new leaf", Wrapper::serves_file);
+}
+
+#[test]
+fn caddy_wrapper_restarts_only_if_the_unrewritable_caddyfile_disables_admin() {
+    let w = Wrapper::start(|caddyfile| caddyfile.replace("  admin off\n", "  admin off \n"));
+    w.started(1);
+    assert!(w.read("log").contains("expected one 'admin off' line"));
+    assert!(w.read("log").contains("by restart only"));
+    // The checked snapshot is what runs, not the mounted file.
+    assert_eq!(
+        w.calls("run")[0],
+        "run --config /dev/stdin --adapter caddyfile"
+    );
+    assert_eq!(w.read("ran"), w.read("Caddyfile"));
+
+    w.flag("reject", true);
+    w.renew("two");
+    w.wait_log("rejected; keeping the running caddy", 1);
+    assert_eq!(w.calls("run").len(), 1);
+    w.flag("reject", false);
+    w.wait("restart", |w| w.calls("run").len() == 2);
+    assert!(w.calls("reload").is_empty());
+}
+
+#[test]
+fn caddy_wrapper_does_not_start_caddy_with_an_admin_endpoint_it_did_not_check() {
+    // Without an `admin` line caddy would listen on its TCP default.
+    let w = Wrapper::start(|caddyfile| caddyfile.replace("  admin off\n", ""));
+    w.wait_log("not starting caddy", 2);
+    assert!(w.calls("run").is_empty());
+}
+
+#[test]
+fn caddy_wrapper_keeps_the_checked_copy_when_the_caddyfile_stops_disabling_admin() {
+    let w = Wrapper::start(|caddyfile| caddyfile);
+    w.started(1);
+    let checked = w.read("run/Caddyfile");
+    let original = w.read("Caddyfile");
+    // Neither an enabled nor a merely unrewritable admin line replaces it.
+    for (count, admin) in [(1, ""), (2, "  admin off \n")] {
+        let changed = original.replace("  admin off\n", admin);
+        std::fs::write(w.path("Caddyfile"), changed).unwrap();
+        w.renew(&format!("renewal {count}"));
+        w.wait_log("serving the new TLS certificate", count);
+        assert_eq!(w.read("run/Caddyfile"), checked);
+    }
+    assert!(
+        w.read("log")
+            .contains("keeping the last checked Caddyfile copy")
+    );
+    assert_eq!(w.calls("run").len(), 1);
+}
+
+#[test]
+fn caddy_wrapper_falls_back_to_restart_pickup_without_a_runtime_directory() {
+    // A file where the directory belongs.
+    let w = Wrapper::start_with(&["run"], |caddyfile| caddyfile);
+    w.started(1);
+    assert!(
+        w.read("log")
+            .contains("cannot create its runtime directory")
+    );
+    assert_eq!(
+        w.calls("run")[0],
+        "run --config /dev/stdin --adapter caddyfile"
+    );
+    w.renew("two");
+    w.started(2);
+}
+
+#[test]
+fn caddy_wrapper_falls_back_to_restart_pickup_when_the_admin_socket_never_starts() {
+    let w = Wrapper::start_with(&["nosock"], |caddyfile| caddyfile);
+    w.started(4);
+    assert!(w.read("log").contains("by restart only"));
+    assert_eq!(
+        w.calls("run")[3],
+        "run --config /dev/stdin --adapter caddyfile"
+    );
+    w.renew("two");
+    w.started(5);
+    assert!(w.calls("reload").is_empty());
 }
 
 #[test]

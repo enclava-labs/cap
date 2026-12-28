@@ -16,7 +16,7 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 
 use crate::manifest::cc_init_data;
-use crate::manifest::volumes::{VolumeLayout, volume_layout};
+use crate::manifest::volumes::{VolumeLayout, reload_pickup_signed, volume_layout};
 use crate::types::{CaddyTlsMode, ConfidentialApp, WorkloadSecurityProfile};
 use enclava_common::types::UnlockMode;
 
@@ -68,16 +68,25 @@ fn log_spool_path(container: &str, public_key_sha256: &str) -> String {
 }
 
 pub const ENCLAVA_LOG_RELAY_PORT: i32 = 8082;
+/// Start of both broker-TLS wrapper scripts: wait for the certificate handoff.
+macro_rules! broker_tls_handoff_wait {
+    () => {
+        concat!(
+            "trap 'exit 0' TERM INT\n",
+            "i=0\n",
+            "while [ \"$i\" -lt 300 ]; do\n",
+            "  if [ -r '/run/enclava/caddy-runtime/certificates/tls.crt' ] && [ -r '/run/enclava/caddy-runtime/certificates/tls.key' ]; then break; fi\n",
+            "  if [ \"$i\" = 0 ] || [ $((i % 10)) -eq 0 ]; then echo 'tenant-ingress waiting for TLS certificate handoff' >&2; fi\n",
+            "  i=$((i + 1))\n",
+            "  sleep 1\n",
+            "done\n",
+            "if [ ! -r '/run/enclava/caddy-runtime/certificates/tls.crt' ] || [ ! -r '/run/enclava/caddy-runtime/certificates/tls.key' ]; then echo 'tenant-ingress TLS certificate handoff missing or unreadable' >&2; exit 1; fi\n",
+        )
+    };
+}
+
 const CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT: &str = concat!(
-    "trap 'exit 0' TERM INT\n",
-    "i=0\n",
-    "while [ \"$i\" -lt 300 ]; do\n",
-    "  if [ -r '/run/enclava/caddy-runtime/certificates/tls.crt' ] && [ -r '/run/enclava/caddy-runtime/certificates/tls.key' ]; then break; fi\n",
-    "  if [ \"$i\" = 0 ] || [ $((i % 10)) -eq 0 ]; then echo 'tenant-ingress waiting for TLS certificate handoff' >&2; fi\n",
-    "  i=$((i + 1))\n",
-    "  sleep 1\n",
-    "done\n",
-    "if [ ! -r '/run/enclava/caddy-runtime/certificates/tls.crt' ] || [ ! -r '/run/enclava/caddy-runtime/certificates/tls.key' ]; then echo 'tenant-ingress TLS certificate handoff missing or unreadable' >&2; exit 1; fi\n",
+    broker_tls_handoff_wait!(),
     "certstamp() { cksum '/run/enclava/caddy-runtime/certificates/tls.crt' 2>/dev/null || wc -c '/run/enclava/caddy-runtime/certificates/tls.crt' 2>/dev/null || echo none; }\n",
     "# The generated Caddyfile has `admin off`, so there is no reload API:\n",
     "# renewed certificates are picked up by restarting caddy when the\n",
@@ -110,6 +119,178 @@ const CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT: &str = concat!(
     "  sleep 5\n",
     "done"
 );
+/// Like [`CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT`], but a renewed certificate is
+/// loaded by a config reload, so the listener stays up. Selected by the signed
+/// agent policy ([`reload_pickup_signed`]), which also pins these bytes; the
+/// policy signing service carries the same text. It is used only for the
+/// restricted profile ([`broker_tls_script`]).
+///
+/// Caddy runs from a copy of the Caddyfile that has the admin API on a Unix
+/// socket in this container's own /tmp (not on a shared volume). If that copy
+/// cannot be produced, the last checked one is kept. Without one, or if Caddy
+/// does not start with the socket three times, the script picks certificates up
+/// by restart, running an in-memory snapshot of the Caddyfile whose adapted
+/// config has the admin endpoint disabled. Without that it does not start Caddy.
+///
+/// A renewal counts as done only when the listener serves the new leaf. A
+/// rejected replacement leaves Caddy running. A valid one that is still not
+/// served after three reloads, or while the served leaf expires within a day,
+/// is picked up by restart.
+const CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT: &str = concat!(
+    broker_tls_handoff_wait!(),
+    "src=/etc/caddy/Caddyfile\n",
+    "run=/tmp/enclava-caddy\n",
+    "admin=\"unix/$run/admin.sock\"\n",
+    "certstamp() { cat '/run/enclava/caddy-runtime/certificates/tls.crt' 2>/dev/null || echo none; }\n",
+    "first_pem() { awk '/BEGIN CERTIFICATE/{f=1;next} /END CERTIFICATE/{if(f)exit} f{printf \"%s\",$1}'; }\n",
+    "file_leaf() { first_pem < '/run/enclava/caddy-runtime/certificates/tls.crt'; }\n",
+    "# The leaf the listener serves for the first site. The requested path is\n",
+    "# answered by the attestation proxy, not by the app.\n",
+    "served_certs() {\n",
+    "  site=$(sed -n 's/^\\([a-z0-9.-]*:[0-9]*\\)[, ].*{$/\\1/p' \"$cfg\" | sed -n 1p)\n",
+    "  curl -ks --noproxy '*' --head --max-time 10 --connect-to \"$site:127.0.0.1:${site##*:}\" -o /dev/null -w '%{certs}' \"https://$site/.well-known/confidential/tls-check\" 2>/dev/null\n",
+    "}\n",
+    "# One failed handshake proves nothing; try up to three times.\n",
+    "probe() {\n",
+    "  for i in 1 2 3; do\n",
+    "    certs=$(served_certs) || true\n",
+    "    served=$(printf '%s\\n' \"$certs\" | first_pem)\n",
+    "    if [ -n \"$served\" ]; then return 0; fi\n",
+    "    if [ \"$i\" != 3 ]; then sleep 2; fi\n",
+    "  done\n",
+    "}\n",
+    "# True when the served leaf expires within a day.\n",
+    "expiring() {\n",
+    "  end=$(printf '%s\\n' \"$certs\" | sed -n 's/^Expire date:\\(.*\\)$/\\1/p' | sed -n 1p)\n",
+    "  [ -n \"$end\" ] || return 1\n",
+    "  at=$(date -u -D '%b %d %H:%M:%S %Y GMT' -d \"$end\" +%s 2>/dev/null) || return 1\n",
+    "  [ $((at - $(date +%s))) -lt 86400 ]\n",
+    "}\n",
+    "# Text is checked and run from memory, so both see the same bytes.\n",
+    "admin_disabled() { printf '%s\\n' \"$1\" | /usr/bin/caddy adapt --config /dev/stdin --adapter caddyfile 2>/dev/null | grep -qF '\"admin\":{\"disabled\":true'; }\n",
+    "valid_text() { printf '%s\\n' \"$1\" | /usr/bin/caddy validate --config /dev/stdin --adapter caddyfile >/dev/null 2>&1; }\n",
+    "# Replaces the running copy only with one that passed both checks.\n",
+    "prepare() {\n",
+    "  if ! mkdir -p -m 700 \"$run\"; then echo 'tenant-ingress cannot create its runtime directory' >&2; return 1; fi\n",
+    "  if [ \"$(grep -cx '  admin off' \"$src\")\" != 1 ]; then echo \"tenant-ingress expected one 'admin off' line in the Caddyfile\" >&2; return 1; fi\n",
+    "  sed -e \"s|^  admin off\\$|  admin $admin|\" \\\n",
+    "    -e 's|^\\( *\\)\\(reverse_proxy .*\\)$|\\1\\2 {\\n\\1  stream_close_delay 24h\\n\\1}|' \\\n",
+    "    \"$src\" > \"$run/Caddyfile.next\" || return 1\n",
+    "  if ! /usr/bin/caddy adapt --config \"$run/Caddyfile.next\" --adapter caddyfile 2>/dev/null | grep -qF \"\\\"admin\\\":{\\\"listen\\\":\\\"$admin\\\",\\\"config\\\":{\\\"persist\\\":false}}\"; then echo 'tenant-ingress admin endpoint is not the expected Unix socket' >&2; return 1; fi\n",
+    "  mv \"$run/Caddyfile.next\" \"$run/Caddyfile\"\n",
+    "}\n",
+    "valid() { /usr/bin/caddy validate --config \"$1\" --adapter caddyfile >/dev/null 2>&1; }\n",
+    "# 0: the new certificate is served. 1: keep caddy, retry later. 2: restart.\n",
+    "pickup() {\n",
+    "  if [ \"$mode\" = reload ] && [ \"$(cat \"$src\")\" != \"$source\" ]; then\n",
+    "    source=$(cat \"$src\")\n",
+    "    prepare || echo 'tenant-ingress keeping the last checked Caddyfile copy' >&2\n",
+    "  fi\n",
+    "  if [ \"$mode\" = restart ]; then\n",
+    "    text=$(cat \"$src\")\n",
+    "    if admin_disabled \"$text\" && valid_text \"$text\"; then return 2; fi\n",
+    "    echo 'tenant-ingress new TLS certificate or config rejected; keeping the running caddy' >&2\n",
+    "    return 1\n",
+    "  fi\n",
+    "  if ! valid \"$cfg\"; then echo 'tenant-ingress new TLS certificate or config rejected; keeping the running caddy' >&2; return 1; fi\n",
+    "  timeout -s KILL 60 /usr/bin/caddy reload --force --config \"$cfg\" --adapter caddyfile --address \"$admin\" >/dev/null 2>&1 || true\n",
+    "  leaf=$(file_leaf)\n",
+    "  probe\n",
+    "  if [ -n \"$leaf\" ] && [ \"$served\" = \"$leaf\" ]; then echo 'tenant-ingress serving the new TLS certificate' >&2; return 0; fi\n",
+    "  if [ -z \"$served\" ]; then echo 'tenant-ingress caddy is not serving after reload; restarting' >&2; return 2; fi\n",
+    "  failures=$((failures + 1))\n",
+    "  if [ \"$failures\" -ge 3 ] || expiring; then echo 'tenant-ingress new TLS certificate not served after reload; restarting caddy' >&2; return 2; fi\n",
+    "  echo 'tenant-ingress new TLS certificate not served after reload; keeping the running caddy' >&2\n",
+    "  return 1\n",
+    "}\n",
+    "# Consecutive starts with the admin socket that did not stay up.\n",
+    "failed_starts=0\n",
+    "while true; do\n",
+    "  rc=0\n",
+    "  ticks=0\n",
+    "  source=$(cat \"$src\")\n",
+    "  mode=reload\n",
+    "  cfg=$run/Caddyfile\n",
+    "  if [ \"$failed_starts\" -ge 3 ] && admin_disabled \"$source\"; then\n",
+    "    mode=restart\n",
+    "  elif ! prepare; then\n",
+    "    if [ -e \"$cfg\" ]; then\n",
+    "      echo 'tenant-ingress keeping the last checked Caddyfile copy' >&2\n",
+    "    elif admin_disabled \"$source\"; then\n",
+    "      mode=restart\n",
+    "    else\n",
+    "      echo 'tenant-ingress not starting caddy: the Caddyfile does not disable the admin endpoint' >&2\n",
+    "      mode=none\n",
+    "    fi\n",
+    "  fi\n",
+    "  if [ \"$mode\" = restart ]; then\n",
+    "    echo 'tenant-ingress picking up TLS certificates by restart only' >&2\n",
+    "    cfg=/dev/stdin\n",
+    "  fi\n",
+    "  if [ \"$mode\" != none ] && printf '%s\\n' \"$source\" | /usr/bin/caddy validate --config \"$cfg\" --adapter caddyfile; then\n",
+    "    stamp=$(certstamp)\n",
+    "    rm -f \"$run/admin.sock\" || true\n",
+    "    printf '%s\\n' \"$source\" | /usr/bin/caddy run --config \"$cfg\" --adapter caddyfile &\n",
+    "    caddy_pid=$!\n",
+    "    due=60\n",
+    "    backoff=60\n",
+    "    failures=0\n",
+    "    while kill -0 \"$caddy_pid\" 2>/dev/null; do\n",
+    "      ticks=$((ticks + 1))\n",
+    "      if [ \"$ticks\" -ge \"$due\" ]; then\n",
+    "        due=$((ticks + 60))\n",
+    "        next=$(certstamp)\n",
+    "        if [ \"$next\" != \"$stamp\" ]; then\n",
+    "          result=0\n",
+    "          pickup || result=$?\n",
+    "          if [ \"$result\" = 0 ]; then\n",
+    "            stamp=$next\n",
+    "            backoff=60\n",
+    "            failures=0\n",
+    "          elif [ \"$result\" = 1 ]; then\n",
+    "            due=$((ticks + backoff))\n",
+    "            backoff=$((backoff * 2))\n",
+    "            if [ \"$backoff\" -gt 960 ]; then backoff=960; fi\n",
+    "          else\n",
+    "            kill \"$caddy_pid\" 2>/dev/null || true\n",
+    "            n=0\n",
+    "            while kill -0 \"$caddy_pid\" 2>/dev/null && [ \"$n\" -lt 30 ]; do n=$((n + 1)); sleep 1; done\n",
+    "            kill -9 \"$caddy_pid\" 2>/dev/null || true\n",
+    "            break\n",
+    "          fi\n",
+    "        fi\n",
+    "      fi\n",
+    "      sleep 1\n",
+    "    done\n",
+    "    wait \"$caddy_pid\" || rc=$?\n",
+    "  else\n",
+    "    rc=$?\n",
+    "  fi\n",
+    "  if [ \"$mode\" = reload ]; then\n",
+    "    if [ \"$ticks\" -lt 10 ]; then failed_starts=$((failed_starts + 1)); else failed_starts=0; fi\n",
+    "  fi\n",
+    "  echo \"tenant-ingress caddy exited rc=$rc; restarting in 5s\" >&2\n",
+    "  sleep 5\n",
+    "done"
+);
+
+fn broker_tls_script(app: &ConfidentialApp) -> &'static str {
+    // The signing service makes the same choice from the signed security
+    // context; the two must agree or the guest refuses the container.
+    let reload_profile =
+        app.primary_container()
+            .is_some_and(|primary| match primary.workload_security_profile {
+                WorkloadSecurityProfile::Restricted => true,
+                WorkloadSecurityProfile::PlatformManagedSshRelay
+                | WorkloadSecurityProfile::RootfulSudo => false,
+            });
+    if reload_profile && reload_pickup_signed(app) {
+        CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT
+    } else {
+        CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT
+    }
+}
+
 const CAP_CONFIG_READY_MARKER: &str = "/state/.enclava/luks-ready";
 const CAP_CONFIG_FILE_GID: &str = "10001";
 const PLATFORM_MANAGED_SSH_RELAY_CAPS: &[&str] =
@@ -1025,7 +1206,7 @@ pub fn build_caddy_container(app: &ConfidentialApp) -> Container {
             Some(vec![
                 "/bin/sh".to_string(),
                 "-ec".to_string(),
-                CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT.to_string(),
+                broker_tls_script(app).to_string(),
             ]),
         )
     } else {

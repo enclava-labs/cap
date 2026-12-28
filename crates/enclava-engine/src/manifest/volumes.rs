@@ -57,6 +57,23 @@ pub(crate) fn volume_layout(app: &ConfidentialApp) -> VolumeLayout {
     }
 }
 
+/// Line directly after the volume layout marker of a signed agent policy that
+/// selects certificate pickup by reload in the tenant-ingress wrapper.
+const TENANT_INGRESS_RELOAD_MARKER: &str = "# enclava-cap-tenant-ingress: reload-v1\n";
+
+/// Whether the signed agent policy selects pickup by reload. Byte-exact like
+/// [`volume_layout`], and only as the line after a layout marker, which stays
+/// first. The policy pins the container args, so a deployment keeps the script
+/// its policy was signed for.
+pub(crate) fn reload_pickup_signed(app: &ConfidentialApp) -> bool {
+    app.generated_agent_policy.as_ref().is_some_and(|policy| {
+        [GUEST_MEMORY_V2_LAYOUT_MARKER, GUEST_MEMORY_LAYOUT_MARKER]
+            .iter()
+            .filter_map(|layout| policy.policy_text.strip_prefix(layout))
+            .any(|rest| rest.starts_with(TENANT_INGRESS_RELOAD_MARKER))
+    })
+}
+
 /// Whether the shared "logs" emptyDir exists at all. Under the v2 layout
 /// with no encrypted logging the spool path is unused: no volume, no mount,
 /// and no spool-dir provisioning in the tools container. With encrypted

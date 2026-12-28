@@ -102,8 +102,24 @@ for a 90-day Let's Encrypt certificate).
   the limit. A successful renewal is
   mirrored into the caddy runtime handoff atomically — `tls.crt` only,
   since renewals reuse the retained key and the runtime `tls.key` never
-  changes; tenant-ingress watches `tls.crt` and restarts caddy on change
-  because the generated Caddyfile runs with `admin off`.
+  changes; tenant-ingress watches `tls.crt` and, on a change, restarts caddy
+  (the generated Caddyfile runs with `admin off`). When the line directly
+  after the signed agent policy's volume layout marker (which stays first) is
+  `# enclava-cap-tenant-ingress: reload-v1`, the wrapper instead runs a copy of
+  the Caddyfile with the admin API on a Unix socket in the container's `/tmp`
+  and reloads it, so the listener stays up. The reload script is used only for
+  the restricted profile; other profiles keep restart pickup. A renewal counts only once the
+  listener serves the new leaf. A rejected replacement is retried with backoff;
+  a valid one still unserved after three reloads, or while the served leaf
+  expires within a day, is picked up by restart. If the copy cannot be made or
+  caddy does not start with the socket, the wrapper falls back to restart
+  pickup. It never starts caddy with an admin endpoint other than that socket
+  or disabled. Its messages go to
+  the container's stderr, which the guest discards; the served-TLS readiness
+  check above is what shows an expired leaf. The signing service mirrors the script
+  text byte for byte. Rollout order: every CAP renderer first, then the signing
+  service emits the marker. A CAP build without marker support breaks
+  re-renders of marked deployments, so rollback builds must keep it.
 - In broker mode readiness is re-evaluated continuously from the
   certificate tenant-ingress actually serves, not any file: a dedicated
   served-TLS readiness watch thread (spawned by the stay-alive loop, so a
