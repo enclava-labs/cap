@@ -383,6 +383,10 @@ pub fn unlock_mode_from_descriptor_blob(blob: &str) -> Result<String, Descriptor
     Ok(descriptor_from_blob(blob)?.descriptor.unlock_mode)
 }
 
+pub fn custom_domains_from_descriptor_blob(blob: &str) -> Result<Vec<String>, DescriptorError> {
+    Ok(descriptor_from_blob(blob)?.descriptor.custom_domains)
+}
+
 fn descriptor_from_blob(blob: &str) -> Result<DeploymentDescriptorEnvelope, DescriptorError> {
     Ok(serde_json::from_str(blob)?)
 }
@@ -458,12 +462,12 @@ pub fn verify<'e>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
     use uuid::Uuid;
 
-    fn fixed_descriptor() -> DeploymentDescriptor {
+    pub(crate) fn fixed_descriptor() -> DeploymentDescriptor {
         DeploymentDescriptor {
             pod_supplemental_groups: None,
             schema_version: "v1".to_string(),

@@ -1871,9 +1871,13 @@ async fn fresh_app_after_absence(
             enclava_cli::template_deploy_retry::deployment_listing_for_list_error(&loaded, None)
         }
     };
+    // Compare against the app just read: `stable` was built while the name
+    // was absent and carries no domain.
+    let mut stable = stable.clone();
+    stable.custom_domain = app.custom_domain.clone();
     let again = enclava_cli::template_deploy_retry::select_template_deploy_attempt(
         loaded,
-        stable,
+        &stable,
         &enclava_cli::template_deploy_retry::CurrentTemplateApp {
             id: app.id.clone(),
             created_at_unix: template_app_created_at_unix(&app.created_at),
@@ -7041,6 +7045,79 @@ mod tests {
                 .iter()
                 .any(|request| request.starts_with("POST /template-instances ")),
             "the deploy POST must have been attempted: {recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rediscovered_app_with_the_signed_domain_is_not_a_domain_change() {
+        use enclava_cli::template_deploy_retry::{
+            NewTemplateDeployAttempt, StableTemplateDeployInputs, save_template_deploy_attempt,
+        };
+        let address = terminal_delivery_support::spawn_json_api_stub(|path| match path {
+            "/apps/shell" => Some(serde_json::json!({
+                "id": "app-1", "name": "shell", "namespace": "ns", "instance_id": "i-1",
+                "domain": "shell.example", "custom_domain": "app.example.com",
+                "status": "running", "unlock_mode": "password",
+                "created_at": "2026-06-24T00:00:00Z",
+            })),
+            "/apps/shell/deployments" => Some(serde_json::json!([])),
+            _ => None,
+        })
+        .await;
+        let api = ApiClient::new(&format!("http://{address}"), Some("test-token".to_string()));
+        let dir = tempfile::tempdir().unwrap();
+        let paths = CliPaths::from_root(dir.path().to_path_buf()).unwrap();
+        paths.ensure_dirs().unwrap();
+        let stable = StableTemplateDeployInputs {
+            template_slug: "debian-ssh-frp".to_string(),
+            instance_name: "shell".to_string(),
+            config: serde_json::json!({}),
+            bootstrap_pubkey_hash: None,
+            custom_domain: None,
+        };
+        save_template_deploy_attempt(
+            &paths,
+            "scope",
+            "app-1",
+            "deploy-1",
+            &CreateTemplateInstanceRequest {
+                template_slug: stable.template_slug.clone(),
+                instance_name: stable.instance_name.clone(),
+                config: stable.config.clone(),
+                bootstrap_pubkey_hash: None,
+                customer_descriptor_blob: Some("descriptor".to_string()),
+                org_keyring_blob: Some("keyring".to_string()),
+                signed_policy_artifact: Some("policy".to_string()),
+                customer_config_roll_hold_seconds: None,
+            },
+            &NewTemplateDeployAttempt {
+                custom_domain: Some("app.example.com".to_string()),
+                unlock_mode: "password".to_string(),
+                paas_managed_config_keys: Vec::new(),
+                customer_config_keys: Vec::new(),
+                log_key_id: None,
+                log_private_key_file: None,
+                signed_log_key_id: None,
+                org_id: None,
+                deploy_high_water: None,
+            },
+        )
+        .unwrap();
+
+        let error = fresh_app_after_absence(
+            &api,
+            &paths,
+            &hosted_template_with_stable_ssh(),
+            "shell",
+            "scope",
+            &stable,
+        )
+        .await
+        .expect_err("the stored request is there to resume");
+        let message = error.to_string();
+        assert!(
+            message.contains("Retry this command to resume it"),
+            "{message}"
         );
     }
 
