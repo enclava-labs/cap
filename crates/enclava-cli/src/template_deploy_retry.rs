@@ -943,14 +943,18 @@ fn select_same_app_attempt(
     // command. An empty list is not proof the previous POST settled: the row
     // can still be missing while that request runs. Keep the saved attempt
     // authoritative until it is past the replay window.
+    if !stored.completed
+        && (replay_within_window(&stored, now_unix) || !replay_window_known(&stored))
+        && stored.matches_inputs_except_domain(stable)
+    {
+        return TemplateDeployAttempt::Refuse(unlisted_domain_change_message(
+            &stored,
+            stable,
+            &DeploymentListing::Listed(Vec::new()),
+            now_unix,
+        ));
+    }
     if !stored.completed && replay_within_window(&stored, now_unix) {
-        if stored.matches_inputs_except_domain(stable) {
-            return TemplateDeployAttempt::Refuse(unlisted_domain_change_message(
-                &stored,
-                stable,
-                &DeploymentListing::Listed(Vec::new()),
-            ));
-        }
         return TemplateDeployAttempt::Refuse(format!(
             "a previous template deploy for `{}` was signed on this machine and is not visible in deployment history yet. This command's settings differ from that signed request, so a new deployment was not started (the first request may still be running). Retry the original command to resume it.",
             stable.instance_name
@@ -1007,14 +1011,14 @@ fn select_unproven_app_mismatch(
     TemplateDeployAttempt::Fresh
 }
 
-/// Refusal for a stored request that differs only in the custom domain, is
-/// still inside the replay window, and is not in deployment history. The CLI
-/// cannot tell whether it ever reached the platform, so it stays blocking
-/// until the window ends.
+/// Refusal for a stored request that differs only in the custom domain and
+/// is not in deployment history. Each variant names only what can release it:
+/// restoring the domain does not help once the request has no usable window.
 fn unlisted_domain_change_message(
     stored: &StoredTemplateDeployAttempt,
     stable: &StableTemplateDeployInputs,
     deployments: &DeploymentListing,
+    now_unix: u64,
 ) -> String {
     let name = |domains: &[String]| match domains {
         [] => "no custom domain".to_string(),
@@ -1022,15 +1026,29 @@ fn unlisted_domain_change_message(
     };
     let signed = stored.signed_domains().unwrap_or_default();
     let current: Vec<String> = stable.custom_domain.iter().cloned().collect();
-    let restore = match (signed.as_slice(), current.as_slice()) {
-        ([domain], _) => {
-            format!("restore the custom domain `{domain}` and run this command again, or ")
-        }
-        ([], [domain]) => {
-            format!("remove the custom domain `{domain}` and run this command again, or ")
-        }
-        _ => String::new(),
+    let changed = format!(
+        "the app's custom domain changed since the stored template deploy request for `{}` was signed on this machine (signed with {}, the app now has {}).",
+        stable.instance_name,
+        name(&signed),
+        name(&current),
+    );
+    let history = match deployments {
+        DeploymentListing::Listed(_) => "That request is not visible in deployment history yet",
+        DeploymentListing::Unavailable => "Deployment history could not be read",
     };
+
+    if !stored.completed && !replay_window_known(stored) {
+        return format!(
+            "{changed} {history}, and the stored request has no date, so a new deployment was not started and waiting alone will not release it. Run this command again once deployment history shows deployment `{}` finished. If it never appears there, destroy the app and deploy again; destroying deletes the app and its data.",
+            stored.deploy_id
+        );
+    }
+    if stored.completed || !replay_within_window(stored, now_unix) {
+        return format!(
+            "{changed} {history}, so a new deployment was not started. Run this command again once it can be read: a new deployment can be signed if it shows no deployment still running."
+        );
+    }
+
     let until = stored
         .created_at_unix
         .saturating_add(TEMPLATE_DEPLOY_REPLAY_WINDOW_SECS);
@@ -1039,18 +1057,23 @@ fn unlisted_domain_change_message(
         .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
         .map(|time| time.format("%Y-%m-%d %H:%M:%S UTC").to_string())
         .unwrap_or_else(|| format!("unix time {until}"));
-    let (history, listing) = match deployments {
-        DeploymentListing::Listed(_) => ("it is not visible in deployment history yet", ""),
-        DeploymentListing::Unavailable => (
-            "deployments could not be listed",
-            " once deployment status is available",
+    let restore = match (signed.as_slice(), current.as_slice()) {
+        ([domain], current) => {
+            let routed = match current {
+                [now] => format!("routing for `{now}`"),
+                _ => "the app's routing".to_string(),
+            };
+            format!(
+                " Restoring `{domain}` may let the stored request resume sooner, but it changes {routed} immediately, and the request can still be refused; if it is, wait as above."
+            )
+        }
+        ([], [domain]) => format!(
+            " Removing `{domain}` may let the stored request resume sooner, but `{domain}` stops being routed immediately, and the request can still be refused; if it is, wait as above."
         ),
+        _ => String::new(),
     };
     format!(
-        "the app's custom domain changed since the stored template deploy request for `{}` was signed on this machine (signed with {}, the app now has {}). That request may still be running and {history}, so a new deployment was not started. Either {restore}wait until after {until}, when the stored request stops blocking, and run this command again{listing}.",
-        stable.instance_name,
-        name(&signed),
-        name(&current),
+        "{changed} {history} and the request may still be running, so a new deployment was not started. Wait until after {until}, then run this command again: a new deployment can be signed once deployment history can be read and shows no deployment still running.{restore}"
     )
 }
 
@@ -1119,16 +1142,12 @@ fn attempt_without_listing(
                 stable.instance_name
             ));
         }
-        // A finished request, or one past the window, has no deadline to wait
-        // for here: only a successful listing unblocks it.
-        if !stored.completed
-            && replay_within_window(&stored, now_unix)
-            && stored.matches_inputs_except_domain(stable)
-        {
+        if stored.matches_inputs_except_domain(stable) {
             return TemplateDeployAttempt::Refuse(unlisted_domain_change_message(
                 &stored,
                 stable,
                 &DeploymentListing::Unavailable,
+                now_unix,
             ));
         }
         return TemplateDeployAttempt::Refuse(format!(
@@ -3702,53 +3721,93 @@ mod tests {
         // until the window ends and the refusal says so.
         let app = with_domain_stable();
         let file = legacy_signed_file(&["old.example.com"]);
-        for (deployments, ending) in [
-            (listed(vec![]), "run this command again."),
+        // NOW (2023-11-14 22:13:20) plus the 23 h window.
+        let wait = "Wait until after 2023-11-15 21:13:20 UTC, then run this command again: a new deployment can be signed once deployment history can be read and shows no deployment still running.";
+        for (deployments, history) in [
+            (listed(vec![]), "not visible in deployment history yet"),
             (
                 DeploymentListing::Unavailable,
-                "run this command again once deployment status is available.",
+                "Deployment history could not be read",
             ),
         ] {
-            let TemplateDeployAttempt::Refuse(message) =
-                select_file(file.clone(), &app, &deployments)
-            else {
-                panic!("an unproven request must stay blocking");
-            };
+            let message = refusal(file.clone(), &app, &deployments);
             for part in [
                 "custom domain changed",
                 "signed with `old.example.com`, the app now has `app.example.com`",
-                "restore the custom domain `old.example.com`",
-                // NOW (2023-11-14 22:13:20) plus the 23 h window.
-                "wait until after 2023-11-15 21:13:20 UTC",
+                history,
+                wait,
+                // Restoring is offered after waiting, and not promised: a
+                // domain that was swapped away and back can still be refused.
+                "Restoring `old.example.com` may let the stored request resume sooner",
+                "changes routing for `app.example.com` immediately",
+                "can still be refused; if it is, wait as above.",
             ] {
                 assert!(message.contains(part), "{part}: {message}");
             }
-            assert!(message.ends_with(ending), "{message}");
+            assert!(message.find(wait) < message.find("Restoring"), "{message}");
         }
         // Signed without a domain: the way back is removing the new one.
-        let TemplateDeployAttempt::Refuse(message) =
-            select_file(legacy_signed_file(&[]), &app, &listed(vec![]))
-        else {
-            panic!("an unproven request must stay blocking");
-        };
+        let message = refusal(legacy_signed_file(&[]), &app, &listed(vec![]));
         assert!(
-            message.contains("remove the custom domain `app.example.com`"),
+            message.contains("`app.example.com` stops being routed immediately"),
             "{message}"
         );
-        // Restoring the original domain resumes the stored request.
+        // A to B to A: the CLI replays; only the platform can accept it.
         let mut restored = stable();
         restored.custom_domain = Some("old.example.com".to_string());
         assert!(matches!(
             select_file(file.clone(), &restored, &listed(vec![])),
             TemplateDeployAttempt::Replay { .. }
         ));
-        // Past the window it stops blocking.
+        // Exactly at the boundary it still blocks; a second later it does not.
+        let mut boundary = file.clone();
+        boundary.created_at_unix = NOW - TEMPLATE_DEPLOY_REPLAY_WINDOW_SECS;
+        assert!(refusal(boundary, &app, &listed(vec![])).contains("Wait until after"));
         let mut expired = file;
         expired.created_at_unix = NOW - TEMPLATE_DEPLOY_REPLAY_WINDOW_SECS - 1;
         assert!(matches!(
             select_file(expired, &app, &listed(vec![])),
             TemplateDeployAttempt::Fresh
         ));
+    }
+
+    fn refusal(
+        file: StoredTemplateDeployAttempt,
+        app: &StableTemplateDeployInputs,
+        deployments: &DeploymentListing,
+    ) -> String {
+        let TemplateDeployAttempt::Refuse(message) = select_file(file, app, deployments) else {
+            panic!("an unproven request must stay blocking");
+        };
+        message
+    }
+
+    #[test]
+    fn an_expired_or_undated_domain_mismatch_does_not_advise_a_retry_that_cannot_work() {
+        let app = with_domain_stable();
+        let mut expired = legacy_signed_file(&["old.example.com"]);
+        expired.created_at_unix = NOW - TEMPLATE_DEPLOY_REPLAY_WINDOW_SECS - 1;
+        let message = refusal(expired, &app, &DeploymentListing::Unavailable);
+        assert!(
+            message.ends_with("Deployment history could not be read, so a new deployment was not started. Run this command again once it can be read: a new deployment can be signed if it shows no deployment still running."),
+            "{message}"
+        );
+
+        let mut undated = legacy_signed_file(&["old.example.com"]);
+        undated.created_at_unix = 0;
+        for deployments in [listed(vec![]), DeploymentListing::Unavailable] {
+            let message = refusal(undated.clone(), &app, &deployments);
+            for part in [
+                "custom domain changed",
+                "waiting alone will not release it",
+                "shows deployment `33333333-3333-3333-3333-333333333333` finished",
+                "destroy the app and deploy again",
+            ] {
+                assert!(message.contains(part), "{part}: {message}");
+            }
+            assert!(!message.contains("original command"), "{message}");
+            assert!(!message.contains("Restoring"), "{message}");
+        }
     }
 
     #[test]
