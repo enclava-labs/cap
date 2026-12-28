@@ -27,13 +27,20 @@ pub struct GenericDeploymentApp {
     pub unlock_mode: String,
     #[serde(default)]
     pub bootstrap_pubkey_hash: Option<String>,
-    /// Outbound access, per field: absent keeps what an existing app has (a
-    /// new app takes the restricted default with an empty allowlist), present
-    /// replaces it and is applied by this deployment.
-    #[serde(default)]
-    pub egress_allowlist: Option<Vec<crate::routes::apps::CreateEgressAllowRule>>,
-    #[serde(default)]
-    pub egress_mode: Option<String>,
+    /// Outbound access. With both fields absent an existing app keeps what it
+    /// has. With either present, both are applied by this deployment and the
+    /// absent one takes its default (restricted, empty allowlist). The outer
+    /// `Option` is presence; `Some(None)` is an explicit `null`, refused.
+    #[serde(default, deserialize_with = "present")]
+    pub egress_allowlist: Option<Option<Vec<crate::routes::apps::CreateEgressAllowRule>>>,
+    #[serde(default, deserialize_with = "present")]
+    pub egress_mode: Option<Option<String>>,
+}
+
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 fn default_generic_unlock_mode() -> String {
@@ -372,6 +379,13 @@ pub(crate) async fn create_generic_deployment_inner(
     operation_id: Option<&str>,
 ) -> Result<(StatusCode, Json<GenericDeploymentResponse>), (StatusCode, Json<serde_json::Value>)> {
     scopes::require_app_write(&auth)?;
+    if matches!(body.app.egress_allowlist, Some(None)) || matches!(body.app.egress_mode, Some(None))
+    {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "app.egress_mode and app.egress_allowlist must not be null; omit both to keep the app's egress settings",
+        ));
+    }
     crate::routes::apps::ensure_management_write_allowed(&state, &auth).await?;
     validate_external_id(body.external_id.as_deref())?;
 
@@ -415,7 +429,10 @@ pub(crate) async fn create_generic_deployment_inner(
                 "external_id belongs to a deployment whose setup did not complete",
             ));
         }
-        ensure_idempotent_retry_matches(&deployment, &app, &body)?;
+        let accepted_egress = accepted_egress(&state.db, deployment.id)
+            .await
+            .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "database error"))?;
+        ensure_idempotent_retry_matches(&deployment, &app, &body, accepted_egress.as_ref())?;
         let mut response = GenericDeploymentResponse::from_deployment(deployment, &app);
         // Replay the stored expiry and the database-clock remainder so a
         // lost-response retry keeps the original deadline instead of a
@@ -437,7 +454,7 @@ pub(crate) async fn create_generic_deployment_inner(
                     repository: &body.source.repository,
                     subject: &body.signing.subject,
                     issuer: &body.signing.issuer,
-                    egress: &egress,
+                    egress: egress.as_ref(),
                 },
             )?,
             super::AppMutation::UpdateGenericMetadata,
@@ -451,8 +468,17 @@ pub(crate) async fn create_generic_deployment_inner(
                 signer_identity_issuer: Some(body.signing.issuer.clone()),
                 source_provider: Some(body.source.provider),
                 source_repository: Some(body.source.repository.clone()),
-                egress_allowlist: body.app.egress_allowlist.clone().unwrap_or_default(),
-                egress_mode: egress.mode.unwrap_or_default().as_str().to_string(),
+                egress_allowlist: body
+                    .app
+                    .egress_allowlist
+                    .clone()
+                    .flatten()
+                    .unwrap_or_default(),
+                egress_mode: egress
+                    .map(|egress| egress.mode)
+                    .unwrap_or_default()
+                    .as_str()
+                    .to_string(),
             };
             (
                 crate::routes::apps::prepare_app_candidate(&state, &auth, &create).await?,
@@ -722,6 +748,7 @@ pub(super) fn ensure_idempotent_retry_matches(
     deployment: &Deployment,
     app: &App,
     body: &GenericDeploymentRequest,
+    accepted: Option<&(String, Vec<enclava_engine::types::EgressRule>)>,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     if app.name != body.app.name {
         return Err(idempotency_conflict("app.name"));
@@ -747,19 +774,23 @@ pub(super) fn ensure_idempotent_retry_matches(
     if app.signer_identity_issuer.as_deref() != Some(body.signing.issuer.as_str()) {
         return Err(idempotency_conflict("signing.issuer"));
     }
-    if let Some(rules) = body.app.egress_allowlist.as_deref() {
-        let requested = crate::routes::apps::validate_egress_allowlist(rules)
-            .map_err(|_| idempotency_conflict("app.egress_allowlist"))?;
-        if app.egress_allowlist.0 != requested {
-            return Err(idempotency_conflict("app.egress_allowlist"));
-        }
+    // Egress is compared with what this deployment recorded at acceptance, not
+    // with the app, which a later deployment may have changed. Deployments
+    // without a job row fall back to the app.
+    let current = (app.egress_mode.as_str(), app.egress_allowlist.0.as_slice());
+    let recorded = accepted.map(|(mode, rules)| (mode.as_str(), rules.as_slice()));
+    let requested =
+        requested_egress(&body.app).map_err(|_| idempotency_conflict("app.egress_mode"))?;
+    let (expected_mode, expected_rules) = match &requested {
+        Some(egress) => (egress.mode.as_str(), egress.allowlist.as_slice()),
+        None => current,
+    };
+    let (mode, rules) = recorded.unwrap_or(current);
+    if mode != expected_mode {
+        return Err(idempotency_conflict("app.egress_mode"));
     }
-    if let Some(mode) = body.app.egress_mode.as_deref() {
-        let requested = crate::routes::apps::validate_egress_mode(mode)
-            .map_err(|_| idempotency_conflict("app.egress_mode"))?;
-        if app.egress_mode != requested.as_str() {
-            return Err(idempotency_conflict("app.egress_mode"));
-        }
+    if rules != expected_rules {
+        return Err(idempotency_conflict("app.egress_allowlist"));
     }
     if deployment
         .spec_snapshot
@@ -859,31 +890,51 @@ fn idempotency_conflict(field: &'static str) -> (StatusCode, Json<serde_json::Va
     )
 }
 
-/// The egress settings a deployment request states, validated. `None` is a
-/// field the request does not send.
+/// The egress settings a deployment states, validated.
 pub(super) struct RequestedEgress {
-    pub(super) allowlist: Option<Vec<enclava_engine::types::EgressRule>>,
-    pub(super) mode: Option<enclava_engine::types::EgressMode>,
+    pub(super) allowlist: Vec<enclava_engine::types::EgressRule>,
+    pub(super) mode: enclava_engine::types::EgressMode,
 }
 
+/// `None` when the request sends neither field.
 pub(super) fn requested_egress(
     app: &GenericDeploymentApp,
-) -> Result<RequestedEgress, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Option<RequestedEgress>, (StatusCode, Json<serde_json::Value>)> {
+    if app.egress_allowlist.is_none() && app.egress_mode.is_none() {
+        return Ok(None);
+    }
     let bad_request = |e: String| json_error(StatusCode::BAD_REQUEST, e);
-    Ok(RequestedEgress {
-        allowlist: app
-            .egress_allowlist
-            .as_deref()
-            .map(crate::routes::apps::validate_egress_allowlist)
-            .transpose()
+    let allowlist = app.egress_allowlist.as_ref().and_then(Option::as_deref);
+    let mode = app.egress_mode.as_ref().and_then(Option::as_deref);
+    Ok(Some(RequestedEgress {
+        allowlist: crate::routes::apps::validate_egress_allowlist(allowlist.unwrap_or_default())
             .map_err(bad_request)?,
-        mode: app
-            .egress_mode
-            .as_deref()
-            .map(crate::routes::apps::validate_egress_mode)
-            .transpose()
-            .map_err(bad_request)?,
-    })
+        mode: match mode {
+            Some(mode) => crate::routes::apps::validate_egress_mode(mode).map_err(bad_request)?,
+            None => Default::default(),
+        },
+    }))
+}
+
+/// The egress a deployment was accepted with: its apply job's app snapshot.
+async fn accepted_egress(
+    pool: &sqlx::PgPool,
+    deployment_id: Uuid,
+) -> Result<Option<(String, Vec<enclava_engine::types::EgressRule>)>, sqlx::Error> {
+    let row: Option<(
+        String,
+        sqlx::types::Json<Vec<enclava_engine::types::EgressRule>>,
+    )> = sqlx::query_as(
+        "SELECT payload->'app'->>'egress_mode', payload->'app'->'egress_allowlist'
+           FROM deployment_apply_jobs
+          WHERE deployment_id = $1
+            AND payload->'app' ? 'egress_mode'
+            AND payload->'app' ? 'egress_allowlist'",
+    )
+    .bind(deployment_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(mode, rules)| (mode, rules.0)))
 }
 
 pub(super) struct GenericAppMetadata<'a> {
@@ -891,7 +942,7 @@ pub(super) struct GenericAppMetadata<'a> {
     pub(super) repository: &'a str,
     pub(super) subject: &'a str,
     pub(super) issuer: &'a str,
-    pub(super) egress: &'a RequestedEgress,
+    pub(super) egress: Option<&'a RequestedEgress>,
 }
 
 pub(super) fn ensure_generic_app_metadata(
@@ -934,11 +985,9 @@ pub(super) fn ensure_generic_app_metadata(
     app.source_repository = Some(metadata.repository.to_string());
     app.signer_identity_subject = Some(metadata.subject.to_string());
     app.signer_identity_issuer = Some(metadata.issuer.to_string());
-    if let Some(rules) = metadata.egress.allowlist.as_deref() {
-        app.egress_allowlist = sqlx::types::Json(rules.to_vec());
-    }
-    if let Some(mode) = metadata.egress.mode {
-        app.egress_mode = mode.as_str().to_string();
+    if let Some(egress) = metadata.egress {
+        app.egress_allowlist = sqlx::types::Json(egress.allowlist.clone());
+        app.egress_mode = egress.mode.as_str().to_string();
     }
     Ok(app)
 }

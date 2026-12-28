@@ -11167,10 +11167,10 @@ async fn teardown_locked_deferral_copies_the_unclaimed_key_and_never_fabricates_
     crate::test_support::drop_isolated_database("cap_unclaimed_deferral", pool).await;
 }
 
-/// cap#595: retrying a hosted generic deployment without the egress fields is
-/// a replay whatever the app has; sending a different value is still refused.
+/// cap#595: a hosted `external_id` retry is matched against the egress the
+/// deployment recorded at acceptance, not against the app's current settings.
 #[tokio::test]
-async fn generic_deployment_retry_without_egress_fields_matches_the_app() {
+async fn generic_deployment_retry_matches_the_accepted_egress() {
     let pool = database_test_pool().await;
     let org_id = Uuid::new_v4();
     let user_id = Uuid::new_v4();
@@ -11226,6 +11226,7 @@ async fn generic_deployment_retry_without_egress_fields_matches_the_app() {
     .execute(&pool)
     .await
     .expect("insert egress app");
+    let deployment_id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO deployments (
              id, org_id, app_id, trigger, status, spec_snapshot, external_id,
@@ -11234,7 +11235,7 @@ async fn generic_deployment_retry_without_egress_fields_matches_the_app() {
              $1, $2, $3, 'api', 'healthy', $4, $5, 'github', 'acme/confidential-app'
          )",
     )
-    .bind(Uuid::new_v4())
+    .bind(deployment_id)
     .bind(org_id)
     .bind(app_id)
     .bind(serde_json::json!({"image": image}))
@@ -11245,22 +11246,71 @@ async fn generic_deployment_retry_without_egress_fields_matches_the_app() {
     let mut state = idempotency_test_state(pool.clone());
     state.management_mode = crate::state::CapManagementMode::PaasManaged;
 
-    for (key, egress_mode, expected) in [
-        ("omitted", None, StatusCode::OK),
-        ("equal", Some("public_internet"), StatusCode::OK),
-        ("different", Some("restricted"), StatusCode::CONFLICT),
-    ] {
+    let ok = StatusCode::OK;
+    let conflict = StatusCode::CONFLICT;
+    let omitted = serde_json::json!({});
+    let restricted = serde_json::json!({"egress_mode": "restricted"});
+    let public = serde_json::json!({"egress_mode": "public_internet"});
+    let null = serde_json::json!({"egress_mode": null});
+    let bad_request = StatusCode::BAD_REQUEST;
+    // The app is public_internet. (step, job recorded?, app mode, sent, expected)
+    let cases = [
+        // No job row: the app is all there is to compare with.
+        ("legacy-omitted", false, "public_internet", &omitted, ok),
+        ("legacy-equal", false, "public_internet", &public, ok),
+        (
+            "legacy-different",
+            false,
+            "public_internet",
+            &restricted,
+            conflict,
+        ),
+        // Accepted restricted; a later deployment opened the app.
+        ("moved-omitted", true, "public_internet", &omitted, conflict),
+        ("moved-recorded", true, "public_internet", &restricted, ok),
+        ("moved-current", true, "public_internet", &public, conflict),
+        ("same-omitted", true, "restricted", &omitted, ok),
+        ("null", true, "restricted", &null, bad_request),
+    ];
+    let mut recorded = false;
+    for (step, job, app_mode, sent, expected) in cases {
+        if job && !recorded {
+            recorded = true;
+            sqlx::query(
+                "INSERT INTO deployment_apply_jobs (
+                     deployment_id, app_id, org_id, source_deployment_id,
+                     payload_version, payload, payload_sha256,
+                     cleanup_app_on_setup_failure, signed_required, state
+                 ) VALUES ($1, $2, $3, $1, 1, $4, $5, false, false, 'setup_pending')",
+            )
+            .bind(deployment_id)
+            .bind(app_id)
+            .bind(org_id)
+            .bind(serde_json::json!({
+                "version": 1,
+                "log_encryption": null,
+                "app": {"egress_mode": "restricted", "egress_allowlist": []}
+            }))
+            .bind(vec![0_u8; 32])
+            .execute(&pool)
+            .await
+            .expect("record the accepted egress");
+        }
+        sqlx::query("UPDATE apps SET egress_mode = $1 WHERE id = $2")
+            .bind(app_mode)
+            .bind(app_id)
+            .execute(&pool)
+            .await
+            .expect("set current egress");
         let mut body = serde_json::json!({
             "external_id": external_id,
-            "app": {"name": app_name},
+            "app": sent,
             "source": {"provider": "github", "repository": "acme/confidential-app"},
             "workload": {"image": image},
             "signing": {"subject": subject, "issuer": issuer}
         });
-        if let Some(mode) = egress_mode {
-            body["app"]["egress_mode"] = serde_json::json!(mode);
-        }
-        let mut headers = idempotency_headers(&format!("egress-{key}-{suffix}"));
+        body["app"]["name"] = serde_json::json!(app_name);
+        let mut headers = idempotency_headers(&format!("egress-{step}-{suffix}"));
         headers.insert(
             "x-enclava-paas-user-id",
             HeaderValue::from_str(&paas_user_id).expect("valid actor header"),
@@ -11276,6 +11326,6 @@ async fn generic_deployment_retry_without_egress_fields_matches_the_app() {
         )
         .await
         .map_or_else(|error| error.0, |response| response.0);
-        assert_eq!(status, expected, "{key}");
+        assert_eq!(status, expected, "{step}");
     }
 }
