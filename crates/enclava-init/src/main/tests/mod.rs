@@ -3588,3 +3588,42 @@ mod rebind_watch;
 mod retried_failures;
 mod seed_custody;
 mod tls_resume;
+
+/// Leftover rotation temps go before anything that needs space on the state
+/// volume. The ownership step, which creates the storage directories, is made
+/// to fail here, as it would on a full volume: the temp is already gone.
+#[test]
+fn leftover_rotation_temps_go_before_storage_directories_are_created() {
+    let dir = tempdir().unwrap();
+    let state_root = dir.path().join("state");
+    let spool_path = state_root.join(".enclava").join("log-spool");
+    std::fs::create_dir_all(&spool_path).unwrap();
+    let keep = "web-abc.jsonl";
+    let leftover = spool_path.join(format!("{keep}.rotate.0000abcd"));
+    std::fs::write(&leftover, b"x").unwrap();
+    // A file where the TLS state directory belongs fails the ownership step.
+    let not_a_dir = dir.path().join("tls-state");
+    std::fs::write(&not_a_dir, b"x").unwrap();
+    let mut cfg = config_owned_by_this_process();
+    cfg.state.mount_path = state_root.display().to_string();
+    cfg.state_root = state_root.display().to_string();
+    cfg.tls_state.mount_path = not_a_dir.display().to_string();
+    cfg.app_bind_mounts = vec![enclava_init::config::AppBindMountConfig {
+        subdir: "new-data".to_string(),
+        mount_path: "/new-data".to_string(),
+    }];
+
+    let (uid, gid) = own_ids();
+    let identity = ExecIdentity {
+        uid,
+        gid,
+        kind: IdentityKind::Numeric,
+    };
+    prepare_state_dirs(&cfg, Resume::No, || {
+        prepare_log_spool_dir_at(&state_root, identity, uid, gid, keep, Resume::No)
+    })
+    .unwrap_err();
+
+    assert!(!leftover.exists());
+    assert!(!state_root.join("new-data").exists());
+}

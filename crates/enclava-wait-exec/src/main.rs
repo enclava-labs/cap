@@ -3731,9 +3731,10 @@ mod round19_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("web.jsonl");
         let pad = "x".repeat(1024 * 1024);
-        let old: String = (1..=33)
+        let records: Vec<String> = (1..=33)
             .map(|n| format!("{{\"sequence\":{n},\"pad\":\"{pad}\"}}\n"))
             .collect();
+        let old = records.concat();
         fs::write(&path, &old).unwrap();
 
         let mut spool = open_log_spool(&path).unwrap();
@@ -3780,15 +3781,16 @@ mod round19_tests {
         assert_eq!(code, 0);
         assert_eq!(temps(), 0);
 
-        // Its one frame rotated the spool: the newest old frames, unchanged,
-        // and then that frame under a later sequence.
+        // Its one frame rotated the spool: the whole records within the last
+        // LOG_SPOOL_KEEP_BYTES (27 to 33), unchanged, then that frame under
+        // the next sequence.
         let after = fs::read_to_string(&path).unwrap();
-        let (retained, new_frame) = after.trim_end().rsplit_once('\n').unwrap();
-        assert!(after.len() < old.len());
-        assert!(old.ends_with(&format!("{retained}\n")));
-        assert!(retained.starts_with("{\"sequence\":"));
+        let retained = records[26..].concat();
+        assert!(after.starts_with(&retained));
+        let new_frame = &after[retained.len()..];
+        assert_eq!(new_frame.lines().count(), 1);
         let frame: serde_json::Value = serde_json::from_str(new_frame).unwrap();
-        assert!(frame["sequence"].as_u64().unwrap() > 33);
+        assert_eq!(frame["sequence"].as_u64(), Some(34));
     }
 
     /// Round-19 review P2: rotation temps must be unpredictable AND

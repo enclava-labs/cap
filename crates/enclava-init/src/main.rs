@@ -323,20 +323,14 @@ fn run_with_stats(
     // From here on the boot touches what a running workload uses.
     let workloads_may_be_live = resume == Resume::AfterReady;
     record_stage("preparing mount ownership").ok();
-    if workloads_may_be_live {
-        // Ownership was set before the workload started. Resetting it now,
-        // down every storage tree, would take files away from a service
-        // that runs under another uid inside a rootful app.
-        tracing::info!("mount ownership was prepared by an earlier worker; left as it is");
-    } else {
-        prepare_mount_ownership(&cfg)?;
-    }
     // The spool dir is prepared fd-relative (a symlinked <state-root>/
     // .enclava or log-spool fails closed) and the bind pins the verified
     // inode via /proc/self/fd rather than a re-resolved path (cap#290
     // round-2 review).
-    let spool_dir = prepare_log_spool_dir(&cfg, &log_encryption_handoff, resume)
-        .context("preparing log spool directory on encrypted state")?;
+    let spool_dir = prepare_state_dirs(&cfg, resume, || {
+        prepare_log_spool_dir(&cfg, &log_encryption_handoff, resume)
+            .context("preparing log spool directory on encrypted state")
+    })?;
     bind_log_spool_to_state(&cfg, &log_encryption_handoff, spool_dir.as_ref())
         .context("binding log spool to encrypted state")?;
 
@@ -393,6 +387,29 @@ fn run_with_stats(
 
     tracing::info!("enclava-init: seeds released");
     Ok(())
+}
+
+/// Prepare the log spool directory, then mount ownership unless a workload
+/// may be running.
+///
+/// The spool comes first: it removes leftover rotation temps, and on a volume
+/// they filled, creating a directory (a new storage path) would fail before
+/// any later step could free the space.
+fn prepare_state_dirs<T>(
+    cfg: &Config,
+    resume: Resume,
+    prepare_spool: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let spool_dir = prepare_spool()?;
+    if resume == Resume::AfterReady {
+        // Ownership was set before the workload started. Resetting it now,
+        // down every storage tree, would take files away from a service
+        // that runs under another uid inside a rootful app.
+        tracing::info!("mount ownership was prepared by an earlier worker; left as it is");
+    } else {
+        prepare_mount_ownership(cfg)?;
+    }
+    Ok(spool_dir)
 }
 
 /// Bind the storage paths into the workload containers that are at their
