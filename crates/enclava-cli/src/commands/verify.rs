@@ -35,13 +35,21 @@ pub struct VerifyArgs {
 }
 
 pub async fn run(args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>> {
+    run_with(args, || proof_client().build()).await
+}
+
+/// `run` with the HTTP client built on demand: appraising a saved v1 bundle
+/// is offline and needs none.
+async fn run_with(
+    args: VerifyArgs,
+    http_client: impl FnOnce() -> reqwest::Result<reqwest::Client>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let policy = tokio::fs::read(&args.policy).await?;
-    let client = proof_client().build()?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let (bundle, context, historical) = match (args.origin.as_deref(), args.bundle.as_ref()) {
         (Some(origin), None) => {
             let result = appraise_live(
-                &client,
+                &http_client()?,
                 &normalize_origin(origin)?,
                 &policy,
                 args.save_bundle.as_deref(),
@@ -68,7 +76,8 @@ pub async fn run(args: VerifyArgs) -> Result<(), Box<dyn std::error::Error>> {
                         now_unix_seconds: now,
                         observed_channel_spki_sha256: None,
                     };
-                    let result = verify_v2_bundle(&client, "", &bundle, context, &policy).await?;
+                    let result =
+                        verify_v2_bundle(&http_client()?, "", &bundle, context, &policy).await?;
                     report_result(&result, args.json, true)?;
                     if result.verdict != Verdict::Pass {
                         return Err(format!("verification result: {:?}", result.verdict).into());
@@ -943,30 +952,108 @@ mod tests {
 
     /// A well-formed v2 response for the nonce in the request, naming BLOBS.
     /// It does not pass appraisal; it only has to be appraised.
+    fn requested_nonce(target: &str) -> Vec<u8> {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(target.split_once("nonce=").unwrap().1)
+            .unwrap()
+    }
+
+    fn v2_bundle(
+        origin: &str,
+        nonce: &[u8],
+        snp_report: &[u8],
+        receipt_key: &[u8],
+        blobs: [&[u8]; 3],
+    ) -> Vec<u8> {
+        use sha2::Digest as _;
+        let [leaf, amd, fixed] = blobs.map(|blob| sha2::Sha256::digest(blob).to_vec());
+        enclava_common::canonical::ce_v1_bytes(&[
+            ("purpose", b"enclava-proof-bundle"),
+            ("schema_version", b"2"),
+            ("target_origin", origin.as_bytes()),
+            ("challenge_nonce", nonce),
+            ("created_at_unix_seconds", b"1"),
+            ("snp_report", snp_report),
+            ("nonce_tree_size", b"1"),
+            ("nonce_leaf_index", b"0"),
+            ("nonce_inclusion_path", b""),
+            ("proxy_receipt_public_key", receipt_key),
+            ("tls_leaf_sha256", &leaf),
+            ("amd_endorsements_sha256", &amd),
+            ("static_material_sha256", &fixed),
+        ])
+    }
+
     fn v2_answer() -> Answer {
         Box::new(|target| {
-            use sha2::Digest as _;
-            let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(target.split_once("nonce=").unwrap().1)
-                .unwrap();
-            let [leaf, amd, fixed] = BLOBS.map(|blob| sha2::Sha256::digest(blob).to_vec());
-            let bundle = enclava_common::canonical::ce_v1_bytes(&[
-                ("purpose", b"enclava-proof-bundle"),
-                ("schema_version", b"2"),
-                ("target_origin", b"https://app.example"),
-                ("challenge_nonce", &nonce),
-                ("created_at_unix_seconds", b"1"),
-                ("snp_report", b"report"),
-                ("nonce_tree_size", b"1"),
-                ("nonce_leaf_index", b"0"),
-                ("nonce_inclusion_path", b""),
-                ("proxy_receipt_public_key", b"key"),
-                ("tls_leaf_sha256", &leaf),
-                ("amd_endorsements_sha256", &amd),
-                ("static_material_sha256", &fixed),
-            ]);
+            let nonce = requested_nonce(target);
+            let bundle = v2_bundle("https://app.example", &nonce, b"report", b"key", BLOBS);
             (200, PROOF_BUNDLE_V2_MEDIA_TYPE, bundle)
         })
+    }
+
+    fn live_fixture_v1() -> Vec<u8> {
+        let encoded: String =
+            include_str!("../../../enclava-verifier/tests/fixtures/prove-it-live.bundle.b64")
+                .split_whitespace()
+                .collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap()
+    }
+
+    /// The public live fixture reshaped as v2: its policy, an answer that
+    /// echoes the requested nonce unless told otherwise, and its three blobs.
+    fn fixture_v2(echo: Option<[u8; 32]>) -> (Vec<u8>, Answer, [Answer; 3]) {
+        let v1 = live_fixture_v1();
+        let records = enclava_common::canonical::ce_v1_decode(&v1).unwrap();
+        let field = |label: &str| {
+            records
+                .iter()
+                .find(|record| record.label == label)
+                .unwrap()
+                .value
+                .to_vec()
+        };
+        let fixed = [
+            "cc_init_data_toml",
+            "workload_artifacts_json",
+            "trustee_policy_json",
+            "sigstore_material",
+            "provenance_oci_material",
+        ]
+        .map(|label| (label, field(label)));
+        let blobs = [
+            field("tls_leaf_der"),
+            field("amd_endorsements"),
+            enclava_common::canonical::ce_v1_bytes(
+                &fixed
+                    .each_ref()
+                    .map(|(label, value)| (*label, value.as_slice())),
+            ),
+        ];
+        let (report, key) = (field("snp_report"), field("proxy_receipt_public_key"));
+        let origin = String::from_utf8(field("target_origin")).unwrap();
+        let served = blobs.clone();
+        let bundle: Answer = Box::new(move |target| {
+            let nonce = echo.map_or_else(|| requested_nonce(target), |nonce| nonce.to_vec());
+            let blobs = served.each_ref().map(Vec::as_slice);
+            let bundle = v2_bundle(&origin, &nonce, &report, &key, blobs);
+            (200, PROOF_BUNDLE_V2_MEDIA_TYPE, bundle)
+        });
+        let policy =
+            include_bytes!("../../../enclava-verifier/tests/fixtures/prove-it-live.policy.json")
+                .to_vec();
+        let materials = blobs.map(|blob| answer(200, "application/octet-stream", blob));
+        (policy, bundle, materials)
+    }
+
+    fn check<'a>(result: &'a AppraisalResult, id: &str) -> &'a enclava_verifier::CheckResult {
+        result
+            .checks
+            .iter()
+            .find(|check| check.id == id)
+            .unwrap_or_else(|| panic!("no {id} in {:#?}", result.checks))
     }
 
     fn blob(index: usize) -> Answer {
@@ -979,23 +1066,142 @@ mod tests {
 
     #[tokio::test]
     async fn lost_material_is_retried_once_with_new_evidence() {
-        let (origin, seen) = scripted_server(vec![
-            v2_answer(),
-            gone(),
-            v2_answer(),
-            blob(0),
-            blob(1),
-            blob(2),
-        ])
-        .await;
+        let (policy, bundle, [leaf, amd, fixed]) = fixture_v2(None);
+        let (origin, seen) =
+            scripted_server(vec![v2_answer(), gone(), bundle, leaf, amd, fixed]).await;
 
-        let result = appraise_live(&scripted_client(), &origin, b"{}", None).await;
+        let result = appraise_live(&scripted_client(), &origin, &policy, None)
+            .await
+            .unwrap();
 
-        assert!(result.is_ok(), "{:?}", result.err());
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 6, "{seen:?}");
-        assert!(seen[2].contains("proof-bundle?nonce="), "{seen:?}");
         assert_ne!(seen[0], seen[2], "the retry carries a fresh nonce");
+        assert_eq!(
+            result.challenge_nonce,
+            hex::encode(requested_nonce(&seen[2]))
+        );
+        for id in [
+            "binding.challenge_nonce",
+            "material.tls_leaf_sha256",
+            "material.amd_endorsements_sha256",
+            "material.static_material_sha256",
+            "material.static_material_structure",
+        ] {
+            assert_eq!(
+                check(&result, id).outcome,
+                enclava_verifier::CheckOutcome::Pass,
+                "{id}"
+            );
+        }
+        assert!(
+            result
+                .checks
+                .iter()
+                .all(|check| check.reason_code != "MALFORMED_POLICY")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_retried_bundle_must_carry_the_second_nonce() {
+        let (policy, bundle, [leaf, amd, fixed]) = fixture_v2(Some([9; 32]));
+        let (origin, seen) =
+            scripted_server(vec![v2_answer(), gone(), bundle, leaf, amd, fixed]).await;
+
+        let result = appraise_live(&scripted_client(), &origin, &policy, None)
+            .await
+            .unwrap();
+
+        assert_eq!(result.verdict, Verdict::Fail);
+        assert_eq!(
+            check(&result, "binding.challenge_nonce").reason_code,
+            "NONCE_MISMATCH"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 6);
+    }
+
+    /// Runs one live appraisal that must not be retried. The spare answers
+    /// would serve a retry, so that it shows up in the request count.
+    async fn single_attempt(
+        mut answers: Vec<Answer>,
+    ) -> (Result<AppraisalResult, Box<dyn std::error::Error>>, usize) {
+        answers.extend([v2_answer(), blob(0), blob(1), blob(2)]);
+        let (origin, seen) = scripted_server(answers).await;
+        let outcome = appraise_live(&scripted_client(), &origin, b"{}", None).await;
+        let requests = seen.lock().unwrap().len();
+        (outcome, requests)
+    }
+
+    #[tokio::test]
+    async fn only_lost_material_is_retried() {
+        let failing = answer(500, "application/json", r#"{"error":"clock_invalid"}"#);
+        let (outcome, requests) = single_attempt(vec![v2_answer(), failing]).await;
+        let error = outcome.unwrap_err().to_string();
+        assert!(error.contains("HTTP 500"), "{error}");
+        assert_eq!(requests, 2);
+
+        let wrong = answer(200, "application/octet-stream", "other bytes");
+        let (outcome, requests) = single_attempt(vec![v2_answer(), wrong]).await;
+        let error = outcome.unwrap_err().to_string();
+        assert!(error.contains("does not match its digest"), "{error}");
+        assert_eq!(requests, 2);
+
+        let (outcome, requests) = single_attempt(vec![gone()]).await;
+        let error = outcome.unwrap_err().to_string();
+        assert!(error.contains("error code: not_found"), "{error}");
+        assert_eq!(requests, 1);
+
+        let (outcome, requests) =
+            single_attempt(vec![v2_answer(), blob(0), blob(1), blob(2)]).await;
+        assert_eq!(outcome.unwrap().verdict, Verdict::Fail);
+        assert_eq!(requests, 4);
+    }
+
+    fn saved_run(dir: &Path, bundle: &[u8]) -> VerifyArgs {
+        std::fs::write(dir.join("bundle"), bundle).unwrap();
+        std::fs::write(dir.join("policy"), b"{}").unwrap();
+        VerifyArgs {
+            origin: None,
+            policy: dir.join("policy"),
+            bundle: Some(dir.join("bundle")),
+            save_bundle: None,
+            json: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_v2_bundle_with_lost_material_is_not_replaced() {
+        let (origin, seen) = scripted_server(vec![gone(), v2_answer()]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = v2_bundle(&origin, &[7; 32], b"report", b"key", BLOBS);
+
+        let error = run_with(saved_run(dir.path(), &bundle), || Ok(scripted_client()))
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.starts_with("material tls_leaf_der is no longer served"),
+            "{error}"
+        );
+        assert!(!error.contains("retried"), "{error}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].contains("proof-material/"), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_saved_v1_appraisal_builds_no_http_client() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let error = run_with(saved_run(dir.path(), &live_fixture_v1()), || {
+            panic!("an offline appraisal needs no HTTP client")
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert_eq!(error, "verification result: Fail");
     }
 
     #[tokio::test]

@@ -33,12 +33,6 @@ fn relative_display(cwd: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn existing_app_name(toml_path: &Path, fallback: &str) -> String {
-    AppConfig::load(toml_path)
-        .map(|config| config.app.name)
-        .unwrap_or_else(|_| fallback.to_string())
-}
-
 fn write_target(
     cwd: &Path,
     path: &Path,
@@ -87,8 +81,11 @@ where
     let detected_port = detect_dockerfile_port(&cwd.join("Dockerfile")).unwrap_or(3000);
     let toml_content = generate_enclava_toml(&inferred_name, detected_port);
 
-    let workflow_app_name = if toml_path.exists() {
-        existing_app_name(&toml_path, &inferred_name)
+    // A workflow that will be written takes the configured app name, so a
+    // configuration that does not parse stops here. A kept workflow needs none.
+    let writes_workflow = update_workflow || !workflow_path.exists();
+    let workflow_app_name = if writes_workflow && toml_path.exists() {
+        AppConfig::load(&toml_path)?.app.name
     } else {
         inferred_name.clone()
     };
@@ -312,7 +309,8 @@ mod tests {
     #[test]
     fn prepare_keeps_existing_config_without_prompt_when_workflow_is_missing() {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("enclava.toml"), "existing config").unwrap();
+        let existing = generate_enclava_toml("configured-app", 8080);
+        std::fs::write(tmp.path().join("enclava.toml"), &existing).unwrap();
 
         let report = prepare_project_with_confirmation(tmp.path(), |_| {
             panic!("nothing would be overwritten, so nothing to confirm")
@@ -326,7 +324,28 @@ mod tests {
         assert_eq!(report.kept_existing, vec!["enclava.toml".to_string()]);
         assert_eq!(
             std::fs::read_to_string(tmp.path().join("enclava.toml")).unwrap(),
-            "existing config"
+            existing
+        );
+    }
+
+    #[test]
+    fn prepare_reports_a_config_error_instead_of_guessing_the_app_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing = generate_enclava_toml("configured-app", 8080).replace(
+            "mode = \"password\"",
+            "mode = \"password\"\nendpoint = \"x\"",
+        );
+        std::fs::write(tmp.path().join("enclava.toml"), &existing).unwrap();
+
+        let error = prepare_project_with_confirmation(tmp.path(), |_| Ok(false))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("unknown field `endpoint`"), "{error}");
+        assert!(!tmp.path().join(".github").exists());
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("enclava.toml")).unwrap(),
+            existing
         );
     }
 }
