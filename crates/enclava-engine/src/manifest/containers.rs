@@ -122,7 +122,8 @@ const CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT: &str = concat!(
 /// Like [`CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT`], but a renewed certificate is
 /// loaded by a config reload, so the listener stays up. Selected by the signed
 /// agent policy ([`reload_pickup_signed`]), which also pins these bytes; the
-/// policy signing service carries the same text.
+/// policy signing service carries the same text. It is used only for the
+/// restricted profile ([`broker_tls_script`]).
 ///
 /// Caddy runs from a copy of the Caddyfile that has the admin API on a Unix
 /// socket in this container's own /tmp (not on a shared volume). If that copy
@@ -274,7 +275,16 @@ const CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT: &str = concat!(
 );
 
 fn broker_tls_script(app: &ConfidentialApp) -> &'static str {
-    if reload_pickup_signed(app) {
+    // The signing service makes the same choice from the signed security
+    // context; the two must agree or the guest refuses the container.
+    let reload_profile =
+        app.primary_container()
+            .is_some_and(|primary| match primary.workload_security_profile {
+                WorkloadSecurityProfile::Restricted => true,
+                WorkloadSecurityProfile::PlatformManagedSshRelay
+                | WorkloadSecurityProfile::RootfulSudo => false,
+            });
+    if reload_profile && reload_pickup_signed(app) {
         CADDY_DNS01_BROKER_TLS_RELOAD_SCRIPT
     } else {
         CADDY_DNS01_BROKER_TLS_HANDOFF_SCRIPT

@@ -107,7 +107,8 @@ for a 90-day Let's Encrypt certificate).
   after the signed agent policy's volume layout marker (which stays first) is
   `# enclava-cap-tenant-ingress: reload-v1`, the wrapper instead runs a copy of
   the Caddyfile with the admin API on a Unix socket in the container's `/tmp`
-  and reloads it, so the listener stays up. A renewal counts only once the
+  and reloads it, so the listener stays up. The reload script is used only for
+  the restricted profile; other profiles keep restart pickup. A renewal counts only once the
   listener serves the new leaf. A rejected replacement is retried with backoff;
   a valid one still unserved after three reloads, or while the served leaf
   expires within a day, is picked up by restart. If the copy cannot be made or

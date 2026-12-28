@@ -666,6 +666,30 @@ fn caddy_container_reload_marker_after_either_layout_marker_selects_reload() {
     }
 }
 
+#[test]
+fn caddy_container_selects_reload_only_for_the_restricted_profile() {
+    let marked = format!("{V2_LAYOUT_MARKER}{RELOAD_MARKER}package agent_policy\n");
+    let unmarked = format!("{V2_LAYOUT_MARKER}package agent_policy\n");
+    let restart = "8404b33588c79674827a39dfe2444325c77b63a5f7c03fabae27388b0541d29d";
+    let reload = "9b22e2edf5be955011219153506c7cc6239219593215497159f549953f4678bc";
+    for (profile, marked_script) in [
+        (WorkloadSecurityProfile::Restricted, reload),
+        (WorkloadSecurityProfile::PlatformManagedSshRelay, restart),
+        (WorkloadSecurityProfile::RootfulSudo, restart),
+    ] {
+        for (policy, expected) in [(&marked, marked_script), (&unmarked, restart)] {
+            let mut app = broker_app(policy.clone());
+            app.containers[0].workload_security_profile = profile;
+            let args = build_caddy_container(&app).args.unwrap();
+            assert_eq!(
+                hex::encode(Sha256::digest(args[2].as_bytes())),
+                expected,
+                "{profile:?} {policy:?}"
+            );
+        }
+    }
+}
+
 /// The signed reload script running under `sh -e`, with stubs for caddy, curl
 /// and sleep (which shortens every tick) and the rendered Caddyfile.
 struct Wrapper {
