@@ -410,13 +410,14 @@ pub(crate) fn signing_error_response(
             }
             // The artifact claims the reload script for a profile or TLS
             // mode that never has it.
-            if body.starts_with(crate::signing_service::RELOAD_NOT_SUPPORTED_REFUSAL) {
+            if *status == reqwest::StatusCode::BAD_REQUEST
+                && body.starts_with(crate::signing_service::RELOAD_NOT_SUPPORTED_REFUSAL)
+            {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({"error": "tenant_ingress_reload_not_supported"})),
                 );
             }
-            let _ = status;
             (StatusCode::BAD_GATEWAY, "signing_service_unavailable")
         }
         SigningServiceError::Http(_) => (StatusCode::BAD_GATEWAY, "signing_service_unavailable"),
