@@ -368,3 +368,45 @@ memory = "1Gi"
     .unwrap();
     assert!(config.warnings().is_empty());
 }
+
+/// The test runs itself again as a child process, so that the real standard
+/// streams of a load can be read.
+#[test]
+fn load_writes_unknown_key_warnings_to_stderr_only() {
+    const CHILD_PATH: &str = "ENCLAVA_TEST_LOAD_PATH";
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        enclava_cli::app_config::AppConfig::load(std::path::Path::new(&path)).unwrap();
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("enclava.toml");
+    std::fs::write(
+        &path,
+        "[app]\nname = \"demo\"\nport = 3000\n\n[storage]\ntls-size = \"1Gi\"\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "load_writes_unknown_key_warnings_to_stderr_only",
+            "--nocapture",
+        ])
+        .env(CHILD_PATH, &path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("1 passed"), "the child loaded: {stdout}");
+    assert!(
+        stderr.contains(
+            "warning: unknown key \"tls-size\" in enclava.toml section [storage] is ignored"
+        ),
+        "{stderr}"
+    );
+    // Only the test harness writes to stdout, so `--json` output stays clean.
+    assert!(
+        !stdout.contains("warning:") && !stdout.contains("tls-size"),
+        "{stdout}"
+    );
+}
