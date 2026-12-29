@@ -607,6 +607,13 @@ remain an operator path; see
 
 ## Client address for tenant apps
 
+On requests forwarded to the app, the tenant ingress sets `X-Forwarded-For` and
+`X-Real-IP` to the same single address and removes `Forwarded`, whatever the
+caller sent. (If the caller names `X-Real-IP` in `Connection`, the app receives
+no `X-Real-IP`.) An app gets this behaviour at its next deployment, or verification
+of a new or changed custom domain. Without the setting below, the address is the
+one the connection to the ingress comes from, which is not the caller's.
+
 With `TENANT_INGRESS_PROXY_PROTOCOL_FROM` set, apps receive the caller's address
 in `X-Forwarded-For`, carried from the edge by the PROXY protocol.
 
@@ -983,6 +990,21 @@ signed it, `cc_init_data` with the `app_health_json` claim; the previous build
 can neither claim that job, roll back to it nor re-render it. An older API
 omits the stored check from the app lookup, and the CLI then signs without it:
 the app has no check, and nothing fails.
+
+## Rollout Compatibility: client address headers
+
+Deployments accepted by this build use job payload version 4. A job accepted
+earlier keeps its version and renders the earlier ingress configuration. The
+previous build does not claim a version 4 job or roll back to it, so during an
+upgrade such jobs wait for a new worker.
+
+Before rolling CAP back to a build without this change, wait until no deployment
+is in setup or cleanup. A version 4 job stranded in setup or cleanup after any
+customer-config hold has been released stays pending until this build or a later
+one runs again, and while it is pending that app accepts no other deployment or
+rollback. While the previous build runs, verifying a new or changed custom
+domain on an app deployed by this build writes the earlier ingress configuration
+for it; the app gets these headers back at its next deployment on this build.
 
 ## Rollout Compatibility: certificate pickup by reload
 
