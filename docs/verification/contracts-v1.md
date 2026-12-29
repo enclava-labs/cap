@@ -37,6 +37,26 @@ reordered, oversized, truncated, unsupported-version, or trailing input is inval
 SHA-256 of the exact response bytes. The creation time is informational and never establishes
 freshness.
 
+### Portable provenance (both bundle versions)
+
+The `provenance_oci_material` field uses CE-v1 framing. Keep the complete
+`enclava-provenance-oci-material-v1` transcript when it fits. If its declared
+size including framing exceeds 311,296 bytes, the API can instead emit
+`enclava-provenance-oci-material-v2` under the **same** limit. This changes
+only the inner `purpose`, not the proof bundle version or signed image.
+
+The compact transcript contains `purpose`, `image_digest`, `image_manifest`
+(the original index), then every index-bound `provenance_manifest` in index
+order, each followed by its `provenance_blob` records in layer order. Preserve
+the exact manifest bytes. Omit only layers with media type
+`application/vnd.in-toto+json` and `in-toto.io/predicate-type` equal to
+`https://spdx.dev/Document` when the same manifest has an in-toto layer
+annotated `https://slsa.dev/provenance/v1`. All other layers are mandatory.
+Verify manifest and retained blob digests against their parent descriptors;
+reject extra records. An omitted SBOM is not verified. Annotations select
+bytes, not trust: signature, statement, policy and platform subject checks
+still apply. The compact rule never applies to signatures or v1 material.
+
 ### Proof-bundle admission
 
 The proof endpoint admits a bounded number of bundle requests per proxy deployment: at most

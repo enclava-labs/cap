@@ -136,6 +136,13 @@ struct VerifiedSigner {
 pub enum CosignError {
     #[error("cosign verification failed: {0}")]
     VerificationFailed(String),
+    #[error(
+        "portable verification material needs at least {size_bytes} bytes (limit: {limit_bytes} bytes)"
+    )]
+    MaterialTooLarge {
+        size_bytes: usize,
+        limit_bytes: usize,
+    },
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("image is not signed: {0}")]
@@ -1603,7 +1610,7 @@ pub async fn fetch_portable_verification_material(
         image_digest,
     )
     .await?;
-    let provenance_objects = pull_provenance_objects(
+    let provenance_oci = pull_provenance_material(
         &client,
         &source_manifest,
         image_digest,
@@ -1624,28 +1631,7 @@ pub async fn fetch_portable_verification_material(
     }
     let sigstore = enclava_common::canonical::ce_v1_bytes(&sigstore_records);
 
-    let mut provenance_records = vec![
-        ("purpose", b"enclava-provenance-oci-material-v1".as_slice()),
-        ("image_digest", image_digest.as_bytes()),
-        ("image_manifest", source_manifest.as_ref()),
-    ];
-    for (manifest, blobs) in &provenance_objects {
-        provenance_records.push(("provenance_manifest", manifest.as_slice()));
-        provenance_records.extend(
-            blobs
-                .iter()
-                .map(|blob| ("provenance_blob", blob.as_slice())),
-        );
-    }
-    let provenance_oci = enclava_common::canonical::ce_v1_bytes(&provenance_records);
-
-    if sigstore.len() > MAX_SIGSTORE_MATERIAL_BYTES
-        || provenance_oci.len() > MAX_PROVENANCE_MATERIAL_BYTES
-    {
-        return Err(CosignError::VerificationFailed(
-            "portable verification material exceeds v1 limits".into(),
-        ));
-    }
+    check_material_size(sigstore.len(), MAX_SIGSTORE_MATERIAL_BYTES)?;
     Ok(PortableVerificationMaterial {
         sigstore,
         provenance_oci,
@@ -1722,11 +1708,10 @@ async fn pull_signature_objects(
         if !verified {
             continue;
         }
-        if objects.iter().map(oci_object_size).sum::<usize>() + oci_object_size(&object)
-            > MAX_SIGSTORE_MATERIAL_BYTES
-        {
-            return Err(portable_material_too_large());
-        }
+        check_material_size(
+            objects.iter().map(oci_object_size).sum::<usize>() + oci_object_size(&object),
+            MAX_SIGSTORE_MATERIAL_BYTES,
+        )?;
         objects.push(object);
     }
     if objects.is_empty() {
@@ -1818,17 +1803,20 @@ fn signature_object_is_verified(
         })
 }
 
-async fn pull_provenance_objects(
+async fn pull_provenance_material(
     client: &oci_client::client::Client,
     source_manifest: &[u8],
-    _image_digest: &str,
+    image_digest: &str,
     registry: &str,
     repository: &str,
     auth: &oci_client::secrets::RegistryAuth,
     accepted_media_types: &[&str],
-) -> Result<Vec<(Vec<u8>, Vec<Vec<u8>>)>, CosignError> {
+) -> Result<Vec<u8>, CosignError> {
+    use enclava_common::canonical::ce_v1_bytes;
     use oci_client::manifest::OciManifest;
 
+    const LIMIT: usize = MAX_PROVENANCE_MATERIAL_BYTES;
+    check_material_size(source_manifest.len(), LIMIT)?;
     let source: OciManifest = serde_json::from_slice(source_manifest).map_err(|error| {
         CosignError::VerificationFailed(format!("invalid source OCI manifest: {error}"))
     })?;
@@ -1867,24 +1855,89 @@ async fn pull_provenance_objects(
             "source index has no bound provenance manifests".into(),
         ));
     }
+    // Preflight the full CE transcript, including framing, before requesting
+    // blobs. Keep the v1 bytes for every image that already fits. Never
+    // rewrite the index or the manifests: their exact bytes are digest-bound.
+    let header = |purpose: &[u8]| {
+        ce_v1_bytes(&[
+            ("purpose", purpose),
+            ("image_digest", image_digest.as_bytes()),
+            ("image_manifest", source_manifest),
+        ])
+    };
+    let mut material = header(b"enclava-provenance-oci-material-v1");
+    let manifest_frame = ce_v1_bytes(&[("provenance_manifest", &[])]).len();
+    let blob_frame = ce_v1_bytes(&[("provenance_blob", &[])]).len();
+    let mut fixed = material.len();
+    let mut payload = 0usize;
     let mut objects = Vec::with_capacity(references.len());
     for reference in references {
-        let object = pull_oci_object(
-            client,
-            &reference,
-            auth,
-            accepted_media_types,
-            MAX_PROVENANCE_MATERIAL_BYTES,
-        )
-        .await?;
-        if objects.iter().map(oci_object_size).sum::<usize>() + oci_object_size(&object)
-            > MAX_PROVENANCE_MATERIAL_BYTES
-        {
-            return Err(portable_material_too_large());
+        let (raw, manifest) =
+            pull_oci_manifest(client, &reference, auth, accepted_media_types).await?;
+        if reference.digest() != Some(signature_blob_digest(&raw).as_str()) {
+            return Err(CosignError::VerificationFailed(
+                "attestation manifest digest mismatch".into(),
+            ));
         }
-        objects.push(object);
+        fixed += manifest_frame + raw.len();
+        check_material_size(fixed, LIMIT)?;
+        for layer in &manifest.layers {
+            payload = payload
+                .saturating_add(blob_frame)
+                .saturating_add(layer_size(layer)?);
+        }
+        objects.push((reference, raw, manifest.layers));
     }
-    Ok(objects)
+    let compact = fixed.saturating_add(payload) > LIMIT;
+    if compact {
+        material = header(enclava_verifier::COMPACT_PROVENANCE_PURPOSE);
+    }
+    for (reference, raw, layers) in objects {
+        material.extend(ce_v1_bytes(&[("provenance_manifest", &raw)]));
+        check_material_size(material.len(), LIMIT)?;
+        let selected = if compact {
+            enclava_verifier::compact_provenance_layers(&raw)
+                .map_err(|e| CosignError::VerificationFailed(e.to_string()))?
+        } else {
+            layers
+                .iter()
+                .enumerate()
+                .map(|(i, l)| (i, l.digest.clone()))
+                .collect()
+        };
+        for (index, digest) in selected {
+            let layer = layers
+                .get(index)
+                .filter(|l| l.digest == digest)
+                .ok_or_else(|| {
+                    CosignError::VerificationFailed("invalid attestation descriptor".into())
+                })?;
+            let blob = pull_bounded_layer(
+                client,
+                &reference,
+                layer,
+                material.len() + blob_frame,
+                LIMIT,
+            )
+            .await?;
+            if signature_blob_digest(&blob) != digest {
+                return Err(CosignError::VerificationFailed(
+                    "attestation blob digest mismatch".into(),
+                ));
+            }
+            material.extend(ce_v1_bytes(&[("provenance_blob", &blob)]));
+        }
+    }
+    check_material_size(material.len(), LIMIT)?;
+    if compact
+        && !enclava_verifier::provenance_identities(&material, image_digest)
+            .is_ok_and(|ids| !ids.is_empty())
+    {
+        return Err(CosignError::VerificationFailed(
+            "no bound SLSA v1 statement".into(),
+        ));
+    }
+    Ok(material)
 }
 
 async fn pull_oci_object(
@@ -1894,6 +1947,23 @@ async fn pull_oci_object(
     accepted_media_types: &[&str],
     maximum_bytes: usize,
 ) -> Result<(Vec<u8>, Vec<Vec<u8>>), CosignError> {
+    let (raw, manifest) = pull_oci_manifest(client, reference, auth, accepted_media_types).await?;
+    let mut total = raw.len();
+    let mut blobs = Vec::with_capacity(manifest.layers.len());
+    for layer in &manifest.layers {
+        let bytes = pull_bounded_layer(client, reference, layer, total, maximum_bytes).await?;
+        total += bytes.len();
+        blobs.push(bytes);
+    }
+    Ok((raw, blobs))
+}
+
+async fn pull_oci_manifest(
+    client: &oci_client::client::Client,
+    reference: &oci_client::Reference,
+    auth: &oci_client::secrets::RegistryAuth,
+    accepted_media_types: &[&str],
+) -> Result<(Vec<u8>, oci_client::manifest::OciImageManifest), CosignError> {
     use oci_client::manifest::OciManifest;
 
     let (raw, _) = client
@@ -1908,36 +1978,46 @@ async fn pull_oci_object(
             "verification object is not an OCI image manifest".into(),
         ));
     };
-    let mut total = raw.len();
-    let mut blobs = Vec::with_capacity(manifest.layers.len());
-    for layer in &manifest.layers {
-        let declared_size =
-            usize::try_from(layer.size).map_err(|_| portable_material_too_large())?;
-        if total.saturating_add(declared_size) > maximum_bytes {
-            return Err(portable_material_too_large());
-        }
-        let mut bytes = Vec::new();
-        let mut stream = client
-            .pull_blob_stream(reference, layer)
-            .await
-            .map_err(|error| CosignError::VerificationFailed(error.to_string()))?;
-        while let Some(chunk) = stream.next().await {
-            let chunk =
-                chunk.map_err(|error| CosignError::VerificationFailed(error.to_string()))?;
-            extend_bounded(&mut bytes, &chunk, total, maximum_bytes)?;
-        }
-        total += bytes.len();
-        blobs.push(bytes);
+    Ok((raw.to_vec(), manifest))
+}
+
+fn layer_size(layer: &oci_client::manifest::OciDescriptor) -> Result<usize, CosignError> {
+    usize::try_from(layer.size)
+        .map_err(|_| CosignError::VerificationFailed("invalid OCI layer size".into()))
+}
+
+async fn pull_bounded_layer(
+    client: &oci_client::client::Client,
+    reference: &oci_client::Reference,
+    layer: &oci_client::manifest::OciDescriptor,
+    total: usize,
+    maximum_bytes: usize,
+) -> Result<Vec<u8>, CosignError> {
+    check_material_size(total.saturating_add(layer_size(layer)?), maximum_bytes)?;
+    let mut bytes = Vec::new();
+    let mut stream = client
+        .pull_blob_stream(reference, layer)
+        .await
+        .map_err(|error| CosignError::VerificationFailed(error.to_string()))?;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| CosignError::VerificationFailed(error.to_string()))?;
+        extend_bounded(&mut bytes, &chunk, total, maximum_bytes)?;
     }
-    Ok((raw.to_vec(), blobs))
+    Ok(bytes)
 }
 
 fn oci_object_size((manifest, blobs): &(Vec<u8>, Vec<Vec<u8>>)) -> usize {
     manifest.len() + blobs.iter().map(Vec::len).sum::<usize>()
 }
 
-fn portable_material_too_large() -> CosignError {
-    CosignError::VerificationFailed("portable verification material exceeds v1 limits".into())
+fn check_material_size(size_bytes: usize, limit_bytes: usize) -> Result<(), CosignError> {
+    if size_bytes > limit_bytes {
+        return Err(CosignError::MaterialTooLarge {
+            size_bytes,
+            limit_bytes,
+        });
+    }
+    Ok(())
 }
 
 fn extend_bounded(
@@ -1946,13 +2026,12 @@ fn extend_bounded(
     previous_bytes: usize,
     maximum_bytes: usize,
 ) -> Result<(), CosignError> {
-    if previous_bytes
-        .saturating_add(bytes.len())
-        .saturating_add(chunk.len())
-        > maximum_bytes
-    {
-        return Err(portable_material_too_large());
-    }
+    check_material_size(
+        previous_bytes
+            .saturating_add(bytes.len())
+            .saturating_add(chunk.len()),
+        maximum_bytes,
+    )?;
     bytes.extend_from_slice(chunk);
     Ok(())
 }
@@ -2810,7 +2889,14 @@ mod tests {
     fn portable_blob_buffer_stops_at_limit() {
         let mut bytes = vec![1; 2];
         extend_bounded(&mut bytes, &[2, 3], 1, 5).unwrap();
-        assert!(extend_bounded(&mut bytes, &[4], 1, 5).is_err());
+        assert!(matches!(
+            extend_bounded(&mut bytes, &[4], 1, 5),
+            Err(CosignError::MaterialTooLarge {
+                size_bytes: 6,
+                limit_bytes: 5
+            })
+        ));
+        assert_eq!(bytes, [1, 1, 2, 3]);
     }
 
     #[test]
@@ -3318,6 +3404,127 @@ mod tests {
                 "realm={realm}, pattern={pattern}, http={http}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn portable_provenance_preserves_small_bundles_and_bounds_unknown_layers() {
+        let material = collect_mixed_attestation("https://spdx.dev/Document", 32)
+            .await
+            .unwrap();
+        let records = enclava_common::canonical::ce_v1_decode(&material).unwrap();
+        assert_eq!(records.len(), 6);
+        assert_eq!(records[0].value, b"enclava-provenance-oci-material-v1");
+        assert_eq!(records[4].value, [0; 32]);
+        let error = collect_mixed_attestation(
+            "https://example.org/unknown",
+            MAX_PROVENANCE_MATERIAL_BYTES + 1,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, CosignError::MaterialTooLarge {size_bytes, limit_bytes: MAX_PROVENANCE_MATERIAL_BYTES} if size_bytes > MAX_PROVENANCE_MATERIAL_BYTES)
+        );
+    }
+
+    #[tokio::test]
+    async fn portable_provenance_keeps_bound_slsa_without_downloading_oversized_spdx() {
+        let material = collect_mixed_attestation(
+            "https://spdx.dev/Document",
+            MAX_PROVENANCE_MATERIAL_BYTES + 1,
+        )
+        .await
+        .unwrap();
+        let records = enclava_common::canonical::ce_v1_decode(&material).unwrap();
+        assert_eq!(records.len(), 5);
+        assert_eq!(
+            records[0].value,
+            enclava_verifier::COMPACT_PROVENANCE_PURPOSE
+        );
+    }
+
+    async fn collect_mixed_attestation(
+        predicate: &str,
+        size: usize,
+    ) -> Result<Vec<u8>, CosignError> {
+        use axum::{Router, routing::get};
+        use oci_client::client::{Client, ClientConfig, ClientProtocol};
+        let subject = signature_blob_digest(b"linux/amd64");
+        let statement = serde_json::to_vec(&serde_json::json!({
+            "_type":"https://in-toto.io/Statement/v1",
+            "predicateType":"https://slsa.dev/provenance/v1",
+            "subject":[{"digest":{"sha256":subject.strip_prefix("sha256:").unwrap()}}]
+        }))
+        .unwrap();
+        let layer = |predicate: &str, data: &[u8]| {
+            serde_json::json!({
+                "mediaType":"application/vnd.in-toto+json", "digest":signature_blob_digest(data),
+                "size":data.len(), "annotations":{"in-toto.io/predicate-type":predicate}
+            })
+        };
+        let extra = vec![0; size];
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":signature_blob_digest(b"{}"),"size":2},
+            "layers":[layer(predicate, &extra),
+                      layer("https://slsa.dev/provenance/v1", &statement)]
+        })).unwrap();
+        let digest = signature_blob_digest(&manifest);
+        let source = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json",
+            "manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","size":99,"digest":subject},
+             {"mediaType":"application/vnd.oci.image.manifest.v1+json","size":manifest.len(),"digest":digest,
+              "annotations":{"vnd.docker.reference.type":"attestation-manifest","vnd.docker.reference.digest":subject}}]
+        })).unwrap();
+        // Oversized layers deliberately have no endpoint: any GET would fail.
+        let raw = manifest.clone();
+        let blob = statement.clone();
+        let mut router = Router::new()
+            .route("/v2/", get(|| async { "{}" }))
+            .route(
+                &format!("/v2/team/app/manifests/{digest}"),
+                get(move || async move { raw }),
+            )
+            .route(
+                &format!("/v2/team/app/blobs/{}", signature_blob_digest(&blob)),
+                get(move || async move { blob }),
+            );
+        if size <= MAX_PROVENANCE_MATERIAL_BYTES {
+            router = router.route(
+                &format!("/v2/team/app/blobs/{}", signature_blob_digest(&extra)),
+                get(move || async move { extra }),
+            );
+        }
+        let (base, task) = auth_test_server(router).await;
+        let client = Client::try_from(ClientConfig {
+            protocol: ClientProtocol::Http,
+            ..ClientConfig::default()
+        })
+        .unwrap();
+        let image = signature_blob_digest(&source);
+        let result = pull_provenance_material(
+            &client,
+            &source,
+            &image,
+            base.strip_prefix("http://").unwrap(),
+            "team/app",
+            &Auth::Anonymous,
+            MANIFEST_TYPES,
+        )
+        .await;
+        task.abort();
+        let material = result?;
+        let records = enclava_common::canonical::ce_v1_decode(&material).unwrap();
+        assert_eq!(records[2].value, source);
+        assert_eq!(records[3].value, manifest);
+        assert_eq!(records.last().unwrap().value, statement);
+        let signature = enclava_common::canonical::ce_v1_bytes(&[
+            ("purpose", b"enclava-sigstore-material-v1"),
+            ("image_digest", image.as_bytes()),
+            ("signature_manifest", &manifest_citing_blobs(&[b"fixture"])),
+            ("signature_blob", b"fixture"),
+        ]);
+        enclava_verifier::verify_portable_material(&signature, &material, &image).unwrap();
+        Ok(material)
     }
 
     async fn auth_test_server(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
