@@ -1075,6 +1075,11 @@ pub struct AppResponse {
     pub source_provider: Option<String>,
     pub source_repository: Option<String>,
     pub egress_mode: String,
+    /// The hosts and ports submitted at create. Single-app answers only: the
+    /// rule count has no limit, so a list carrying it could outgrow what a
+    /// client reads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub egress_allowlist: Option<Vec<EgressRule>>,
     /// The stored health check, which a signer copies into cc_init_data.
     /// Always present: a client reads a missing field as an older API.
     pub health_check: Option<HealthCheck>,
@@ -1101,6 +1106,7 @@ impl From<App> for AppResponse {
             source_provider: a.source_provider,
             source_repository: a.source_repository,
             egress_mode: a.egress_mode,
+            egress_allowlist: Some(a.egress_allowlist.0),
             health_check: a.health_check.map(|check| check.0),
             created_at: a.created_at,
         }
@@ -1908,7 +1914,14 @@ pub async fn list_apps(
             )
         })?;
 
-    Ok(Json(apps.into_iter().map(Into::into).collect()))
+    Ok(Json(
+        apps.into_iter()
+            .map(|app| AppResponse {
+                egress_allowlist: None,
+                ..app.into()
+            })
+            .collect(),
+    ))
 }
 
 /// GET /apps/{name} -- app details.

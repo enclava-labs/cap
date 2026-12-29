@@ -220,6 +220,10 @@ pub struct AppResponse {
     /// The egress mode fixed at create, `None` when the API does not report it.
     #[serde(default)]
     pub egress_mode: Option<String>,
+    /// The egress allowlist fixed at create, `None` when the API does not
+    /// report it.
+    #[serde(default)]
+    pub egress_allowlist: Option<Vec<HostedTemplateEgressRule>>,
     /// The health check the platform stored at create: `Some(None)` when it
     /// stored none, `None` when an older API does not report it.
     #[serde(default, deserialize_with = "reported")]

@@ -105,6 +105,7 @@ fn test_release() -> PlatformRelease {
 fn test_app_response() -> AppResponse {
     AppResponse {
         egress_mode: None,
+        egress_allowlist: None,
         health_check: None,
         id: "22222222-2222-2222-2222-222222222222".to_string(),
         name: "demo".to_string(),
@@ -8186,7 +8187,9 @@ fn status_shows_the_configured_health_check_and_egress_mode() {
     let mut app = test_app_response();
     // An older API reports neither.
     assert!(super::configured_settings_lines(&app).is_empty());
-    let unavailable = serde_json::json!({"health_check": null, "egress_mode": null});
+    let unavailable = serde_json::json!({
+        "health_check": null, "egress_mode": null, "egress_allowlist": null
+    });
     let mut payload = serde_json::json!({});
     // A failed metadata lookup, then an older API.
     for metadata in [None, Some(&app)] {
@@ -8219,6 +8222,7 @@ fn status_shows_the_configured_health_check_and_egress_mode() {
         serde_json::json!({
             "health_check": {"path": "/health", "interval_seconds": 30, "timeout_seconds": 5},
             "egress_mode": "public_internet",
+            "egress_allowlist": null,
         })
     );
 
@@ -8231,4 +8235,41 @@ fn status_shows_the_configured_health_check_and_egress_mode() {
     );
     super::add_configured_settings(&mut payload, Some(&app)).unwrap();
     assert_eq!(payload["health_check"], serde_json::Value::Null);
+
+    // An empty allowlist prints no line but stays `[]` in the JSON.
+    app.egress_allowlist = Some(Vec::new());
+    assert_eq!(
+        super::configured_settings_lines(&app),
+        ["Egress: restricted"]
+    );
+    super::add_configured_settings(&mut payload, Some(&app)).unwrap();
+    assert_eq!(payload["egress_allowlist"], serde_json::json!([]));
+
+    let rules = serde_json::json!([
+        {"host": "a.example.com", "ports": [443]},
+        {"host": "b.example.com", "ports": [8443]},
+    ]);
+    app.egress_allowlist = serde_json::from_value(rules.clone()).unwrap();
+    assert_eq!(
+        super::configured_settings_lines(&app)[1],
+        "Egress allowlist: a.example.com, b.example.com"
+    );
+    super::add_configured_settings(&mut payload, Some(&app)).unwrap();
+    assert_eq!(payload["egress_allowlist"], rules);
+}
+
+#[test]
+fn status_bounds_the_egress_allowlist_line() {
+    let mut app = test_app_response();
+    let line = |app: &mut AppResponse, count: usize| {
+        let rules: Vec<_> = (1..=count)
+            .map(|n| serde_json::json!({"host": format!("h{n}.example.com"), "ports": [443]}))
+            .collect();
+        app.egress_allowlist = serde_json::from_value(serde_json::json!(rules)).unwrap();
+        super::configured_settings_lines(app).join("\n")
+    };
+    let shown: Vec<_> = (1..=32).map(|n| format!("h{n}.example.com")).collect();
+    let all = format!("Egress allowlist: {}", shown.join(", "));
+    assert_eq!(line(&mut app, 32), all);
+    assert_eq!(line(&mut app, 33), format!("{all} (+1 more, see --json)"));
 }
