@@ -671,7 +671,7 @@ fn log_unanswered_listener_lookups(apps: usize) {
         UNANSWERED_SUMMARIES.with_borrow_mut(|summaries| summaries.push(apps));
         tracing::warn!(
             apps,
-            "apps routed without the PROXY protocol on this pass: their lookup did not answer or the shared time budget ran out"
+            "apps with unanswered PROXY listener lookups on this pass (no answer, or the shared time budget ran out); this pass renders them without the PROXY protocol"
         );
     }
 }
