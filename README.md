@@ -95,6 +95,10 @@ filesystem, so the init's bind stage cannot create it. Template images ship
 `/state/app-data`; deploy those with `enclava template deploy` instead of
 listing them in `paths`.
 
+`enclava.toml` is strict in some places and lenient in others. An unknown
+top-level table, or an unknown key in `[unlock]` or `[egress]`, is an error. An
+unknown key in `[storage]` or `[resources]` is ignored with a warning on stderr.
+
 New apps and deployments are password-only. Auto-unlock creation, enable requests
 and `enclava auto-unlock enable` fail with `auto_unlock_disabled`; the guest never
 fetches its owner seed automatically. After guest replacement, use
