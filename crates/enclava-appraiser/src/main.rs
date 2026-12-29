@@ -11,8 +11,9 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose};
 use ed25519_dalek::{Signer as _, SigningKey};
 use enclava_verifier::{
-    AppraisalResponse, AppraisalResult, ProofMaterial, SignedReceipt, VerificationContext,
-    appraisal_receipt_bytes, canonical_result_sha256, parse_bundle, verify, verify_v2,
+    AppraisalResponse, AppraisalResult, ProofMaterial, SignedReceipt, VerificationCache,
+    VerificationContext, appraisal_receipt_bytes, canonical_result_sha256, parse_bundle, verify,
+    verify_v2_cached,
 };
 use serde::Deserialize;
 
@@ -24,6 +25,9 @@ const MAX_REQUEST_BYTES: usize = 1_600_000;
 struct AppState {
     policies: Arc<HashMap<String, Vec<u8>>>,
     signer: Option<Arc<ReceiptSigner>>,
+    /// Shared across requests. A hit is the outcome a fresh computation
+    /// would produce; nonce, origin and clock checks still run every call.
+    cache: Arc<VerificationCache>,
 }
 
 struct ReceiptSigner {
@@ -176,7 +180,7 @@ async fn appraise(
                 tls_leaf_der,
                 amd_endorsements,
                 static_material,
-            }) => verify_v2(
+            }) => verify_v2_cached(
                 &bundle,
                 ProofMaterial {
                     tls_leaf_der: &tls_leaf_der,
@@ -185,6 +189,7 @@ async fn appraise(
                 },
                 &policy,
                 context,
+                &state.cache,
             ),
             None => verify(&bundle, &policy, context),
         }
@@ -269,6 +274,7 @@ impl AppState {
         Ok(Self {
             policies: Arc::new(policies),
             signer,
+            cache: Arc::new(VerificationCache::default()),
         })
     }
 }
@@ -443,8 +449,14 @@ mod tests {
             general_purpose::STANDARD.encode(&amd_endorsements),
             general_purpose::STANDARD.encode(&static_material),
         );
-        let (status, value) = post_appraisal(app, body).await;
+        let (status, value) = post_appraisal(app.clone(), body.clone()).await;
         assert_eq!(status, StatusCode::OK);
+        // The second request hits the process cache. Checks do not include
+        // the clock, so they stay equal across the second boundary.
+        let (again_status, again) = post_appraisal(app, body).await;
+        assert_eq!(again_status, StatusCode::OK);
+        assert_eq!(value["result"]["checks"], again["result"]["checks"]);
+        assert_eq!(value["result"]["verdict"], again["result"]["verdict"]);
         let checks = value["result"]["checks"].as_array().unwrap();
         let outcome = |id: &str| {
             checks.iter().find(|check| check["id"] == id).map(|check| {

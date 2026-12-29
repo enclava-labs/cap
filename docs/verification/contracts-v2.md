@@ -167,15 +167,21 @@ beyond the v1 field limit, rejected before any parsing),
   contract change).
   `--describe` advertises v1 ONLY (a v2 proxy answers v1
   byte-identically, so describe keeps working across a proxy upgrade)
-  and names a v2 answer explicitly if one arrives anyway.
+  and names a v2 answer explicitly if one arrives anyway. One process
+  appraises once, so it does not keep a `VerificationCache`.
 - **Appraiser** (`/v1/appraise`): the request gains an OPTIONAL
   `material_base64` object (`tls_leaf_der_base64`,
   `amd_endorsements_base64`, `static_material_base64`), required when
   (and only when) the bundle parses as the 13-field v2 shape; the
-  appraiser itself stays I/O-free — the caller fetches the blobs.
+  appraiser itself stays I/O-free — the caller fetches the blobs. The
+  process keeps one `VerificationCache` and appraises v2 through
+  `verify_v2_cached`. A repeated appraisal of the same deployment skips
+  the checks whose inputs have not changed; the verdict is unchanged.
 - **Wasm verifier**: `verify_bundle_v2(bundle_v2, tls_leaf_der,
   amd_endorsements, static_material, policy, context_json)`; the JS
-  host fetches the material route.
+  host fetches the material route. The module keeps one
+  `VerificationCache` for its lifetime, so a later call on the same page
+  hits it.
 - **Browser verifier** (`web/verifier`): the page negotiates v2-first
   like the CLI and fetches the three blobs from the target's material
   route; its download button saves the response bytes of whichever
