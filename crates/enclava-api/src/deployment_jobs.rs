@@ -1720,11 +1720,18 @@ async fn process_cleanup_job(state: &AppState, job: ClaimedJob) {
             {
                 return;
             }
-            let app_delete = sqlx::query("DELETE FROM apps WHERE id = $1 AND org_id = $2")
+            let mut app_delete = sqlx::query("DELETE FROM apps WHERE id = $1 AND org_id = $2")
                 .bind(job.app_id)
                 .bind(job.org_id)
                 .execute(&mut *side_effect_lane)
                 .await;
+            if app_delete
+                .as_ref()
+                .is_ok_and(|deleted| deleted.rows_affected() > 0)
+                && let Err(error) = forget_proxy_listener(&mut side_effect_lane, job.app_id).await
+            {
+                app_delete = Err(error);
+            }
             deleted_app_identity = expected_app
                 .as_ref()
                 .filter(|_| app_delete.is_ok())
@@ -3232,6 +3239,62 @@ async fn record_proxy_listener(pool: &PgPool, app_id: Uuid) -> Result<(), sqlx::
         .execute(&mut *tx)
         .await?;
     tx.commit().await
+}
+
+/// Drop the app's row, in the transaction that deletes the app: the table has
+/// no foreign key. Matches nothing for an app that never had the listener.
+///
+/// A left-over row is harmless, so this never fails or stalls the deletion: the
+/// statement runs behind a savepoint under short server-side limits, and any
+/// failure of it is logged and rolled back. An error means the savepoint itself
+/// failed and the transaction cannot be trusted to commit.
+pub(crate) async fn forget_proxy_listener(
+    conn: &mut sqlx::PgConnection,
+    app_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let mut savepoint = sqlx::Connection::begin(conn).await?;
+    match delete_proxy_listener(&mut savepoint, app_id).await {
+        Ok(()) => savepoint.commit().await,
+        Err(error) => {
+            tracing::warn!(
+                %app_id,
+                %error,
+                "could not delete the app's proxy listener row; deleting the app anyway"
+            );
+            // Also restores the limits.
+            savepoint.rollback().await
+        }
+    }
+}
+
+/// The delete and its limits. `SET LOCAL` outlives a released savepoint, so the
+/// caller's limits are put back before success.
+async fn delete_proxy_listener(
+    conn: &mut sqlx::PgConnection,
+    app_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    const SET_LIMITS: &str = "SELECT set_config('lock_timeout', $1, true),
+                set_config('statement_timeout', $2, true)";
+    let (lock_timeout, statement_timeout): (String, String) = sqlx::query_as(
+        "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(SET_LIMITS)
+        .bind("2s")
+        .bind("2s")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM app_proxy_listeners WHERE app_id = $1")
+        .bind(app_id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(SET_LIMITS)
+        .bind(lock_timeout)
+        .bind(statement_timeout)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 async fn proxy_listener_recorded(pool: &PgPool, app_id: Uuid) -> Result<bool, sqlx::Error> {
@@ -13242,9 +13305,16 @@ pub(crate) mod tests {
         .await
         .expect("create cleanup failure trigger");
 
+        record_proxy_listener(&pool, app.id)
+            .await
+            .expect("record the accepting listener");
         let mut state = crate::test_support::lazy_state();
         state.db = pool.clone();
         process_cleanup_job(&state, claimed).await;
+        assert!(
+            proxy_listener_recorded(&pool, app.id).await.unwrap(),
+            "a cleanup that keeps the app keeps its listener row"
+        );
         let retry_state: String =
             sqlx::query_scalar("SELECT state FROM deployment_apply_jobs WHERE deployment_id = $1")
                 .bind(deployment_id)
@@ -13291,6 +13361,118 @@ pub(crate) mod tests {
         .expect("verify job cleanup");
         assert!(!app_exists);
         assert!(!job_exists);
+        assert!(!proxy_listener_recorded(&pool, app.id).await.unwrap());
+    }
+
+    /// Run the compensating cleanup of a fresh app, in a database of its own,
+    /// with the listener table made unusable by `break_table`.
+    async fn delete_app_despite(
+        database: &str,
+        break_table: &str,
+    ) -> (PgPool, Uuid, sqlx::PgConnection, impl Sized) {
+        let (cleanup_database, pool) =
+            crate::test_support::isolated_database_test_pool(database).await;
+        let (app, deployment_id, _setup_handle, mut payload) = insert_job_fixture(&pool).await;
+        payload.delete_app_on_setup_failure = true;
+        replace_job_with_raw_payload(
+            &pool,
+            deployment_id,
+            serde_json::to_value(&payload).expect("serialize cleanup payload"),
+            JOB_PAYLOAD_VERSION,
+            true,
+            "setup_pending",
+        )
+        .await;
+        let setup = claim_job(&pool, "setup_pending", "setting_up", Some(deployment_id))
+            .await
+            .expect("claim setup")
+            .expect("setup exists");
+        mark_setup_failed(&pool, &setup)
+            .await
+            .expect("persist cleanup-pending setup failure");
+        let claimed = claim_job(&pool, "cleanup_pending", "cleaning_up", Some(deployment_id))
+            .await
+            .expect("claim cleanup")
+            .expect("cleanup exists");
+        record_proxy_listener(&pool, app.id)
+            .await
+            .expect("record the accepting listener");
+
+        let mut other =
+            <sqlx::PgConnection as sqlx::Connection>::connect_with(&pool.connect_options())
+                .await
+                .expect("second connection");
+        sqlx::raw_sql(break_table)
+            .execute(&mut other)
+            .await
+            .expect("break the listener table");
+        let mut state = crate::test_support::lazy_state();
+        state.db = pool.clone();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            process_cleanup_job(&state, claimed),
+        )
+        .await
+        .expect("the deletion must not wait for the listener table");
+        let app_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM apps WHERE id = $1)")
+                .bind(app.id)
+                .fetch_one(&pool)
+                .await
+                .expect("verify app cleanup");
+        assert!(!app_exists, "the app is deleted all the same");
+        (pool, app.id, other, cleanup_database)
+    }
+
+    #[tokio::test]
+    async fn app_deletion_does_not_wait_for_a_locked_listener_table() {
+        const DATABASE: &str = "cap_listener_locked";
+        let (pool, app_id, mut other, _cleanup) = delete_app_despite(
+            DATABASE,
+            "BEGIN; LOCK TABLE app_proxy_listeners IN ACCESS EXCLUSIVE MODE",
+        )
+        .await;
+        sqlx::raw_sql("ROLLBACK")
+            .execute(&mut other)
+            .await
+            .expect("release the lock");
+        assert!(
+            proxy_listener_recorded(&pool, app_id).await.unwrap(),
+            "the row stays behind"
+        );
+        drop(other);
+        crate::test_support::drop_isolated_database(DATABASE, pool).await;
+    }
+
+    #[tokio::test]
+    async fn app_deletion_succeeds_without_the_listener_table() {
+        const DATABASE: &str = "cap_listener_missing";
+        let (pool, _, other, _cleanup) =
+            delete_app_despite(DATABASE, "DROP TABLE app_proxy_listeners").await;
+        drop(other);
+        crate::test_support::drop_isolated_database(DATABASE, pool).await;
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_listener_leaves_the_transaction_limits_alone() {
+        let pool = database_test_pool().await;
+        let app_id = Uuid::new_v4();
+        record_proxy_listener(&pool, app_id).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql("SET LOCAL lock_timeout = '7s'; SET LOCAL statement_timeout = '9s'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        forget_proxy_listener(&mut tx, app_id).await.unwrap();
+        let limits: (String, String) = sqlx::query_as(
+            "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(limits, ("7s".to_string(), "9s".to_string()));
+        tx.commit().await.unwrap();
+        assert!(!proxy_listener_recorded(&pool, app_id).await.unwrap());
     }
 
     // cap#442: the existing retry consumers complete once the new

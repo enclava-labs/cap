@@ -458,3 +458,21 @@ fn impossible_reload_variant_is_a_clear_client_error() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body.0["error"], "tenant_ingress_reload_not_supported");
 }
+
+/// Only the service's 400 is that refusal: the same text under another status
+/// is the service failing.
+#[test]
+fn reload_refusal_text_on_a_server_error_stays_a_gateway_error() {
+    let (status, body) = signing_error_response(
+        SigningServiceError::Upstream {
+            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            body: format!(
+                "{} crashed while checking",
+                crate::signing_service::RELOAD_NOT_SUPPORTED_REFUSAL
+            ),
+        },
+        None,
+    );
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body.0["error"], "signing_service_unavailable");
+}

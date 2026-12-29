@@ -26,11 +26,22 @@ const REPORT_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REQUEST_HEAD: usize = 64 * 1024;
 /// Upper bound on everything read from the app for one check.
 const MAX_RESPONSE_HEAD: usize = 16 * 1024;
+/// Least time a new boot gives the app to answer before a failure is reported.
+const MIN_START_GRACE: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy)]
 struct Observation {
     status_code: Option<u16>,
     at: Instant,
+    /// Later than `at` for a failure the start grace still holds back.
+    visible_from: Instant,
+}
+
+impl Observation {
+    /// The observation, if a reader at `now` may see it.
+    fn visible(self, now: Instant) -> Option<Self> {
+        (now >= self.visible_from).then_some(self)
+    }
 }
 
 type Latest = Arc<Mutex<Option<Observation>>>;
@@ -111,14 +122,45 @@ impl Reporter {
     }
 }
 
+/// Holds back the failures of an app that is still starting: none is reported
+/// until a check has passed since the checker started, or the grace is over.
+struct StartGrace {
+    until: Instant,
+    passed: bool,
+}
+
+impl StartGrace {
+    fn new(check: &SignedHealthCheck, started: Instant) -> Self {
+        let two_intervals = Duration::from_secs(2 * u64::from(check.interval_seconds));
+        Self {
+            until: started + two_intervals.max(MIN_START_GRACE),
+            passed: false,
+        }
+    }
+
+    /// The observation of one check. Whether a failure is still held back is
+    /// decided when it is read, so the grace ends on time between checks.
+    fn observe(&mut self, status_code: Option<u16>, at: Instant) -> Observation {
+        self.passed |= passes(status_code);
+        Observation {
+            status_code,
+            at,
+            visible_from: if self.passed { at } else { self.until },
+        }
+    }
+}
+
+fn passes(status_code: Option<u16>) -> bool {
+    status_code.is_some_and(|code| (200..400).contains(&code))
+}
+
 fn check_loop(check: &SignedHealthCheck, latest: &Latest) {
     let app = SocketAddr::from((Ipv4Addr::LOCALHOST, check.port));
+    let mut grace = StartGrace::new(check, Instant::now());
     loop {
         let status_code = request_status(app, check).ok();
-        *latest.lock().expect("health sample mutex") = Some(Observation {
-            status_code,
-            at: Instant::now(),
-        });
+        let observation = grace.observe(status_code, Instant::now());
+        *latest.lock().expect("health sample mutex") = Some(observation);
         thread::sleep(Duration::from_secs(check.interval_seconds.into()));
     }
 }
@@ -207,11 +249,10 @@ fn serve(listener: UnixListener, latest: &Latest, deployment_id: &str) {
         let sample = latest
             .lock()
             .expect("health sample mutex")
+            .and_then(|observation| observation.visible(Instant::now()))
             .map(|observation| HealthSample {
                 deployment_id: deployment_id.to_string(),
-                passing: observation
-                    .status_code
-                    .is_some_and(|code| (200..400).contains(&code)),
+                passing: passes(observation.status_code),
                 status_code: observation.status_code,
                 age_seconds: observation.at.elapsed().as_secs(),
             });
@@ -368,7 +409,7 @@ mod tests {
         let answering = thread::spawn(move || {
             let (mut stream, _) = app.accept().unwrap();
             let _ = stream.read(&mut [0u8; 1024]).unwrap();
-            stream.write_all(b"HTTP/1.1 500 Broken\r\n\r\n").unwrap();
+            stream.write_all(b"HTTP/1.1 302 Found\r\n\r\n").unwrap();
         });
         reporter.start().unwrap();
         answering.join().unwrap();
@@ -384,10 +425,62 @@ mod tests {
         };
         let body = response.split("\r\n\r\n").nth(1).unwrap();
         let sample: HealthSample = serde_json::from_str(body).unwrap();
-        assert_eq!(sample.status_code, Some(500));
-        assert!(!sample.passing);
+        assert_eq!(sample.status_code, Some(302));
+        assert!(sample.passing);
         assert_eq!(sample.deployment_id, "dep-1");
         assert!(ask(&socket, "GET / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
+    }
+
+    /// What a reader at `read` gets from a check that finished at `checked`.
+    fn reported(
+        grace: &mut StartGrace,
+        code: Option<u16>,
+        checked: Instant,
+        read: Instant,
+    ) -> Option<Option<u16>> {
+        grace
+            .observe(code, checked)
+            .visible(read)
+            .map(|observation| observation.status_code)
+    }
+
+    #[test]
+    fn a_failure_is_held_back_until_the_start_grace_is_over() {
+        let started = Instant::now();
+        let after = |seconds| started + Duration::from_secs(seconds);
+        let mut grace = StartGrace::new(&check(3000), started);
+        assert_eq!(reported(&mut grace, None, after(0), after(0)), None);
+        assert_eq!(reported(&mut grace, Some(503), after(30), after(59)), None);
+        assert_eq!(
+            reported(&mut grace, Some(503), after(90), after(90)),
+            Some(Some(503))
+        );
+    }
+
+    #[test]
+    fn the_grace_ends_between_checks() {
+        let started = Instant::now();
+        let after = |seconds| started + Duration::from_secs(seconds);
+        // Two intervals, as that is longer than the minimum.
+        let slow = SignedHealthCheck {
+            interval_seconds: 300,
+            ..check(3000)
+        };
+        let mut grace = StartGrace::new(&slow, started);
+        // The check at 420 s is the last one before the grace ends at 600 s.
+        let observation = grace.observe(None, after(420));
+        assert!(observation.visible(after(599)).is_none());
+        let seen = observation.visible(after(600)).expect("visible");
+        assert_eq!((seen.status_code, seen.at), (None, after(420)));
+    }
+
+    #[test]
+    fn a_failure_after_a_pass_is_reported_at_once() {
+        let started = Instant::now();
+        let mut grace = StartGrace::new(&check(3000), started);
+        for code in [Some(200), None, Some(500)] {
+            assert_eq!(reported(&mut grace, code, started, started), Some(code));
+        }
     }
 
     #[test]

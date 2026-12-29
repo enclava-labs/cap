@@ -1752,6 +1752,9 @@ pub async fn create_app(
             if deleted.rows_affected() != 1 {
                 return Err(internal_server_error());
             }
+            crate::deployment_jobs::forget_proxy_listener(&mut compensation, app_id)
+                .await
+                .map_err(|_| internal_server_error())?;
             compensation
                 .commit()
                 .await
@@ -3055,11 +3058,17 @@ pub(crate) async fn delete_app_before(
         .finish_in_tx(&mut delete_lane)
         .await
         .map_err(|_| internal_server_error())?;
-    sqlx::query("DELETE FROM apps WHERE id = $1 AND status = 'deleting'::app_status_enum")
-        .bind(deleting_app.id)
-        .execute(&mut *delete_lane)
-        .await
-        .map_err(|_| internal_server_error())?;
+    let deleted =
+        sqlx::query("DELETE FROM apps WHERE id = $1 AND status = 'deleting'::app_status_enum")
+            .bind(deleting_app.id)
+            .execute(&mut *delete_lane)
+            .await
+            .map_err(|_| internal_server_error())?;
+    if deleted.rows_affected() > 0 {
+        crate::deployment_jobs::forget_proxy_listener(&mut delete_lane, deleting_app.id)
+            .await
+            .map_err(|_| internal_server_error())?;
+    }
     // The signed-policy candidate selectors ran against the pre-delete
     // world. An abandoned destroy keeps the completion marker NULL, so the
     // pre-delete reconciliation deliberately retained the app's artifact

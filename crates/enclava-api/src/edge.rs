@@ -300,12 +300,17 @@ async fn reconcile_all_haproxy_routes_for_generation(
 ) -> Result<(), EdgeRouteError> {
     let client = state.kube_client.clone();
     let config = EdgeRouteConfig::from_env();
-    let routes = load_desired_haproxy_routes(state, client.clone()).await?;
+    let (routes, unanswered) = load_desired_haproxy_routes(state, client.clone()).await?;
     // This full rebuild owns the global fence and reloads authoritative state
     // on every claim, so reset authority must survive a failed first lease.
-    reconcile_haproxy_config(client.clone(), &config, Some(generation), true, |current| {
-        render_authoritative_haproxy_config(current, &routes)
-    })
+    reconcile_haproxy_config_then(
+        client.clone(),
+        &config,
+        Some(generation),
+        true,
+        |current| render_authoritative_haproxy_config(current, &routes),
+        || log_unanswered_listener_lookups(unanswered),
+    )
     .await?;
     let expected_generation = current_haproxy_config_generation(client.clone(), &config).await?;
     wait_for_haproxy_daemonset_rollout(client, &config, &expected_generation).await?;
@@ -615,7 +620,7 @@ fn swap_settlement_verdict(verdict: Result<Option<bool>, crate::deploy::DeployEr
 async fn haproxy_routes_need_reconciliation(state: &AppState) -> Result<bool, EdgeRouteError> {
     let client = state.kube_client.clone();
     let config = EdgeRouteConfig::from_env();
-    let routes = load_desired_haproxy_routes(state, client.clone()).await?;
+    let (routes, unanswered) = load_desired_haproxy_routes(state, client.clone()).await?;
     let cm_api: Api<ConfigMap> = Api::namespaced(client.clone(), &config.namespace);
     let cm = cm_api.get(&config.configmap_name).await?;
     let current = cm
@@ -640,17 +645,41 @@ async fn haproxy_routes_need_reconciliation(state: &AppState) -> Result<bool, Ed
         return Ok(true);
     }
 
-    Ok(
-        !haproxy_daemonset_rollout_complete(client, &config, &haproxy_config_generation(current))
-            .await?
-            .complete,
-    )
+    let rollout =
+        haproxy_daemonset_rollout_complete(client, &config, &haproxy_config_generation(current))
+            .await;
+    // An incomplete rollout leads to a rebuild, which reports its own count.
+    // A failed read does not, so this pass reports here.
+    if !matches!(&rollout, Ok(rollout) if !rollout.complete) {
+        log_unanswered_listener_lookups(unanswered);
+    }
+    Ok(!rollout?.complete)
+}
+
+// The counts logged on this thread. Tests run in parallel, which makes
+// capturing the log line itself unreliable.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static UNANSWERED_SUMMARIES: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One line per reconcile pass, only when some app's lookup gave no answer.
+fn log_unanswered_listener_lookups(apps: usize) {
+    if apps > 0 {
+        #[cfg(test)]
+        UNANSWERED_SUMMARIES.with_borrow_mut(|summaries| summaries.push(apps));
+        tracing::warn!(
+            apps,
+            "apps routed without the PROXY protocol on this pass: their lookup did not answer or the shared time budget ran out"
+        );
+    }
 }
 
 async fn load_desired_haproxy_routes(
     state: &AppState,
     client: Client,
-) -> Result<Vec<SniRoute>, EdgeRouteError> {
+) -> Result<(Vec<SniRoute>, usize), EdgeRouteError> {
     let apps = load_desired_edge_apps(&state.db).await?;
     let send_proxy_protocol = state
         .attestation
@@ -729,11 +758,17 @@ async fn load_desired_haproxy_routes(
             .map(|(index, read)| async move { (index, read.await) }),
     )
     .buffer_unordered(16);
+    let mut unanswered = 0;
     while let Some((index, accepts)) = answers.next().await {
         let (range, app_backend, _, _) = &lookups[index];
-        set_proxy_protocol(&mut routes[range.clone()], app_backend, accepts);
+        unanswered += usize::from(accepts.is_none());
+        set_proxy_protocol(
+            &mut routes[range.clone()],
+            app_backend,
+            accepts.unwrap_or(false),
+        );
     }
-    Ok(routes)
+    Ok((routes, unanswered))
 }
 
 async fn load_desired_edge_apps(pool: &PgPool) -> Result<Vec<DesiredEdgeApp>, sqlx::Error> {
@@ -846,6 +881,30 @@ async fn reconcile_haproxy_config<F>(
 where
     F: Fn(&str) -> String,
 {
+    reconcile_haproxy_config_then(
+        client,
+        config,
+        mutation_generation,
+        allow_generation_reset,
+        mutate,
+        || {},
+    )
+    .await
+}
+
+/// [`reconcile_haproxy_config`], calling `converged_config` once the ConfigMap
+/// holds the config and before anything is asked of the DaemonSet.
+async fn reconcile_haproxy_config_then<F>(
+    client: Client,
+    config: &EdgeRouteConfig,
+    mutation_generation: Option<i64>,
+    allow_generation_reset: bool,
+    mutate: F,
+    converged_config: impl FnOnce(),
+) -> Result<bool, EdgeRouteError>
+where
+    F: Fn(&str) -> String,
+{
     let cm_api: Api<ConfigMap> = Api::namespaced(client.clone(), &config.namespace);
     let mut changed = false;
     let mut converged = false;
@@ -922,6 +981,7 @@ where
     if !converged {
         return Err(EdgeRouteError::CasExhausted);
     }
+    converged_config();
 
     let ds_api: Api<DaemonSet> = Api::namespaced(client, &config.namespace);
     for _ in 0..KUBERNETES_CAS_ATTEMPTS {
@@ -1494,18 +1554,19 @@ async fn read_proxy_protocol_acceptance(
 }
 
 /// The one answer to "may the edge send this app the header", for full
-/// rebuilds and single route writes alike. A read that fails or outlives the
-/// deadline answers no; the reconciler asks again.
+/// rebuilds and single route writes alike. `None` is no answer, a read that
+/// failed or outlived the deadline: the app goes without the header and the
+/// reconciler asks again.
 async fn pods_accept_proxy_protocol(
     client: Client,
     app_name: String,
     namespace: String,
     deadline: tokio::time::Instant,
-) -> bool {
+) -> Option<bool> {
     let read = read_proxy_protocol_acceptance(client, &app_name, &namespace);
     let error = match tokio::time::timeout_at(deadline, read).await {
-        Ok(Ok(accepts)) => return accepts,
-        Ok(Err(kube::Error::Api(error))) if error.code == 404 => return false,
+        Ok(Ok(accepts)) => return Some(accepts),
+        Ok(Err(kube::Error::Api(error))) if error.code == 404 => return Some(false),
         Ok(Err(error)) => error.to_string(),
         Err(_) => "deadline exceeded".to_string(),
     };
@@ -1515,7 +1576,7 @@ async fn pods_accept_proxy_protocol(
         %error,
         "could not read the workload; routing it without the PROXY protocol for now"
     );
-    false
+    None
 }
 
 /// Only the app backend takes the header. The TEE route ends at the
@@ -1540,7 +1601,7 @@ pub(crate) async fn mark_proxy_protocol(
         tokio::time::Instant::now() + PROXY_LISTENER_LOOKUP_DEADLINE,
     )
     .await;
-    set_proxy_protocol(routes, app_backend, accepts);
+    set_proxy_protocol(routes, app_backend, accepts.unwrap_or(false));
 }
 
 fn without_send_proxy(config: &str, backend_name: &str) -> String {

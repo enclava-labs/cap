@@ -104,6 +104,7 @@ fn test_release() -> PlatformRelease {
 
 fn test_app_response() -> AppResponse {
     AppResponse {
+        egress_mode: None,
         health_check: None,
         id: "22222222-2222-2222-2222-222222222222".to_string(),
         name: "demo".to_string(),
@@ -137,6 +138,7 @@ fn test_app_config() -> AppConfig {
             command: vec!["/bin/demo".to_string()],
         },
         storage: StorageSection {
+            unknown: Default::default(),
             paths: vec!["/data".to_string()],
             size: "1Gi".to_string(),
             tls_size: "1Gi".to_string(),
@@ -146,6 +148,7 @@ fn test_app_config() -> AppConfig {
         },
         services: HashMap::new(),
         resources: ResourcesSection {
+            unknown: Default::default(),
             cpu: "1".to_string(),
             memory: "1Gi".to_string(),
         },
@@ -8176,4 +8179,56 @@ fn retrying_line_names_a_retryable_code_once() {
         "a non-retryable error is neither named nor queued"
     );
     assert!(history.take_warning().is_none());
+}
+
+#[test]
+fn status_shows_the_configured_health_check_and_egress_mode() {
+    let mut app = test_app_response();
+    // An older API reports neither.
+    assert!(super::configured_settings_lines(&app).is_empty());
+    let unavailable = serde_json::json!({"health_check": null, "egress_mode": null});
+    let mut payload = serde_json::json!({});
+    // A failed metadata lookup, then an older API.
+    for metadata in [None, Some(&app)] {
+        super::add_configured_settings(&mut payload, metadata).unwrap();
+        assert_eq!(payload, unavailable);
+    }
+
+    app.health_check = Some(Some(enclava_common::app_health::HealthCheck {
+        path: "/health".to_string(),
+        interval_seconds: 30,
+        timeout_seconds: 5,
+    }));
+    app.egress_mode = Some("public_internet".to_string());
+    assert_eq!(
+        super::configured_settings_lines(&app),
+        [
+            "Stored health check: GET /health every 30s, timeout 5s",
+            "Egress: public_internet",
+        ]
+    );
+    // Scripts matching `^Health` must keep finding only the result line.
+    assert!(
+        super::configured_settings_lines(&app)
+            .iter()
+            .all(|line| !line.starts_with("Health"))
+    );
+    super::add_configured_settings(&mut payload, Some(&app)).unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "health_check": {"path": "/health", "interval_seconds": 30, "timeout_seconds": 5},
+            "egress_mode": "public_internet",
+        })
+    );
+
+    // No stored check: no line, and `null` in the JSON.
+    app.health_check = Some(None);
+    app.egress_mode = Some("restricted".to_string());
+    assert_eq!(
+        super::configured_settings_lines(&app),
+        ["Egress: restricted"]
+    );
+    super::add_configured_settings(&mut payload, Some(&app)).unwrap();
+    assert_eq!(payload["health_check"], serde_json::Value::Null);
 }

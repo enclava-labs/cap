@@ -320,6 +320,9 @@ fn render_caddyfile_from_spec(spec: &CaddyfileSpec) -> String {
         out.push_str("  servers {\n");
         out.push_str("    listener_wrappers {\n");
         out.push_str("      proxy_protocol");
+        // With no ranges there is no `allow` line and the listener trusts
+        // nobody. That this fails closed was verified on Caddy 2.10.2, the
+        // pinned image: a re-pin of the Caddy image must verify it again.
         if !ranges.is_empty() {
             out.push_str(" {\n        allow ");
             out.push_str(&ranges.join(" "));

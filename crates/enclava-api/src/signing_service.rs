@@ -419,26 +419,32 @@ impl SigningServiceClient {
 
     /// Regenerate the policy for a descriptor submitted without an artifact,
     /// whose variant only its signed policy hash tells: the service's default
-    /// first, and the other variant once if that one does not match. When
-    /// neither does, the default is returned and `request` states nothing.
+    /// first, and the other variant once if that one does not match. Returns
+    /// the matching policy and whether it selects the reload script. When
+    /// neither matches, the default is returned with `None` and `request`
+    /// states nothing.
     pub async fn agent_policy_for_descriptor(
         &self,
         request: &mut AgentPolicyRequest,
-    ) -> Result<AgentPolicyResponse, SigningServiceError> {
+    ) -> Result<(AgentPolicyResponse, Option<bool>), SigningServiceError> {
         let expected = request.descriptor.expected_agent_policy_hash;
         let matches = |response: &AgentPolicyResponse| {
             <[u8; 32]>::from(Sha256::digest(response.agent_policy_text.as_bytes())) == expected
         };
         request.tenant_ingress_reload = None;
         let generated = self.agent_policy(request).await?;
+        let variant = |response: AgentPolicyResponse| {
+            let reload = policy_selects_tenant_ingress_reload(&response.agent_policy_text);
+            (response, Some(reload))
+        };
         if matches(&generated) {
-            return Ok(generated);
+            return Ok(variant(generated));
         }
         request.tenant_ingress_reload = Some(!policy_selects_tenant_ingress_reload(
             &generated.agent_policy_text,
         ));
         match self.agent_policy(request).await {
-            Ok(other) if matches(&other) => return Ok(other),
+            Ok(other) if matches(&other) => return Ok(variant(other)),
             Ok(_) => {}
             // No reload variant exists for this descriptor.
             Err(SigningServiceError::Upstream { body, .. })
@@ -446,7 +452,7 @@ impl SigningServiceClient {
             Err(error) => return Err(error),
         }
         request.tenant_ingress_reload = None;
-        Ok(generated)
+        Ok((generated, None))
     }
 
     /// `/sign` for the same deployment, whose variant is `reload` when known.

@@ -3200,6 +3200,37 @@ fn app_health_line(health: &enclava_cli::api_types::AppHealth) -> String {
     }
 }
 
+/// The `enclava status` lines for what was configured at create, as far as
+/// the app answer carries it.
+fn configured_settings_lines(app: &AppResponse) -> Vec<String> {
+    let plain = |raw: &str| -> String { raw.chars().filter(|c| !c.is_control()).collect() };
+    let mut lines = Vec::new();
+    if let Some(Some(check)) = &app.health_check {
+        lines.push(format!(
+            "Stored health check: GET {} every {}s, timeout {}s",
+            plain(&check.path),
+            check.interval_seconds,
+            check.timeout_seconds
+        ));
+    }
+    if let Some(mode) = &app.egress_mode {
+        lines.push(format!("Egress: {}", plain(mode)));
+    }
+    lines
+}
+
+/// The same settings for `enclava status --json`. Both keys are always there,
+/// `null` when there is none or it could not be read.
+fn add_configured_settings(
+    payload: &mut serde_json::Value,
+    app: Option<&AppResponse>,
+) -> Result<(), serde_json::Error> {
+    payload["health_check"] =
+        serde_json::to_value(app.and_then(|app| app.health_check.as_ref()?.as_ref()))?;
+    payload["egress_mode"] = serde_json::to_value(app.and_then(|app| app.egress_mode.as_ref()))?;
+    Ok(())
+}
+
 /// The terminal init diagnostic's human render. `tee_error` keeps its
 /// bounded free-form channel and gains the step in parentheses (the
 /// cap#434 summary wording); a step with no `tee_error` renders its own
@@ -3323,12 +3354,13 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
     };
 
     if args.json {
-        let payload = status_json_payload(
+        let mut payload = status_json_payload(
             &status,
             &stable_ssh_endpoint,
             tee_acme_retry_after.as_deref(),
             missing_config_keys.as_deref(),
         )?;
+        add_configured_settings(&mut payload, app_metadata.as_ref())?;
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
@@ -3375,6 +3407,13 @@ pub async fn status(args: StatusArgs) -> Result<(), Box<dyn std::error::Error>> 
     }
     if let Some(health) = &status.app_health {
         println!("{}", app_health_line(health));
+    }
+    for line in app_metadata
+        .as_ref()
+        .map(configured_settings_lines)
+        .unwrap_or_default()
+    {
+        println!("{line}");
     }
     // Already passed through `bounded_tee_error` (controls stripped, capped)
     // and the step through `validated_failed_step` (exact vocabulary match).
