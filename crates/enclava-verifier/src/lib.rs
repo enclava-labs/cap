@@ -54,7 +54,10 @@ pub use sigstore::{
     rfc6962_inclusion_root, verify_sigstore_and_provenance,
 };
 pub use snp::{SNP_REPORT_BYTES, SnpReport, SnpReportError, parse_snp_report};
-pub use supply_chain::{SupplyChainError, verify_portable_material};
+pub use supply_chain::{
+    COMPACT_PROVENANCE_PURPOSE, SupplyChainError, compact_provenance_layers,
+    verify_portable_material,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerificationContext {

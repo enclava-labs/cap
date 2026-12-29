@@ -297,6 +297,15 @@ exactly `dev`, `preprod`, and `production`, each with `api_origins`,
 from the configured API origin, never from a server-supplied root. The API
 requires `ENCLAVA_PLATFORM_RELEASE_PROFILE` and a matching `API_URL`.
 
+### Compact portable provenance
+
+Publish verifier clients (native and WASM) that understand the
+[compact provenance transcript](docs/verification/contracts-v1.md#portable-provenance-both-bundle-versions)
+before the API writer. Older readers reject compact proofs. Existing proofs
+and images whose full material fits keep the v1 format; no re-signing or
+sidecar change is needed. If rolling the API back, keep compatible readers
+for deployments that already carry compact proofs.
+
 ### Tenant edge HAProxy upgrade order
 
 The tenant edge HAProxy (`TENANT_HAPROXY_DAEMONSET`) runs with a static pod

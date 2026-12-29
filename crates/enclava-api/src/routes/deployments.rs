@@ -30,6 +30,18 @@ const ROOTFUL_SUDO_CAPS: &[&str] = &[
 ];
 const LOG_ENCRYPTION_ALGORITHM_X25519_HPKE_V1: &str = "x25519-hpke-v1";
 
+fn portable_material_error_response(
+    error: crate::cosign::CosignError,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let mut body = serde_json::json!({"error": "portable_verification_material_unavailable"});
+    // Only the numeric size diagnostic is safe to expose. Other errors may
+    // contain registry URLs, credentials or arbitrary upstream messages.
+    if matches!(error, crate::cosign::CosignError::MaterialTooLarge { .. }) {
+        body["detail"] = error.to_string().into();
+    }
+    (StatusCode::BAD_REQUEST, Json(body))
+}
+
 fn deploy_blocked_response(
     status: StatusCode,
     reason: &str,
@@ -1915,12 +1927,7 @@ async fn deploy_app_candidate(
         &policy,
     )
     .await
-    .map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "portable_verification_material_unavailable"})),
-        )
-    })?;
+    .map_err(portable_material_error_response)?;
 
     // Legacy .att/.sbom tags are mutable and neither the image signature nor
     // the index-bound portable provenance authenticates these independent
@@ -2617,6 +2624,27 @@ pub(crate) use rollback::rollback_with_operation_id;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_material_discloses_only_the_size_diagnostic() {
+        use crate::cosign::CosignError;
+        let (status, Json(body)) =
+            portable_material_error_response(CosignError::MaterialTooLarge {
+                size_bytes: 311_297,
+                limit_bytes: 311_296,
+            });
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "portable_verification_material_unavailable");
+        let detail = body["detail"].as_str().unwrap();
+        assert!(detail.contains("311297") && detail.contains("311296"));
+        let (_, Json(other)) = portable_material_error_response(CosignError::VerificationFailed(
+            "private registry details".into(),
+        ));
+        assert_eq!(
+            other,
+            serde_json::json!({"error":"portable_verification_material_unavailable"})
+        );
+    }
 
     #[test]
     fn signing_mismatch_response_keeps_the_allowlisted_code_and_the_diagnostic() {
