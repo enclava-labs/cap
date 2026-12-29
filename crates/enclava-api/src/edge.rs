@@ -671,7 +671,7 @@ fn log_unanswered_listener_lookups(apps: usize) {
         UNANSWERED_SUMMARIES.with_borrow_mut(|summaries| summaries.push(apps));
         tracing::warn!(
             apps,
-            "apps routed without the PROXY protocol on this pass: their lookup did not answer or the shared time budget ran out"
+            "apps with unanswered PROXY listener lookups on this pass (no answer, or the shared time budget ran out); this pass renders them without the PROXY protocol"
         );
     }
 }
@@ -892,15 +892,16 @@ where
     .await
 }
 
-/// [`reconcile_haproxy_config`], calling `converged_config` once the ConfigMap
-/// holds the config and before anything is asked of the DaemonSet.
+/// [`reconcile_haproxy_config`], calling `config_settled` once the ConfigMap
+/// holds the config and before anything is asked of the DaemonSet, or when
+/// every write of it lost the compare-and-swap.
 async fn reconcile_haproxy_config_then<F>(
     client: Client,
     config: &EdgeRouteConfig,
     mutation_generation: Option<i64>,
     allow_generation_reset: bool,
     mutate: F,
-    converged_config: impl FnOnce(),
+    config_settled: impl FnOnce(),
 ) -> Result<bool, EdgeRouteError>
 where
     F: Fn(&str) -> String,
@@ -978,10 +979,10 @@ where
             Err(error) => return Err(error),
         }
     }
+    config_settled();
     if !converged {
         return Err(EdgeRouteError::CasExhausted);
     }
-    converged_config();
 
     let ds_api: Api<DaemonSet> = Api::namespaced(client, &config.namespace);
     for _ in 0..KUBERNETES_CAS_ATTEMPTS {

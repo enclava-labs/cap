@@ -4028,6 +4028,8 @@ async fn get_paas_app_serves_custom_domain_for_reconciliation() {
     assert_eq!(body["cap_app_id"], app_id.to_string());
     assert_eq!(body["status"], "running");
     assert_eq!(body["custom_domain"], custom_domain);
+    assert_eq!(body["egress_mode"], "restricted");
+    assert_eq!(body["egress_allowlist"], serde_json::json!([]));
 
     let (missing_status, missing_body) = get_paas_app(
         internal_test_auth(),
@@ -11524,5 +11526,110 @@ async fn generic_deployment_retry_matches_the_accepted_egress() {
         .await
         .map_or_else(|error| error.0, |response| response.0);
         assert_eq!(status, expected, "{step}");
+    }
+}
+
+#[tokio::test]
+async fn internal_app_answers_carry_the_egress_settings() {
+    let rules = serde_json::json!([{"host": "api.example.com", "ports": [443]}]);
+    for (mode, allowlist) in [
+        ("restricted", rules),
+        ("public_internet", serde_json::json!([])),
+    ] {
+        let (state, pool, org_id, paas_org_id, _seen) =
+            hosted_shape_create_fixture(Vec::new()).await;
+        let suffix = org_id.simple().to_string();
+        let name = format!("egress{}", &suffix[..8]);
+        let key = format!("egress-{suffix}");
+        let body = || {
+            let mut body = hosted_create_request(&name, None);
+            body.egress_mode = mode.to_string();
+            body.egress_allowlist = serde_json::from_value(allowlist.clone()).unwrap();
+            body
+        };
+        let assert_egress = |answer: &serde_json::Value| {
+            assert_eq!(answer["egress_mode"], mode, "{answer}");
+            assert_eq!(answer["egress_allowlist"], allowlist, "{answer}");
+        };
+
+        let created = call_hosted_create(state.clone(), &paas_org_id, &key, body())
+            .await
+            .expect("create");
+        assert_egress(&created.1.0);
+
+        // Lose the response so the retry adopts the committed row.
+        let token: Uuid = sqlx::query_scalar(
+            "SELECT reservation_token FROM cap_internal_idempotency WHERE idempotency_key = $1",
+        )
+        .bind(&key)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        set_idempotency_completion_owner(&mut tx, token)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE cap_internal_idempotency
+                SET response_status = NULL, response_body = NULL, completed_at = NULL,
+                    lease_expires_at = clock_timestamp() - interval '1 minute',
+                    updated_at = clock_timestamp() - interval '1 minute'
+              WHERE idempotency_key = $1",
+        )
+        .bind(&key)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let adopted = call_hosted_create(state.clone(), &paas_org_id, &key, body())
+            .await
+            .expect("adopted retry");
+        assert_eq!(adopted.1.0, created.1.0);
+        assert_egress(&adopted.1.0);
+
+        let detail = get_paas_app(
+            internal_test_auth(),
+            State(state.clone()),
+            Path((paas_org_id.clone(), name.clone())),
+        )
+        .await
+        .expect("detail");
+        assert_egress(&detail.0);
+
+        // The lists carry the mode and no allowlist key.
+        let assert_listed = |item: &serde_json::Value| {
+            assert_eq!(item["egress_mode"], mode, "{item}");
+            assert!(item.get("egress_allowlist").is_none(), "{item}");
+        };
+        let listed = list_paas_apps(
+            internal_test_auth(),
+            State(state.clone()),
+            Path(paas_org_id),
+        )
+        .await
+        .expect("list");
+        assert_listed(&listed.0.items[0]);
+        let auth = AuthContext {
+            user_id: Uuid::new_v4(),
+            org_id,
+            org_name: "unused".to_string(),
+            role: Role::Owner,
+            api_key: None,
+            management_origin: ManagementOrigin::PaasInternal,
+        };
+        let listed = crate::routes::apps::list_apps(auth, State(state))
+            .await
+            .expect("public list");
+        assert_listed(&serde_json::json!(listed.0)[0]);
+
+        // The public answer serializes the same values.
+        let app: crate::models::App = sqlx::query_as("SELECT * FROM apps WHERE org_id = $1")
+            .bind(org_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_egress(&serde_json::json!(crate::routes::apps::AppResponse::from(
+            app
+        )));
     }
 }

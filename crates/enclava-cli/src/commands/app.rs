@@ -3216,10 +3216,20 @@ fn configured_settings_lines(app: &AppResponse) -> Vec<String> {
     if let Some(mode) = &app.egress_mode {
         lines.push(format!("Egress: {}", plain(mode)));
     }
+    if let Some(rules) = app.egress_allowlist.as_ref().filter(|r| !r.is_empty()) {
+        // The API does not cap the number of rules, so the line does.
+        const SHOWN: usize = 32;
+        let hosts: Vec<String> = rules.iter().take(SHOWN).map(|r| plain(&r.host)).collect();
+        let more = match rules.len().saturating_sub(SHOWN) {
+            0 => String::new(),
+            n => format!(" (+{n} more, see --json)"),
+        };
+        lines.push(format!("Egress allowlist: {}{more}", hosts.join(", ")));
+    }
     lines
 }
 
-/// The same settings for `enclava status --json`. Both keys are always there,
+/// The same settings for `enclava status --json`. The keys are always there,
 /// `null` when there is none or it could not be read.
 fn add_configured_settings(
     payload: &mut serde_json::Value,
@@ -3228,6 +3238,8 @@ fn add_configured_settings(
     payload["health_check"] =
         serde_json::to_value(app.and_then(|app| app.health_check.as_ref()?.as_ref()))?;
     payload["egress_mode"] = serde_json::to_value(app.and_then(|app| app.egress_mode.as_ref()))?;
+    payload["egress_allowlist"] =
+        serde_json::to_value(app.and_then(|app| app.egress_allowlist.as_ref()))?;
     Ok(())
 }
 

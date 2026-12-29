@@ -459,6 +459,18 @@ fn impossible_reload_variant_is_a_clear_client_error() {
     assert_eq!(body.0["error"], "tenant_ingress_reload_not_supported");
 }
 
+/// `sign_for_artifact` matches this `/sign` refusal by equality.
+#[test]
+fn agent_policy_hash_refusal_matches_the_signing_service() {
+    // The literal the signing service returns and pins in its test
+    // (policy-templates, `signing-service/src/policy.rs`: the production
+    // `bail!` and its pinning test).
+    assert_eq!(
+        crate::signing_service::AGENT_POLICY_HASH_REFUSAL,
+        "descriptor expected_agent_policy_hash does not match generated agent policy"
+    );
+}
+
 /// Only the service's 400 is that refusal: the same text under another status
 /// is the service failing.
 #[test]

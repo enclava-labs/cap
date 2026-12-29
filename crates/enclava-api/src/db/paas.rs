@@ -15,6 +15,7 @@ pub struct PaaSAppRow {
     pub status: String,
     pub domain: String,
     pub tee_domain: Option<String>,
+    pub egress_mode: String,
 }
 
 /// Apps of one CAP org, newest first, for the enclava-paas
@@ -29,7 +30,8 @@ pub async fn list_paas_org_apps_pool(
                name,
                status::text AS status,
                domain,
-               tee_domain
+               tee_domain,
+               egress_mode
           FROM apps
          WHERE org_id = $1
          ORDER BY created_at DESC, id

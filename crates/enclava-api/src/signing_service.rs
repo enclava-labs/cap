@@ -288,7 +288,7 @@ pub(crate) const RELOAD_NOT_SUPPORTED_REFUSAL: &str = "tenant_ingress_reload_not
 
 /// The signing service's `/sign` refusal when the policy it generated is not the
 /// one the descriptor was signed over (400, plain text). Nothing was signed.
-const AGENT_POLICY_HASH_REFUSAL: &str =
+pub(crate) const AGENT_POLICY_HASH_REFUSAL: &str =
     "descriptor expected_agent_policy_hash does not match generated agent policy";
 
 #[derive(Clone)]
@@ -447,8 +447,9 @@ impl SigningServiceClient {
             Ok(other) if matches(&other) => return Ok(variant(other)),
             Ok(_) => {}
             // No reload variant exists for this descriptor.
-            Err(SigningServiceError::Upstream { body, .. })
-                if body.starts_with(RELOAD_NOT_SUPPORTED_REFUSAL) => {}
+            Err(SigningServiceError::Upstream { status, body })
+                if status == reqwest::StatusCode::BAD_REQUEST
+                    && body.starts_with(RELOAD_NOT_SUPPORTED_REFUSAL) => {}
             Err(error) => return Err(error),
         }
         request.tenant_ingress_reload = None;

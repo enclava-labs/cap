@@ -3946,6 +3946,8 @@ async fn adopt_exact_internal_app(
         "signer_identity_subject": row.signer_identity_subject,
         "signer_identity_issuer": row.signer_identity_issuer,
         "health_check": expected.health_check,
+        "egress_mode": row.egress_mode,
+        "egress_allowlist": row.egress_allowlist,
     })))
 }
 
@@ -4142,6 +4144,8 @@ pub async fn create_paas_app(
             "signer_identity_subject": body.signer_identity_subject,
             "signer_identity_issuer": body.signer_identity_issuer,
             "health_check": app.health_check.as_ref().map(|check| &check.0),
+            "egress_mode": app.egress_mode,
+            "egress_allowlist": app.egress_allowlist.0,
         });
         Ok((StatusCode::CREATED, response))
     }
@@ -4170,6 +4174,7 @@ pub async fn list_paas_apps(
                     "status": row.status,
                     "domain": row.domain,
                     "tee_domain": row.tee_domain,
+                    "egress_mode": row.egress_mode,
                 })
             })
             .collect(),
@@ -4348,9 +4353,12 @@ pub async fn get_paas_app(
         String,
         Option<String>,
         Option<sqlx::types::Json<HealthCheck>>,
+        String,
+        sqlx::types::Json<serde_json::Value>,
     );
     let row: Option<Row> = sqlx::query_as(
-        "SELECT id, name, status::text, domain, tee_domain, custom_domain, health_check
+        "SELECT id, name, status::text, domain, tee_domain, custom_domain, health_check,
+                egress_mode, egress_allowlist
            FROM apps
           WHERE org_id = $1
             AND name = $2",
@@ -4360,8 +4368,17 @@ pub async fn get_paas_app(
     .fetch_optional(&state.db)
     .await
     .map_err(|_| db_error())?;
-    let (id, name, status, domain, tee_domain, custom_domain, health_check) =
-        row.ok_or_else(|| json_error(StatusCode::NOT_FOUND, "app not found"))?;
+    let (
+        id,
+        name,
+        status,
+        domain,
+        tee_domain,
+        custom_domain,
+        health_check,
+        egress_mode,
+        egress_allowlist,
+    ) = row.ok_or_else(|| json_error(StatusCode::NOT_FOUND, "app not found"))?;
     Ok(Json(serde_json::json!({
         "cap_app_id": id,
         "name": name,
@@ -4370,6 +4387,8 @@ pub async fn get_paas_app(
         "tee_domain": tee_domain,
         "custom_domain": custom_domain,
         "health_check": health_check.map(|check| check.0),
+        "egress_mode": egress_mode,
+        "egress_allowlist": egress_allowlist.0,
     })))
 }
 

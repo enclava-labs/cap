@@ -48,6 +48,8 @@ struct Cluster {
     hang_statefulset_reads: bool,
     fail_statefulset_reads: bool,
     fail_daemonset_reads: bool,
+    /// Answer every write of the edge ConfigMap with a conflict.
+    conflict_edge_config_writes: bool,
     /// Every StatefulSet and pod read asked of the API server.
     workload_reads: u64,
     /// Every request made of the API server.
@@ -199,6 +201,13 @@ impl Cluster {
                 500,
                 json!({"apiVersion": "v1", "kind": "Status", "status": "Failure",
                        "reason": "InternalError", "message": "injected crash", "code": 500}),
+            );
+        }
+        if self.conflict_edge_config_writes && path == HAPROXY_CM {
+            return (
+                409,
+                json!({"apiVersion": "v1", "kind": "Status", "status": "Failure",
+                       "reason": "Conflict", "message": "injected", "code": 409}),
             );
         }
         let patch: Value = serde_json::from_slice(body).unwrap();
@@ -643,17 +652,21 @@ impl Harness {
         // A failed apply keeps its fences for reconciliation; drop them as
         // that reconciliation would.
         if mutation.finish().await.is_err() || result.is_err() {
-            for table in ["external_resource_mutation_leases", "app_mutation_leases"] {
-                sqlx::query(&format!(
-                    "UPDATE {table} SET owner_token = NULL, operation_kind = NULL,
-                            operation_id = NULL, locked_until = NULL, reclaim_after = NULL"
-                ))
-                .execute(&self.state.db)
-                .await
-                .unwrap();
-            }
+            self.drop_fences().await;
         }
         result
+    }
+
+    async fn drop_fences(&self) {
+        for table in ["external_resource_mutation_leases", "app_mutation_leases"] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET owner_token = NULL, operation_kind = NULL,
+                        operation_id = NULL, locked_until = NULL, reclaim_after = NULL"
+            ))
+            .execute(&self.state.db)
+            .await
+            .unwrap();
+        }
     }
 
     async fn preflight(
@@ -1183,6 +1196,26 @@ async fn silent_lookups_do_not_starve_the_others() {
     summaries();
     h.rebuild().await;
     assert_eq!(summaries(), [] as [usize; 0]);
+    // A pass that loses every write of the config still says its count.
+    {
+        let mut cluster = h.cluster.lock().unwrap();
+        cluster.hang_next_statefulset_reads = 1;
+        cluster.conflict_edge_config_writes = true;
+    }
+    let lost = crate::edge::reconcile_all_haproxy_routes(&h.state, Uuid::new_v4())
+        .await
+        .expect_err("every write of the config conflicts");
+    assert!(
+        matches!(
+            lost,
+            crate::edge::EdgeReconciliationError::Edge(crate::edge::EdgeRouteError::CasExhausted)
+        ),
+        "{lost}"
+    );
+    assert_eq!(summaries(), [1]);
+    h.cluster.lock().unwrap().conflict_edge_config_writes = false;
+    // A failed pass keeps its fence.
+    h.drop_fences().await;
     h.cluster.lock().unwrap().hang_next_statefulset_reads = 1;
     h.rebuild().await;
     assert_eq!(summaries(), [1]);
