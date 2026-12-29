@@ -2245,15 +2245,16 @@ mod exact_snapshot_tests {
             .expect("a target with a recorded render rolls back");
         assert_eq!(status, axum::http::StatusCode::CREATED);
         assert_ne!(accepted.deployment_id, source_id);
+        // The rollback is a new job, so it has the client address headers.
         assert_eq!(
             stored_job_render(&pool, accepted.deployment_id).await,
-            recorded
+            (4, recorded.1)
         );
     }
 
-    /// A target that recorded nothing rolls back to a version 1 payload.
+    /// A target that recorded nothing rolls back without a render.
     #[tokio::test]
-    async fn rollback_of_a_target_without_a_render_stays_version_1() {
+    async fn rollback_of_a_target_without_a_render_records_none() {
         let _gate_lock = crate::test_support::POD_SUPPLEMENTAL_GROUPS_GATE_LOCK
             .lock()
             .await;
@@ -2276,7 +2277,7 @@ mod exact_snapshot_tests {
         assert_eq!(status, axum::http::StatusCode::CREATED);
         assert_eq!(
             stored_job_render(&pool, accepted.deployment_id).await,
-            recorded
+            (4, serde_json::Value::Null)
         );
     }
 

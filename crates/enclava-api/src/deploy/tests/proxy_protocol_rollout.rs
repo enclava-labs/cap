@@ -630,6 +630,7 @@ impl Harness {
                 provenance_oci_material: Vec::new(),
                 log_encryption: None,
                 pod_supplemental_groups: None,
+                ingress_client_headers: true,
             },
             &self.client,
             &mutation,

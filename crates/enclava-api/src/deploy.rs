@@ -14,7 +14,7 @@ use enclava_engine::apply::{
     types::{ApplyConfig, DeployPhase, DeployStatus as EngineDeployStatus},
     watch::watch_rollout,
 };
-use enclava_engine::manifest::generate_all_manifests;
+use enclava_engine::manifest::{GeneratedManifests, generate_all_manifests};
 use enclava_engine::types::{
     AttestationConfig, BindMount, ConfidentialApp, Container, DomainSpec, EgressMode,
     LogEncryptionConfig, ProxyProtocol, StorageSpec, WorkloadArtifactBinding,
@@ -5453,7 +5453,7 @@ async fn apply_all_with_tenant_image_pull_secret(
     pool: &sqlx::PgPool,
     app_id: Uuid,
     deployment_id: Uuid,
-    manifests: &enclava_engine::manifest::GeneratedManifests,
+    manifests: &GeneratedManifests,
     manifest_hash: &str,
     image_pull_secret_config: Option<&TenantImagePullSecretConfig>,
     generation: MutationGeneration,
@@ -5983,6 +5983,8 @@ pub struct ApplyDeploymentManifestsRequest {
     /// pod-level supplemental groups, rendered into the real StatefulSet.
     /// None for unsigned/legacy renders (platform baseline [0, 6]).
     pub pod_supplemental_groups: Option<Vec<i64>>,
+    /// Recorded in the job payload, see `job_manifests`.
+    pub ingress_client_headers: bool,
 }
 
 /// Immutable database-row inputs captured for one queued deployment apply.
@@ -8572,6 +8574,22 @@ pub(crate) async fn record_workload_spec_published_in_tx(
 }
 
 /// Apply manifests and return durable rollout-observation context.
+/// The manifests of one apply job. The manifest hash covers the ingress text,
+/// so a job renders the text of the payload version it was accepted with.
+pub(crate) fn job_manifests(
+    app: &ConfidentialApp,
+    ingress_client_headers: bool,
+) -> GeneratedManifests {
+    let mut manifests = generate_all_manifests(app);
+    if !ingress_client_headers {
+        manifests.ingress_configmap =
+            enclava_engine::manifest::ingress::generate_ingress_configmap_without_client_headers(
+                app,
+            );
+    }
+    manifests
+}
+
 pub async fn apply_deployment_manifests(
     request: ApplyDeploymentManifestsRequest,
     client: &kube::Client,
@@ -8598,6 +8616,7 @@ pub async fn apply_deployment_manifests(
         provenance_oci_material,
         log_encryption,
         pod_supplemental_groups,
+        ingress_client_headers,
     } = request;
     let attestation_config = attestation_config.ok_or(DeployError::MissingAttestationConfig)?;
 
@@ -8679,7 +8698,7 @@ pub async fn apply_deployment_manifests(
 
     let tenant_image_pull_secret_config =
         tenant_image_pull_secret_config_for_containers(&app_spec.containers);
-    let manifests = generate_all_manifests(&app_spec);
+    let manifests = job_manifests(&app_spec, ingress_client_headers);
     let hash = manifest_hash(&manifests);
     set_deployment_status(&pool, deployment_id, "applying", Some(&hash), None, false).await?;
     set_app_status(&pool, app.id, "creating").await?;

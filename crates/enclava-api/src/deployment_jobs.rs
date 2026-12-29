@@ -291,13 +291,24 @@ const JOB_PAYLOAD_VERSION_WITH_RENDER: i32 = 2;
 /// inputs. An older worker would deploy it without the check, so it must not
 /// claim the job.
 const JOB_PAYLOAD_VERSION_WITH_HEALTH_CHECK: i32 = 3;
+/// Version 4: the tenant ingress sets the client address headers. A job
+/// accepted without this keeps rendering the earlier ingress text, so that
+/// every attempt of it produces the same manifest hash, and an older worker
+/// must not claim one that has it.
+const JOB_PAYLOAD_VERSION_WITH_CLIENT_HEADERS: i32 = 4;
 const MIN_SUPPORTED_JOB_PAYLOAD_VERSION: i32 = JOB_PAYLOAD_VERSION;
-const MAX_SUPPORTED_JOB_PAYLOAD_VERSION: i32 = JOB_PAYLOAD_VERSION_WITH_HEALTH_CHECK;
+const MAX_SUPPORTED_JOB_PAYLOAD_VERSION: i32 = JOB_PAYLOAD_VERSION_WITH_CLIENT_HEADERS;
 
 /// The version a payload is written and validated with: decided by what it
 /// carries, never chosen independently of it.
-fn job_payload_version_for(app: &App, snapshot: &DeploymentApplySnapshot) -> i32 {
-    if app.health_check.is_some() {
+fn job_payload_version_for(
+    app: &App,
+    snapshot: &DeploymentApplySnapshot,
+    ingress_client_headers: bool,
+) -> i32 {
+    if ingress_client_headers {
+        JOB_PAYLOAD_VERSION_WITH_CLIENT_HEADERS
+    } else if app.health_check.is_some() {
         JOB_PAYLOAD_VERSION_WITH_HEALTH_CHECK
     } else if snapshot.render.is_some() {
         JOB_PAYLOAD_VERSION_WITH_RENDER
@@ -386,6 +397,10 @@ pub struct DeploymentApplyJobPayload {
     /// A failed first generic deployment owns the newly inserted app and may
     /// delete it after all tracked DNS records have been removed.
     pub delete_app_on_setup_failure: bool,
+    /// Set on every new payload. Absent from payloads accepted before the
+    /// ingress set the client address headers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ingress_client_headers: bool,
 }
 
 impl DeploymentApplyJobPayload {
@@ -402,7 +417,7 @@ impl DeploymentApplyJobPayload {
         delete_app_on_setup_failure: bool,
     ) -> Self {
         Self {
-            version: job_payload_version_for(&app, &snapshot),
+            version: job_payload_version_for(&app, &snapshot, true),
             app,
             snapshot,
             attestation_config,
@@ -412,7 +427,20 @@ impl DeploymentApplyJobPayload {
             artifact_descriptor_core_hash,
             log_encryption,
             delete_app_on_setup_failure,
+            ingress_client_headers: true,
         }
+    }
+
+    /// The payload as a build without the client address headers stored it.
+    #[cfg(test)]
+    fn before_client_headers(mut self) -> Self {
+        self.ingress_client_headers = false;
+        self.version = self.expected_version();
+        self
+    }
+
+    fn expected_version(&self) -> i32 {
+        job_payload_version_for(&self.app, &self.snapshot, self.ingress_client_headers)
     }
 
     /// The same payload with other recorded render inputs, and the version
@@ -424,12 +452,12 @@ impl DeploymentApplyJobPayload {
         render: Option<enclava_engine::manifest::shape::RenderInputs>,
     ) -> Self {
         self.snapshot.render = render;
-        self.version = job_payload_version_for(&self.app, &self.snapshot);
+        self.version = self.expected_version();
         self
     }
 
     fn validate_for_app(&self, app_id: Uuid, org_id: Uuid) -> Result<(), DeploymentJobError> {
-        if self.version != job_payload_version_for(&self.app, &self.snapshot) {
+        if self.version != self.expected_version() {
             return Err(DeploymentJobError::InvalidPayload);
         }
         // Recorded inputs are rendered verbatim, so inputs the engine cannot
@@ -3499,6 +3527,7 @@ async fn apply_claimed_job(
                 provenance_oci_material: validated.provenance_oci_material,
                 log_encryption: payload.log_encryption.clone(),
                 pod_supplemental_groups: validated.pod_supplemental_groups,
+                ingress_client_headers: payload.ingress_client_headers,
             },
             &state.kube_client,
             &mutation,
@@ -5454,6 +5483,8 @@ pub(crate) mod tests {
         }
     }
 
+    /// A payload stored before the ingress set the client address headers, the
+    /// base of the version 1 to 3 tests.
     fn test_payload(app: &App) -> DeploymentApplyJobPayload {
         DeploymentApplyJobPayload::new(
             app.clone(),
@@ -5486,6 +5517,7 @@ pub(crate) mod tests {
             None,
             false,
         )
+        .before_client_headers()
     }
 
     pub(crate) async fn insert_job_fixture(
@@ -6411,7 +6443,8 @@ pub(crate) mod tests {
             None,
             None,
             false,
-        );
+        )
+        .before_client_headers();
         assert_eq!(payload.version, JOB_PAYLOAD_VERSION_WITH_RENDER);
         assert_eq!(payload.version, 2);
         payload
@@ -6506,6 +6539,69 @@ pub(crate) mod tests {
         assert_eq!(decoded.app.health_check, app.health_check);
         for older in [1, 2] {
             let mut relabelled = payload.clone();
+            relabelled.version = older;
+            assert!(matches!(
+                stored_job(&relabelled).decode_payload(),
+                Err(DeploymentJobError::InvalidPayload)
+            ));
+        }
+    }
+
+    /// An older worker claims versions 1 to 3 only, so it never applies a job
+    /// whose manifests carry the client address headers, and a job stored
+    /// without them renders the ingress text it rendered before.
+    #[test]
+    fn only_a_new_job_renders_the_client_address_headers() {
+        let mut app = test_app(Uuid::new_v4(), Uuid::new_v4());
+        app.signer_identity_subject = Some("https://example.test/workflow".to_string());
+        app.signer_identity_issuer = Some("https://issuer.example.test".to_string());
+        let earlier = test_payload(&app);
+        let new = DeploymentApplyJobPayload::new(
+            app.clone(),
+            earlier.snapshot.clone(),
+            None,
+            earlier.api_signing_pubkey.clone(),
+            earlier.api_url.clone(),
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(new.version, 4);
+        assert_eq!(earlier.version, 1);
+        assert!(
+            stored_job(&earlier)
+                .payload
+                .get("ingress_client_headers")
+                .is_none()
+        );
+
+        for (payload, headers) in [(&earlier, false), (&new, true)] {
+            let decoded = stored_job(payload).decode_payload().expect("decodes");
+            assert_eq!(decoded.ingress_client_headers, headers);
+            let spec = render_from_stored_payload(&decoded);
+            let manifests = crate::deploy::job_manifests(&spec, decoded.ingress_client_headers);
+            let caddyfile = &manifests.ingress_configmap.data.as_ref().unwrap()["Caddyfile"];
+            // The whole app route: the earlier text has no header lines.
+            let lines = if headers {
+                "    request_header -Forwarded\n    request_header X-Real-IP {remote_host}\n"
+            } else {
+                ""
+            };
+            let port = spec
+                .primary_container()
+                .and_then(|c| c.port)
+                .unwrap_or(8080);
+            assert!(
+                caddyfile.ends_with(&format!(
+                    "  handle {{\n{lines}    reverse_proxy 127.0.0.1:{port}\n  }}\n}}\n"
+                )),
+                "{caddyfile}"
+            );
+        }
+
+        for older in [1, 2, 3] {
+            let mut relabelled = new.clone();
             relabelled.version = older;
             assert!(matches!(
                 stored_job(&relabelled).decode_payload(),
@@ -9483,7 +9579,8 @@ pub(crate) mod tests {
             "kata-qemu-snp",
         );
         payload.snapshot.render = Some(render.clone());
-        payload.version = job_payload_version_for(&payload.app, &payload.snapshot);
+        payload.ingress_client_headers = false;
+        payload.version = payload.expected_version();
         assert_eq!(payload.version, JOB_PAYLOAD_VERSION_WITH_RENDER);
         replace_job_with_raw_payload(
             &pool,

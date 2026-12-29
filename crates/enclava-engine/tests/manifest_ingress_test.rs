@@ -1,6 +1,7 @@
 use enclava_engine::manifest::ingress::{
     IngressRenderError, generate_ingress_configmap, generate_ingress_configmap_with_retiring_hosts,
-    render_caddyfile, render_caddyfile_with_retiring_hosts,
+    generate_ingress_configmap_without_client_headers, render_caddyfile,
+    render_caddyfile_with_retiring_hosts,
 };
 use enclava_engine::testutil::sample_app;
 use enclava_engine::types::{CaddyTlsMode, ProxyProtocol};
@@ -299,11 +300,14 @@ dir https://acme-v02.api.letsencrypt.org/directory\n      disable_http_challenge
 @attestation-proxy path /v1/attestation /v1/attestation/* /unlock\n  \
 handle @attestation-proxy {\n    reverse_proxy 127.0.0.1:8081\n  }\n  \
 @encrypted-logs path /.well-known/confidential/logs\n  \
-handle @encrypted-logs {\n    reverse_proxy 127.0.0.1:8082\n  }\n  \
+handle @encrypted-logs {\n    request_header -Forwarded\n    \
+request_header X-Real-IP {remote_host}\n    reverse_proxy 127.0.0.1:8082\n  }\n  \
 @confidential path /.well-known/confidential/*\n  \
 handle @confidential {\n    reverse_proxy 127.0.0.1:8081\n  }\n  \
-handle /health {\n    reverse_proxy 127.0.0.1:3000\n  }\n  \
-handle {\n    reverse_proxy 127.0.0.1:3000\n  }\n}\n";
+handle /health {\n    request_header -Forwarded\n    \
+request_header X-Real-IP {remote_host}\n    reverse_proxy 127.0.0.1:3000\n  }\n  \
+handle {\n    request_header -Forwarded\n    \
+request_header X-Real-IP {remote_host}\n    reverse_proxy 127.0.0.1:3000\n  }\n}\n";
     let mut app = sample_app();
     for setting in [ProxyProtocol::Unset, ProxyProtocol::Withdraw] {
         app.attestation.ingress_proxy_protocol = setting;
@@ -332,6 +336,81 @@ fn caddyfile_accepts_proxy_protocol_only_from_configured_ranges() {
     let on = render_caddyfile(&app).unwrap();
     assert!(on.contains("      proxy_protocol\n      tls\n"), "{on}");
     assert!(!on.contains("allow"));
+}
+
+/// The app's routes get the client address headers from the ingress, with and
+/// without the PROXY protocol listener and the health report route. The
+/// attestation proxy and health report routes are forwarded as they were.
+#[test]
+fn only_app_routes_set_the_client_address_headers() {
+    let app_route = "    request_header -Forwarded\n    \
+                                          request_header X-Real-IP {remote_host}\n    \
+                     reverse_proxy 127.0.0.1:3000\n  }\n";
+    for listener in [
+        ProxyProtocol::Unset,
+        ProxyProtocol::Accept(vec!["10.0.0.7/32".to_string()]),
+    ] {
+        for health_report in [false, true] {
+            let mut app = sample_app();
+            app.attestation.ingress_proxy_protocol = listener.clone();
+            if health_report {
+                app.health_check = Some(enclava_common::app_health::HealthCheck {
+                    path: "/healthz".to_string(),
+                    interval_seconds: 30,
+                    timeout_seconds: 5,
+                });
+            }
+            let out = render_caddyfile(&app).unwrap();
+            assert_eq!(out.contains("@app-health"), health_report);
+            for handle in ["handle /health", "handle"] {
+                assert!(
+                    out.contains(&format!("  {handle} {{\n{app_route}")),
+                    "{out}"
+                );
+            }
+            // The two app routes and the log route, see below.
+            assert_eq!(out.matches("request_header").count(), 6, "{out}");
+        }
+    }
+}
+
+/// Without log encryption no relay runs and the app may listen on its port.
+#[test]
+fn the_log_route_sets_the_client_address_headers() {
+    for port in [3000, 8082] {
+        let mut app = sample_app();
+        app.containers[0].port = Some(port);
+        let out = render_caddyfile(&app).unwrap();
+        assert!(
+            out.contains(
+                "  handle @encrypted-logs {\n    request_header -Forwarded\n    \
+                 request_header X-Real-IP {remote_host}\n    \
+                 reverse_proxy 127.0.0.1:8082\n  }\n"
+            ),
+            "{out}"
+        );
+        assert_eq!(out.matches("request_header X-Real-IP").count(), 3, "{out}");
+    }
+}
+
+/// A deployment job accepted before the headers were added renders the text it
+/// rendered then.
+#[test]
+fn the_configmap_without_client_headers_is_the_earlier_text() {
+    for port in [3000, 8082] {
+        let mut app = sample_app();
+        app.containers[0].port = Some(port);
+        let new = generate_ingress_configmap(&app);
+        let old = generate_ingress_configmap_without_client_headers(&app);
+        assert_eq!(old.metadata, new.metadata);
+        let text = &old.data.as_ref().unwrap()["Caddyfile"];
+        assert!(!text.contains("request_header"), "{text}");
+        let stripped: String = new.data.as_ref().unwrap()["Caddyfile"]
+            .split_inclusive('\n')
+            .filter(|line| !line.trim_start().starts_with("request_header"))
+            .collect();
+        assert_eq!(text, &stripped);
+    }
 }
 
 #[test]

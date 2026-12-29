@@ -4,7 +4,8 @@
 //! - Terminates TLS inside the TEE via ACME TLS-ALPN-01
 //! - Routes attestation + ownership endpoints to the proxy (8081)
 //! - Routes /.well-known/confidential/* to the proxy (CAP-specific)
-//! - Routes everything else to the app container
+//! - Routes everything else to the app container, with the client address
+//!   headers set by the ingress
 //!
 //! Per Phase 4 mitigations: every value interpolated into the rendered
 //! Caddyfile is either a constant or runs through a strict validator first
@@ -56,6 +57,8 @@ struct CaddyfileSpec {
     contact_email: String,
     app_health_route: bool,
     proxy_protocol: Option<Vec<String>>,
+    /// Whether the routes to the app set the headers that name the client.
+    client_headers: bool,
 }
 
 impl CaddyfileSpec {
@@ -130,6 +133,7 @@ impl CaddyfileSpec {
                     .as_ref()
                     .is_some_and(|binding| binding.omit_app_health_claim),
             proxy_protocol,
+            client_headers: true,
         })
     }
 }
@@ -237,7 +241,10 @@ pub fn generate_ingress_configmap_with_retiring_hosts(
     // with a clear message that's always caught in tests.
     let caddyfile = render_caddyfile_with_retiring_hosts(app, extra_retiring_hosts)
         .expect("Caddyfile inputs must validate before manifest generation");
+    ingress_configmap(app, caddyfile)
+}
 
+fn ingress_configmap(app: &ConfidentialApp, caddyfile: String) -> ConfigMap {
     let mut labels = BTreeMap::new();
     labels.insert(
         "app.kubernetes.io/managed-by".to_string(),
@@ -261,6 +268,17 @@ pub fn generate_ingress_configmap_with_retiring_hosts(
         data: Some(data),
         ..Default::default()
     }
+}
+
+/// The tenant-ingress ConfigMap without the client address headers on the
+/// app's routes, byte for byte as rendered before they were added. A
+/// deployment job accepted before then renders this, so that every attempt of
+/// one job produces the same manifest hash.
+pub fn generate_ingress_configmap_without_client_headers(app: &ConfidentialApp) -> ConfigMap {
+    let mut spec = CaddyfileSpec::from_app(app)
+        .expect("Caddyfile inputs must validate before manifest generation");
+    spec.client_headers = false;
+    ingress_configmap(app, render_caddyfile_from_spec(&spec))
 }
 
 /// Render the Caddyfile for a confidential app via a structured builder.
@@ -380,11 +398,14 @@ fn render_caddyfile_from_spec(spec: &CaddyfileSpec) -> String {
     out.push_str("    reverse_proxy 127.0.0.1:8081\n");
     out.push_str("  }\n");
     out.push_str("  @encrypted-logs path /.well-known/confidential/logs\n");
-    out.push_str("  handle @encrypted-logs {\n");
-    out.push_str("    reverse_proxy 127.0.0.1:");
-    out.push_str(&ENCLAVA_LOG_RELAY_PORT.to_string());
-    out.push('\n');
-    out.push_str("  }\n");
+    // The log relay runs only with log encryption. Without it the app may
+    // listen on the relay's port, so this route is treated as an app route.
+    push_port_route(
+        &mut out,
+        "handle @encrypted-logs",
+        ENCLAVA_LOG_RELAY_PORT,
+        spec.client_headers,
+    );
     if spec.app_health_route {
         out.push_str("  @app-health path ");
         out.push_str(APP_HEALTH_REPORT_PATH);
@@ -399,18 +420,39 @@ fn render_caddyfile_from_spec(spec: &CaddyfileSpec) -> String {
     out.push_str("  handle @confidential {\n");
     out.push_str("    reverse_proxy 127.0.0.1:8081\n");
     out.push_str("  }\n");
-    out.push_str("  handle /health {\n");
-    out.push_str("    reverse_proxy 127.0.0.1:");
-    out.push_str(&spec.app_port.to_string());
-    out.push('\n');
-    out.push_str("  }\n");
-    out.push_str("  handle {\n");
-    out.push_str("    reverse_proxy 127.0.0.1:");
-    out.push_str(&spec.app_port.to_string());
-    out.push('\n');
-    out.push_str("  }\n");
+    for handle in ["handle /health", "handle"] {
+        push_port_route(
+            &mut out,
+            handle,
+            i32::from(spec.app_port),
+            spec.client_headers,
+        );
+    }
     out.push_str("}\n");
     out
+}
+
+/// A route to a loopback port. On a route that can reach the app, the headers
+/// that name the client are set by the ingress: `reverse_proxy` writes `X-Forwarded-For`
+/// itself, and with `client_headers` these lines set `X-Real-IP` to the same
+/// address and remove `Forwarded`. A request that names `X-Real-IP` in
+/// `Connection` reaches the app without it.
+///
+/// They are `request_header` lines because the certificate reload wrapper,
+/// whose bytes a signed agent policy pins, adds its own block to every
+/// `reverse_proxy` line, so those lines must stay bare.
+fn push_port_route(out: &mut String, handle: &str, port: i32, client_headers: bool) {
+    out.push_str("  ");
+    out.push_str(handle);
+    out.push_str(" {\n");
+    if client_headers {
+        out.push_str("    request_header -Forwarded\n");
+        out.push_str("    request_header X-Real-IP {remote_host}\n");
+    }
+    out.push_str("    reverse_proxy 127.0.0.1:");
+    out.push_str(&port.to_string());
+    out.push('\n');
+    out.push_str("  }\n");
 }
 
 #[cfg(test)]
@@ -453,6 +495,7 @@ mod tests {
                 tls_mode: mode,
                 contact_email: "infra@enclava.dev".to_string(),
                 proxy_protocol: None,
+                client_headers: true,
             };
             assert_eq!(
                 render_caddyfile_from_spec(&spec).contains("\n  grace_period 10s\n"),
