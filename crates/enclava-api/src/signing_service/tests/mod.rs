@@ -2703,6 +2703,57 @@ async fn sign_for_artifact_does_not_retry_other_refusals() {
     assert_eq!(request.tenant_ingress_reload, None);
 }
 
+/// On the alternate generation too, only the service's 400 means that no
+/// reload variant exists.
+#[tokio::test]
+async fn alternate_generation_refusal_counts_only_as_a_bad_request() {
+    use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+    for refusal_status in [StatusCode::BAD_REQUEST, StatusCode::INTERNAL_SERVER_ERROR] {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        let router = Router::new().route(
+            "/agent-policy",
+            post(move || async move {
+                if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                    return (refusal_status, RELOAD_NOT_SUPPORTED_REFUSAL).into_response();
+                }
+                let text = reload_variant_policy_text(false);
+                Json(AgentPolicyResponse {
+                    agent_policy_sha256: hex::encode(Sha256::digest(text.as_bytes())),
+                    agent_policy_text: text,
+                    genpolicy_version_pin: "kata-containers/genpolicy@3.28.0+test".to_string(),
+                    log_encryption: None,
+                    pod_supplemental_groups: None,
+                })
+                .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = SigningServiceClient::new(url, None).unwrap();
+        let mut descriptor = descriptor();
+        descriptor.expected_agent_policy_hash = [0; 32];
+        let mut request = AgentPolicyRequest {
+            descriptor,
+            log_encryption: None,
+            supports_pod_supplemental_groups: false,
+            tenant_ingress_reload: None,
+        };
+
+        let result = client.agent_policy_for_descriptor(&mut request).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        if refusal_status == StatusCode::BAD_REQUEST {
+            assert_eq!(result.unwrap().1, None);
+        } else {
+            assert!(matches!(
+                result,
+                Err(SigningServiceError::Upstream { status, .. }) if status == refusal_status
+            ));
+        }
+    }
+}
+
 /// A marked policy is refused when this API's renderer would not run the reload
 /// script, both at acceptance (and stored re-render) and before an apply.
 #[test]

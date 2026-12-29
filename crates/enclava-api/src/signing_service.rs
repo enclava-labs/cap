@@ -447,8 +447,9 @@ impl SigningServiceClient {
             Ok(other) if matches(&other) => return Ok(variant(other)),
             Ok(_) => {}
             // No reload variant exists for this descriptor.
-            Err(SigningServiceError::Upstream { body, .. })
-                if body.starts_with(RELOAD_NOT_SUPPORTED_REFUSAL) => {}
+            Err(SigningServiceError::Upstream { status, body })
+                if status == reqwest::StatusCode::BAD_REQUEST
+                    && body.starts_with(RELOAD_NOT_SUPPORTED_REFUSAL) => {}
             Err(error) => return Err(error),
         }
         request.tenant_ingress_reload = None;
