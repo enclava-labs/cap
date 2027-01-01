@@ -49,7 +49,7 @@ are forbidden. Do not rotate that key while any deterministic receipt is live.
 
 Deploy CAP API with `Recreate` (or explicitly drain all old API pods before
 starting the new binary). Never run old and new receipt-contract binaries at
-the same time. The preprod overlay is expected to use one replica and
+the same time. The ops-manifests cap-api Deployment uses one replica and
 `Recreate`; verify both before reconciling it.
 
 For an API binary rollout without key rotation:

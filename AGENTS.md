@@ -3,12 +3,10 @@
 ## Cluster Access
 - The development/test Kubernetes cluster is reachable through
   `master.enc-work` and `worker.enc-work`; public test endpoints use
-  `*.dev.enclava.work`.
-  Do instead: run cluster checks with commands such as
-  `ssh master.enc-work sudo kubectl ...` when local `kubectl` or kubeconfig is
-  not available.
-- Do not operate on `control1.encl` or `*.preprod.enclava.dev`; that preprod
-  cluster must remain untouched unless the user explicitly re-authorizes it.
+  `*.dev.enclava.work`, the CAP API is at `https://app.dev.enclava.work`,
+  and workloads live in the `enclava-dev` namespace.
+  When local `kubectl` or kubeconfig is not available, run cluster checks
+  with commands such as `ssh master.enc-work sudo kubectl ...`.
 
 ## Cross-Project Dependency Schema
 
@@ -22,7 +20,7 @@ produces:
   - name: enclava-api
     image: ghcr.io/enclava-labs/enclava-api
     consumed_by:
-      - enclava-ops-manifests: overlays/preprod/cap-api.yaml
+      - enclava-ops-manifests: platform/workloads/cap-api.yaml
       - enclava-paas: CAP internal service API and deployment/status DTOs
   - name: enclava-init
     image: ghcr.io/enclava-labs/enclava-init

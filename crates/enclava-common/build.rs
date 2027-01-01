@@ -14,15 +14,15 @@ fn main() {
     let profiles = value.as_object().expect("profile bundle must be an object");
     assert_eq!(
         profiles.len(),
-        3,
-        "profile bundle must contain exactly dev, preprod and production"
+        2,
+        "profile bundle must contain exactly dev and production; remove any other profile entries"
     );
     let mut origins = BTreeSet::new();
     let mut identities = BTreeSet::new();
-    for name in ["dev", "preprod", "production"] {
+    for name in ["dev", "production"] {
         let profile = profiles
             .get(name)
-            .expect("all three release profiles are required");
+            .expect("both release profiles are required");
         let root = profile["root_pubkey_hex"]
             .as_str()
             .expect("profile root is required");

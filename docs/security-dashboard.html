@@ -101,7 +101,7 @@ const FINDINGS = [
 
  {id:"M-7", sev:"medium", status:"fixed", title:"TLS-verification bypass envs gated only in main(); unconditional in ssh.txt path",
   impact:"Library consumers and misled users could disable WebPKI via ENCLAVA_TEE_TLS_MODE=staging|insecure in release builds; ssh.txt fetch hard-coded danger_accept_invalid_certs.",
-  fix:"accepts_invalid_tee_certs() honors bypass envs only under cfg!(debug_assertions); ssh.txt uses the same gate. Preprod staging relays need trusted certs or a debug CLI.",
+  fix:"accepts_invalid_tee_certs() honors bypass envs only under cfg!(debug_assertions); ssh.txt uses the same gate. Relays with untrusted certs need trusted certs or a debug CLI.",
   loc:"crates/enclava-cli/src/tee_client.rs · commands/template.rs"},
 
  {id:"M-8", sev:"medium", status:"fixed", title:"Windows command injection via API-supplied URL",
