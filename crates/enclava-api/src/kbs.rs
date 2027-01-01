@@ -431,6 +431,10 @@ pub async fn soft_delete_owner_binding(
     // Deployment history and owner bindings can outlive a running status.
     // Without a completion marker, preserve their same-name seed guard before
     // the app row and its owner bindings are removed by the deletion tail.
+    // A `deployments` row alone is acceptance-time evidence only: a
+    // generation superseded before its StatefulSet write never ran a pod, so
+    // no seed can exist and no same-name waiver is owed. This mirrors the
+    // delete path's teardown-required evidence.
     sqlx::query(
         "INSERT INTO kbs_owner_seed_waivers (binding_key, app_id, org_name, app_name)
          SELECT $2, app.id, org.name, app.name
@@ -449,6 +453,13 @@ pub async fn soft_delete_owner_binding(
                     SELECT 1
                       FROM deployments AS deployment
                      WHERE deployment.app_id = app.id
+                       AND (
+                           deployment.workload_spec_published_at IS NOT NULL
+                           OR deployment.sts_apply_started_at IS NOT NULL
+                           OR deployment.apply_committed_at IS NOT NULL
+                           OR deployment.observing_since IS NOT NULL
+                           OR deployment.manifest_hash IS NOT NULL
+                       )
                 )
             )
          ON CONFLICT (binding_key) DO UPDATE
@@ -13952,16 +13963,21 @@ resource_bindings := {
         // name-derived seed behind. The seed survives a scale-to-zero, so
         // the destroy must waive.
         let (org_id, app_id) = insert_test_app(&pool, "stopped").await;
+        let deployment_id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO deployments (id, org_id, app_id, status, spec_snapshot)
              VALUES ($1, $2, $3, 'healthy'::deploy_status_enum, '{}'::jsonb)",
         )
-        .bind(Uuid::new_v4())
+        .bind(deployment_id)
         .bind(org_id)
         .bind(app_id)
         .execute(&pool)
         .await
         .expect("seed historical deployment row");
+        // The publication stamp is what proves the spec reached the cluster:
+        // an unstamped row is acceptance-time evidence only, the same
+        // narrowing the delete path's teardown predicate applies.
+        mark_test_workload_published(&pool, deployment_id).await;
         let (namespace, name): (String, String) =
             sqlx::query_as("SELECT namespace, name FROM apps WHERE id = $1")
                 .bind(app_id)
@@ -13997,7 +14013,36 @@ resource_bindings := {
             "a never-deployed workload must not waive"
         );
 
-        for cleanup_org in [org_id, fresh_org] {
+        // A deployment row that was never published is the same: the spec
+        // never reached the cluster, no pod ran, no seed exists.
+        let (unpub_org, unpub_app) = insert_test_app(&pool, "stopped").await;
+        sqlx::query(
+            "INSERT INTO deployments (id, org_id, app_id, status, spec_snapshot)
+             VALUES ($1, $2, $3, 'failed'::deploy_status_enum, '{}'::jsonb)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(unpub_org)
+        .bind(unpub_app)
+        .execute(&pool)
+        .await
+        .expect("seed never-published deployment row");
+        let (unpub_namespace, unpub_name): (String, String) =
+            sqlx::query_as("SELECT namespace, name FROM apps WHERE id = $1")
+                .bind(unpub_app)
+                .fetch_one(&pool)
+                .await
+                .expect("read never-published app identity");
+        soft_delete_owner_binding(&pool, unpub_app, &unpub_namespace, &unpub_name)
+            .await
+            .expect("soft delete never-published app");
+        assert!(
+            !stale_owner_seed_for_binding(&pool, &unpub_namespace, &unpub_name)
+                .await
+                .expect("guard lookup"),
+            "a never-published deployment must not waive"
+        );
+
+        for cleanup_org in [org_id, fresh_org, unpub_org] {
             sqlx::query("DELETE FROM organizations WHERE id = $1")
                 .bind(cleanup_org)
                 .execute(&pool)
