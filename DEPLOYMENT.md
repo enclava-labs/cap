@@ -1064,11 +1064,14 @@ has landed: the live-pod probe admits a vanished namespace (its 404 reads as
 the absent-pod case), so the refusal surfaces at the teardown POST itself
 (`app_delete_teardown_unavailable`: the transport failure after admission), not
 at the probe's unreadable-cluster code. The supported recovery is `enclava
-destroy --app NAME --abandon-teardown`: it records a KBS owner-seed waiver on
-the app's owner binding, stamps the teardown completed, and enqueues a
-signed-policy revocation when one is active — while the same-name recreation
-guard stays in force until an operator erases the possibly-surviving owner seed
-and clears the recorded waiver.
+destroy --app NAME --abandon-teardown`: because this teardown cannot
+complete, the flag records a KBS owner-seed waiver on the app's owner
+binding, stamps the teardown completed, and enqueues a signed-policy
+revocation when one is active — while the same-name recreation guard stays
+in force until an operator erases the possibly-surviving owner seed and
+clears the recorded waiver. When the workload teardown does complete
+normally the flag records no waiver, and a completed teardown clears any
+waiver recorded by an earlier abandoned attempt.
 
 `AMD_KDS_BASE_URL` includes `/vcek/v1`; its default is
 `https://kdsintf.amd.com/vcek/v1`. An internal HTTP collateral relay is supported

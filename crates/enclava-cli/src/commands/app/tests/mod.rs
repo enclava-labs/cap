@@ -1000,28 +1000,31 @@ fn destroy_failure_hint_covers_teardown_live_pod_refusals() {
 }
 
 #[test]
-fn abandon_teardown_success_note_states_the_recorded_waiver() {
-    // cap#477 follow-up: the note must match the abandon flow's actual
-    // behaviour (apps.rs: the kbs_owner_seed_waivers insert is
-    // unconditional, the completed marker is stamped, a signed-policy
-    // revocation is enqueued when active) — the previous wording claimed
-    // no waiver is recorded when the workload was already gone.
+fn abandon_teardown_success_note_states_both_cases() {
+    // The server records the KBS owner-seed waiver only when the workload
+    // teardown failed; a completed teardown records nothing (and clears an
+    // earlier waiver). The delete response does not say which happened, so
+    // the note states both.
     let note = abandon_teardown_success_note("shell");
     assert!(note.contains("--abandon-teardown"), "got: {note}");
     assert!(
-        note.contains("A KBS owner-seed waiver is recorded"),
+        note.contains("If the workload teardown could not be completed"),
+        "got: {note}"
+    );
+    assert!(
+        note.contains("a KBS owner-seed waiver was recorded"),
         "got: {note}"
     );
     assert!(note.contains("the owner binding of 'shell'"), "got: {note}");
-    assert!(note.contains("stamped completed"), "got: {note}");
     assert!(
         note.contains("recreating 'shell' is refused until an operator"),
         "got: {note}"
     );
     assert!(
-        !note.contains("no waiver is recorded"),
-        "the false claim must be gone: {note}"
+        note.contains("If the teardown completed normally, no waiver was recorded"),
+        "got: {note}"
     );
+    assert!(note.contains("'shell' can be recreated"), "got: {note}");
     assert!(note.contains("DEPLOYMENT.md"), "got: {note}");
 }
 
