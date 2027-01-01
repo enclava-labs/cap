@@ -4096,7 +4096,7 @@ async fn app_mutation_busy_names_holder_and_retry_window() {
     .await
     .unwrap();
     let (status, Json(body)) =
-        crate::routes::apps::app_mutation_busy_error(&state.db, app_id, &[]).await;
+        crate::routes::apps::app_mutation_busy_error(&state.db, app_id, "app_delete", &[]).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "app mutation already in progress");
     assert_eq!(body["held_by"], "deployment");
@@ -4119,7 +4119,7 @@ async fn app_mutation_busy_names_holder_and_retry_window() {
     .await
     .unwrap();
     let (status, Json(body)) =
-        crate::routes::apps::app_mutation_busy_error(&state.db, app_id, &[]).await;
+        crate::routes::apps::app_mutation_busy_error(&state.db, app_id, "app_delete", &[]).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "app mutation already in progress");
     assert!(body.get("held_by").is_none());
@@ -4155,7 +4155,7 @@ async fn app_mutation_busy_hint_follows_reclaim_quarantine() {
     .await
     .unwrap();
     let (status, Json(body)) =
-        crate::routes::apps::app_mutation_busy_error(&state.db, app_id, &[]).await;
+        crate::routes::apps::app_mutation_busy_error(&state.db, app_id, "app_delete", &[]).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["held_by"], "deployment");
     let retry_after = body["retry_after"].as_i64().expect("retry_after hint");
@@ -4196,6 +4196,7 @@ async fn app_mutation_busy_resolves_resource_fence_holder() {
     let (status, Json(body)) = crate::routes::apps::app_mutation_busy_error(
         &state.db,
         app_id,
+        "app_delete",
         std::slice::from_ref(&fence),
     )
     .await;

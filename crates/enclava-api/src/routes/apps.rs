@@ -70,13 +70,16 @@ pub(crate) fn is_app_delete_authority_changed_receipt(body: &serde_json::Value) 
 pub(crate) const SIGNER_ROTATION_SUPERSEDED_CODE: &str = "signer_rotation_superseded";
 
 /// Lease-window columns the busy hint derives from: the holding operation's
-/// kind, its renewable lock expiry, and the reclaim-quarantine deadline.
-/// Poisoned/parked fences carry `reclaim_after = infinity` (never claimable),
-/// mapped to NULL so the row still reads and no finite hint is invented.
+/// kind and id, its renewable lock expiry, the reclaim-quarantine deadline,
+/// and whether the holder heartbeat is still live. Poisoned/parked fences
+/// carry `reclaim_after = infinity` (never claimable), mapped to NULL so the
+/// row still reads and no finite hint is invented.
 type LeaseHintRow = (
     Option<String>,
+    Option<Uuid>,
     Option<chrono::DateTime<chrono::Utc>>,
     Option<chrono::DateTime<chrono::Utc>>,
+    bool,
 );
 
 /// The app-lane Busy 409, enriched with what the live lease rows know: the
@@ -89,16 +92,21 @@ type LeaseHintRow = (
 /// this app's -- carries the holder. A row that cannot be read (or has no
 /// holder) yields the bare body: no invented values. The `.ok()`s are
 /// deliberate: a transient read failure under real contention degrades to
-/// "unknown wait", never to a 500.
+/// "unknown wait", never to a 500. Every refused request also emits one
+/// info line naming the refused operation, the busy lock, and the holder --
+/// the deferral was previously invisible outside the database rows.
 pub(crate) async fn app_mutation_busy_error(
     db: &sqlx::PgPool,
     app_id: Uuid,
+    operation_kind: &str,
     fences: &[crate::mutation_leases::ResourceFence],
 ) -> (StatusCode, Json<serde_json::Value>) {
     let held: Option<LeaseHintRow> = sqlx::query_as(
         "SELECT operation_kind,
+                operation_id,
                 locked_until,
-                NULLIF(reclaim_after, 'infinity'::timestamptz)
+                NULLIF(reclaim_after, 'infinity'::timestamptz),
+                COALESCE(locked_until > clock_timestamp(), false)
            FROM app_mutation_leases
           WHERE app_id = $1 AND owner_token IS NOT NULL",
     )
@@ -107,40 +115,71 @@ pub(crate) async fn app_mutation_busy_error(
     .await
     .ok()
     .flatten();
-    let held = match held {
-        Some(held) => Some(held),
-        None => {
-            let mut found = None;
-            for fence in fences {
-                found = sqlx::query_as::<_, LeaseHintRow>(
-                    "SELECT operation_kind,
-                            locked_until,
-                            NULLIF(reclaim_after, 'infinity'::timestamptz)
-                       FROM external_resource_mutation_leases
-                      WHERE resource_scope = $1 AND resource_key = $2
-                        AND owner_token IS NOT NULL",
-                )
-                .bind(&fence.scope)
-                .bind(&fence.key)
-                .fetch_optional(db)
-                .await
-                .ok()
-                .flatten();
-                if found.is_some() {
-                    break;
-                }
+    // (lock descriptor, holder row); the app row wins when held because a
+    // held app row is what made claim() return Busy before any fence ran.
+    let mut busy: Option<(
+        &'static str,
+        Option<&crate::mutation_leases::ResourceFence>,
+        LeaseHintRow,
+    )> = held.map(|row| ("app_lease", None, row));
+    if busy.is_none() {
+        for fence in fences {
+            let found = sqlx::query_as::<_, LeaseHintRow>(
+                "SELECT operation_kind,
+                        operation_id,
+                        locked_until,
+                        NULLIF(reclaim_after, 'infinity'::timestamptz),
+                        COALESCE(locked_until > clock_timestamp(), false)
+                   FROM external_resource_mutation_leases
+                  WHERE resource_scope = $1 AND resource_key = $2
+                    AND owner_token IS NOT NULL",
+            )
+            .bind(&fence.scope)
+            .bind(&fence.key)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+            if let Some(row) = found {
+                busy = Some(("resource_fence", Some(fence), row));
+                break;
             }
-            found
         }
-    };
+    }
     let mut body = serde_json::json!({"error": "app mutation already in progress"});
-    if let Some((operation_kind, locked_until, reclaim_after)) = held {
-        if let Some(operation_kind) = operation_kind {
-            body["held_by"] = serde_json::json!(operation_kind);
+    if let Some((
+        lock_kind,
+        fence,
+        (holder_kind, holder_id, locked_until, reclaim_after, heartbeat_live),
+    )) = busy
+    {
+        if let Some(holder_kind) = &holder_kind {
+            body["held_by"] = serde_json::json!(holder_kind);
         }
-        if let Some(seconds) = lease_retry_after_seconds(locked_until, reclaim_after) {
+        let retry_after = lease_retry_after_seconds(locked_until, reclaim_after);
+        if let Some(seconds) = retry_after {
             body["retry_after"] = serde_json::json!(seconds);
         }
+        let app_key;
+        let (fence_scope, fence_key) = if let Some(fence) = fence {
+            (fence.scope.as_str(), fence.key.as_str())
+        } else {
+            app_key = app_id.to_string();
+            ("app", app_key.as_str())
+        };
+        tracing::info!(
+            operation_kind,
+            %app_id,
+            lock = lock_kind,
+            fence_scope = %fence_scope,
+            fence_key = %fence_key,
+            holder_operation_kind = holder_kind.as_deref().unwrap_or("unknown"),
+            holder_operation_id = ?holder_id,
+            holder_heartbeat_live = heartbeat_live,
+            retry_after_seconds = ?retry_after,
+            error_code = "app_mutation_busy",
+            "mutation claim refused: app mutation lane busy"
+        );
     }
     (StatusCode::CONFLICT, Json(body))
 }
@@ -1789,7 +1828,7 @@ pub async fn create_app(
                 .map_err(|_| internal_server_error())?;
             return Err(match error {
                 crate::mutation_leases::MutationLeaseError::Busy => {
-                    app_mutation_busy_error(&state.db, app_id, &dns_fences).await
+                    app_mutation_busy_error(&state.db, app_id, "app_create_dns", &dns_fences).await
                 }
                 _ => internal_server_error(),
             });
@@ -2087,7 +2126,13 @@ pub(crate) async fn delete_app_before(
     {
         Ok(mutation) => mutation,
         Err(crate::mutation_leases::MutationLeaseError::Busy) => {
-            return Err(app_mutation_busy_error(&state.db, app.id, &delete_resources).await);
+            return Err(app_mutation_busy_error(
+                &state.db,
+                app.id,
+                "app_delete",
+                &delete_resources,
+            )
+            .await);
         }
         Err(_) => return Err(internal_server_error()),
     };
