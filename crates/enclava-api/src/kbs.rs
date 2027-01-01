@@ -3225,6 +3225,59 @@ fn served_body_short_circuit_applies(
         && matches!(policy_reload_baseline, PolicyReloadBaseline::Counts(_))
 }
 
+/// The two skips the served-policy-hash read confirms (cap#561 follow-up
+/// 1): the remembered fence proof, and the pod template's body hash.
+const REMEMBERED_PROOF_ARM: &str = "remembered proof";
+const TEMPLATE_BODY_HASH_ARM: &str = "pod template body hash";
+
+/// Consecutive served-policy-hash reads that found `/metrics` unreadable
+/// after which the short-circuit is vetoed without a readable gauge (cap#561
+/// follow-up 2). Why 3: one unreadable read is no evidence of anything (a
+/// scrape can land in a reload window), and the short-circuit rests on a
+/// record plus ONE confirming read; a Trustee whose gauge stays unreadable
+/// across three same-body publications in a row is confirming nothing, so
+/// the streak itself vetoes the next short-circuit and the fence (and, if
+/// need be, its roll) runs as for an unproven body. Any readable read —
+/// equal, absent or not equal — resets the streak. The streak is per
+/// process: the publication lease serializes API replicas but does not pin
+/// the work to one, so with N replicas alternating publications the bound is
+/// reached after at most N x 3 unreadable confirmations, never later.
+const MAX_CONSECUTIVE_UNREADABLE_SERVED_HASH_READS: u32 = 3;
+
+fn served_hash_read_streak() -> &'static std::sync::atomic::AtomicU32 {
+    static STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    &STREAK
+}
+
+/// Record one read of the served-policy-hash gauge and return the streak of
+/// unreadable reads it leaves: a readable read resets it to 0, an unreadable
+/// one extends it.
+fn note_served_hash_read(readable: bool) -> u32 {
+    let streak = served_hash_read_streak();
+    if readable {
+        streak.store(0, std::sync::atomic::Ordering::SeqCst);
+        0
+    } else {
+        streak.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+}
+
+fn unreadable_streak_vetoes(streak: u32) -> bool {
+    streak >= MAX_CONSECUTIVE_UNREADABLE_SERVED_HASH_READS
+}
+
+/// The pod template's body-hash arm answers only for a `Replace` on a body
+/// the template names, and never twice in one converge call: a veto stays
+/// vetoed through the Deployment reread after the fence, as for the
+/// remembered proof (cap#561 review).
+fn template_body_arm_applies(
+    decision: GenerationDecision,
+    template_names_this_body: bool,
+    vetoed_before: bool,
+) -> bool {
+    decision == GenerationDecision::Replace && template_names_this_body && !vetoed_before
+}
+
 /// The remembered proof is re-validated where it is used (cap#541
 /// hardening, D1a): ONE read of the Trustee's served-policy-hash gauge
 /// before the short-circuit answers. `NotEqual` — the Trustee serves
@@ -3233,34 +3286,52 @@ fn served_body_short_circuit_applies(
 /// unproven body does. A gauge the image does not export (`Absent`), an
 /// `Equal` one, or an endpoint that cannot be read at this moment keep the
 /// remembered proof's answer: the record never was a fail-closed gate, and
-/// an unreadable Trustee is no evidence of anything. What the read catches
-/// is a pair that went stale behind the record — a pre-#541 binary carries
-/// the two proven keys across its own body changes, since it does not know
-/// them — which otherwise short-circuits a same-body publication without
-/// fence and without roll while the Trustee keeps serving the other body.
+/// an unreadable Trustee is no evidence of anything — until it has been
+/// unreadable for `MAX_CONSECUTIVE_UNREADABLE_SERVED_HASH_READS` reads in a
+/// row (cap#561 follow-up 2). What the read catches is a pair that went
+/// stale behind the record — a pre-#541 binary carries the two proven keys
+/// across its own body changes, since it does not know them — which
+/// otherwise short-circuits a same-body publication without fence and
+/// without roll while the Trustee keeps serving the other body. The same
+/// read confirms the pod template's body-hash arm (`arm` names which).
 async fn served_hash_vetoes_the_short_circuit(
     config: &KbsPolicyConfig,
     generation: i64,
     policy_sha256_hex: &str,
     proven_generation: Option<i64>,
+    arm: &'static str,
 ) -> bool {
     let Some(probe) = config.policy_probe.as_deref() else {
         return false;
     };
     let Some(metrics_text) = fetch_policy_metrics_text(probe).await else {
+        let streak = note_served_hash_read(false);
+        if unreadable_streak_vetoes(streak) {
+            tracing::info!(
+                policy_generation = generation,
+                proven_generation,
+                streak,
+                arm,
+                "served-policy-hash gauge unreadable {streak} reads in a row while confirming the {arm} short-circuit; it no longer answers — taking the reload fence"
+            );
+            return true;
+        }
         tracing::info!(
             policy_generation = generation,
             proven_generation,
-            "served-policy-hash gauge unreadable while confirming a remembered proof; the short-circuit rests on the record alone"
+            arm,
+            "served-policy-hash gauge unreadable while confirming the {arm} short-circuit; it rests on the record alone"
         );
         return false;
     };
+    note_served_hash_read(true);
     match parse_served_policy_sha256(&metrics_text, policy_sha256_hex) {
         ServedPolicyHash::NotEqual => {
             tracing::info!(
                 policy_generation = generation,
                 proven_generation,
-                "remembered proof vetoed: the Trustee serves a different policy body; taking the reload fence"
+                arm,
+                "{arm} short-circuit vetoed: the Trustee serves a different policy body; taking the reload fence"
             );
             true
         }
@@ -3268,7 +3339,8 @@ async fn served_hash_vetoes_the_short_circuit(
             tracing::info!(
                 policy_generation = generation,
                 proven_generation,
-                "Trustee image exports no served-policy-hash gauge; the short-circuit rests on the remembered proof alone"
+                arm,
+                "Trustee image exports no served-policy-hash gauge; the {arm} short-circuit rests on the record alone"
             );
             false
         }
@@ -3500,6 +3572,9 @@ async fn converge_trustee_policy_generation(
     // time — retrying would only hold the publication lock for another
     // fence period before the same fallback roll).
     let mut reload_fence_attempted = false;
+    // A served-hash veto of the template body-hash arm (cap#561 follow-up 1)
+    // stays vetoed through the next CAS iteration, like the fence flag.
+    let mut template_arm_vetoed = false;
     for _ in 0..KUBERNETES_CAS_ATTEMPTS {
         let mut deployment = deploy_api.get(&config.deployment_name).await?;
         let template_annotations = deployment
@@ -3521,7 +3596,7 @@ async fn converge_trustee_policy_generation(
         // pointless roll (cap#439 route O2, kbs_policy_reload_fallback_rolls_total).
         // Only a bootstrap reset must roll, to restamp the template's
         // generation lineage after a retired database.
-        let same_body_already_served =
+        let template_names_this_body =
             !allow_generation_reset && template_matches_body_hash(existing, policy_sha256_hex);
         let mut decision = generation_decision(
             existing,
@@ -3530,9 +3605,36 @@ async fn converge_trustee_policy_generation(
             policy_sha256_hex,
             allow_generation_reset,
         )?;
-        if decision == GenerationDecision::Replace && same_body_already_served {
-            decision = GenerationDecision::Current;
+        if template_body_arm_applies(decision, template_names_this_body, template_arm_vetoed) {
+            // cap#561 follow-up 1: the template-hash arm's answer is confirmed
+            // by the same served-policy-hash read as the remembered proof —
+            // always, because the template names the body a roll onto it
+            // stamped, not the body the Trustee serves now: a later in-place
+            // proven reload (route O2, which skips the template patch) leaves
+            // it naming the previous body while the Trustee serves the new
+            // one, and the record that would tell is best-effort (a refused
+            // record write, or the retry after this write, leaves none). A
+            // same-body republication of the template's body would otherwise
+            // return Current with the Trustee still serving the other body,
+            // unproven. One GET per such republication — never on a steady
+            // reconcile, where the decision is Current before this arm. A veto
+            // sends this publication on to the fence below, as for an
+            // unproven body, and is not reopened by the next reread.
+            if served_hash_vetoes_the_short_circuit(
+                config,
+                generation,
+                policy_sha256_hex,
+                proven_generation,
+                TEMPLATE_BODY_HASH_ARM,
+            )
+            .await
+            {
+                template_arm_vetoed = true;
+            } else {
+                decision = GenerationDecision::Current;
+            }
         }
+        let same_body_already_served = template_names_this_body && !template_arm_vetoed;
         let existing_publication_token = template_annotations
             .and_then(|annotations| annotations.get(POLICY_PUBLICATION_TOKEN_ANNOTATION))
             .map(String::as_str);
@@ -3566,13 +3668,15 @@ async fn converge_trustee_policy_generation(
                 policy_reload_baseline,
             );
         if short_circuit
-            && served_hash_vetoes_the_short_circuit(
-                config,
-                generation,
-                policy_sha256_hex,
-                proven_generation,
-            )
-            .await
+            && (template_arm_vetoed
+                || served_hash_vetoes_the_short_circuit(
+                    config,
+                    generation,
+                    policy_sha256_hex,
+                    proven_generation,
+                    REMEMBERED_PROOF_ARM,
+                )
+                .await)
         {
             short_circuit = false;
         }
@@ -3786,8 +3890,20 @@ async fn record_proven_policy_reload(
             );
         }
         Err(error) => {
+            // The crate's error Display is redacted by design; the API
+            // server's HTTP status code is not upstream detail — it names the
+            // operator's next step (403: the Role lacks `patch` on the
+            // ConfigMap; 5xx: the API server) — so the WARN carries it
+            // (cap#561 follow-up 3).
+            let status_code = match &error {
+                KbsPolicyError::ProviderWriteFailed(kube::Error::Api(status)) => {
+                    status.code.to_string()
+                }
+                _ => "none".to_string(),
+            };
             tracing::warn!(
                 error = %error,
+                status_code = %status_code,
                 policy_generation = generation,
                 "recording the proven KBS policy reload on the policy ConfigMap failed; the next same-body generation takes the reload fence again"
             );
@@ -6979,6 +7095,58 @@ resource_bindings := {
         );
     }
 
+    /// cap#561 follow-up 1: the template-hash arm answers only for a Replace
+    /// on a body the template names, and never twice in one converge call.
+    #[test]
+    fn template_body_arm_applies_only_for_a_replace_the_template_names_without_a_prior_veto() {
+        assert!(template_body_arm_applies(
+            GenerationDecision::Replace,
+            true,
+            false
+        ));
+        assert!(
+            !template_body_arm_applies(GenerationDecision::Current, true, false),
+            "a Current decision has nothing to skip"
+        );
+        assert!(
+            !template_body_arm_applies(GenerationDecision::Replace, false, false),
+            "the template names another body: that is the remembered proof's arm"
+        );
+        assert!(
+            !template_body_arm_applies(GenerationDecision::Replace, true, true),
+            "a veto is not reopened by the reread after the fence"
+        );
+    }
+
+    /// cap#561 follow-up 2: one unreadable gauge read falls through to the
+    /// record, two in a row still do, the third vetoes the short-circuit — and
+    /// any readable read resets the streak.
+    #[test]
+    fn three_unreadable_served_hash_reads_in_a_row_veto_and_a_readable_read_resets() {
+        served_hash_read_streak().store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            !unreadable_streak_vetoes(note_served_hash_read(false)),
+            "one unreadable read is no evidence of anything"
+        );
+        assert!(
+            !unreadable_streak_vetoes(note_served_hash_read(false)),
+            "two in a row still rest on the record"
+        );
+        assert!(
+            unreadable_streak_vetoes(note_served_hash_read(false)),
+            "the third unreadable read in a row vetoes the short-circuit"
+        );
+        assert_eq!(
+            note_served_hash_read(true),
+            0,
+            "a readable read resets the streak"
+        );
+        assert!(
+            !unreadable_streak_vetoes(note_served_hash_read(false)),
+            "and the next unreadable read starts over"
+        );
+    }
+
     #[test]
     fn served_body_short_circuit_applies_only_where_the_fence_would_arm() {
         use PolicyReloadBaseline::{Counts, NotProbing, Unreadable};
@@ -7434,6 +7602,10 @@ resource_bindings := {
         sqlx::PgPool,
         crate::test_support::IsolatedDatabaseCleanup,
     ) {
+        // The served-hash unreadable streak is process-wide (cap#561
+        // follow-up 2); every fixture starts it over so a test's answer never
+        // depends on the reads of the test that ran before it.
+        served_hash_read_streak().store(0, std::sync::atomic::Ordering::SeqCst);
         let (cleanup, pool) = crate::test_support::isolated_database_test_pool(database_name).await;
         let (org_id, app_id) = insert_test_app(&pool, "creating").await;
         let signer = "bb".repeat(32);
@@ -8360,8 +8532,10 @@ resource_bindings := {
         .await;
 
         // The Trustee is on body A and its template says so: the next
-        // same-body generation converges on #533's template rule with no
-        // further roll.
+        // same-body generation converges on the template rule with no further
+        // roll - and, since cap#561 follow-up 1, with ONE confirming read of
+        // the served-policy-hash gauge beside the baseline capture (the
+        // template names the body a roll stamped, not the body served now).
         let requests_settled = metrics.requests();
         assert_eq!(enqueue_next_signed_policy_generation(&pool).await, 5);
         reconcile_pending_signed_policy_artifacts_with_client(&pool, &config, None, fake.client())
@@ -8374,8 +8548,8 @@ resource_bindings := {
         );
         assert_eq!(
             metrics.requests(),
-            requests_settled + 1,
-            "only the pre-write baseline capture: the template already names this body"
+            requests_settled + 2,
+            "the baseline capture and the template arm's one confirming read: the Trustee serves the body the template names"
         );
         assert_eq!(reconciliation_state(&pool).await, (5, 5));
     }
@@ -8426,7 +8600,8 @@ resource_bindings := {
     /// Role lacks `patch` on the policy ConfigMap. It WARNs, and the
     /// publication stays converged: the record never fails a publication.
     /// (The crate's error Display is redacted by design, so the WARN names the
-    /// failure class; the API server's code is not in the line.)
+    /// failure class; the API server's HTTP status code rides beside it —
+    /// cap#561 follow-up 3.)
     #[tokio::test]
     async fn proven_record_refused_with_403_warns_and_the_publication_still_converges() {
         let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
@@ -8459,6 +8634,10 @@ resource_bindings := {
         assert!(
             text.contains("error=Kubernetes mutating request failed"),
             "the WARN carries the failure, in the crate's redacted form: {text}"
+        );
+        assert!(
+            text.contains("status_code=403"),
+            "the WARN carries the API server's HTTP status code: {text}"
         );
         assert_eq!(
             fake.trustee_rolls().await,
@@ -8600,6 +8779,99 @@ resource_bindings := {
             "the short-circuit path was never reached: no gauge read"
         );
         assert_eq!(fake.trustee_rolls().await, 2, "no roll of ours");
+    }
+
+    /// cap#561 follow-up 1: the pod template names the body being published
+    /// (a roll stamped it), but the pre-write record named ANOTHER body — an
+    /// in-place reload happened since that roll — so the template-hash arm
+    /// confirms with the served-policy-hash gauge before it answers. The
+    /// Trustee serves that other body: the arm is vetoed and the publication
+    /// takes the fence (its fallback roll here, the fence timing out), never
+    /// a bare Current over a stale template.
+    #[tokio::test]
+    async fn a_stale_template_body_hash_is_vetoed_by_the_served_hash_gauge() {
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        metrics.serve_served_policy_hashes(vec![Some(policy_sha("policy-b"))]);
+        let fake = FakeKubeState::new();
+        publish(&fake, 1, "policy-a").await;
+        // body B in place of A, then A again under a fresh token: the
+        // publication token no longer matches the template's stamp, so only
+        // the template's body hash can answer for it
+        publish_configmap(&fake, 2, "policy-b").await;
+        publish_configmap(&fake, 3, "policy-a").await;
+        let sha256 = policy_sha("policy-a");
+        let token = fake.configmap_publication().await.2;
+        let config = KbsPolicyConfig {
+            policy_probe: Some(Box::new(metrics.probe_config())),
+            ..fake_kbs_config()
+        };
+        let rolls_before = fake.trustee_rolls().await;
+
+        let decision = converge_trustee_policy_generation(
+            fake.client(),
+            &config,
+            3,
+            &sha256,
+            &token,
+            false,
+            PolicyReloadBaseline::Counts(5),
+            false,
+            None,
+        )
+        .await
+        .expect("the vetoed publication answers");
+
+        assert_eq!(
+            decision,
+            GenerationDecision::Replace,
+            "vetoed: the fence, then its fallback roll — never a bare Current"
+        );
+        assert_eq!(
+            fake.trustee_rolls().await,
+            rolls_before + 1,
+            "exactly one roll of ours"
+        );
+        assert!(metrics.requests() >= 1, "the gauge was read");
+    }
+
+    /// The control for the test above: the same stale-looking sequence with
+    /// the Trustee serving the published body — the gauge reads equal, the arm
+    /// answers Current, and nothing rolls. (The read itself is the proof the
+    /// arm no longer skips.)
+    #[tokio::test]
+    async fn a_template_body_hash_the_trustee_serves_answers_current_after_the_read() {
+        let served = policy_sha("policy-a");
+        let metrics = ReloadMetricsServer::spawn(vec![5, 6]).await;
+        metrics.serve_served_policy_hashes(vec![Some(served)]);
+        let fake = FakeKubeState::new();
+        publish(&fake, 1, "policy-a").await;
+        publish_configmap(&fake, 2, "policy-b").await;
+        publish_configmap(&fake, 3, "policy-a").await;
+        let sha256 = policy_sha("policy-a");
+        let token = fake.configmap_publication().await.2;
+        let config = KbsPolicyConfig {
+            policy_probe: Some(Box::new(metrics.probe_config())),
+            ..fake_kbs_config()
+        };
+        let rolls_before = fake.trustee_rolls().await;
+
+        let decision = converge_trustee_policy_generation(
+            fake.client(),
+            &config,
+            3,
+            &sha256,
+            &token,
+            false,
+            PolicyReloadBaseline::Counts(5),
+            false,
+            None,
+        )
+        .await
+        .expect("the publication answers");
+
+        assert_eq!(decision, GenerationDecision::Current);
+        assert_eq!(metrics.requests(), 1, "exactly one gauge read");
+        assert_eq!(fake.trustee_rolls().await, rolls_before, "no roll");
     }
 
     #[tokio::test]
