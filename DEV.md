@@ -1,5 +1,22 @@
 # Development
 
+## 60-Second Offline Quickstart
+
+To explore CAP's cryptographic verification without Kubernetes, PostgreSQL,
+`libcryptsetup`, or AMD SEV-SNP hardware, run the bundled offline proof
+example against a real recorded SEV-SNP proof bundle:
+
+```bash
+cargo run -p enclava-verifier --example verify_fixture
+```
+
+You can also run the standalone verifier, appraiser, and SNP test suites with
+zero external services:
+
+```bash
+cargo test -p enclava-verifier -p enclava-appraiser -p enclava-snp
+```
+
 ## Toolchain
 
 CAP is a Rust 2024 workspace with MSRV 1.88. Use the workspace root for normal
