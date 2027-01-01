@@ -8275,8 +8275,17 @@ pub(crate) async fn plan_live_publication_recovery(
         .collect();
     match decide_workload_publication_recovery(live, &deployments) {
         PublicationRecoveryDecision::Stamp(deployment_id) => Ok(Some(deployment_id)),
-        PublicationRecoveryDecision::AlreadyRecorded | PublicationRecoveryDecision::NotWritten => {
-            Ok(None)
+        PublicationRecoveryDecision::AlreadyRecorded => Ok(None),
+        PublicationRecoveryDecision::NotWritten => {
+            // A live StatefulSet that no deployment row can own is not proof
+            // of "never wrote": teardown selection must fail closed rather
+            // than treat the app as seedless. Other modes keep the benign
+            // reading — a foreign live object is simply not theirs to stamp.
+            if mode == PublicationRecoveryMode::BeforeTeardownSelection {
+                Err(DeployError::PublicationUnclassified)
+            } else {
+                Ok(None)
+            }
         }
         PublicationRecoveryDecision::Ambiguous => {
             tracing::warn!(

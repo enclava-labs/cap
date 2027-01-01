@@ -4689,6 +4689,442 @@ async fn delete_of_never_published_deployment_skips_teardown() {
     crate::test_support::drop_isolated_database("cap_never_published_delete", pool).await;
 }
 
+/// A kube client whose API answers every request with a server error — the
+/// publication probe cannot tell whether a spec was written, which recovery
+/// reports as unclassified rather than "not written".
+async fn unreadable_kube_client() -> kube::Client {
+    use axum::http::{Request, Response};
+    use http_body_util::BodyExt;
+    use kube::client::Body;
+    use tower::service_fn;
+
+    kube::Client::new(
+        service_fn(|request: Request<Body>| async move {
+            let _ = request.into_body().collect().await;
+            Ok::<_, std::io::Error>(
+                Response::builder()
+                    .status(500)
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "kind": "Status", "code": 500,
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+        }),
+        "default",
+    )
+}
+
+/// A kube client serving a live StatefulSet that carries none of CAP's
+/// publication identity: no deployment-id pod label, no mutation-generation
+/// or manifest-hash annotations. Recovery cannot attribute it to any
+/// deployment row of the app.
+async fn foreign_statefulset_kube_client(namespace: &str, app_name: &str) -> kube::Client {
+    use axum::http::{Request, Response};
+    use http_body_util::BodyExt;
+    use kube::client::Body;
+    use tower::service_fn;
+
+    let statefulset = serde_json::json!({
+        "apiVersion": "apps/v1",
+        "kind": "StatefulSet",
+        "metadata": {
+            "name": app_name,
+            "namespace": namespace,
+            "uid": "foreign-sts-uid",
+        },
+        "spec": {
+            "replicas": 1,
+            "template": {
+                "metadata": {
+                    "labels": {},
+                },
+            },
+        },
+    });
+    let sets_path = format!("/apis/apps/v1/namespaces/{namespace}/statefulsets/{app_name}");
+    kube::Client::new(
+        service_fn(move |request: Request<Body>| {
+            let statefulset = statefulset.clone();
+            let sets_path = sets_path.clone();
+            async move {
+                let path = request.uri().path().to_string();
+                let _ = request.into_body().collect().await;
+                let (status, body) = if path == sets_path {
+                    (200, statefulset)
+                } else {
+                    (404, serde_json::json!({"kind": "Status", "code": 404}))
+                };
+                Ok::<_, std::io::Error>(
+                    Response::builder()
+                        .status(status)
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+            }
+        }),
+        "default",
+    )
+}
+
+/// Companion to `delete_of_never_published_deployment_skips_teardown`: a
+/// deployment that REACHED the StatefulSet step keeps teardown required even
+/// when the namespace is already gone. `sts_apply_started_at` is stamped
+/// first-writer-wins around the StatefulSet call and is never reset, so its
+/// presence is proof a pod could have booted and claimed the owner seed —
+/// the same answer a published spec gives. Teardown then fails at
+/// attestation (no signed identity to bind) exactly like the published
+/// control, and `--abandon-teardown` records the waiver.
+#[tokio::test]
+async fn delete_of_sts_entered_deployment_requires_teardown() {
+    let (_db_cleanup, pool) =
+        crate::test_support::isolated_database_test_pool("cap_sts_entered_delete").await;
+    let mut state = unreachable_tee_state();
+    state.db = pool.clone();
+    // The namespace was never written (or was removed by failure cleanup):
+    // the publication probe answers 404, so the stamp columns alone carry
+    // the evidence.
+    state.kube_client = missing_namespace_kube_client().await;
+
+    async fn seed_sts_entered_app(
+        pool: &sqlx::PgPool,
+        state: &crate::state::AppState,
+        user_name: &str,
+    ) -> (uuid::Uuid, AuthContext, String, uuid::Uuid) {
+        let (org_id, app_id) = crate::kbs::tests::insert_test_app(pool, "creating").await;
+        let mut auth = unique_admin_auth();
+        auth.org_id = org_id;
+        sqlx::query("INSERT INTO users (id, display_name) VALUES ($1, $2)")
+            .bind(auth.user_id)
+            .bind(user_name)
+            .execute(pool)
+            .await
+            .expect("insert fixture user");
+        sqlx::query(
+            "INSERT INTO memberships (user_id, org_id, role, removed_at)
+             VALUES ($1, $2, 'admin'::role_enum, NULL)",
+        )
+        .bind(auth.user_id)
+        .bind(org_id)
+        .execute(pool)
+        .await
+        .expect("insert fixture membership");
+        let app_name: String = sqlx::query_scalar("SELECT name FROM apps WHERE id = $1")
+            .bind(app_id)
+            .fetch_one(pool)
+            .await
+            .expect("read fixture app name");
+        let deployment_id = uuid::Uuid::new_v4();
+        crate::kbs::tests::insert_test_deployment(
+            pool,
+            org_id,
+            app_id,
+            deployment_id,
+            "failed",
+            chrono::Utc::now(),
+        )
+        .await;
+        crate::kbs::tests::insert_test_job(
+            pool,
+            org_id,
+            app_id,
+            deployment_id,
+            deployment_id,
+            None,
+        )
+        .await;
+        sqlx::query(
+            "UPDATE deployment_apply_jobs
+                SET state = 'failed', last_error_code = 'deployment_apply_failed'
+              WHERE deployment_id = $1",
+        )
+        .bind(deployment_id)
+        .execute(pool)
+        .await
+        .expect("fail fixture apply job");
+        // The crash window the reviews named: the StatefulSet write was
+        // attempted (stamp set) but the publication stamp and every later
+        // marker were lost — e.g. the apply died before ensure_haproxy_routes
+        // or failure cleanup removed the namespace afterwards.
+        sqlx::query(
+            "UPDATE deployments
+                SET sts_apply_started_at = clock_timestamp()
+              WHERE id = $1",
+        )
+        .bind(deployment_id)
+        .execute(pool)
+        .await
+        .expect("stamp the StatefulSet step");
+        let _ = state;
+        (app_id, auth, app_name, deployment_id)
+    }
+
+    // Plain destroy: teardown is required, attestation has no signed
+    // identity, and the delete refuses without touching the app.
+    let (app_id, auth, app_name, _deployment_id) =
+        seed_sts_entered_app(&pool, &state, "STS Entered Test").await;
+    let Err((status, body)) = crate::routes::apps::delete_app_before(
+        auth.clone(),
+        State(state.clone()),
+        Path(app_name.clone()),
+        None,
+        false,
+    )
+    .await
+    else {
+        panic!("a deployment that entered the StatefulSet step is seed evidence");
+    };
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{:?}", body.0);
+    assert_eq!(
+        body.0["error"], "app_delete_teardown_unavailable",
+        "teardown is attempted and fails at attestation, like the published control"
+    );
+    assert_eq!(body.0["reason"], "app_restored");
+    let (app_status, required): (String, bool) =
+        sqlx::query_as("SELECT status::text, workload_teardown_required FROM apps WHERE id = $1")
+            .bind(app_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read post-refusal app state");
+    assert_eq!(app_status, "creating");
+    assert!(
+        required,
+        "the StatefulSet-step stamp keeps teardown required"
+    );
+
+    // Operator override: the failed teardown records the waiver and the
+    // completion marker before the provider steps fail — the same-name
+    // guard survives the abandon.
+    let (app_id2, auth2, app_name2, _d2) =
+        seed_sts_entered_app(&pool, &state, "STS Entered Abandon").await;
+    let _ = crate::routes::apps::delete_app_before(
+        auth2,
+        State(state.clone()),
+        Path(app_name2),
+        None,
+        true,
+    )
+    .await;
+    let (waived, completed): (bool, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM kbs_owner_seed_waivers WHERE app_id = $1),
+                workload_teardown_completed_at
+           FROM apps WHERE id = $1",
+    )
+    .bind(app_id2)
+    .fetch_one(&pool)
+    .await
+    .expect("read abandon outcome");
+    assert!(
+        waived,
+        "abandoning a required teardown must record the same-name waiver"
+    );
+    assert!(
+        completed.is_some(),
+        "abandon stamps workload_teardown_completed_at"
+    );
+
+    crate::test_support::drop_isolated_database("cap_sts_entered_delete", pool).await;
+}
+
+/// `--abandon-teardown` must not turn an UNCLASSIFIED live spec into a
+/// seedless delete: when the publication probe cannot reach the cluster,
+/// recovery reports unclassified, the operator override still selects
+/// teardown authority, the teardown attempt fails at attestation, and the
+/// abandon branch records the waiver + completion marker. Before the fix
+/// the narrowed predicate read "no seed evidence", skipped teardown
+/// entirely, and recorded neither — silently dropping the same-name guard.
+#[tokio::test]
+async fn abandon_teardown_with_unclassified_spec_records_waiver() {
+    let (_db_cleanup, pool) =
+        crate::test_support::isolated_database_test_pool("cap_abandon_unclassified").await;
+    let mut state = unreachable_tee_state();
+    state.db = pool.clone();
+    state.kube_client = unreadable_kube_client().await;
+
+    let (org_id, app_id) = crate::kbs::tests::insert_test_app(&pool, "creating").await;
+    let mut auth = unique_admin_auth();
+    auth.org_id = org_id;
+    sqlx::query("INSERT INTO users (id, display_name) VALUES ($1, 'Unclassified Abandon')")
+        .bind(auth.user_id)
+        .execute(&pool)
+        .await
+        .expect("insert fixture user");
+    sqlx::query(
+        "INSERT INTO memberships (user_id, org_id, role, removed_at)
+         VALUES ($1, $2, 'admin'::role_enum, NULL)",
+    )
+    .bind(auth.user_id)
+    .bind(org_id)
+    .execute(&pool)
+    .await
+    .expect("insert fixture membership");
+    let app_name: String = sqlx::query_scalar("SELECT name FROM apps WHERE id = $1")
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read fixture app name");
+    // An unstamped deployment row: without the unclassified flag the seed
+    // predicate reads false and teardown would be skipped under abandon.
+    let deployment_id = uuid::Uuid::new_v4();
+    crate::kbs::tests::insert_test_deployment(
+        &pool,
+        org_id,
+        app_id,
+        deployment_id,
+        "failed",
+        chrono::Utc::now(),
+    )
+    .await;
+    crate::kbs::tests::insert_test_job(&pool, org_id, app_id, deployment_id, deployment_id, None)
+        .await;
+    sqlx::query(
+        "UPDATE deployment_apply_jobs
+            SET state = 'failed', last_error_code = 'deployment_apply_failed'
+          WHERE deployment_id = $1",
+    )
+    .bind(deployment_id)
+    .execute(&pool)
+    .await
+    .expect("fail fixture apply job");
+
+    // Plain destroy refuses: the live spec could not be classified.
+    let Err((status, body)) = crate::routes::apps::delete_app_before(
+        auth.clone(),
+        State(state.clone()),
+        Path(app_name.clone()),
+        None,
+        false,
+    )
+    .await
+    else {
+        panic!("an unreadable cluster must refuse the delete, not skip the check");
+    };
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{:?}", body.0);
+    assert_eq!(body.0["code"], "workload_publication_unclassified");
+
+    // The operator override proceeds, still selects teardown authority, and
+    // the failed teardown records the waiver before provider steps fail.
+    let _ = crate::routes::apps::delete_app_before(
+        auth,
+        State(state.clone()),
+        Path(app_name),
+        None,
+        true,
+    )
+    .await;
+    let (waived, completed, app_status): (bool, Option<chrono::DateTime<chrono::Utc>>, String) =
+        sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM kbs_owner_seed_waivers WHERE app_id = $1),
+                workload_teardown_completed_at,
+                status::text
+           FROM apps WHERE id = $1",
+        )
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read abandon outcome");
+    assert!(
+        waived,
+        "abandon over an unclassified spec must still record the same-name waiver"
+    );
+    assert!(completed.is_some(), "abandon stamps the completion marker");
+    assert_eq!(app_status, "deleting");
+
+    crate::test_support::drop_isolated_database("cap_abandon_unclassified", pool).await;
+}
+
+/// A live StatefulSet that no deployment row can own is not proof of
+/// "never wrote": teardown selection must fail closed with
+/// `workload_publication_unclassified` instead of reading the app as
+/// seedless. Before the fix `NotWritten` mapped to `Ok(None)`, the narrowed
+/// predicate then found no evidence, and the delete proceeded as if no pod
+/// could ever have claimed the owner seed.
+#[tokio::test]
+async fn unattributed_live_statefulset_refuses_delete() {
+    let (_db_cleanup, pool) =
+        crate::test_support::isolated_database_test_pool("cap_unattributed_sts").await;
+    let mut state = unreachable_tee_state();
+    state.db = pool.clone();
+
+    let (org_id, app_id) = crate::kbs::tests::insert_test_app(&pool, "creating").await;
+    let mut auth = unique_admin_auth();
+    auth.org_id = org_id;
+    sqlx::query("INSERT INTO users (id, display_name) VALUES ($1, 'Unattributed STS')")
+        .bind(auth.user_id)
+        .execute(&pool)
+        .await
+        .expect("insert fixture user");
+    sqlx::query(
+        "INSERT INTO memberships (user_id, org_id, role, removed_at)
+         VALUES ($1, $2, 'admin'::role_enum, NULL)",
+    )
+    .bind(auth.user_id)
+    .bind(org_id)
+    .execute(&pool)
+    .await
+    .expect("insert fixture membership");
+    let app_name: String = sqlx::query_scalar("SELECT name FROM apps WHERE id = $1")
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read fixture app name");
+    // The diagnosed shape minus every stamp: an unstamped deployment row
+    // plus a live StatefulSet carrying no CAP publication identity.
+    let deployment_id = uuid::Uuid::new_v4();
+    crate::kbs::tests::insert_test_deployment(
+        &pool,
+        org_id,
+        app_id,
+        deployment_id,
+        "failed",
+        chrono::Utc::now(),
+    )
+    .await;
+    crate::kbs::tests::insert_test_job(&pool, org_id, app_id, deployment_id, deployment_id, None)
+        .await;
+    sqlx::query(
+        "UPDATE deployment_apply_jobs
+            SET state = 'failed', last_error_code = 'deployment_apply_failed'
+          WHERE deployment_id = $1",
+    )
+    .bind(deployment_id)
+    .execute(&pool)
+    .await
+    .expect("fail fixture apply job");
+    let namespace: String = sqlx::query_scalar("SELECT namespace FROM apps WHERE id = $1")
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read fixture namespace");
+    state.kube_client = foreign_statefulset_kube_client(&namespace, &app_name).await;
+
+    let Err((status, body)) = crate::routes::apps::delete_app_before(
+        auth,
+        State(state.clone()),
+        Path(app_name),
+        None,
+        false,
+    )
+    .await
+    else {
+        panic!("an unattributed live StatefulSet must not read as seedless");
+    };
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{:?}", body.0);
+    assert_eq!(body.0["code"], "workload_publication_unclassified");
+    let (app_status, required): (String, bool) =
+        sqlx::query_as("SELECT status::text, workload_teardown_required FROM apps WHERE id = $1")
+            .bind(app_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read post-refusal app state");
+    assert_eq!(app_status, "creating", "the refusal rolls the flip back");
+    assert!(!required);
+
+    crate::test_support::drop_isolated_database("cap_unattributed_sts", pool).await;
+}
+
 // paas#521 (CAP half): the teardown-failure exit's `unclaimed` key, C1a'.
 // Every test drives the path from the POST issuer as cap-api runs it — the
 // real `post_workload_teardown` against a mock guest on an isolated database,

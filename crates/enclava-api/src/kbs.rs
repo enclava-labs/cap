@@ -453,7 +453,13 @@ pub async fn soft_delete_owner_binding(
                     SELECT 1
                       FROM deployments AS deployment
                      WHERE deployment.app_id = app.id
-                       AND deployment.workload_spec_published_at IS NOT NULL
+                       AND (
+                           deployment.workload_spec_published_at IS NOT NULL
+                           OR deployment.sts_apply_started_at IS NOT NULL
+                           OR deployment.apply_committed_at IS NOT NULL
+                           OR deployment.observing_since IS NOT NULL
+                           OR deployment.manifest_hash IS NOT NULL
+                       )
                 )
             )
          ON CONFLICT (binding_key) DO UPDATE
