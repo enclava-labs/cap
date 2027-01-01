@@ -3150,18 +3150,13 @@ fn status_json_payload(
 /// `last_init_stage` is the fixed-vocabulary channel.
 const TEE_ERROR_MAX_CHARS: usize = 512;
 
-/// The `destroy --abandon-teardown` success note, as the abandon flow
-/// actually behaves (apps.rs `abandon_teardown` arm): the waiver is
-/// recorded on the app's owner binding unconditionally, the teardown
-/// completed marker is stamped, and a signed-policy revocation is
-/// enqueued when one is active. The same-name recreation guard stays in
-/// force until an operator erases the possibly-surviving owner seed and
-/// clears the recorded waiver. (cap#477 follow-up: the previous note
-/// claimed no waiver is recorded when the workload was already gone —
-/// false, the insert is unconditional.)
+/// The `destroy --abandon-teardown` success note. The server records the
+/// KBS owner-seed waiver only when the workload teardown failed; a teardown
+/// that completed normally records nothing and clears any earlier waiver,
+/// so the note states both cases — the delete response does not say which.
 fn abandon_teardown_success_note(app_name: &str) -> String {
     format!(
-        "Note: destroy completed with --abandon-teardown, which proceeds past a failed workload teardown. A KBS owner-seed waiver is recorded on the owner binding of '{app_name}' and the teardown is stamped completed, so recreating '{app_name}' is refused until an operator erases the possibly-surviving owner seed and clears the recorded waiver (see DEPLOYMENT.md)."
+        "Note: destroy completed with --abandon-teardown. If the workload teardown could not be completed, a KBS owner-seed waiver was recorded on the owner binding of '{app_name}' and recreating '{app_name}' is refused until an operator erases the possibly-surviving owner seed and clears the recorded waiver (see DEPLOYMENT.md). If the teardown completed normally, no waiver was recorded and '{app_name}' can be recreated."
     )
 }
 
@@ -4687,8 +4682,8 @@ pub struct DestroyArgs {
     #[arg(long)]
     pub force: bool,
     /// Finish the destroy even if the confidential workload teardown cannot
-    /// complete. The previous owner seed may remain in KBS; recreating this
-    /// app name will be refused until it is erased.
+    /// complete. If teardown fails, the previous owner seed may remain in KBS
+    /// and recreating this app name will be refused until it is erased.
     #[arg(long)]
     pub abandon_teardown: bool,
 }
