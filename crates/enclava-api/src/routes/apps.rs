@@ -428,6 +428,22 @@ fn requires_workload_teardown(status: AppStatus) -> bool {
     matches!(status, AppStatus::Running)
 }
 
+/// Seed evidence for the pre-delete teardown decision: a workload spec was
+/// published (a pod could have booted and claimed the owner seed) or an owner
+/// binding row exists. A `deployments` row alone is acceptance-time evidence
+/// only — a generation superseded before its StatefulSet write never ran a
+/// pod, so no seed can exist and teardown attestation has no identity to
+/// bind. The live-but-unstamped crash window is covered because the caller
+/// recovers the publication stamp from the live StatefulSet before this
+/// decision is consumed.
+const TEARDOWN_SEED_EVIDENCE_EXISTS: &str = "EXISTS(
+             SELECT 1 FROM deployments
+              WHERE app_id = $1
+                AND workload_spec_published_at IS NOT NULL
+         ) OR EXISTS(
+             SELECT 1 FROM kbs_owner_bindings WHERE app_id = $1
+         )";
+
 // Recorded status can lag a live TEE; use the same seed evidence as the waiver guard.
 async fn teardown_required_pre_delete(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -436,16 +452,10 @@ async fn teardown_required_pre_delete(
     if requires_workload_teardown(app.status) {
         return Ok(true);
     }
-    sqlx::query_scalar(
-        "SELECT EXISTS(
-             SELECT 1 FROM deployments WHERE app_id = $1
-         ) OR EXISTS(
-             SELECT 1 FROM kbs_owner_bindings WHERE app_id = $1
-         )",
-    )
-    .bind(app.id)
-    .fetch_one(&mut **tx)
-    .await
+    sqlx::query_scalar(&format!("SELECT {TEARDOWN_SEED_EVIDENCE_EXISTS}"))
+        .bind(app.id)
+        .fetch_one(&mut **tx)
+        .await
 }
 
 /// A teardown refusal on its way to the exit (paas#521, CAP half). The
@@ -2102,14 +2112,11 @@ pub(crate) async fn delete_app_before(
     } else if requires_workload_teardown(app.status) {
         true
     } else {
-        sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM deployments WHERE app_id = $1)
-             OR EXISTS(SELECT 1 FROM kbs_owner_bindings WHERE app_id = $1)",
-        )
-        .bind(app.id)
-        .fetch_one(&state.db)
-        .await
-        .map_err(|_| internal_server_error())?
+        sqlx::query_scalar(&format!("SELECT {TEARDOWN_SEED_EVIDENCE_EXISTS}"))
+            .bind(app.id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|_| internal_server_error())?
     };
     let pin_decision = if !abandon_teardown && pin_applies {
         match crate::kbs::observe_teardown_live_deployment_pin(
@@ -2203,9 +2210,6 @@ pub(crate) async fn delete_app_before(
             Json(serde_json::json!({ "error": APP_DELETE_AUTHORITY_CHANGED_MESSAGE })),
         ));
     }
-    let pre_delete_teardown_required = teardown_required_pre_delete(&mut phase_tx, &phase_app)
-        .await
-        .map_err(|_| internal_server_error())?;
     // Recover a generation whose StatefulSet write landed but whose
     // publication stamp was lost to a crash, before the teardown unit is
     // projected. `apply_committed_at` is not proof — the live object is.
@@ -2283,6 +2287,13 @@ pub(crate) async fn delete_app_before(
             None
         }
     };
+    // Evaluate seed evidence only after publication recovery: a recovered
+    // stamp (pending_publication) is itself proof a pod could have booted,
+    // and the predicate must see any stamp recovery just committed.
+    let pre_delete_teardown_required = teardown_required_pre_delete(&mut phase_tx, &phase_app)
+        .await
+        .map_err(|_| internal_server_error())?
+        || pending_publication.is_some();
     // Admission control for the teardown policy pin (Codex security finding
     // 4a27950: teardown candidates can exhaust the global KBS policy budget).
     // A teardown-pending workload keeps required, retention-exempt signed
