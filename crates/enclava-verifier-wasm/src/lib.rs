@@ -175,8 +175,15 @@ fn verify_input_v2(
         amd_endorsements,
         static_material,
     };
-    catch_verification_panics(|| enclava_verifier::verify_v2(bundle_v2, material, policy, context))
+    // The module stays loaded for the page, so a later appraisal of the
+    // same deployment skips the chain, report signature and static checks.
+    catch_verification_panics(|| {
+        enclava_verifier::verify_v2_cached(bundle_v2, material, policy, context, &V2_CACHE)
+    })
 }
+
+static V2_CACHE: std::sync::LazyLock<enclava_verifier::VerificationCache> =
+    std::sync::LazyLock::new(enclava_verifier::VerificationCache::default);
 
 fn decode_32(value: &str, name: &str) -> Result<[u8; 32], String> {
     hex::decode(value)
@@ -366,6 +373,16 @@ mod tests {
             &context,
         )
         .expect("the v2 twin appraises");
+        let again = verify_bundle_v2(
+            &v2_bytes,
+            &tls_leaf_der,
+            &amd_endorsements,
+            &static_material,
+            policy,
+            &context,
+        )
+        .expect("a second appraisal hits the module cache");
+        assert_eq!(output, again);
         let result: serde_json::Value = serde_json::from_str(&output).unwrap();
         let checks = result["checks"].as_array().unwrap();
         let outcome = |id: &str| {
