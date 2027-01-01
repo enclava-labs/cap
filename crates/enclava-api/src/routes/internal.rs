@@ -2182,6 +2182,8 @@ async fn complete_idempotent_result(
             }
             match idempotency_error_disposition(status, &body) {
                 IdempotencyErrorDisposition::KnownNotApplied => {
+                    let operation_id = lease.operation_id;
+                    let path = lease.path.clone();
                     release_known_not_applied_idempotent_request(lease).await?;
                     // cap#438 part 4: the conflict body can carry the
                     // in-band lease hint (held_by / retry_after -- apps.rs's
@@ -2195,6 +2197,24 @@ async fn complete_idempotent_result(
                         if let Some(value) = body.get(field) {
                             rewritten[field] = value.clone();
                         }
+                    }
+                    // A busy-claim deferral (the delete's mutation lease or a
+                    // contested fence was held) is otherwise invisible between
+                    // the claim site and the re-armed same-key retry: name the
+                    // operation and the contention the deferred body carries.
+                    if let Some(held_by) =
+                        rewritten.get("held_by").and_then(serde_json::Value::as_str)
+                    {
+                        tracing::info!(
+                            operation_id = %operation_id,
+                            path = %path,
+                            held_by,
+                            retry_after = rewritten
+                                .get("retry_after")
+                                .and_then(serde_json::Value::as_i64),
+                            error_code = "mutation_fence_busy",
+                            "idempotent request deferred behind a held mutation lease"
+                        );
                     }
                     return Err((status, Json(rewritten)));
                 }
@@ -2251,6 +2271,8 @@ async fn complete_app_delete_result(
             && body.get("error").and_then(serde_json::Value::as_str)
                 == Some("app_delete_kbs_policy_budget_exceeded");
         if status.is_server_error() || teardown_locked || budget_conflict {
+            let operation_id = lease.operation_id;
+            let path = lease.path.clone();
             let (deferred_status, Json(mut deferred_body)) =
                 defer_idempotent_request(lease, None).await;
             if teardown_locked && deferred_status == StatusCode::CONFLICT {
@@ -2287,6 +2309,18 @@ async fn complete_app_delete_result(
             if let Some(code) = body.get("code").and_then(serde_json::Value::as_str) {
                 deferred_body["code"] = serde_json::json!(code);
             }
+            // The step-failure warnings name the cause code; this line ties
+            // the deferred answer back to the idempotent operation and the
+            // disposition the deferred body now carries.
+            tracing::info!(
+                operation_id = %operation_id,
+                path = %path,
+                upstream_status = status.as_u16(),
+                reason = deferred_body.get("reason").and_then(serde_json::Value::as_str),
+                cause = deferred_body.get("cause").and_then(serde_json::Value::as_str),
+                error_code = "app_delete_deferred",
+                "app delete attempt deferred; same-key retry re-executes"
+            );
             return Err((deferred_status, Json(deferred_body)));
         }
     }

@@ -813,7 +813,10 @@ pub async fn verify_challenge(
         Ok(mutation) => mutation,
         Err(crate::mutation_leases::MutationLeaseError::Busy) => {
             return Err(crate::routes::apps::app_mutation_busy_error(
-                &state.db, app.id, &resources,
+                &state.db,
+                app.id,
+                crate::mutation_leases::CUSTOM_DOMAIN_SET_OPERATION,
+                &resources,
             )
             .await);
         }
@@ -1393,7 +1396,10 @@ pub async fn remove_custom_domain(
         Ok(mutation) => mutation,
         Err(crate::mutation_leases::MutationLeaseError::Busy) => {
             return Err(crate::routes::apps::app_mutation_busy_error(
-                &state.db, app.id, &resources,
+                &state.db,
+                app.id,
+                "custom_domain_remove",
+                &resources,
             )
             .await);
         }

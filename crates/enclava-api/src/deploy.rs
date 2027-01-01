@@ -7079,6 +7079,7 @@ pub(crate) async fn set_app_desired_state(
             return Err(crate::routes::apps::app_mutation_busy_error(
                 &state.db,
                 app_id,
+                "app_desired_state",
                 std::slice::from_ref(&resource),
             )
             .await);
